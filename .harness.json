@@ -37,7 +37,8 @@
       "core/workflows/announcer.py",
       "apps/tk/views/benchmark_dialog.py",
       "analysis/bench_annotate_metrics.py",
-      "packaging/pyinstaller/build_info.py"
+      "packaging/pyinstaller/build_info.py",
+      "scripts/check_format.py"
     ],
     "exclude_paths": [
       "outputs",

@@ -1,4 +1,4 @@
-# 测试门禁：架构测试 + golden / 契约回归 + 空白检查（issue #9）。
+# 测试门禁：增量格式检查 + 静态 Lint 检查 + 架构测试 + golden / 契约回归 + 空白检查（issue #9）。
 # 范围与本地复现命令见 AGENTS.md“测试门禁”。不依赖摄像头与本机模型缓存。
 name: gates
 
@@ -34,6 +34,21 @@ jobs:
 
       - name: Install dependencies
         run: python -m pip install -r requirements.txt
+
+      - name: Python format check (changed files)
+        env:
+          FORMAT_BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: |
+          python scripts/check_format.py "$env:FORMAT_BASE" --head HEAD
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Python lint check
+        run: |
+          python -m ruff check core apps batch analysis scripts packaging
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Format gate tests
+        run: python -m pytest tests/test_check_format.py -q
 
       - name: Architecture tests
         run: python -m pytest tests/test_architecture.py -q

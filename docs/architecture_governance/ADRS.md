@@ -26,8 +26,8 @@
   - 实验性 YOLO 后端（`core/pose/backends/yolo/`、`batch --backend yolo`、`analysis/` 与 `test_s5_*`/`test_s6_*` 决策测试）涉及产品/路线图决策，不在本治理分支擅自删除；仅消除其内部常量与脚本重复并登记为待确认项。
 
 ## ADR-005：将治理成果固化为机器可执行架构门禁
-- **状态**：已采纳（Batch 8 落地，Batch 13 / Batch 16 增强）
-- **决策**：在全量基线债务清零后，将 `.harness-baseline.json` 收敛至 `entry_ceiling: 0` 并在 `.harness.json` 锁定 `ratchet_ceiling: 0`、`atomic_io_allowed_paths` 与 `subprocess_allowed_paths`（7 个合法子进程边界），补齐与 `AGENTS.md` 一致的 `ruff.toml`，并在 `tests/test_architecture.py` 增补 `_MEIPASS` 与 `"feedback_config.json"` 单一入口守护、Tk `controllers ↛ views` 单向 MVC 边界守护、`core/` 禁 `print()` 守护、`core/evaluation/` 禁私有关键点可见性比较守护（含二维与链式下标）、全仓源码/打包脚本/测试禁 UTF-8 BOM 守护，以及 `packaging/pyinstaller/app_ui_onefile.spec` `hiddenimports` 真实存在且禁 YOLO 守护。
+- **状态**：已采纳（Batch 8 落地，Batch 13 / Batch 16 / Batch 17 增强）
+- **决策**：在全量基线债务清零后，将 `.harness-baseline.json` 收敛至 `entry_ceiling: 0` 并在 `.harness.json` 锁定 `ratchet_ceiling: 0`、`atomic_io_allowed_paths` 与 `subprocess_allowed_paths`（8 个合法子进程边界，含 `scripts/check_format.py`）；补齐与 `AGENTS.md` 一致的 `ruff.toml` 与增量格式检查脚本 `scripts/check_format.py`（支持全 0 SHA 空树、排除已删除文件与分批执行），并在 `.github/workflows/gates.yml` 接入增量格式检查、`ruff check core apps batch analysis scripts packaging` 与 `tests/test_check_format.py` 格式门禁自测；同时在 `tests/test_architecture.py` 增补 `_MEIPASS` 与 `"feedback_config.json"` 单一入口守护、Tk `controllers ↛ views` 单向 MVC 边界守护、`core/` 禁 `print()` 守护、`core/evaluation/` 禁私有关键点可见性比较守护（含二维与链式下标）、全仓源码/打包脚本/测试禁 UTF-8 BOM 守护，以及 `packaging/pyinstaller/app_ui_onefile.spec` `hiddenimports` 真实存在且禁 YOLO 守护。
 
 ## ADR-006：Tk 桌面层单向 MVC 依赖与报告/UI 共享视觉令牌
 - **状态**：已采纳（Batches 5、10、11、13、14、15 落地）

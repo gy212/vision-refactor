@@ -57,6 +57,10 @@
 - [x] **Batch 16 — 批处理执行/CSV/评分 SSOT、打包 Spec 修复与门禁增强**：
   - `run_in_order` 与 `write_dict_csv` 统一归位 `batch/backend_options.py`（消除 `batch_dual_compare → body_core_compare` 反向依赖与 4 处 CSV/线程池重复）；`calibration_stats.py` 与 `offline_matching_profile.py` 复用 `core.evaluation.score_from_avg_cost`
   - 移除 `app_ui_onefile.spec` 失效条目 `"core.evaluation.rules.formal_v1"` 并消除 `SyntaxWarning`；清除 `tests/__init__.py` UTF-8 BOM；`tests/test_architecture.py` 增补 spec `hiddenimports` 有效性/禁 YOLO 守护、链式下标可见性检测与含 `tests/`/`packaging/` 的全仓无 BOM 守护
+- [x] **Batch 17 — CI/本地格式与 Lint 门禁闭环及治理文档准确性收口**：
+  - 落地增量格式检查脚本 `scripts/check_format.py`（支持全 0 SHA 空树、`--diff-filter=ACMR` 排除已删除文件、`-z` UTF-8 中文/空格路径与防 Windows 命令行超限分批）并登记至 `.harness.json` `subprocess_allowed_paths`（8 处合法子进程边界）
+  - 更新 `.github/workflows/gates.yml` 接入 `scripts/check_format.py` 增量格式检查、`ruff check core apps batch analysis scripts packaging` 静态 Lint 检查与 `tests/test_check_format.py` 格式门禁自测（不改动 798 行的 `tests/test_architecture.py`）
+  - 补充 `ARCHITECTURE_MAP.md` §4.1 第 5 条关于 `usable_template` 与 `_default_writer_factory` 非重复实现的复核注记，并同步 `AGENTS.md`、`ADRS.md`、`PROGRESS.md`、`TASK_POOL.md` 与 `change.md`
 
 ## 二、待确认事项（需产品/重大架构决策，本分支不擅自变更）
 

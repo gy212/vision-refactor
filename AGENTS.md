@@ -92,6 +92,7 @@
 .\.venv\Scripts\python.exe scripts/sim_exam_flow.py         # 无摄像头模拟考试流程
 .\.venv\Scripts\python.exe scripts/check_format.py origin/main  # 增量格式检查
 .\.venv\Scripts\python.exe -m ruff format <文件路径>       # 代码格式化修复
+.\.venv\Scripts\python.exe -m ruff check core apps batch analysis scripts packaging  # 静态 Lint 检查
 square check .                                             # Square 静态架构与棘轮检查
 square contract-check --type pr <pr.md> --title "<标题>"   # Issue / PR / Review 契约校验
 ```
@@ -104,12 +105,13 @@ square contract-check --type pr <pr.md> --title "<标题>"   # Issue / PR / Revi
 每个 PR 都要过：
 
 - 增量格式检查：`.\.venv\Scripts\python.exe scripts/check_format.py origin/main`（包含已跟踪的工作区改动；新文件先 `git add`）。使用 `ruff==0.14.3` 和 `ruff.toml`，检查新增或修改的整个 `.py` / `.pyi` 文件；修复命令：`.\.venv\Scripts\python.exe -m ruff format <文件路径>`。
+- 静态 Lint 检查：`.\.venv\Scripts\python.exe -m ruff check core apps batch analysis scripts packaging`（基于 `ruff.toml`，含 `E4`/`E7`/`E9`/`F` 及 7 个入口脚本 `E402` 显式例外）。
 - golden 与契约：`.\.venv\Scripts\python.exe -m pytest tests/test_pose33_v3_golden.py tests/test_valid_mask_migration.py tests/test_tech_eval_contract.py tests/test_rule_availability.py -q`
-- 架构测试与 Square 门禁：`.\.venv\Scripts\python.exe -m pytest tests/test_architecture.py -q` 与 `square check .`
+- 架构测试与 Square 门禁：`.\.venv\Scripts\python.exe -m pytest tests/test_architecture.py tests/test_check_format.py -q` 与 `square check .`
 - 直接受影响模块的最小套件（见下表；遵循 `R-MIN-VERIFY`，无关联反证严禁擅自扩跑全库套件或全量历史差分）
 - `git diff --check`：行尾提示可以接受，空白错误不行
 
-CI（`.github/workflows/gates.yml`，检查名 `gates`）在每个 PR 和 `main` 的推送上自动跑增量格式检查、golden / 契约、架构测试和空白检查，任何一步退出码非 0 即检查失败。格式检查以 PR 的 base SHA 或 push 的 before SHA 为基线，首次推送使用空树；排除已删除文件，没有 Python 改动时跳过。环境：`windows-latest`、Python 3.12，安装 `requirements.txt`；不用摄像头，也不预置 `models/` 下的模型，门禁测试只读 `tests/fixtures/`。受影响模块的套件和全量测试不在 CI 里，仍在本地跑。本地复现 CI 的空白检查：`git -c core.whitespace=cr-at-eol diff --check origin/main HEAD`。合入约束由仓库规则集 `main-gates`（作用于默认分支）强制：`gates` 是必需检查，未通过不能合并；`main` 只能经 PR 合入，禁止强推和删除。
+CI（`.github/workflows/gates.yml`，检查名 `gates`）在每个 PR 和 `main` 的推送上自动跑增量格式检查、静态 Lint 检查（`ruff check`）、格式门禁自测、架构测试、golden / 契约和空白检查，任何一步退出码非 0 即检查失败。格式检查以 PR 的 base SHA 或 push 的 before SHA 为基线，首次推送使用空树；排除已删除文件，没有 Python 改动时跳过。环境：`windows-latest`、Python 3.12，安装 `requirements.txt`；不用摄像头，也不预置 `models/` 下的模型，门禁测试只读 `tests/fixtures/`。受影响模块的套件和全量测试不在 CI 里，仍在本地跑。本地复现 CI 的空白检查：`git -c core.whitespace=cr-at-eol diff --check origin/main HEAD`。合入约束由仓库规则集 `main-gates`（作用于默认分支）强制：`gates` 是必需检查，未通过不能合并；`main` 只能经 PR 合入，禁止强推和删除。
 
 | 改动范围 | 测试（`tests/` 下） |
 |---|---|
@@ -165,6 +167,7 @@ CI（`.github/workflows/gates.yml`，检查名 `gates`）在每个 PR 和 `main`
   - `batch/batch_export_skeleton.py` / `batch_tech_eval.py`：批量骨架导出与技术指标评估
   - `analysis/`：离线性能 Profile（`offline_matching_profile.py` / `offline_matching_report.py`）、标定统计（`calibrate_body_core.py` / `calibration_stats.py`）、共用 YOLO 报表（`yolo_report.py`）与 Benchmark Harness
 - **支持脚本**（`scripts/`）：
+  - `check_format.py`：相对 Git 基线的增量 Python 格式检查脚本（支持全 0 SHA 空树、排除已删除文件与分批执行）
   - `sim_exam_flow.py` / `exam_sim_harness.py`：无硬件摄像头环境下的全流程考试状态机模拟器与驱动原语
   - `generate_feedback_icons.py`：练习结果页状态图标生成脚本
 - **工程配置、规范与文档交付**：

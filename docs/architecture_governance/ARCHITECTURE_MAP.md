@@ -52,7 +52,11 @@
 2. **视角中文标签 `_VIEW_LABELS = {"front": "正面", "side": "侧面"}` 6 处重复**：散落在 `core/evaluation/{phase_alignment,practice}.py`、`core/recording/{recorder,steps}.py`、`apps/tk/controllers/template_builder.py`、`apps/tk/views/practice_result/evidence_view.py`。
 3. **状态集合重复**：`IDLE_PHASES` 在 `core/workflows/exam/session.py` 与 `apps/tk/controllers/exam.py` 重复；`TERMINAL_STATUSES` 在 `core/recording/steps.py` 与 `core/workflows/practice/session.py` 重复。
 4. **视频扩展名与目录扫描重复**：`batch/batch_export_skeleton.py` 与 `batch/batch_tech_eval.py` 各自手写 `VIDEO_EXTS` 与 `_iter_videos`，未复用 `core/media/videos.py::VIDEO_SUFFIXES`。
-5. **模板可用性判定重复**：`usable_template` 在 `core/evaluation/scoring/exam_pool.py` 与 `apps/tk/controllers/compare.py` 重复实现；`_pt2d` 在 `core/pose/{live_labels,render}.py` 重复；`_default_writer_factory` 在 `core/recording/controller.py` 与 `core/services/recording_benchmark.py` 重复。
+5. **同名函数初筛清单（含复核注记）**：基线初筛曾将 `usable_template`（`core/evaluation/scoring/exam_pool.py` 与 `apps/tk/controllers/compare.py`）、`_pt2d`（`core/pose/{live_labels,render}.py`）与 `_default_writer_factory`（`core/recording/controller.py` 与 `core/services/recording_benchmark.py`）一并归类。
+   - **复核注记（Batch 17 核实）**：
+     - `_pt2d` 确为重复实现，已于 Batch 1 统一收口至 `core/pose/landmarks.py::landmark_px`。
+     - `exam_pool.py::usable_template(path: Path | str | None) -> Path | None`（L3 单模板契约校验）与 `compare.py::usable_template(path: str, existing: Sequence[str]) -> tuple[str | None, bool]`（L6 模板池入池去重适配器，底层已通过 `core.recording.try_load_heavy_template` 复用 `exam_pool.usable_template`）**语义与签名均不同**，并非重复实现，刻意保留不强行合并。
+     - `core/recording/controller.py::_default_writer_factory(path, fps, size)`（绑定单路 `core.media.writer.open_video_writer`，3 参无旋转）与 `core/services/recording_benchmark.py::_default_writer_factory(path, fps, size, rotation)`（绑定双摄生产录像 `core.media.open_recording_writer`，4 参含 `rotation`）**底层 writer 与函数签名均不同**，且分属互不导入的 L4 平级包（`core.recording` 与 `core.services`），并非重复实现，刻意保留不强行合并。
 6. **YOLO 常量与映射表多处复制**：`BACKEND_MEDIAPIPE`/`BACKEND_YOLO`/`DEFAULT_YOLO_*`/`YOLO_*` 在 `router.py`/`body_core.py`/`yolo/mapping.py`/`techeval/contract.py` 重复定义；`COCO17_TO_BLAZE33`/`BLAZE33_MISSING_IN_COCO17`/`BODY_CONNECTIONS`/`YOLO_ARTIFACT_METADATA` 被 `analysis/*.py` 复制粘贴。
 7. **历史残留转发与死导入**：`core/workflows/exam/clip.py` 残留无调用方别名 `estimate_action_range_from_feature_seq`；`core/services/templates.py` 残留 8 个未用 `template_quality` 导入；`core/media/camera/pool.py` 缺 `CapturedFrame` 类型导入（8 处 `F821`）；`core/pose/backends/router.py` 残留未使用变量 `quality`（`F841`）；另有 6 处无用导入（`F401`）与 1 处无效 `# noqa: WPS433`。
 
@@ -71,6 +75,6 @@
 - `test_vacuous_assertion`：6 键 / 6 处
 
 ### 4.4 自动化防回归缺口
-- `AGENTS.md` 引用了 `ruff.toml`，仓库实际缺失该配置文件；
-- `.harness.json` 中 `atomic_io_allowed_paths` 为空且 `ratchet_ceiling` 为 `null`，尚未在债务清零后锁死上限；
-- `_MEIPASS` 未纳入 `tests/test_architecture.py` 原语单一入口守护。
+- `AGENTS.md` 引用了 `ruff.toml` 与 `scripts/check_format.py`，仓库基线实际缺失二者，且 `.github/workflows/gates.yml` 尚未接入增量格式检查与 `ruff check`（分别于 Batch 8 与 Batch 17 闭环）；
+- `.harness.json` 中 `atomic_io_allowed_paths` 为空且 `ratchet_ceiling` 为 `null`，尚未在债务清零后锁死上限（已于 Batch 8 / Batch 13 锁定）；
+- `_MEIPASS` 未纳入 `tests/test_architecture.py` 原语单一入口守护（已于 Batch 8 落地）。
