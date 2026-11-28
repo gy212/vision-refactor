@@ -30,7 +30,15 @@
     "atomic_io_allowed_paths": [
       "core/foundation/atomic_io.py"
     ],
-    "subprocess_allowed_paths": [],
+    "subprocess_allowed_paths": [
+      "core/media/ffmpeg.py",
+      "core/media/mjpeg_writer.py",
+      "core/media/writer.py",
+      "core/workflows/announcer.py",
+      "apps/tk/views/benchmark_dialog.py",
+      "analysis/bench_annotate_metrics.py",
+      "packaging/pyinstaller/build_info.py"
+    ],
     "exclude_paths": [
       "outputs",
       "models",

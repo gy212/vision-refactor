@@ -337,6 +337,10 @@ PRIMITIVES = {
     "file_replace": (_is_file_replace, ("core/foundation/atomic_io.py",)),
     "meipass": (_is_meipass, ("core/foundation/paths.py",)),
     "user_prefs_literal": (_string("user_prefs.json"), ("core/foundation/",)),
+    "feedback_config_literal": (
+        _string("feedback_config.json"),
+        ("core/evaluation/rules/feedback_config.py",),
+    ),
     "thread": (
         _call_ends("threading.Thread"),
         (
@@ -627,6 +631,77 @@ def test_every_scanned_module_has_a_layer():
         layer_of(name)
 
 
+def test_tk_controllers_do_not_import_views():
+    """Tk 桌面层单向 MVC 边界：controllers 严禁逆向导入 views。"""
+    bad = []
+    for name, mod in modules().items():
+        if not mod.rel.startswith("apps/tk/controllers/"):
+            continue
+        for imp in imports_of(name):
+            if imp.target == "apps.tk.views" or imp.target.startswith("apps.tk.views."):
+                bad.append(f"{mod.rel}:{imp.lineno} -> {imp.target}")
+    assert not bad, "apps/tk/controllers/ 不得逆向导入 apps/tk/views/：\n" + "\n".join(bad)
+
+
+def test_core_does_not_call_print():
+    """core/ 领域核心统一经 logging/diag 观测，严禁散落 print()（无控制台 EXE 卫生）。"""
+    bad = []
+    for mod in modules().values():
+        if not mod.rel.startswith("core/"):
+            continue
+        for node in ast.walk(mod.tree):
+            if (
+                isinstance(node, ast.Call)
+                and isinstance(node.func, ast.Name)
+                and node.func.id == "print"
+            ):
+                bad.append(f"{mod.rel}:{node.lineno}")
+    assert not bad, "core/ 不得直接调用 print()，请改用 logging：\n" + "\n".join(bad)
+
+
+def _is_raw_visibility_compare(node: ast.AST) -> bool:
+    if not isinstance(node, ast.Compare):
+        return False
+    if not any(isinstance(op, (ast.Gt, ast.GtE, ast.Lt, ast.LtE)) for op in node.ops):
+        return False
+    for expr in (node.left, *node.comparators):
+        if isinstance(expr, ast.Attribute) and expr.attr == "visibility":
+            return True
+        if (
+            isinstance(expr, ast.Subscript)
+            and isinstance(expr.slice, ast.Tuple)
+            and expr.slice.elts
+            and isinstance(expr.slice.elts[-1], ast.Constant)
+            and expr.slice.elts[-1].value == 3
+        ):
+            return True
+    return False
+
+
+def test_evaluation_uses_derive_valid_mask_not_raw_visibility():
+    """AGENTS.md 硬约束：评估业务代码严禁散落私有关键点可见性阈值判据。"""
+    bad = []
+    for mod in modules().values():
+        if not mod.rel.startswith("core/evaluation/"):
+            continue
+        for node in ast.walk(mod.tree):
+            if _is_raw_visibility_compare(node):
+                bad.append(f"{mod.rel}:{node.lineno}")
+    assert not bad, "core/evaluation/ 须复用 derive_valid_mask，禁止私有可见性比较：\n" + "\n".join(
+        bad
+    )
+
+
+def test_no_utf8_bom_in_production_modules():
+    """生产源码统一使用无 BOM UTF-8，防止标准 AST 工具链解析失败。"""
+    bad = [
+        mod.rel
+        for mod in modules().values()
+        if (ROOT / mod.rel).read_bytes().startswith(b"\xef\xbb\xbf")
+    ]
+    assert not bad, "以下生产模块含 UTF-8 BOM，请改用无 BOM UTF-8：\n" + "\n".join(bad)
+
+
 # --------------------------------------------------------------------------- #
 # 棘轮本身的自检：登记值多一或少一都必须失败
 # --------------------------------------------------------------------------- #
@@ -640,6 +715,15 @@ def test_ratchet_rejects_growth_and_stale_limits():
     assert ratchet("t", {}, allowed)
     assert ratchet("t", {"a.py": 900, "b.py": 801}, allowed)
     assert ratchet("t", {"a.py": 900}, {"a.py": (900, "P10")})
+
+
+def test_raw_visibility_matcher_catches_thresholds_and_allows_xy():
+    for bad in ("lm[0, 3] >= 0.5", "lm[:, 3] < thr", "0.5 <= lm[idx, 3]", "pt.visibility >= 0.5"):
+        expr = ast.parse(bad, mode="eval").body
+        assert _is_raw_visibility_compare(expr), f"未拦截：{bad}"
+    for ok in ("lm[0, 0] >= 0.5", "lm[:, 1] < 0.2", "x == 3", "arr[3] >= 0"):
+        expr = ast.parse(ok, mode="eval").body
+        assert not _is_raw_visibility_compare(expr), f"误报：{ok}"
 
 
 def test_size_entries_track_real_line_counts():

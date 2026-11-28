@@ -12,9 +12,18 @@
 | `module_budget` 预警（> 600 行生产模块） | 8（`core/` 4 + `analysis/scripts` 4） | **0（全仓生产模块清零）** | 0 |
 | `ruff check` 错误（非 `E402` 入口壳） | 32（8 `F821`, 14 `F401`, 9 `E731`, 1 `F841`） | **0** | 0 |
 | `ruff check` `E402`（入口 `sys.path`） | 18 | **0（已纳入 `ruff.toml` 显式管理）** | 纳入 `ruff.toml` 显式管理 |
-| CI 门禁测试（golden + contract + arch） | 63 passed | **63 passed（0 warnings）** | 全绿零漂移 |
+| CI 门禁测试（golden + contract + arch） | 63 passed | **68 passed（新增 5 项架构守护与自检，0 warnings）** | 全绿零漂移 |
+| `apps/tk/controllers/ → views/` 逆向依赖 | 3 处 | **0（机器防回归锁定）** | 0 |
+| `core/` 内 `print()` / 生产源码 UTF-8 BOM | 2 处 `print()` / 4 处 BOM | **0 / 0（机器防回归锁定）** | 0 / 0 |
 
 ## 批次执行流水
+
+### Batch 13 — 自动化防回归门禁增强与全量收口复审
+- **内容**：
+  1. 在 `tests/test_architecture.py` 新增 `"feedback_config.json"` 单一入口原语守护及 4 项零容忍架构测试：`test_tk_controllers_do_not_import_views`、`test_core_does_not_call_print`、`test_evaluation_uses_derive_valid_mask_not_raw_visibility`、`test_no_utf8_bom_in_production_modules`。
+  2. 在 `.harness.json` 锁定 `subprocess_allowed_paths` 至 7 个合法子进程边界（`ffmpeg.py`、`mjpeg_writer.py`、`writer.py`、`announcer.py`、`benchmark_dialog.py`、`bench_annotate_metrics.py`、`build_info.py`）。
+  3. 同步 `AGENTS.md`、`change.md`、`ADRS.md`（ADR-005、ADR-006）、`TASK_POOL.md` 与 `PROGRESS.md`。
+- **验证**：`square check .`、`ruff check core apps batch analysis scripts`、`ruff format --check`（全部本分支改动/新增 `.py` 文件）、`git -c core.whitespace=cr-at-eol diff --check main HEAD`、`scripts/sim_exam_flow.py`（37/37 `SIMULATION_OK`）、CI 门禁（68 passed）及全量可收集非 Tk pytest 套件零回归通过。
 
 ### Batch 12 — 媒体时钟常量、批处理视频扫描与离线样本读取 SSOT
 - **内容**：

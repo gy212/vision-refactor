@@ -26,5 +26,12 @@
   - 实验性 YOLO 后端（`core/pose/backends/yolo/`、`batch --backend yolo`、`analysis/` 与 `test_s5_*`/`test_s6_*` 决策测试）涉及产品/路线图决策，不在本治理分支擅自删除；仅消除其内部常量与脚本重复并登记为待确认项。
 
 ## ADR-005：将治理成果固化为机器可执行架构门禁
-- **状态**：已采纳（Batch 8 落地，Batch 13 持续增强）
-- **决策**：在全量基线债务清零后，将 `.harness-baseline.json` 收敛至 `entry_ceiling: 0` 并在 `.harness.json` 锁定 `ratchet_ceiling: 0` 与 `atomic_io_allowed_paths`，补齐与 `AGENTS.md` 一致的 `ruff.toml`，并在 `tests/test_architecture.py` 增补冻结包 `_MEIPASS` 单一入口守护。
+- **状态**：已采纳（Batch 8 落地，Batch 13 增强）
+- **决策**：在全量基线债务清零后，将 `.harness-baseline.json` 收敛至 `entry_ceiling: 0` 并在 `.harness.json` 锁定 `ratchet_ceiling: 0`、`atomic_io_allowed_paths` 与 `subprocess_allowed_paths`（7 个合法子进程边界），补齐与 `AGENTS.md` 一致的 `ruff.toml`，并在 `tests/test_architecture.py` 增补 `_MEIPASS` 与 `"feedback_config.json"` 单一入口守护、Tk `controllers ↛ views` 单向 MVC 边界守护、`core/` 禁 `print()` 守护、`core/evaluation/` 禁私有关键点可见性比较守护及生产源码禁 UTF-8 BOM 守护。
+
+## ADR-006：Tk 桌面层单向 MVC 依赖与报告/UI 共享视觉令牌
+- **状态**：已采纳（Batches 5、10、11、13 落地）
+- **背景**：此前 `apps/tk/controllers/` 逆向导入 `apps/tk/views/` 的文本常量（`NO_SECOND_CAMERA`、`READY_TEXT`、`EMPTY_SCORES`），且 `apps/tk/views/__init__.py` 急切导入全部 Tk 控件导致无头环境无法单测纯控制器逻辑；同时报告 HTML 与 Tk 结果页各自重复维护 Style A 四态配色。
+- **决策**：
+  - 将无 `tkinter` 依赖的纯配置、规则与状态格式化沉淀到控制器侧纯模块（`session_config.py`、`exam_rules.py`、`recording_status.py`），视图层单向导入控制器常量与函数，并由 `test_tk_controllers_do_not_import_views` 机器强制。
+  - 在 L4 `core/reporting/practice_types.py` 建立唯一不可变 `STATUS_STYLE`（含 `STATUS_LABELS` 与四态前景/底色/边线令牌），HTML 报告与 Tk 结果页统一消费。
