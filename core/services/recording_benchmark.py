@@ -61,6 +61,7 @@ from core.services.benchmark_verdict import (
     summary_lines,
 )
 from core.services.benchmark_workers import (
+    SESSION_START_S,
     Progress,
     WriterFactory,
     count_frames as _count_frames,
@@ -73,7 +74,6 @@ from core.services.benchmark_workers import (
 _logger = logging.getLogger(__name__)
 
 BENCH_QUEUE = 16  # 测试用的队列容量：两路 1080p 约 200 MB 上限
-SESSION_START_S = 60.0  # 处理循环加载模型、开始逐帧处理的上限
 REPORT_SCHEMA = (
     2  # 2：加 production 段、总结论 conclusion、host.power/memory，整机项 memory_bandwidth、disk，
 )

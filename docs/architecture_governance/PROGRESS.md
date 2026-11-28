@@ -16,6 +16,14 @@
 
 ## 批次执行流水
 
+### Batch 9 — Batches 0–8 独立复审补漏、打包 Spec 对齐与 BOM/文档修正
+- **内容**：
+  1. 对 Batches 0–8 全部改动执行独立复审、Deletion Test 与全量非 Tk 回归（1,552 passed，0 回归；确认 5 项失败均在 `main a7caf10` 基线即存在）。
+  2. 补齐 Batch 5 遗漏的 2 处 `focus_window` 迁移（`apps/tk/views/compare_dialog.py`、`apps/tk/views/template_builder_dialog.py`）；消除 Batch 4 引入的重复常量 `SESSION_START_S`（`core/services/recording_benchmark.py` 改复用 `benchmark_workers.SESSION_START_S`）；加固 `core/foundation/host.py::desktop_dir` 对 `ctypes.ArgumentError` 与空指针边界的防护。
+  3. 同步 `packaging/pyinstaller/app_ui_onefile.spec` 的 `hiddenimports`，补入 Batches 3–5 新拆出的 7 个 UI 可达子模块（保持 YOLO 链路排除）。
+  4. 清除 `core/__init__.py`、`apps/__init__.py`、`batch/__init__.py`、`analysis/__init__.py` 4 处 UTF-8 BOM；修正 `ADRS.md`（ADR-002 与 ADR-005 状态）及 `TASK_POOL.md` P-5 基线清单。
+- **验证**：`square check .`、`ruff check core apps batch analysis scripts`、`ruff format --check`、`pytest` CI 门禁 + `test_recording_benchmark.py` + `test_foundation_host` / `test_benchmark_probes.py` + `test_packaging_build_info.py`（除既有 2 项基线失败外全部通过）。
+
 ### Batch 8 — 自动化防回归门禁固化与文档收口
 - **内容**：
   1. 锁定 `.harness.json`：`ratchet_ceiling: 0` 与 `atomic_io_allowed_paths: ["core/foundation/atomic_io.py"]`，固化零基线门禁。

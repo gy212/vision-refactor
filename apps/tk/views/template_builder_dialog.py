@@ -35,6 +35,7 @@ from apps.tk.views.widgets import (
     ProgressPanel,
     SyncRangePanel,
     build_scrolled_text,
+    focus_window,
     guarded_post,
     video_filetypes,
 )
@@ -108,12 +109,7 @@ class TemplateBuilderDialog:
         return self.controller.busy
 
     def focus(self) -> None:
-        try:
-            self._win.deiconify()
-            self._win.lift()
-            self._win.focus_force()
-        except TclError as exc:
-            logger.debug("聚焦制作模板窗口失败：%s", exc)
+        focus_window(self._win)
 
     def set_on_created(
         self,

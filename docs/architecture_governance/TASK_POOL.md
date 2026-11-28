@@ -31,6 +31,23 @@
   - 补齐 `ruff.toml`（`ruff check core apps batch analysis scripts` 0 错）、锁定 `.harness.json` `ratchet_ceiling: 0` 与 `atomic_io_allowed_paths`
   - 扩充 `tests/test_architecture.py` 原语守护（`_MEIPASS` 单一入口仅允许 `core/foundation/paths.py`）
   - 同步 `AGENTS.md` 代码地图与 `change.md`
+- [x] **Batch 9 — Batches 0–8 独立复审补漏、打包 Spec 对齐与 BOM/文档修正**：
+  - 补齐 `CompareDialog.focus` 与 `TemplateBuilderDialog.focus` 迁移至 `focus_window`
+  - 消除 `recording_benchmark.py` 重复常量 `SESSION_START_S`；加固 `host.py::desktop_dir` 对 `ctypes.ArgumentError`/空指针边界的处理
+  - 同步 `packaging/pyinstaller/app_ui_onefile.spec` 的 `hiddenimports`（补入新拆出的 7 个 UI 可达子模块，保持 YOLO 排除）
+  - 清除 4 个顶层 `__init__.py` 的 UTF-8 BOM；修正 `ADRS.md` 与 `TASK_POOL.md` P-5 漂移
+- [ ] **Batch 10 — 模型注册表 SSOT 与核心库死调试代码/`print()` 清除**：
+  - 在 `core/pose/models.py` 抽离 `find_model_spec`/`is_model_installed`，消除 `engine.py`/`steps.py`/`recording.py`/`benchmark.py` 重复模型查找与 `HAND_MODEL_URL` 硬编码；消除 `engine.py` `print()`
+  - 消除 `punch_events.py::straight_reference` 与 `hook_events.py::hook_reference` 10 语句结构克隆
+  - 将 `kick_quality.py::_demo()`（100L 死调试代码 + `print()`）转为真实 pytest 套件 `tests/test_kick_quality.py`
+- [ ] **Batch 11 — 报告/界面 Style A 视觉令牌 SSOT 与 Tk MVC 单向解耦**：
+  - 在 `core/reporting/practice_types.py` 建立唯一 `STATUS_STYLE`，供 HTML 图标与 Tk 结果页共同消费
+  - 消除全部 3 处 `apps/tk/controllers/ → apps/tk/views/` 逆向依赖（`NO_SECOND_CAMERA`、`READY_TEXT`、`EMPTY_SCORES`）并将纯函数 `row_values` 归位至 `exam_rules.py`
+- [ ] **Batch 12 — 媒体时钟常量、批处理视频扫描与离线样本读取 SSOT**：
+  - 统一 `NS_PER_S` 至 `core/media/frames.py`；抽离 `core/media/segment_layout.py::iter_videos` 收口 4 处批处理目录扫描；`spike_yolo_baseline.py` 复用 `bench_annotate_cases.load_samples`
+- [ ] **Batch 13 — 自动化防回归门禁增强与全量收口复审**：
+  - 在 `tests/test_architecture.py` 新增 5 项机器防回归守护（Tk `controllers ↛ views`、`core/` 禁 `print()`、`core/evaluation/` 禁私有关键点可见性阈值、`"feedback_config.json"` 单一入口、源码禁 UTF-8 BOM）
+  - 锁定 `.harness.json` `subprocess_allowed_paths` 至 6 个真实边界模块；同步全部文档与 `change.md`
 
 ## 二、待确认事项（需产品/重大架构决策，本分支不擅自变更）
 
@@ -45,8 +62,10 @@
   - 决策点：可在核心生产债务清零后作为独立测试治理专项分批推进。
 - [?] **P-4：`core/foundation/diag.py` 与标准 `logging` 两条观测通道是否统一**
   - 现状：系统存在 `diag.event(...)`（JSONL 结构化录制/摄像头事件）与标准库 `logging`（业务/错误日志）两套观测通道；两者目前分工清晰（机器解析指标 vs 运维排错日志），若要合并需确认离线性能分析脚本对 JSONL 格式的依赖。
-- [?] **P-5：`main (a7caf10)` 基线已存在的 3 项非门禁测试失败**
+- [?] **P-5：`main (a7caf10)` 基线已存在的 5 项非门禁测试失败**
   - `tests/test_evidence_contract.py::test_unpaired_front_punch_does_not_change_combination_evidence_number`（证据编号 `{1, 2} == {1}`）
+  - `tests/test_feedback_report_adversarial.py::TestLargeEvidenceSimulation::test_max_images_capping_and_thumbnail_downsampling`（嵌入图片数 `16 == 8`）
+  - `tests/test_feedback_report_adversarial.py::TestMalformedRecordRobustness::test_string_side_offset_seconds_graceful`（HTML 缺少 `"0.000s"`）
   - `tests/test_packaging_build_info.py::test_feedback_config_example_matches_current_defaults`（`packaging/pyinstaller/attachments/feedback_config.example.json` 落后于当前 `FeedbackConfig` 默认值）
   - `tests/test_packaging_build_info.py::test_source_tree_has_all_feedback_icons_and_no_build_info`（当前 `assets/feedback/` 含 18 个图标，断言预期 24）
-  - 决策点：均涉及业务规则配置或交付产物清单，需单独按业务意图修复，不在架构治理分支顺手篡改断言。
+  - 决策点：均经实测在 `main (a7caf10)` 基线即已失败，涉及业务规则配置、报告渲染语义或交付产物清单，需单独按业务意图修复，不在架构治理分支顺手篡改断言。

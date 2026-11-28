@@ -9,7 +9,7 @@
 ## ADR-002：通过 Deletion Test 严控新抽象，优先下沉共用原语而非包装层
 - **状态**：已采纳
 - **决策**：
-  - 所有跨层共用常量/纯工具按最低需求层归属（如 `bundle_root`、`VIEW_LABELS` 下沉 L0 `core/foundation/`；视频后缀统一复用 L1 `core/media/videos.py::VIDEO_SUFFIXES`；状态常量归属定义状态机的唯一权威模块并向下游导出）。
+  - 所有跨层共用常量/纯工具按最低需求层归属（如 `bundle_root` 下沉 L0 `core/foundation/paths.py`；`VIEW_LABELS`、`VIDEO_SUFFIXES` 统一归口 L1 `core/media/segment_layout.py`；状态常量归属定义状态机的唯一权威模块并向下游导出）。
   - 拆分超 600 行模块时必须沿**高内聚领域边界**拆分（如 `core/pose/extract.py` 单路提取 vs `core/pose/pair_extract.py` 双摄并行协调），拒绝机械切片或薄转发壳；包公开契约仍由 `__init__.py` 统一导出。
 
 ## ADR-003：消除静默吞异常（`except Exception: pass`）的分级治理策略
@@ -26,5 +26,5 @@
   - 实验性 YOLO 后端（`core/pose/backends/yolo/`、`batch --backend yolo`、`analysis/` 与 `test_s5_*`/`test_s6_*` 决策测试）涉及产品/路线图决策，不在本治理分支擅自删除；仅消除其内部常量与脚本重复并登记为待确认项。
 
 ## ADR-005：将治理成果固化为机器可执行架构门禁
-- **状态**：计划中（Batch 8 落地）
+- **状态**：已采纳（Batch 8 落地，Batch 13 持续增强）
 - **决策**：在全量基线债务清零后，将 `.harness-baseline.json` 收敛至 `entry_ceiling: 0` 并在 `.harness.json` 锁定 `ratchet_ceiling: 0` 与 `atomic_io_allowed_paths`，补齐与 `AGENTS.md` 一致的 `ruff.toml`，并在 `tests/test_architecture.py` 增补冻结包 `_MEIPASS` 单一入口守护。

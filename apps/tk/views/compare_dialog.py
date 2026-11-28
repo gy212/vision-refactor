@@ -6,7 +6,6 @@
 
 from __future__ import annotations
 
-import logging
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -25,9 +24,13 @@ from tkinter import (
 )
 
 from apps.tk.controllers.compare import CompareController, usable_template
-from apps.tk.views.widgets import CollapsibleSection, ProgressPanel, guarded_post, video_filetypes
-
-logger = logging.getLogger(__name__)
+from apps.tk.views.widgets import (
+    CollapsibleSection,
+    ProgressPanel,
+    focus_window,
+    guarded_post,
+    video_filetypes,
+)
 
 
 def score_color(score: float) -> str:
@@ -76,12 +79,7 @@ class CompareDialog:
         return bool(self._win.winfo_exists())
 
     def focus(self) -> None:
-        try:
-            self._win.deiconify()
-            self._win.lift()
-            self._win.focus_force()
-        except TclError as exc:
-            logger.debug("聚焦动作分析窗口失败：%s", exc)
+        focus_window(self._win)
 
     def close(self) -> None:
         self.controller.close()

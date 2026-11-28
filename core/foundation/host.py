@@ -30,12 +30,14 @@ def desktop_dir() -> Path | None:
             shell32, ole32 = ctypes.windll.shell32, ctypes.windll.ole32
             if shell32.SHGetKnownFolderPath(ctypes.byref(guid), 0, None, ctypes.byref(out)) == 0:
                 try:
-                    path = Path(out.value)
+                    raw = out.value
                 finally:
                     ole32.CoTaskMemFree(out)
-                if path.is_dir():
-                    return path
-        except (OSError, AttributeError, ValueError):
+                if raw:
+                    path = Path(raw)
+                    if path.is_dir():
+                        return path
+        except (OSError, AttributeError, TypeError, ValueError, ctypes.ArgumentError):
             _logger.debug("查询 Windows 桌面目录失败，回退默认路径", exc_info=True)
     fallback = Path(os.environ.get("USERPROFILE") or Path.home()) / "Desktop"
     return fallback if fallback.is_dir() else None
