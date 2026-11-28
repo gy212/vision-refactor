@@ -1,25 +1,7 @@
 {
   "schema_version": "1.0",
-  "entry_ceiling": 24,
+  "entry_ceiling": 8,
   "entries": {
-    "fail_fast_silent_swallowing": {
-      "analysis/bench_annotate_fps.py::silent_except": 1,
-      "analysis/calibrate_body_core.py::silent_except": 2,
-      "analysis/offline_matching_profile.py::silent_except": 1,
-      "apps/tk/controllers/cameras.py::silent_except": 2,
-      "apps/tk/controllers/exam.py::silent_except": 8,
-      "apps/tk/controllers/exam_host.py::silent_except": 3,
-      "apps/tk/controllers/session.py::silent_except": 1,
-      "apps/tk/controllers/template_pools.py::silent_except": 1,
-      "apps/tk/self_check.py::silent_except": 1,
-      "apps/tk/shutdown.py::silent_except": 1,
-      "apps/tk/views/benchmark_dialog.py::silent_except": 3,
-      "apps/tk/views/exam_window.py::silent_except": 1,
-      "apps/tk/views/main_window.py::silent_except": 1,
-      "apps/tk/views/practice_checks_dialog.py::silent_except": 1,
-      "apps/tk/views/practice_controls.py::silent_except": 2,
-      "apps/tk/views/settings_dialog.py::silent_except": 1
-    },
     "test_private_import": {
       "tests/test_exam_roster.py::priv_import:core.workflows.exam.roster._display_text_from_number_format": 1,
       "tests/test_shared_action_records.py::priv_import:batch.batch_dual_compare._write_pose33_jsonl": 1

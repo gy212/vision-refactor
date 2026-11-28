@@ -7,6 +7,7 @@
 
 from __future__ import annotations
 
+import logging
 import time
 import traceback
 from collections.abc import Callable, Sequence
@@ -42,6 +43,8 @@ from core.workflows import (
     import_roster_xlsx,
     write_scorebook_xlsx,
 )
+
+_logger = logging.getLogger(__name__)
 
 
 class ExamHost(Protocol):
@@ -154,37 +157,34 @@ class ExamController:
             return
         self.view.set_status(f"已恢复上次名单：{count} 人")
 
+    def _run_cleanup(self, step_name: str, fn: Callable[[], Any]) -> None:
+        try:
+            fn()
+        except Exception:
+            _logger.warning("考试控制器清理步骤失败：%s", step_name, exc_info=True)
+
     def replace_roster(self, candidates: list[ExamCandidate]) -> None:
         """新名单 = 新场次：关闭旧台账（仍有 processing 行时移交登记表），解除占用、考试模式与手动锁。"""
         if self.scorebook is not None:
             self._hand_over_scorebook()
         self.run_dir = None
-        for release in (
-            lambda: self.executor.ports.occupancy.arm(False),
-            lambda: self.host.set_exam_mode(False),
-            lambda: self.host.lock_manual_record(False),
+        for label, release in (
+            ("disarm_occupancy", lambda: self.executor.ports.occupancy.arm(False)),
+            ("exit_exam_mode", lambda: self.host.set_exam_mode(False)),
+            ("unlock_manual_record", lambda: self.host.lock_manual_record(False)),
         ):
-            try:
-                release()
-            except Exception:
-                pass
+            self._run_cleanup(label, release)
         self.session.load_roster(candidates)
         self._row_by_id = {r.row_id: r for r in self.session.rows}
         self.refresh_rows()
 
     def _hand_over_scorebook(self) -> None:
         book = self.scorebook
-        try:
-            book.flush()
-        except Exception:
-            pass
+        self._run_cleanup("scorebook_flush", book.flush)
         if any(row.status == "processing" for row in book.rows):
             self.host.exam_scorebooks.detach(book)
         else:
-            try:
-                book.close()
-            except Exception:
-                pass
+            self._run_cleanup("scorebook_close", book.close)
         self.scorebook = None
 
     # ------------------------------------------------------------------ ROI 与开考
@@ -354,19 +354,10 @@ class ExamController:
             self.executor.dispatch(self.session, "session_stopped", now=time.monotonic())
         except Exception:
             traceback.print_exc()
-        try:
-            self.host.set_exam_mode(False)
-        except Exception:
-            pass
-        try:
-            self._announcer.close()
-        except Exception:
-            pass
+        self._run_cleanup("exit_exam_mode", lambda: self.host.set_exam_mode(False))
+        self._run_cleanup("close_announcer", self._announcer.close)
         if self.scorebook is not None:
-            try:
-                self.scorebook.flush()
-            except Exception:
-                pass
+            self._run_cleanup("scorebook_flush", self.scorebook.flush)
             self.host.exam_scorebooks.detach(self.scorebook)
             self.scorebook = None
         self._detach()
@@ -378,10 +369,9 @@ class ExamController:
                 self.dispatch(self.session.handle("abort_exam", now=time.monotonic()))
         except Exception:
             traceback.print_exc()
-            try:
-                self.executor.ports.recorder.finish(discard=True)
-            except Exception:
-                pass
+            self._run_cleanup(
+                "discard_recording", lambda: self.executor.ports.recorder.finish(discard=True)
+            )
         self.executor.ports.occupancy.arm(False)
         self.host.set_exam_mode(False)
         self.host.lock_manual_record(False)
@@ -394,7 +384,4 @@ class ExamController:
     def _detach(self) -> None:
         self.host.workflows.deactivate(self.session)
         self.host.exam_closed(self)
-        try:
-            self.view.destroy()
-        except Exception:
-            pass
+        self._run_cleanup("destroy_exam_view", self.view.destroy)

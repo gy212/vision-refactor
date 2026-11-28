@@ -63,6 +63,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import logging
 import os
 import platform
 import sys
@@ -484,19 +485,24 @@ def calibrate_bodycore_baseline(rows_with_pose33: list[dict]) -> dict:
 # --------------------------------------------------------------------------- #
 def _env_table() -> dict:
     info = {"platform": platform.platform(), "python": platform.python_version()}
-    for mod, key in (("numpy", "numpy"), ("cv2", "opencv"), ("mediapipe", "mediapipe"), ("ultralytics", "ultralytics")):
+    for mod, key in (
+        ("numpy", "numpy"),
+        ("cv2", "opencv"),
+        ("mediapipe", "mediapipe"),
+        ("ultralytics", "ultralytics"),
+    ):
         try:
             m = __import__(mod)
             info[key] = getattr(m, "__version__", "?")
-        except Exception:
-            pass
+        except (ImportError, OSError, RuntimeError):
+            logging.getLogger(__name__).debug("采集依赖版本失败：%s", mod, exc_info=True)
     try:
         import torch
 
         info["torch"] = torch.__version__
         info["cuda_available"] = bool(torch.cuda.is_available())
-    except Exception:
-        pass
+    except (ImportError, OSError, RuntimeError):
+        logging.getLogger(__name__).debug("采集 torch/CUDA 环境信息失败", exc_info=True)
     return info
 
 
@@ -537,7 +543,9 @@ def _single_person_ids(caches: dict[str, RawCache]) -> list[str]:
     return [sid for sid, c in caches.items() if (not c.multi_person) and (not gate_review[sid])]
 
 
-def _conf_sweep_row(thr: float, caches: dict[str, RawCache], single_ids: list[str], baseline_bodycore: float) -> dict:
+def _conf_sweep_row(
+    thr: float, caches: dict[str, RawCache], single_ids: list[str], baseline_bodycore: float
+) -> dict:
     """一个 YOLO valid_conf_thr 下的跨视频对一致性与有效帧率（只重算 YOLO body_core 特征）。"""
     feats_thr = {sid: build_features(caches[sid], yolo_conf_thr=thr) for sid in single_ids}
     rows_thr = pairwise_matrix(feats_thr, baseline_bodycore=baseline_bodycore)
@@ -583,7 +591,9 @@ def _per_sample_row(sid: str, c: RawCache, f) -> dict:
         "frames_mp": c.mp_frames,
         "frames_yolo": c.yolo_frames,
         "extract_fps_mp": round(c.mp_frames / c.mp_infer_sec, 2) if c.mp_infer_sec > 0 else None,
-        "extract_fps_yolo": round(c.yolo_frames / c.yolo_infer_sec, 2) if c.yolo_infer_sec > 0 else None,
+        "extract_fps_yolo": round(c.yolo_frames / c.yolo_infer_sec, 2)
+        if c.yolo_infer_sec > 0
+        else None,
         "mp_infer_sec": round(c.mp_infer_sec, 3),
         "yolo_infer_sec": round(c.yolo_infer_sec, 3),
         "mp_fail_ratio": round(f.mp_fail_ratio, 4),
@@ -608,18 +618,26 @@ def _print_summary(out_dir: Path, summary: dict) -> None:
     calib, metrics = summary["baseline_calibration"], summary["metrics"]
     print(f"\n[done] 输出目录：{out_dir}")
     print(f"  baseline 标定: {calib}")
-    print(f"  metrics（跨视频，不含 self-match）: corr(mp_bc,pose33)={metrics['corr_mp_bodycore_vs_pose33']}, "
-          f"corr(yolo_bc,mp_bc)={metrics['corr_yolo_bodycore_vs_mp_bodycore']}, "
-          f"MAE(yolo_bc,mp_bc)={metrics['mae_yolo_bodycore_vs_mp_bodycore']}")
-    print(f"  pass/fail 一致率(yolo_bc vs pose33)={metrics['passfail_consistency_yolo_bodycore_vs_pose33']}")
+    print(
+        f"  metrics（跨视频，不含 self-match）: corr(mp_bc,pose33)={metrics['corr_mp_bodycore_vs_pose33']}, "
+        f"corr(yolo_bc,mp_bc)={metrics['corr_yolo_bodycore_vs_mp_bodycore']}, "
+        f"MAE(yolo_bc,mp_bc)={metrics['mae_yolo_bodycore_vs_mp_bodycore']}"
+    )
+    print(
+        f"  pass/fail 一致率(yolo_bc vs pose33)={metrics['passfail_consistency_yolo_bodycore_vs_pose33']}"
+    )
     print("  conf sweep:")
     for r in summary["yolo_conf_thr_sweep"]:
-        print(f"    thr={r['yolo_conf_thr']:.2f}  corr={r['corr_yolo_vs_mp_bodycore']}  "
-              f"MAE={r['mae_yolo_vs_mp_bodycore']}  valid_min={r['yolo_bodycore_valid_ratio_min']}")
+        print(
+            f"    thr={r['yolo_conf_thr']:.2f}  corr={r['corr_yolo_vs_mp_bodycore']}  "
+            f"MAE={r['mae_yolo_vs_mp_bodycore']}  valid_min={r['yolo_bodycore_valid_ratio_min']}"
+        )
     print("  多人闸门:")
     for g in summary["multi_person_gate"]:
-        print(f"    {g['sample_id']}: max_persons={g['max_persons']} "
-              f"multi_frames={g['multi_person_frames']} review_required={g['review_required']}")
+        print(
+            f"    {g['sample_id']}: max_persons={g['max_persons']} "
+            f"multi_frames={g['multi_person_frames']} review_required={g['review_required']}"
+        )
 
 
 def run(args: argparse.Namespace) -> int:
@@ -631,8 +649,12 @@ def run(args: argparse.Namespace) -> int:
     student_ids = [sid for sid in caches if sid not in single_ids]
 
     # 2) baseline 标定（在占位 baseline 下先建矩阵拿 avg_cost，再标定）。
-    feats_calib = {sid: build_features(caches[sid], yolo_conf_thr=args.calib_conf_thr) for sid in single_ids}
-    calib = calibrate_bodycore_baseline(pairwise_matrix(feats_calib, baseline_bodycore=POSE33_BASELINE))
+    feats_calib = {
+        sid: build_features(caches[sid], yolo_conf_thr=args.calib_conf_thr) for sid in single_ids
+    }
+    calib = calibrate_bodycore_baseline(
+        pairwise_matrix(feats_calib, baseline_bodycore=POSE33_BASELINE)
+    )
     baseline_bodycore = float(calib["baseline"])
 
     # 3) 用标定后的 baseline 重建单人矩阵；4) 主指标严格使用跨视频对，self-match 仅作 sanity 指标单独保留。
@@ -651,11 +673,16 @@ def run(args: argparse.Namespace) -> int:
         "metrics": summarize_pairwise_metrics(rows, include_self=False),
         "metrics_with_self_match_sanity": summarize_pairwise_metrics(rows, include_self=True),
         # 5) YOLO valid_conf_thr 扫描（用标定 baseline）。
-        "yolo_conf_thr_sweep": [_conf_sweep_row(thr, caches, single_ids, baseline_bodycore) for thr in YOLO_CONF_THR_GRID],
+        "yolo_conf_thr_sweep": [
+            _conf_sweep_row(thr, caches, single_ids, baseline_bodycore)
+            for thr in YOLO_CONF_THR_GRID
+        ],
         # 6) 多人闸门展示；7) 逐样本基础统计。
         "multi_person_gate": [_gate_row(sid, c, single_ids) for sid, c in caches.items()],
         "per_sample": [
-            _per_sample_row(sid, c, feats_calib.get(sid) or build_features(c, yolo_conf_thr=args.calib_conf_thr))
+            _per_sample_row(
+                sid, c, feats_calib.get(sid) or build_features(c, yolo_conf_thr=args.calib_conf_thr)
+            )
             for sid, c in caches.items()
         ],
         "pairwise_rows": rows,
@@ -685,7 +712,12 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--yolo-model", default="models/yolo11n-pose.pt")
     p.add_argument("--pose-variant", default="full")
     p.add_argument("--out", default="outputs/calib_body_core")
-    p.add_argument("--calib-conf-thr", type=float, default=0.6, help="逐样本明细/标定使用的 YOLO valid_conf_thr")
+    p.add_argument(
+        "--calib-conf-thr",
+        type=float,
+        default=0.6,
+        help="逐样本明细/标定使用的 YOLO valid_conf_thr",
+    )
     p.add_argument("--only", default=None, help="只跑指定样本 id（逗号分隔）")
     p.add_argument("--max-frames", type=int, default=None, help="每段最多帧数（调试用）")
     p.add_argument("--force-extract", action="store_true", help="忽略磁盘缓存，强制重新推理")

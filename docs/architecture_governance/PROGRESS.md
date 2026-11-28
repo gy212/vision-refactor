@@ -7,14 +7,21 @@
 
 | 指标 | Baseline (`a7caf10`) | 当前值 | 目标 |
 |---|---:|---:|---:|
-| `.harness-baseline.json` 登记键 / 违规总数 | 57 键 / 82 条 | 24 键 / 38 条 | 0 键 / 0 条 |
+| `.harness-baseline.json` 登记键 / 违规总数 | 57 键 / 82 条 | 8 键 / 8 条（生产代码 0 条） | 0 键 / 0 条 |
 | `tests/test_architecture.py` 违规 | 0 | 0 | 0 |
-| `module_budget` 预警（> 600 行生产模块） | 8（`core/` 4 + `analysis/scripts` 4） | 4（`core/` 全域为 0） | 0 |
+| `module_budget` 预警（> 600 行生产模块） | 8（`core/` 4 + `analysis/scripts` 4） | 4（`core/` 与 `apps/` 全域为 0） | 0 |
 | `ruff check` 错误（非 `E402` 入口壳） | 32（8 `F821`, 14 `F401`, 9 `E731`, 1 `F841`） | 0 | 0 |
 | `ruff check` `E402`（入口 `sys.path`） | 18 | 18 | 纳入 `ruff.toml` 显式管理 |
 | CI 门禁测试（golden + contract + arch） | 63 passed | 63 passed | 全绿零漂移 |
 
 ## 批次执行流水
+
+### Batch 5 — 桌面端与分析脚本 Fail-Fast 治理（生产代码零基线债务）
+- **内容**：
+  1. 清零全仓剩余全部 16 个生产文件（`apps/tk/` 13 文件 + `analysis/` 3 文件）的静默吞异常（基线 24→8 键 / 38→8 条，**生产代码全域 0 基线违规**），补充结构化诊断日志并收窄异常类型。
+  2. 在 `apps/tk/views/widgets.py` 抽离共用 `focus_window(win)` 收口多弹窗聚焦逻辑；在 `apps/tk/controllers/exam.py` 抽离 `_run_cleanup` 合并 8 处重复收尾块；将 `apps/tk/views/practice_controls.py` 硬编码视频后缀改为复用 `core.media.VIDEO_SUFFIXES`。
+  3. 抽离无 `tkinter` 依赖的 `apps/tk/controllers/session_config.py`（`UiState`、`session_config`、`session_spec`、`clamp_workers`、`default_workers`、`next_rotation_cw`、`OccupancyPort`），保持 `apps/tk/controllers/session.py` ≤ 400 行并让相关配置单测可在无头环境运行；从 `analysis/offline_matching_profile.py` 拆出报表与计时原语 `analysis/offline_matching_report.py`。
+- **验证**：`ruff check core apps/tk analysis/offline_matching_report.py analysis/offline_matching_profile.py --select F,E731,E402` 全绿；`square check .` 通过（基线 8 条，全在 `tests/`）；CI 门禁 + `test_clamp_workers` + `test_s5_hands_toggle` + `test_s5_offline_profile` + `test_s3_calibration` 共 87 passed。
 
 ### Batch 4 — 核心库 Fail-Fast 与可观测性治理（`core/` 零基线债务）
 - **内容**：

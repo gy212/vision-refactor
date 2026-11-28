@@ -27,7 +27,7 @@ from core.workflows import (
 
 from apps.tk.controllers.flags import LiveFlags
 from apps.tk.controllers.practice_checks import validate_action_checks
-from apps.tk.controllers.session import OccupancyPort
+from apps.tk.controllers.session_config import OccupancyPort
 from apps.tk.views.practice_block import READY_TEXT
 
 INTRO_TEXT = (
@@ -196,9 +196,7 @@ class PracticeController:
             )
             return
         # 会话冻结 1080p 请求；池发现预热格式不一致时会在旧进程释放后重开
-        self.dispatch(
-            "start", now=time.monotonic(), session_ready=False, launching=True
-        )
+        self.dispatch("start", now=time.monotonic(), session_ready=False, launching=True)
         try:
             self.session.start()
         except Exception as exc:
@@ -280,9 +278,7 @@ class PracticeController:
     def start_practice_analysis(self, request: dict) -> bool:
         identity = request["identity"]
         try:
-            validate_action_checks(
-                identity["action"], identity.get("stance", DEFAULT_STANCE)
-            )
+            validate_action_checks(identity["action"], identity.get("stance", DEFAULT_STANCE))
         except ValueError as exc:
             self.status(str(exc))
             self.block.set_result_text(str(exc))

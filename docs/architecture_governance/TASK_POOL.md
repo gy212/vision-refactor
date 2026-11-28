@@ -21,8 +21,8 @@
   - `core/reporting/practice_model.py`（610L→455L）拆出 `core/reporting/practice_types.py`（消除 `evidence_selection.py` 的 `TYPE_CHECKING` 绕行）
 - [x] **Batch 4 — 核心库 Fail-Fast 与可观测性治理（`core/` 21 文件 29 处 `silent_except` 清零）**：
   - 全量治理 `core/` L0–L5 全部 21 个文件静默吞异常：窄化可预期异常（`OSError`/`IndexError`/`TypeError` 等）并为非核心清理/硬件探针/回调边界接入标准库 `logging`；抽离 `RecordingController._release_writer_best_effort` 消除 3 处重复释放块；拆出 `core/services/benchmark_workers.py` 保持 `recording_benchmark.py` ≤ 600 行
-- [ ] **Batch 5 — 桌面端与分析脚本 Fail-Fast 治理（`apps/tk/` + `analysis/` 16 文件 32 处 `silent_except` 清零）**：
-  - 逐点治理 Tk 控件/控制器清理与分析探针异常捕获，消除静默吞异常
+- [x] **Batch 5 — 桌面端与分析脚本 Fail-Fast 治理（`apps/tk/` + `analysis/` 16 文件 32 处 `silent_except` 清零）**：
+  - 全量治理 Tk 控件/控制器与分析探针异常捕获，生产代码基线清零；收口 `widgets.focus_window`、`ExamController._run_cleanup`、`VIDEO_SUFFIXES`；拆出无 `tkinter` 依赖的 `apps/tk/controllers/session_config.py` 与 `analysis/offline_matching_report.py`
 - [ ] **Batch 6 — 测试契约债务清零（`.harness-baseline.json` 降至 0）**：
   - 消除 2 处 `test_private_import` 与 6 处 `test_vacuous_assertion`，`entry_ceiling` 归零
 - [ ] **Batch 7 — 离线分析与模拟脚本去重与降体量（全仓生产模块 0 个 > 600 行）**：

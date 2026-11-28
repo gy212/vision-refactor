@@ -3,16 +3,20 @@
 
 按钮只读输入并调用 ``ExamController``；控制器经本视图的 ``ExamView`` 方法更新界面与弹框。
 """
+
 from __future__ import annotations
 
+import logging
 from pathlib import Path
-from tkinter import DoubleVar, StringVar, Toplevel, filedialog, messagebox, ttk
+from tkinter import DoubleVar, StringVar, TclError, Toplevel, filedialog, messagebox, ttk
 from collections.abc import Sequence
 from typing import Any
 
 from core.workflows import ExamResultRow, write_import_template
 
 from apps.tk.controllers.exam import ExamController, ExamHost
+
+_logger = logging.getLogger(__name__)
 
 _NOTE = (
     "说明：v1 输出各动作黑盒相似度子分 + 综合分（无规则扣分）。"
@@ -21,7 +25,13 @@ _NOTE = (
     "重考：先开考产生台账 → 选中已考完/失败/跳过的考生 → 点重考（追加到队尾）"
     "→ 若整场已结束或已中止，再点「开始考试」才会叫号。"
 )
-_COLUMNS = (("order", "序号", 50), ("id", "学号", 90), ("name", "姓名", 80), ("status", "状态", 90), ("score", "综合分", 60))
+_COLUMNS = (
+    ("order", "序号", 50),
+    ("id", "学号", 90),
+    ("name", "姓名", 80),
+    ("status", "状态", 90),
+    ("score", "综合分", 60),
+)
 
 
 def row_values(row: ExamResultRow) -> tuple:
@@ -58,7 +68,9 @@ class ExamWindow:
         row = ttk.Frame(f)
         row.pack(fill="x", pady=(8, 0))
         ttk.Button(row, text="下载导入模板…", command=self._download_template).pack(side="left")
-        ttk.Button(row, text="导入名单…", command=self._import_roster).pack(side="left", padx=(8, 0))
+        ttk.Button(row, text="导入名单…", command=self._import_roster).pack(
+            side="left", padx=(8, 0)
+        )
         ttk.Button(row, text="保存 ROI", command=self._save_roi).pack(side="left", padx=(8, 0))
 
         roi_row = ttk.Frame(f)
@@ -71,17 +83,29 @@ class ExamWindow:
         btns.pack(fill="x", pady=(10, 0))
         self.btn_start = ttk.Button(btns, text="开始考试", command=self._start_exam)
         self.btn_start.pack(side="left")
-        for text, event in (("暂停", "pause"), ("继续", "resume"), ("跳过当前", "skip_current"),
-                            ("强制结束", "force_finish_current")):
-            ttk.Button(btns, text=text, command=lambda e=event: self.controller.event(e)).pack(side="left", padx=4)
+        for text, event in (
+            ("暂停", "pause"),
+            ("继续", "resume"),
+            ("跳过当前", "skip_current"),
+            ("强制结束", "force_finish_current"),
+        ):
+            ttk.Button(btns, text=text, command=lambda e=event: self.controller.event(e)).pack(
+                side="left", padx=4
+            )
 
         btns2 = ttk.Frame(f)
         btns2.pack(fill="x", pady=(6, 0))
-        ttk.Button(btns2, text="重考（选中考生）", command=lambda: self.controller.retest(self._save_roi)).pack(side="left")
+        ttk.Button(
+            btns2, text="重考（选中考生）", command=lambda: self.controller.retest(self._save_roi)
+        ).pack(side="left")
         ttk.Button(btns2, text="导出成绩…", command=self._export).pack(side="left", padx=4)
-        ttk.Button(btns2, text="中止考试", command=lambda: self.controller.event("abort_exam")).pack(side="left", padx=4)
+        ttk.Button(
+            btns2, text="中止考试", command=lambda: self.controller.event("abort_exam")
+        ).pack(side="left", padx=4)
 
-        self.tree = ttk.Treeview(f, columns=tuple(c for c, _t, _w in _COLUMNS), show="headings", height=16)
+        self.tree = ttk.Treeview(
+            f, columns=tuple(c for c, _t, _w in _COLUMNS), show="headings", height=16
+        )
         for c, t, w in _COLUMNS:
             self.tree.heading(c, text=t)
             self.tree.column(c, width=w, anchor="center")
@@ -91,8 +115,11 @@ class ExamWindow:
     # ------------------------------------------------------------------ 按钮
     def _download_template(self) -> None:
         path = filedialog.asksaveasfilename(
-            parent=self.win, title="保存导入模板", defaultextension=".xlsx",
-            initialfile="考试名单模板.xlsx", filetypes=[("Excel", "*.xlsx")],
+            parent=self.win,
+            title="保存导入模板",
+            defaultextension=".xlsx",
+            initialfile="考试名单模板.xlsx",
+            filetypes=[("Excel", "*.xlsx")],
         )
         if not path:
             return
@@ -102,7 +129,9 @@ class ExamWindow:
     def _import_roster(self) -> None:
         if not self.controller.can_import():
             return
-        path = filedialog.askopenfilename(parent=self.win, title="导入考试名单", filetypes=[("Excel", "*.xlsx")])
+        path = filedialog.askopenfilename(
+            parent=self.win, title="导入考试名单", filetypes=[("Excel", "*.xlsx")]
+        )
         if path:
             self.controller.import_roster(Path(path))
 
@@ -117,7 +146,10 @@ class ExamWindow:
         if name is None:
             return
         path = filedialog.asksaveasfilename(
-            parent=self.win, title="导出成绩", defaultextension=".xlsx", initialfile=name,
+            parent=self.win,
+            title="导出成绩",
+            defaultextension=".xlsx",
+            initialfile=name,
             filetypes=[("Excel", "*.xlsx")],
         )
         if path:
@@ -151,7 +183,9 @@ class ExamWindow:
     def set_roi(self, roi: Sequence[float]) -> None:
         for var, value in zip(self.roi_vars, roi):
             var.set(value)
-        self.roi_var.set(f"ROI(primary旋转后): ({roi[0]:.2f},{roi[1]:.2f})-({roi[2]:.2f},{roi[3]:.2f})")
+        self.roi_var.set(
+            f"ROI(primary旋转后): ({roi[0]:.2f},{roi[1]:.2f})-({roi[2]:.2f},{roi[3]:.2f})"
+        )
 
     def show_rows(self, rows: Sequence[ExamResultRow]) -> None:
         """按台账顺序同步表格：已有行更新并移到末尾，新行插入，消失的行删除（保留选中）。"""
@@ -172,8 +206,8 @@ class ExamWindow:
             self.tree.selection_set(row_id)
             self.tree.focus(row_id)
             self.tree.see(row_id)
-        except Exception:
-            pass
+        except TclError:
+            _logger.debug("选中考试列表行失败：%s", row_id, exc_info=True)
 
     def selected(self) -> tuple[str, str] | None:
         sel = self.tree.selection()
@@ -188,7 +222,7 @@ class ExamWindow:
     def is_open(self) -> bool:
         try:
             return bool(self.win.winfo_exists())
-        except Exception:
+        except TclError:
             return False
 
     def destroy(self) -> None:

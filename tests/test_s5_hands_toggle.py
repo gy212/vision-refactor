@@ -370,9 +370,7 @@ def test_ui_session_pipelines_use_state_enable_hands(monkeypatch):
 
     P6 起取代对 app_ui 源码的 AST 检查：引擎在 core.live 的 stage 里构造。
     """
-    pytest.importorskip("tkinter")
-
-    from apps.tk.controllers.session import UiState, session_config
+    from apps.tk.controllers.session_config import UiState, session_config
     import core.live.presence as presence
     import core.live.stages as stages
     from core.live import PresenceSampler

@@ -7,6 +7,7 @@
 
 from __future__ import annotations
 
+import logging
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -125,4 +126,4 @@ def _quietly(step: Callable[[], None]) -> None:
     try:
         step()
     except Exception:
-        pass
+        logging.getLogger(__name__).warning("关窗收尾步骤执行失败", exc_info=True)

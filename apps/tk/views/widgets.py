@@ -3,8 +3,9 @@
 
 from __future__ import annotations
 
+import logging
 from collections.abc import Callable, Sequence
-from tkinter import BooleanVar, DoubleVar, Scrollbar, StringVar, Text, ttk
+from tkinter import BooleanVar, DoubleVar, Scrollbar, StringVar, TclError, Text, ttk
 from typing import Any
 
 import cv2
@@ -35,6 +36,16 @@ def guarded_post(
         return post(lambda: win.winfo_exists() and cb())
 
     return _dispatch
+
+
+def focus_window(win: Any) -> None:
+    """将已有 Tk 顶层窗口恢复并置顶聚焦；窗口已销毁或平台拒绝时记 debug 日志。"""
+    try:
+        win.deiconify()
+        win.lift()
+        win.focus_force()
+    except TclError:
+        logging.getLogger(__name__).debug("置顶聚焦弹窗失败", exc_info=True)
 
 
 def _button_width(title: str) -> int:

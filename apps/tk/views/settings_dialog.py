@@ -19,7 +19,7 @@ from apps.tk.controllers.settings import (
     current_summary,
     model_state,
 )
-from apps.tk.views.widgets import guarded_post
+from apps.tk.views.widgets import focus_window, guarded_post
 
 
 class SettingsDialog:
@@ -60,12 +60,7 @@ class SettingsDialog:
         return bool(self._win.winfo_exists())
 
     def focus(self) -> None:
-        try:
-            self._win.deiconify()
-            self._win.lift()
-            self._win.focus_force()
-        except Exception:
-            pass
+        focus_window(self._win)
 
     def _build_models(self, outer: ttk.Frame) -> None:
         current_frame = ttk.Labelframe(outer, text="当前模型", padding=10)

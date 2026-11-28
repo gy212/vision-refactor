@@ -6,12 +6,14 @@
 
 from __future__ import annotations
 
+import logging
 from collections.abc import Callable
 from pathlib import Path
 from tkinter import StringVar, filedialog, messagebox, ttk
 from typing import Any
 
 from core.evaluation import ACTIONS, DEFAULT_STANCE, STANCES
+from core.media import VIDEO_SUFFIXES
 from core.services import HistoryStore, validate_identity
 
 from apps.tk.controllers.practice_analysis import (
@@ -26,7 +28,8 @@ from apps.tk.controllers.practice_checks import (
 from apps.tk.views.practice_checks_dialog import PracticeChecksDialog
 from apps.tk.views.practice_history import HistoryWindow
 
-_VIDEO_TYPES = [("视频", "*.mp4 *.avi *.mkv *.mov *.wmv *.m4v")]
+_logger = logging.getLogger(__name__)
+_VIDEO_TYPES = [("视频", " ".join(f"*{suffix}" for suffix in sorted(VIDEO_SUFFIXES)))]
 
 
 class PracticeControls:
@@ -86,9 +89,7 @@ class PracticeControls:
             row.pack(fill="x", pady=2)
             ttk.Label(row, text=label, width=12).pack(side="left")
             widget = (
-                ttk.Combobox(
-                    row, textvariable=variable, values=values, state="readonly"
-                )
+                ttk.Combobox(row, textvariable=variable, values=values, state="readonly")
                 if values
                 else ttk.Entry(row, textvariable=variable)
             )
@@ -100,13 +101,9 @@ class PracticeControls:
         self.checks_button.pack(fill="x", pady=(4, 0))
         row = ttk.Frame(frame)
         row.pack(fill="x", pady=5)
-        self.history_button = ttk.Button(
-            row, text="个人历史", command=self.open_history
-        )
+        self.history_button = ttk.Button(row, text="个人历史", command=self.open_history)
         self.history_button.pack(side="left")
-        self.import_button = ttk.Button(
-            row, text="导入旧视频", command=self.import_video
-        )
+        self.import_button = ttk.Button(row, text="导入旧视频", command=self.import_video)
         self.import_button.pack(side="left", padx=4)
         self.export_button = ttk.Button(
             row,
@@ -140,9 +137,7 @@ class PracticeControls:
     def identity(self) -> dict:
         action = next((k for k, v in ACTIONS.items() if v == self.action.get()), "")
         stance = next((k for k, v in STANCES.items() if v == self.stance.get()), "")
-        return validate_identity(
-            self.student_id.get(), self.student_name.get(), action, stance
-        )
+        return validate_identity(self.student_id.get(), self.student_name.get(), action, stance)
 
     def identity_changed(self, *_args: object) -> None:
         self.analysis.invalidate()
@@ -152,7 +147,7 @@ class PracticeControls:
             try:
                 self.on_identity_changed()
             except Exception:
-                pass
+                _logger.warning("学员身份变更回调执行失败", exc_info=True)
 
     def set_current(self, record: dict | None) -> None:
         self.analysis.current = record
@@ -219,9 +214,7 @@ class PracticeControls:
         )
         if analyzer is not None and self._ready():
             self._begin(
-                self.analysis.analyze(
-                    {}, None, None, analyzer=analyzer, record_id=record_id
-                )
+                self.analysis.analyze({}, None, None, analyzer=analyzer, record_id=record_id)
             )
 
     def _analyzer(
@@ -229,9 +222,7 @@ class PracticeControls:
     ) -> Callable[..., Any] | None:
         """Tk 变量在主线程读取一次；配置损坏或动作全关时展示原因并返回 None。"""
         try:
-            return self.analysis.analyzer(
-                self.analysis_model.get(), action=action, stance=stance
-            )
+            return self.analysis.analyzer(self.analysis_model.get(), action=action, stance=stance)
         except (ValueError, OSError) as exc:
             self.set_status(str(exc))
             self.show_result(str(exc))
@@ -264,7 +255,7 @@ class PracticeControls:
             try:
                 self.on_cancelled()
             except Exception:
-                pass
+                _logger.warning("练习分析取消回调执行失败", exc_info=True)
 
     def _close_checks_dialog(self) -> None:
         if self.checks_dialog is not None and self.checks_dialog.is_open():
@@ -282,9 +273,7 @@ class PracticeControls:
 
     # ------------------------------------------------------------------ 检查项设置、导入、导出与历史
     def _current_stance(self) -> str:
-        return next(
-            (k for k, v in STANCES.items() if v == self.stance.get()), DEFAULT_STANCE
-        )
+        return next((k for k, v in STANCES.items() if v == self.stance.get()), DEFAULT_STANCE)
 
     def _refresh_checks_button(self) -> None:
         self.checks_button.configure(text=checks_button_text())

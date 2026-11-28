@@ -4,15 +4,16 @@
 控件分属主窗口的三个区域（摄像头行、教师操作块、次要选项），由主窗口按顺序调用三个 ``build_*``；
 命令在控制器建好后经 ``connect`` 接上。
 """
+
 from __future__ import annotations
 
 from collections.abc import Callable
 from tkinter import BooleanVar, IntVar, StringVar, ttk
 from typing import Any
 
-from apps.tk.controllers.session import default_workers
+from apps.tk.controllers.session_config import default_workers
 
-NO_SECOND_CAMERA = "无（单摄像头）"   # 第二摄像头下拉的「不选」项（双摄双面视图，issue #57）
+NO_SECOND_CAMERA = "无（单摄像头）"  # 第二摄像头下拉的「不选」项（双摄双面视图，issue #57）
 POSE_VARIANTS = ("lite", "full", "heavy")
 
 
@@ -42,18 +43,21 @@ class CapturePanel:
         ttk.Label(parent, text="第二摄像头（侧面，可选）：").pack(anchor="w", pady=(10, 0))
         row_2 = ttk.Frame(parent)
         row_2.pack(fill="x", pady=(6, 0))
-        self.camera_combo_2 = ttk.Combobox(row_2, textvariable=self.camera_choice_2, values=[NO_SECOND_CAMERA],
-                                           state="readonly")
+        self.camera_combo_2 = ttk.Combobox(
+            row_2, textvariable=self.camera_choice_2, values=[NO_SECOND_CAMERA], state="readonly"
+        )
         self.camera_combo_2.pack(side="left", fill="x", expand=True)
 
     def build_session(self, parent: Any) -> None:
         """预览姿态模型与开始/停止（教师操作块）。黑盒评分固定 heavy，模型只影响实时预览。"""
         ttk.Label(parent, text="预览姿态模型：").pack(anchor="w", pady=(10, 0))
-        self.model_combo = ttk.Combobox(parent, textvariable=self.pose_var, values=list(POSE_VARIANTS),
-                                        state="readonly")
+        self.model_combo = ttk.Combobox(
+            parent, textvariable=self.pose_var, values=list(POSE_VARIANTS), state="readonly"
+        )
         self.model_combo.pack(fill="x", pady=(6, 0))
         ttk.Label(parent, text="仅影响实时预览；录后黑盒评分固定 heavy", foreground="#555555").pack(
-            anchor="w", pady=(2, 0))
+            anchor="w", pady=(2, 0)
+        )
         row = ttk.Frame(parent)
         row.pack(fill="x", pady=(10, 0))
         self.start_btn = ttk.Button(row, text="开始")
@@ -64,15 +68,27 @@ class CapturePanel:
     def build_secondary(self, parent: Any) -> None:
         """次要选项：输入源提示、线程数、手部检测。"""
         ttk.Label(parent, textvariable=self.source_hint_var, wraplength=320).pack(anchor="w")
-        ttk.Label(parent, text="线程数（>1：多核并行，关闭时序平滑）：").pack(anchor="w", pady=(10, 0))
-        self.workers_spin = ttk.Spinbox(parent, from_=1, to=16, textvariable=self.workers_var, width=6)
+        ttk.Label(parent, text="线程数（>1：多核并行，关闭时序平滑）：").pack(
+            anchor="w", pady=(10, 0)
+        )
+        self.workers_spin = ttk.Spinbox(
+            parent, from_=1, to=16, textvariable=self.workers_var, width=6
+        )
         self.workers_spin.pack(anchor="w", pady=(6, 0))
-        ttk.Checkbutton(parent, text="启用手部检测（V 手势 / 手部骨架）", variable=self.enable_hands_var).pack(
-            anchor="w", pady=(10, 0))
+        ttk.Checkbutton(
+            parent, text="启用手部检测（V 手势 / 手部骨架）", variable=self.enable_hands_var
+        ).pack(anchor="w", pady=(10, 0))
 
-    def connect(self, *, settings: Callable[[], None], refresh: Callable[[], None], start: Callable[[], None],
-                stop: Callable[[], None], camera_selected: Callable[[], None],
-                camera_2_selected: Callable[[], None]) -> None:
+    def connect(
+        self,
+        *,
+        settings: Callable[[], None],
+        refresh: Callable[[], None],
+        start: Callable[[], None],
+        stop: Callable[[], None],
+        camera_selected: Callable[[], None],
+        camera_2_selected: Callable[[], None],
+    ) -> None:
         self.settings_btn.configure(command=settings)
         self.refresh_btn.configure(command=refresh)
         self.start_btn.configure(command=start)

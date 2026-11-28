@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import logging
 from collections.abc import Sequence
 from pathlib import Path
 from tkinter import messagebox
@@ -13,6 +14,8 @@ from typing import Any
 
 from core.foundation import save_template_pools
 from core.recording import try_load_heavy_template
+
+_logger = logging.getLogger(__name__)
 
 
 def template_status_text(front: int, side: int) -> str:
@@ -97,14 +100,10 @@ class TemplatePools:
             tuple(self.panel.pool_paths("side")),
         )
         try:
-            save_template_pools(
-                front=list(self._templates[0]), side=list(self._templates[1])
-            )
+            save_template_pools(front=list(self._templates[0]), side=list(self._templates[1]))
         except Exception:
-            pass
+            _logger.warning("保存模板池偏好失败", exc_info=True)
         self.sync_status()
 
     def sync_status(self) -> None:
-        self.panel.template_status_var.set(
-            template_status_text(*map(len, self._templates))
-        )
+        self.panel.template_status_var.set(template_status_text(*map(len, self._templates)))

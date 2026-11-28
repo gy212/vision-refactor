@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
 import shutil
 import socket
@@ -99,9 +100,7 @@ def check_feedback_icons(root: Path) -> int:
                 assert path.is_file(), f"包内缺少结果页图标：{path.name}"
                 with Image.open(path) as image:
                     image.load()
-                    assert image.size == (size, size), (
-                        f"{path.name} 尺寸为 {image.size}"
-                    )
+                    assert image.size == (size, size), f"{path.name} 尺寸为 {image.size}"
                 count += 1
     return count
 
@@ -221,9 +220,7 @@ def check_camera_recording_writer(report: dict) -> None:
         images = [frame.bgr for frame in source]
     assert len(images) == 24, f"录像应有 24 帧，解码出 {len(images)} 帧"
     assert images[0].shape[:2] == (320, 240), f"录像方向不对：{images[0].shape[:2]}"
-    assert images[0][:40, -40:].mean() > 200 > images[0][:40, :40].mean(), (
-        "录像没有按旋转转正"
-    )
+    assert images[0][:40, -40:].mean() > 200 > images[0][:40, :40].mean(), "录像没有按旋转转正"
     report["checks"].append("camera_recording_writer_rotate_transcode_decode")
 
 
@@ -255,10 +252,7 @@ def check_practice_history(report: dict, video: Path) -> tuple[object, dict]:
     assert result["poseVariant"] == "full"
     assert result["checks"]
     assert all(c["status"] == "unable" for c in result["checks"])
-    assert all(
-        c["analyzedFrames"] == 24 and c["stride"] == 1
-        for c in result["capture"].values()
-    )
+    assert all(c["analyzedFrames"] == 24 and c["stride"] == 1 for c in result["capture"].values())
     report["feedbackVersion"] = result["ruleVersion"]
     report["feedbackCapture"] = result["capture"]
     assert history.get(record["id"])["id"] == record["id"]
@@ -274,18 +268,12 @@ def check_html_report(report: dict, history, record: dict) -> None:
     from core import foundation
 
     template_dir = package_root() / "core" / "reporting" / "html" / "templates"
-    missing = [
-        name
-        for name in REPORT_TEMPLATES
-        if not (template_dir / f"{name}.html").is_file()
-    ]
+    missing = [name for name in REPORT_TEMPLATES if not (template_dir / f"{name}.html").is_file()]
     assert not missing, f"包内缺少图文报告模板：{missing}"
     target = foundation.outputs_dir() / "图文报告.html"
     history.export(record["id"], target)
     text = target.read_text(encoding="utf-8")
-    assert text.lstrip().lower().startswith("<!doctype html"), (
-        "图文报告不是完整的 HTML 文档"
-    )
+    assert text.lstrip().lower().startswith("<!doctype html"), "图文报告不是完整的 HTML 文档"
     assert "打包检查" in text and "${" not in text, "图文报告模板未填充"
     assert "http://" not in text and "https://" not in text, "图文报告引用了外部资源"
     assert str(foundation.repo_root()) not in text, "图文报告泄露了本机路径"
@@ -396,16 +384,12 @@ def check_camera_mode_switch(app, root):
                 # 已有预热时进入学生练习：三种模式同为 1080p（D-17），池复用或重新协商后格式不变。
                 app.practice.enter()
                 app.practice.start()
-                pump_until(
-                    lambda: ready() and app.practice.practice.phase == "waiting_enter"
-                )
+                pump_until(lambda: ready() and app.practice.practice.phase == "waiting_enter")
                 assert app.recording.service.session_sizes == {
                     "front": FULL_HD,
                     "side": FULL_HD,
                 }
-                assert (
-                    app.recording.state == "idle"
-                )  # Blank frames cannot start a recording.
+                assert app.recording.state == "idle"  # Blank frames cannot start a recording.
                 app.practice.exit()
                 pump_until(stopped)
                 pump_until(preview_warm)
@@ -422,9 +406,7 @@ def check_camera_mode_switch(app, root):
             app.cameras.secondary_selected()
             pump_until(lambda: not service.device_busy(1))
             app.session.start()
-            pump_until(
-                lambda: app.recording.service.session_sizes == {"front": FULL_HD}
-            )
+            pump_until(lambda: app.recording.service.session_sizes == {"front": FULL_HD})
             app.session.stop()
             pump_until(stopped)
         finally:
@@ -476,7 +458,7 @@ def run_checks(report: dict, temporary: Path) -> None:
         try:
             root.destroy()
         except Exception:
-            pass
+            logging.getLogger(__name__).debug("离线自检失败后销毁 Tk 根窗失败", exc_info=True)
         raise
 
 
@@ -490,16 +472,12 @@ def run(report_path: Path) -> int:
         with tempfile.TemporaryDirectory(prefix="散打 离线检查-") as temporary:
             os.environ["LOCALAPPDATA"] = temporary
             # 窗口版没有 stdout/stderr；保留可读诊断日志。
-            with report_path.with_suffix(".log").open(
-                "w", encoding="utf-8", buffering=1
-            ) as log:
+            with report_path.with_suffix(".log").open("w", encoding="utf-8", buffering=1) as log:
                 sys.stdout = sys.stderr = log
                 run_checks(report, Path(temporary))
                 report["ok"] = True
     except Exception:
         report["error"] = traceback.format_exc()
     finally:
-        report_path.write_text(
-            json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8"
-        )
+        report_path.write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
     return 0 if report["ok"] else 1

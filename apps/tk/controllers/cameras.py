@@ -3,8 +3,10 @@
 
 所有摄像头打开都经 ``CameraService`` 的池；枚举结果经 dispatcher 回到 Tk 线程，关窗后不再触碰控件。
 """
+
 from __future__ import annotations
 
+import logging
 import threading
 from collections.abc import Callable
 from typing import Any
@@ -19,15 +21,30 @@ from apps.tk.input_source import InputSourceState
 from apps.tk.controllers.flags import LiveFlags
 from apps.tk.views.capture_panel import NO_SECOND_CAMERA
 
-JOIN_TIMEOUT_S = 0.05     # 取消预热时每次 join 的片段，避免 Tk 主线程长时间无响应
-RELEASE_WAIT_S = 3.0      # 关窗时等待采集进程真实退出的预算
+_logger = logging.getLogger(__name__)
+
+JOIN_TIMEOUT_S = 0.05  # 取消预热时每次 join 的片段，避免 Tk 主线程长时间无响应
+RELEASE_WAIT_S = 3.0  # 关窗时等待采集进程真实退出的预算
 
 
-def open_camera_process(index: int, *, width: int, height: int, stop_event: threading.Event,
-                        expected_name: str | None = None, policy: str = "prefer") -> Any:
+def open_camera_process(
+    index: int,
+    *,
+    width: int,
+    height: int,
+    stop_event: threading.Event,
+    expected_name: str | None = None,
+    policy: str = "prefer",
+) -> Any:
     """池的唯一打开入口：每路一个 spawn 采集进程（调用时解析模块级 ``ProcessCamera``）。"""
-    return ProcessCamera(index, width=width, height=height, stop_event=stop_event,
-                         expected_name=expected_name, policy=policy)
+    return ProcessCamera(
+        index,
+        width=width,
+        height=height,
+        stop_event=stop_event,
+        expected_name=expected_name,
+        policy=policy,
+    )
 
 
 def make_camera_service() -> CameraService:
@@ -37,9 +54,17 @@ def make_camera_service() -> CameraService:
 class CameraController:
     """``view`` 是 ``CapturePanel``（下拉、刷新按钮、输入源提示）；``set_status`` 写状态栏。"""
 
-    def __init__(self, view: Any, service: CameraService, *, modes: ModeManager, flags: LiveFlags,
-                 post: Callable[..., Any], session_active: Callable[[], bool],
-                 set_status: Callable[[str], None]) -> None:
+    def __init__(
+        self,
+        view: Any,
+        service: CameraService,
+        *,
+        modes: ModeManager,
+        flags: LiveFlags,
+        post: Callable[..., Any],
+        session_active: Callable[[], bool],
+        set_status: Callable[[str], None],
+    ) -> None:
         self.view = view
         self.service = service
         self.modes = modes
@@ -61,7 +86,10 @@ class CameraController:
         self.set_refresh_enabled()
         self.view.camera_combo.configure(state="disabled")
         self.service.refresh(
-            on_done=lambda snapshot: self._post(lambda: self.apply_entries(list(snapshot.devices), snapshot.ok)))
+            on_done=lambda snapshot: self._post(
+                lambda: self.apply_entries(list(snapshot.devices), snapshot.ok)
+            )
+        )
 
     def refresh(self) -> None:
         """刷新列表；会话中或枚举中忽略。刷新不放弃预热（V-6）。"""
@@ -156,7 +184,11 @@ class CameraController:
         return None
 
     def selected_indices(self) -> tuple[int | None, int | None]:
-        primary = int(self.source.value) if self.source.kind == "camera" and self.source.value.isdigit() else None
+        primary = (
+            int(self.source.value)
+            if self.source.kind == "camera" and self.source.value.isdigit()
+            else None
+        )
         label = self.secondary_label()
         secondary = self.index_for(label) if label else None
         if primary is None or secondary == primary:
@@ -174,20 +206,30 @@ class CameraController:
 
     def camera_names(self) -> tuple[tuple[int, str], ...]:
         """枚举得到的设备名，供打开时复核（V-3）；没有名称的设备不复核。"""
-        return tuple((entry.index, entry.name) for entry in self.entries if getattr(entry, "name", None))
+        return tuple(
+            (entry.index, entry.name) for entry in self.entries if getattr(entry, "name", None)
+        )
 
     def spec(self, index: int) -> CaptureSpec:
         width, height = self.capture_size()
-        return CaptureSpec(int(index), width, height, expected_name=dict(self.camera_names()).get(int(index)),
-                           policy=self.capture_policy())
+        return CaptureSpec(
+            int(index),
+            width,
+            height,
+            expected_name=dict(self.camera_names()).get(int(index)),
+            policy=self.capture_policy(),
+        )
 
     def sync_warmup(self, *, allow_running: bool = False) -> None:
         """按两个下拉和当前模式声明预热需求；配置一致则复用，不一致由池重新协商。"""
         if self.flags.closing or (self._session_active() and not allow_running):
             return
         primary, secondary = self.selected_indices()
-        specs = {role: self.spec(index) for role, index in ((PRIMARY, primary), (SECONDARY, secondary))
-                 if index is not None}
+        specs = {
+            role: self.spec(index)
+            for role, index in ((PRIMARY, primary), (SECONDARY, secondary))
+            if index is not None
+        }
         try:
             self.service.prepare(specs)
         except Exception as exc:
@@ -199,7 +241,7 @@ class CameraController:
         try:
             self.service.prepare({})
         except Exception:
-            pass
+            _logger.debug("释放摄像头预热失败", exc_info=True)
 
     def make_input(self, config: SessionConfig) -> FrameInput:
         """会话输入：视频文件直接读；摄像头只登记设备句柄，等待与接管在会话线程上进行。"""
@@ -212,4 +254,4 @@ class CameraController:
         try:
             self.service.close(RELEASE_WAIT_S)
         except Exception:
-            pass
+            _logger.warning("关闭摄像头服务失败", exc_info=True)

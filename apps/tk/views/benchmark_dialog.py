@@ -7,12 +7,13 @@
 
 from __future__ import annotations
 
+import logging
 import subprocess
 import sys
 from collections.abc import Callable
 from dataclasses import replace
 from pathlib import Path
-from tkinter import DoubleVar, StringVar, Text, Tk, Toplevel, messagebox, ttk
+from tkinter import DoubleVar, StringVar, TclError, Text, Tk, Toplevel, messagebox, ttk
 from typing import Any
 
 from apps.tk.controllers.benchmark import (
@@ -21,7 +22,9 @@ from apps.tk.controllers.benchmark import (
     report_directory,
     total_seconds,
 )
-from apps.tk.views.widgets import guarded_post
+from apps.tk.views.widgets import focus_window, guarded_post
+
+_logger = logging.getLogger(__name__)
 
 INTRO = (
     "这个测试检查本机按现在的设置能否稳定地录制两路 1080p 画面，结果用来决定录制方案。\n\n"
@@ -66,12 +69,7 @@ class BenchmarkDialog:
         return bool(self._win.winfo_exists())
 
     def focus(self) -> None:
-        try:
-            self._win.deiconify()
-            self._win.lift()
-            self._win.focus_force()
-        except Exception:
-            pass
+        focus_window(self._win)
 
     # ------------------------------------------------------------------ 布局
     def _build_intro(self, outer: ttk.Frame) -> None:
@@ -187,7 +185,7 @@ class BenchmarkDialog:
         try:
             self.controller.render_preview()
         except Exception:
-            pass
+            _logger.debug("刷新性能测试预览画面失败", exc_info=True)
         self._win.after(PREVIEW_TICK_MS, self._tick)
 
     def _set_summary(self, text: str) -> None:
@@ -227,8 +225,8 @@ class BenchmarkDialog:
             self.controller.close()
         try:
             self._win.grab_release()
-        except Exception:
-            pass
+        except TclError:
+            _logger.debug("释放性能测试模态弹窗焦点失败", exc_info=True)
         self._win.destroy()
 
     def close(self) -> None:

@@ -20,7 +20,8 @@ from apps.tk.controllers.exam_host import ExamHostAdapter
 from apps.tk.controllers.flags import LiveFlags
 from apps.tk.controllers.practice import PracticeController
 from apps.tk.controllers.recording import RecordingController
-from apps.tk.controllers.session import SessionController, session_config
+from apps.tk.controllers.session import SessionController
+from apps.tk.controllers.session_config import session_config
 from apps.tk.dispatcher import UiDispatcher
 from apps.tk.shutdown import ShutdownCoordinator, ShutdownSteps, close_extra_budget_s
 from apps.tk.views.benchmark_dialog import BenchmarkDialog
