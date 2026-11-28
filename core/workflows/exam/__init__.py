@@ -1,5 +1,6 @@
 # -*- coding: utf-8 -*-
 """考试流程的公共 API：叫号状态机、名单导入、成绩台账与考试片段裁剪步骤。"""
+
 from core.workflows.exam.clip import (
     EXAM_CLOSE_BUDGET_S,
     ClipResult,
@@ -7,7 +8,12 @@ from core.workflows.exam.clip import (
     align_frame_counts,
     prepare_exam_pair,
 )
-from core.workflows.exam.roster import IMPORT_HEADERS, RosterError, import_roster_xlsx, write_import_template
+from core.workflows.exam.roster import (
+    IMPORT_HEADERS,
+    RosterError,
+    import_roster_xlsx,
+    write_import_template,
+)
 from core.workflows.exam.scorebook import (
     ExamCandidate,
     ExamResultRow,
@@ -19,6 +25,7 @@ from core.workflows.exam.scorebook import (
 )
 from core.workflows.exam.session import (
     BEGIN_FAILED_MESSAGE,
+    IDLE_PHASES,
     ExamCommand,
     ExamPhase,
     ExamSession,
@@ -37,6 +44,7 @@ __all__ = [
     "ExamScorebook",
     "ExamSession",
     "ExamSessionConfig",
+    "IDLE_PHASES",
     "IMPORT_HEADERS",
     "RosterError",
     "ScorebookRegistry",

@@ -20,6 +20,7 @@ from core.evaluation.templates import TemplateError
 from core.foundation.jsonable import to_jsonable
 from core.foundation.paths import templates_dir
 from core.foundation.tasks import Cancelled, CancelToken
+from core.media.segment_layout import VIEW_LABELS
 from core.media.video_source import first_frame_ok
 from core.media.writer import transcode_to_h264
 from core.pose.engine import missing_model_message
@@ -40,7 +41,6 @@ SegmentStatus = Literal[
     "cancelled",
 ]
 TERMINAL_STATUSES = frozenset({"completed", "failed", "skipped", "cancelled"})
-VIEW_LABELS = {"front": "正面", "side": "侧面"}
 
 TranscodeFn = Callable[[Path, threading.Event], Path | None]
 VideoValidator = Callable[[Path], bool]

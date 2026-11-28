@@ -15,7 +15,7 @@ from tkinter import StringVar
 import cv2
 from PIL import Image, ImageTk
 
-from core.media import SegmentLayout
+from core.media import VIEW_LABELS as _VIEW_LABELS, SegmentLayout
 from core.reporting import (
     EvidenceSelection,
     NormalizedCheck,
@@ -29,7 +29,6 @@ from apps.tk.views.practice_result.style import STYLE_A, card, label
 logger = logging.getLogger(__name__)
 
 _PHOTO_CACHE_LIMIT = 30
-_VIEW_LABELS = {"front": "正面", "side": "侧面"}
 
 
 class _FrameBox:

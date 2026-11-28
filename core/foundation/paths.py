@@ -43,17 +43,31 @@ def repo_root() -> Path:
     """
     if getattr(sys, "frozen", False):
         if _bundled_root() is not None:
-            root = Path(os.environ.get("LOCALAPPDATA") or Path.home() / "AppData" / "Local") / "VisionSanda"
+            root = (
+                Path(os.environ.get("LOCALAPPDATA") or Path.home() / "AppData" / "Local")
+                / "VisionSanda"
+            )
             root.mkdir(parents=True, exist_ok=True)
             return root
         return Path(sys.executable).resolve().parent
     return Path(__file__).resolve().parents[2]
 
 
+def bundle_root() -> Path | None:
+    """返回 PyInstaller 冻结包的解包根目录；非冻结环境或缺少解包目录时返回 None。"""
+    if not getattr(sys, "frozen", False):
+        return None
+    try:
+        root = sys._MEIPASS  # type: ignore[attr-defined]
+    except AttributeError:
+        return None
+    return Path(root) if root else None
+
+
 def _bundled_root() -> Path | None:
-    root = getattr(sys, "_MEIPASS", None)
-    if getattr(sys, "frozen", False) and root and (Path(root) / "models").is_dir():
-        return Path(root)
+    root = bundle_root()
+    if root is not None and (root / "models").is_dir():
+        return root
     return None
 
 

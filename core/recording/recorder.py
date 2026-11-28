@@ -18,6 +18,7 @@
 一路是单路片段（``SegmentLayout.single_path``），多路是片段目录下的 ``<view>.mp4``。
 recorder 只管录制边界，不提交后处理；结束后返回 ``FinishedSegment`` 交给 ``RecordingService``。
 """
+
 from __future__ import annotations
 
 import threading
@@ -31,15 +32,26 @@ import numpy as np
 
 from core.foundation.tasks import CancelToken, TaskGroup
 from core.media import capture_clock_ns, capture_document, role_for_view, write_capture_record
-from core.media.segment_layout import SegmentLayout, new_stamp, segment_id_for_stamp
+from core.media.segment_layout import (
+    VIEW_LABELS as _VIEW_LABELS,
+    SegmentLayout,
+    new_stamp,
+    segment_id_for_stamp,
+)
 from core.recording.controller import RecordingController, RecordingSnapshot, WriterFactory
-from core.recording.worker import PRIME_WAIT_S, STOP_WAIT_S, FrameFeed, ViewResult, ViewWorker, ViewWriterFactory
+from core.recording.worker import (
+    PRIME_WAIT_S,
+    STOP_WAIT_S,
+    FrameFeed,
+    ViewResult,
+    ViewWorker,
+    ViewWriterFactory,
+)
 
 RotationOf = Callable[[str], int]
 SegmentState = Literal["idle", "recording", "paused", "stopping"]
 
-START_CONFIRM_S = 2.0       # 开录后等各路写出首帧的上限（去抖前瞻约 0.13 s，卡顿宽限 0.6 s）
-_VIEW_LABELS = {"front": "正面", "side": "侧面"}
+START_CONFIRM_S = 2.0  # 开录后等各路写出首帧的上限（去抖前瞻约 0.13 s，卡顿宽限 0.6 s）
 _BEGIN_MESSAGES = {
     "session_inactive": "录制会话未就绪",
     "not_idle": "已有进行中的录制",
@@ -145,10 +157,12 @@ class FinishedSegment:
 
     @property
     def has_activity(self) -> bool:
-        return bool(self.started or any(r.path or r.frames > 0 or r.error for r in self.views.values()))
+        return bool(
+            self.started or any(r.path or r.frames > 0 or r.error for r in self.views.values())
+        )
 
 
-StartConfirm = Callable[[SegmentRef, "str | None"], None]   # (片段, None 或开录失败原因)
+StartConfirm = Callable[[SegmentRef, "str | None"], None]  # (片段, None 或开录失败原因)
 FinishedCallback = Callable[[FinishedSegment], None]
 
 
@@ -209,8 +223,8 @@ class SegmentRecorder:
     def __init__(self, writer_factory: ViewWriterFactory | None = None) -> None:
         self._writer_factory = writer_factory
         self._lock = threading.Lock()
-        self._controllers: dict[str, RecordingController] = {}   # 视频文件会话
-        self._workers: dict[str, ViewWorker] = {}                # 摄像头会话
+        self._controllers: dict[str, RecordingController] = {}  # 视频文件会话
+        self._workers: dict[str, ViewWorker] = {}  # 摄像头会话
         self._rotation_of: RotationOf = lambda _role: 0
         self._state: SegmentState = "idle"
         self._ending: _PendingEnd | None = None
@@ -219,8 +233,14 @@ class SegmentRecorder:
         self._tasks = TaskGroup("recording")
 
     # ------------------------------------------------------------------ 会话
-    def begin_session(self, sizes: Mapping[str, tuple[int, int]], fps: float, *,
-                      feed: FrameFeed | None = None, rotation_of: RotationOf | None = None) -> None:
+    def begin_session(
+        self,
+        sizes: Mapping[str, tuple[int, int]],
+        fps: float,
+        *,
+        feed: FrameFeed | None = None,
+        rotation_of: RotationOf | None = None,
+    ) -> None:
         """登记本次会话的各路与输出帧率。摄像头会话给出 ``feed``：各路录像线程立即订阅并开始取帧，
         返回前等每路拿到首帧（最多 ``PRIME_WAIT_S``），之后开录就有边界之前的帧可用；
         视频文件会话只建控制器，不创建 writer。"""
@@ -235,8 +255,14 @@ class SegmentRecorder:
             if feed is not None:
                 self._rotation_of = rotation_of or (lambda _role: 0)
                 self._workers = {
-                    view: ViewWorker(view, role_for_view(view), feed, fps=fps, tasks=self._tasks,
-                                     writer_factory=self._writer_factory)
+                    view: ViewWorker(
+                        view,
+                        role_for_view(view),
+                        feed,
+                        fps=fps,
+                        tasks=self._tasks,
+                        writer_factory=self._writer_factory,
+                    )
                     for view in sizes
                 }
                 deadline = time.monotonic() + PRIME_WAIT_S
@@ -244,7 +270,11 @@ class SegmentRecorder:
                     worker.wait_primed(max(0.0, deadline - time.monotonic()))
                 return
             for view, size in sizes.items():
-                kwargs = {} if self._writer_factory is None else {"writer_factory": self._file_writer_factory()}
+                kwargs = (
+                    {}
+                    if self._writer_factory is None
+                    else {"writer_factory": self._file_writer_factory()}
+                )
                 controller = RecordingController(path_provider=self._path_provider(view), **kwargs)
                 controller.begin_session(fps=fps, size=tuple(size))
                 self._controllers[view] = controller
@@ -259,7 +289,7 @@ class SegmentRecorder:
             else:
                 finished = self._finish(discard=False)
                 self._close_views()
-        if not camera:   # 回调在锁外：它要取 RecordingService 的锁，锁序是服务在前
+        if not camera:  # 回调在锁外：它要取 RecordingService 的锁，锁序是服务在前
             if finished is not None and on_finished is not None:
                 on_finished(finished)
             return finished
@@ -270,7 +300,9 @@ class SegmentRecorder:
         return None if pending is None else pending.finished
 
     # ------------------------------------------------------------------ 片段
-    def start_segment(self, meta: SegmentMeta, on_confirm: StartConfirm | None = None) -> SegmentRef | BeginError:
+    def start_segment(
+        self, meta: SegmentMeta, on_confirm: StartConfirm | None = None
+    ) -> SegmentRef | BeginError:
         """各路同时 idle→recording；任一路失败则全部复位，不留分叉状态。``on_confirm`` 回送开录结果：
         摄像头会话在各路写出首帧后（任务线程），视频文件会话立即（调用方线程）。"""
         with self._lock:
@@ -301,7 +333,9 @@ class SegmentRecorder:
         self._segment = None
         return BeginError("session_inactive")
 
-    def _start_workers(self, meta: SegmentMeta, on_confirm: StartConfirm | None) -> SegmentRef | BeginError:
+    def _start_workers(
+        self, meta: SegmentMeta, on_confirm: StartConfirm | None
+    ) -> SegmentRef | BeginError:
         """摄像头会话开录：各路收到同一个开录边界，旋转在此刻取定（D-29）；确认在任务线程里汇总。"""
         if self._state != "idle":
             return BeginError("stopping" if self._state == "stopping" else "not_idle")
@@ -309,11 +343,19 @@ class SegmentRecorder:
         gate = _StartGate(segment, on_confirm)
         at = capture_clock_ns()
         for view, worker in self._workers.items():
-            worker.start(at, segment.target(view), self._rotation_of(worker.role),
-                         lambda error, view=view: gate.report(view, error))
+            worker.start(
+                at,
+                segment.target(view),
+                self._rotation_of(worker.role),
+                lambda error, view=view: gate.report(view, error),
+            )
         self._segment, self._state = segment, "recording"
-        self._tasks.spawn(f"confirm-{segment.segment_id}", lambda token: self._resolve_start(gate, token),
-                          owner="recording", close_budget_s=0.5)
+        self._tasks.spawn(
+            f"confirm-{segment.segment_id}",
+            lambda token: self._resolve_start(gate, token),
+            owner="recording",
+            close_budget_s=0.5,
+        )
         return segment
 
     def _resolve_start(self, gate: _StartGate, token: CancelToken) -> None:
@@ -412,8 +454,9 @@ class SegmentRecorder:
         pending.done.wait(STOP_WAIT_S + 1.0)
         return pending.finished
 
-    def request_end(self, *, discard: bool = False,
-                    on_finished: FinishedCallback | None = None) -> SegmentRef | None:
+    def request_end(
+        self, *, discard: bool = False, on_finished: FinishedCallback | None = None
+    ) -> SegmentRef | None:
         """结束当前片段，不等待：返回正在结束的片段（没有进行中的片段则 None）。写完后在任务线程里调用
         ``on_finished``；视频文件会话没有录像线程，直接结束并在调用方线程里调用。"""
         with self._lock:
@@ -455,10 +498,14 @@ class SegmentRecorder:
     def snapshot(self) -> RecorderSnapshot:
         with self._lock:
             views = {view: item.snapshot() for view, item in self._views().items()}
-            state: SegmentState = self._state if (self._workers or self._state == "stopping") else "idle"
+            state: SegmentState = (
+                self._state if (self._workers or self._state == "stopping") else "idle"
+            )
             if self._workers:
-                views = {view: replace(snap, state=self._state if self._state in _ACTIVE else "idle")
-                         for view, snap in views.items()}
+                views = {
+                    view: replace(snap, state=self._state if self._state in _ACTIVE else "idle")
+                    for view, snap in views.items()
+                }
             elif views:
                 state = next(iter(views.values())).state
             return RecorderSnapshot(
@@ -504,7 +551,9 @@ class SegmentRecorder:
             discarded=discard,
         )
 
-    def _request_end(self, *, discard: bool, on_finished: FinishedCallback | None) -> _PendingEnd | None:
+    def _request_end(
+        self, *, discard: bool, on_finished: FinishedCallback | None
+    ) -> _PendingEnd | None:
         """（持锁）各路收到同一个结束边界，进入 ``stopping``；等写完在任务线程里进行。"""
         segment = self._segment
         if segment is None:
@@ -514,20 +563,26 @@ class SegmentRecorder:
         commands = {view: worker.request_stop(at) for view, worker in workers.items()}
         pending = _PendingEnd(segment, discard, on_finished)
         self._segment, self._state, self._ending = None, "stopping", pending
-        self._tasks.spawn(f"finish-{segment.segment_id}",
-                          lambda _token: self._complete_end(pending, workers, commands),
-                          owner="recording", close_budget_s=STOP_WAIT_S + 1.0)
+        self._tasks.spawn(
+            f"finish-{segment.segment_id}",
+            lambda _token: self._complete_end(pending, workers, commands),
+            owner="recording",
+            close_budget_s=STOP_WAIT_S + 1.0,
+        )
         return pending
 
-    def _complete_end(self, pending: _PendingEnd, workers: Mapping[str, ViewWorker],
-                      commands: Mapping[str, Any]) -> None:
+    def _complete_end(
+        self, pending: _PendingEnd, workers: Mapping[str, ViewWorker], commands: Mapping[str, Any]
+    ) -> None:
         """等每路写完结束边界之前的输出帧，写 ``capture.json``，交出片段后回到 idle。"""
         try:
             results = {view: workers[view].wait_stop(command) for view, command in commands.items()}
             _write_capture(pending.segment, results)
             pending.finished = FinishedSegment(
                 ref=pending.segment,
-                views={view: ViewRecording(r.path, r.frames, r.error) for view, r in results.items()},
+                views={
+                    view: ViewRecording(r.path, r.frames, r.error) for view, r in results.items()
+                },
                 started=True,
                 discarded=pending.discard,
             )

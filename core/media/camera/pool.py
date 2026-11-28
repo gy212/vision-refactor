@@ -12,6 +12,7 @@ reader 线程、设备释放与隔离重试见 :mod:`slot_lifecycle`，参数校
 ``cancel()`` 只请求停止；“可以重新打开”以设备真实释放为准。释放失败的设备
 保持隔离，下一次打开同编号时有间隔地重试释放，而不是遗弃句柄后重开。
 """
+
 from __future__ import annotations
 
 import threading
@@ -31,6 +32,7 @@ from core.media.camera.spec import (
     CameraWarmupTimeout,
     CaptureSpec,
 )
+from core.media.frames import CapturedFrame
 
 _RELEASE_RETRY_INTERVAL_S: Final = 1.0
 
@@ -137,9 +139,7 @@ class CameraPool(SlotLifecycle, PoolArgumentChecks):
         role = self._validate_role(role)
         with self._condition:
             slot = self._slots[role]
-            if slot is None or (
-                generation is not None and slot.generation != generation
-            ):
+            if slot is None or (generation is not None and slot.generation != generation):
                 return
             self._slots[role] = None
             self._generations[role] += 1
@@ -158,10 +158,7 @@ class CameraPool(SlotLifecycle, PoolArgumentChecks):
 
         index = self._validate_index(index)
         with self._condition:
-            if any(
-                slot is not None and slot.index == index
-                for slot in self._slots.values()
-            ):
+            if any(slot is not None and slot.index == index for slot in self._slots.values()):
                 return True
             return self._busy_slot_locked(index) is not None
 
@@ -176,6 +173,7 @@ class CameraPool(SlotLifecycle, PoolArgumentChecks):
                     return False
                 self._condition.wait(min(remaining, self._stop_poll_interval))
             return True
+
     # ---- 等待与接管 ----
 
     def wait_pair(
@@ -221,16 +219,21 @@ class CameraPool(SlotLifecycle, PoolArgumentChecks):
         wants = self._validate_pair(primary, secondary)
         return self._snapshot(dict(zip(ROLES, wants)), self._validate_after(after))
 
-    def snapshot_one(self, spec: CaptureSpec | int, *, after: int | None = None) -> CapturedFrame | None:
+    def snapshot_one(
+        self, spec: CaptureSpec | int, *, after: int | None = None
+    ) -> CapturedFrame | None:
         """单摄：primary 的最新预热帧，比 ``after`` 新时才返回（模型加载期的裸帧预览，D-8）。"""
-        result = self._snapshot({PRIMARY: self._validate_spec(spec)}, None if after is None else (int(after),))
+        result = self._snapshot(
+            {PRIMARY: self._validate_spec(spec)}, None if after is None else (int(after),)
+        )
         return None if result is None else result[0]
 
     def _snapshot(self, wants: Mapping[str, CaptureSpec], cursor: tuple[int, ...] | None):
         with self._condition:
             slots = self._matching(wants)
             if slots is None or not all(
-                not slot.claimed and slot.error is None and slot.latest is not None for slot in slots
+                not slot.claimed and slot.error is None and slot.latest is not None
+                for slot in slots
             ):
                 return None
             result = tuple(slot.latest for slot in slots)
@@ -330,9 +333,7 @@ class CameraPool(SlotLifecycle, PoolArgumentChecks):
                 for role, spec in desired.items():
                     other = self._slots[SECONDARY if role == PRIMARY else PRIMARY]
                     if spec is not None and other is not None and other.index == spec.index:
-                        raise ValueError(
-                            "the same camera index cannot be warmed for both roles"
-                        )
+                        raise ValueError("the same camera index cannot be warmed for both roles")
             for role, spec in desired.items():
                 current = self._slots[role]
                 if current is not None and spec is not None and self._reusable(current, spec):
@@ -372,9 +373,7 @@ class CameraPool(SlotLifecycle, PoolArgumentChecks):
             if slot not in rollback:
                 self._emit("warm", slot)
         if start_error is not None:
-            raise CameraWarmupError(
-                "failed to start camera warmup reader"
-            ) from start_error
+            raise CameraWarmupError("failed to start camera warmup reader") from start_error
 
     def _wait_roles(
         self,
@@ -417,9 +416,7 @@ class CameraPool(SlotLifecycle, PoolArgumentChecks):
                     raise CameraWarmupError("camera warmup pair was replaced")
                 for slot in expected:
                     if slot.claimed:
-                        raise CameraWarmupError(
-                            "camera warmup pair is already being claimed"
-                        )
+                        raise CameraWarmupError("camera warmup pair is already being claimed")
                     if slot.error is not None:
                         raise CameraWarmupError(str(slot.error)) from slot.error
                 if all(slot.latest is not None for slot in expected):
@@ -433,13 +430,11 @@ class CameraPool(SlotLifecycle, PoolArgumentChecks):
                         if self._busy_slot_locked(slot.index, exclude=slot) is not None
                     ]
                     detail = (
-                        f"; 摄像头 {', '.join(retiring)} 的上次采集仍未释放"
-                        if retiring else ""
+                        f"; 摄像头 {', '.join(retiring)} 的上次采集仍未释放" if retiring else ""
                     )
-                    raise CameraWarmupTimeout(
-                        "timed out waiting for cameras to warm" + detail
-                    )
+                    raise CameraWarmupTimeout("timed out waiting for cameras to warm" + detail)
                 self._condition.wait(min(remaining, self._stop_poll_interval))
+
     def _claim(
         self,
         wants: Mapping[str, CaptureSpec | int],
@@ -459,19 +454,16 @@ class CameraPool(SlotLifecycle, PoolArgumentChecks):
             expected = self._matching(wants)
             if expected is None:
                 raise CameraWarmupError("camera warmup pair is not ready for claim")
-            if generations is not None and tuple(
-                slot.generation for slot in expected
-            ) != generations:
-                raise CameraWarmupError(
-                    "camera warmup pair generation changed before claim"
-                )
+            if (
+                generations is not None
+                and tuple(slot.generation for slot in expected) != generations
+            ):
+                raise CameraWarmupError("camera warmup pair generation changed before claim")
             if stop_event is not None and stop_event.is_set():
                 raise CameraWarmupStopped("camera warmup was stopped")
             claim_error = None
             if not all(self._ready_for_claim(slot) for slot in expected):
-                claim_error = CameraWarmupError(
-                    "camera warmup pair is not transferable"
-                )
+                claim_error = CameraWarmupError("camera warmup pair is not transferable")
             else:
                 for slot in expected:
                     slot.claim_token = claim_token
@@ -490,9 +482,7 @@ class CameraPool(SlotLifecycle, PoolArgumentChecks):
                         raise CameraWarmupStopped("camera warmup was stopped")
                     remaining = deadline - self._clock()
                     if remaining <= 0:
-                        raise CameraWarmupTimeout(
-                            "timed out stopping camera readers"
-                        )
+                        raise CameraWarmupTimeout("timed out stopping camera readers")
                     thread.join(min(remaining, self._stop_poll_interval))
 
             with self._condition:
@@ -501,13 +491,9 @@ class CameraPool(SlotLifecycle, PoolArgumentChecks):
                 if (
                     self._closed
                     or not all(self._slots[slot.role] is slot for slot in expected)
-                    or not all(
-                        self._completed_claim(slot, claim_token) for slot in expected
-                    )
+                    or not all(self._completed_claim(slot, claim_token) for slot in expected)
                 ):
-                    raise CameraWarmupError(
-                        "camera warmup pair changed while being claimed"
-                    )
+                    raise CameraWarmupError("camera warmup pair changed while being claimed")
                 leases = []
                 for slot in expected:
                     self._slots[slot.role] = None
@@ -622,9 +608,7 @@ class CameraPool(SlotLifecycle, PoolArgumentChecks):
         )
         return slot
 
-    def _matching(
-        self, wants: Mapping[str, CaptureSpec]
-    ) -> tuple[WarmupSlot, ...] | None:
+    def _matching(self, wants: Mapping[str, CaptureSpec]) -> tuple[WarmupSlot, ...] | None:
         slots = []
         for role, spec in wants.items():
             slot = self._slots[role]
@@ -694,6 +678,7 @@ class CameraPool(SlotLifecycle, PoolArgumentChecks):
     def _ensure_open(self) -> None:
         if self._closed:
             raise CameraWarmupError("camera warmup pool is closed")
+
 
 __all__ = [
     "CameraLease",

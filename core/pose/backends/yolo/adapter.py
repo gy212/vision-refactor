@@ -61,7 +61,9 @@ from typing import Any
 
 import numpy as np
 
+from core.foundation.geometry import angle_deg
 from core.foundation.paths import models_dir
+from core.pose.landmarks import landmark_px
 from core.pose.backends.yolo.mapping import (
     DEFAULT_YOLO_VALID_CONF_THR,
     YOLO_CONFIDENCE_KIND,
@@ -87,6 +89,7 @@ from core.pose.backends.yolo.mapping import (
 
 
 DEFAULT_YOLO26L_MODEL_NAME = "yolo26l-pose.pt"
+
 
 def _device_supports_half(device: str) -> bool:
     value = str(device).strip().lower()
@@ -164,7 +167,7 @@ class YoloPoseAdapter:
     def _load(self) -> Any:
         """懒加载 YOLO 模型。``from ultralytics import YOLO`` 仅在此执行。"""
         if self._model is None:
-            from ultralytics import YOLO  # noqa: WPS433 (intentional lazy import)
+            from ultralytics import YOLO  # intentional lazy import
 
             self._model = YOLO(str(self.model_path))
         return self._model
@@ -284,18 +287,6 @@ def _landmark_confidence(lm: Landmark) -> float:
     return float(lm.visibility)
 
 
-def _yolo_pt2d(lm: Landmark, w: int, h: int) -> np.ndarray:
-    return np.array([float(lm.x) * w, float(lm.y) * h], dtype=np.float32)
-
-
-def _yolo_angle_deg(a: np.ndarray, b: np.ndarray, c: np.ndarray) -> float:
-    v1 = a - b
-    v2 = c - b
-    denom = float(np.linalg.norm(v1) * np.linalg.norm(v2) + 1e-6)
-    cos = float(np.clip(np.dot(v1, v2) / denom, -1.0, 1.0))
-    return float(np.degrees(np.arccos(cos)))
-
-
 def _classify_yolo_body_actions(
     landmarks: tuple[Landmark, ...] | None,
     w: int,
@@ -332,12 +323,15 @@ def _classify_yolo_body_actions(
         hip = landmarks[hip_idx]
         knee = landmarks[knee_idx]
         ankle = landmarks[ankle_idx]
-        if min(_landmark_confidence(hip), _landmark_confidence(knee), _landmark_confidence(ankle)) < min_conf:
+        if (
+            min(_landmark_confidence(hip), _landmark_confidence(knee), _landmark_confidence(ankle))
+            < min_conf
+        ):
             return False
-        hip_pt = _yolo_pt2d(hip, w, h)
-        knee_pt = _yolo_pt2d(knee, w, h)
-        ankle_pt = _yolo_pt2d(ankle, w, h)
-        angle = _yolo_angle_deg(hip_pt, knee_pt, ankle_pt)
+        hip_pt = landmark_px(hip, w, h)
+        knee_pt = landmark_px(knee, w, h)
+        ankle_pt = landmark_px(ankle, w, h)
+        angle = angle_deg(hip_pt, knee_pt, ankle_pt)
         hip_knee_dist = abs((hip_pt[1] - knee_pt[1]) / max(h, 1))
         return angle < 125.0 and hip_knee_dist < 0.18
 
@@ -419,7 +413,9 @@ class _SeriesRows:
     height: int = 0
 
 
-def _read_series(video_path, adapter, start_i: int, end_frame: int | None, should_stop) -> _SeriesRows:
+def _read_series(
+    video_path, adapter, start_i: int, end_frame: int | None, should_stop
+) -> _SeriesRows:
     """逐帧推理 ``[start_i, end]``；取消抛 ``InterruptedError``。"""
     from core.foundation.tasks import from_stopped
     from core.media.video_source import NO_END, DecodeOptions, open_video
@@ -434,7 +430,11 @@ def _read_series(video_path, adapter, start_i: int, end_frame: int | None, shoul
     with source, _cancelled_as_interrupted():
         m = source.meta
         out.fps, out.frame_count, out.width, out.height = m.fps, m.frame_count, m.width, m.height
-        end_i = int(end_frame) if end_frame is not None else (m.frame_count - 1 if m.frame_count > 0 else NO_END)
+        end_i = (
+            int(end_frame)
+            if end_frame is not None
+            else (m.frame_count - 1 if m.frame_count > 0 else NO_END)
+        )
         end_i = max(start_i, end_i)
         for frame in source:
             if frame.index > end_i:
@@ -451,8 +451,16 @@ def _read_series(video_path, adapter, start_i: int, end_frame: int | None, shoul
     return out
 
 
-def _series_meta(video_path, adapter, data: _SeriesRows, *, start_i: int, running_mode: str,
-                 imgsz: int, device: str) -> dict:
+def _series_meta(
+    video_path,
+    adapter,
+    data: _SeriesRows,
+    *,
+    start_i: int,
+    running_mode: str,
+    imgsz: int,
+    device: str,
+) -> dict:
     # 多人闸门判定：max_persons>1 → multi_person_detected + review_required。
     # 本期只判定并写 meta；拒绝/降级出分由下游评分入口（body_core 闭环 / batch）执行。
     gate = evaluate_multi_person_gate(data.num_persons)
@@ -524,8 +532,15 @@ def extract_yolo_landmark_series(
     valid_conf_thr:
         S3（#10）落库阈值 0.6；结论仍为仅预览 / 内部标定参考。YOLO-only 不进 full tech_eval。
     """
-    adapter = _resolve_adapter(yolo_model, valid_conf_thr=valid_conf_thr, imgsz=imgsz, device=device,
-                               half=half, warmup=warmup, warmup_shape=warmup_shape)
+    adapter = _resolve_adapter(
+        yolo_model,
+        valid_conf_thr=valid_conf_thr,
+        imgsz=imgsz,
+        device=device,
+        half=half,
+        warmup=warmup,
+        warmup_shape=warmup_shape,
+    )
     # 段边界：tracker 状态不跨任务/段复用，每段开始处显式重置。
     adapter.reset_tracker()
     start_i = max(0, int(start_frame) if start_frame is not None else 0)
@@ -537,6 +552,13 @@ def extract_yolo_landmark_series(
         # 空视频 / 全部超出范围：优雅返回空序列，不抛异常。
         landmarks = np.zeros((0, NUM_BLAZE33, 4), dtype=np.float32)
         valid_mask = np.zeros((0, NUM_BLAZE33), dtype=bool)
-    meta = _series_meta(video_path, adapter, data, start_i=start_i, running_mode=running_mode,
-                        imgsz=imgsz, device=device)
+    meta = _series_meta(
+        video_path,
+        adapter,
+        data,
+        start_i=start_i,
+        running_mode=running_mode,
+        imgsz=imgsz,
+        device=device,
+    )
     return landmarks, valid_mask, meta

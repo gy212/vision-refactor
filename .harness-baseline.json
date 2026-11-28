@@ -1,6 +1,6 @@
 {
   "schema_version": "1.0",
-  "entry_ceiling": 57,
+  "entry_ceiling": 55,
   "entries": {
     "anti_cheat_compression.nested_ternary": {
       "analysis/bench_annotate_metrics.py::nested_ternary@timing_metrics": 1,
@@ -13,10 +13,6 @@
       "core/reporting/evidence_selection.py::nested_ternary@_legacy_selection": 1,
       "core/reporting/practice_model.py::nested_ternary@group_checks_by_reason": 1,
       "core/reporting/text.py::nested_ternary@_diagnostic_lines": 1
-    },
-    "fail_fast_defensive_getattr": {
-      "core/foundation/paths.py::getattr:_MEIPASS": 1,
-      "core/media/ffmpeg.py::getattr:_MEIPASS": 1
     },
     "fail_fast_silent_swallowing": {
       "analysis/bench_annotate_fps.py::silent_except": 1,

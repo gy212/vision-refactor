@@ -28,7 +28,7 @@ from core.foundation.host import (
 )
 from core.foundation.memory import PagingCounter, memory_snapshot
 from core.foundation.power import power_status
-from core.foundation.paths import models_dir, outputs_dir, repo_root, templates_dir
+from core.foundation.paths import bundle_root, models_dir, outputs_dir, repo_root, templates_dir
 from core.foundation.prefs import (
     CAMERA_SELECTION,
     EXAM_EMPTY_HOLD_S,
@@ -103,6 +103,7 @@ __all__ = [
     "atomic_write_bytes",
     "atomic_write_json",
     "atomic_write_text",
+    "bundle_root",
     "contiguous_runs",
     "diag",
     "distance",

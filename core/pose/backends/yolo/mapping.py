@@ -7,7 +7,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import Any
 
 import numpy as np
@@ -79,16 +79,16 @@ CALIBRATION_NOTE: str = (
 # --------------------------------------------------------------------------- #
 # 键：BlazePose33 索引；值：COCO17 索引。仅列出有真实对应的点。
 COCO17_TO_BLAZE33: dict[int, int] = {
-    0: 0,    # nose
-    2: 1,    # left_eye  → BlazePose 2（近似）
-    5: 2,    # right_eye → BlazePose 5（近似）
-    7: 3,    # left_ear
-    8: 4,    # right_ear
-    11: 5,   # left_shoulder
-    12: 6,   # right_shoulder
-    13: 7,   # left_elbow
-    14: 8,   # right_elbow
-    15: 9,   # left_wrist
+    0: 0,  # nose
+    2: 1,  # left_eye  → BlazePose 2（近似）
+    5: 2,  # right_eye → BlazePose 5（近似）
+    7: 3,  # left_ear
+    8: 4,  # right_ear
+    11: 5,  # left_shoulder
+    12: 6,  # right_shoulder
+    13: 7,  # left_elbow
+    14: 8,  # right_elbow
+    15: 9,  # left_wrist
     16: 10,  # right_wrist
     23: 11,  # left_hip
     24: 12,  # right_hip
@@ -100,10 +100,22 @@ COCO17_TO_BLAZE33: dict[int, int] = {
 
 # COCO17 在 BlazePose33 中结构性缺失、不可用的点（绝不伪造成有效点）。
 BLAZE33_MISSING_IN_COCO17: tuple[int, ...] = (
-    1, 3, 4, 6,              # 眼睛细分点
-    9, 10,                   # 嘴角
-    17, 18, 19, 20, 21, 22,  # 手指
-    29, 30, 31, 32,          # 脚跟、脚尖
+    1,
+    3,
+    4,
+    6,  # 眼睛细分点
+    9,
+    10,  # 嘴角
+    17,
+    18,
+    19,
+    20,
+    21,
+    22,  # 手指
+    29,
+    30,
+    31,
+    32,  # 脚跟、脚尖
 )
 
 NUM_BLAZE33: int = 33
@@ -175,9 +187,7 @@ def map_coco17_to_blaze33(
     """
     xy_arr = np.asarray(xy, dtype=np.float32)
     if xy_arr.ndim != 2 or xy_arr.shape[0] < NUM_COCO17 or xy_arr.shape[1] < 2:
-        raise ValueError(
-            f"map_coco17_to_blaze33 期望 xy 形状 (17,2)，实际 {xy_arr.shape}"
-        )
+        raise ValueError(f"map_coco17_to_blaze33 期望 xy 形状 (17,2)，实际 {xy_arr.shape}")
     conf_arr = None if conf is None else np.asarray(conf, dtype=np.float32).reshape(-1)
 
     row = np.zeros((NUM_BLAZE33, 4), dtype=np.float32)

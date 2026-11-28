@@ -28,8 +28,33 @@ def test_offline_bundle_seeds_writable_data_without_overwriting_user_files(tmp_p
     assert paths.repo_root() == Path(sys.executable).resolve().parent
 
 
+def test_bundle_root_and_bundled_ffmpeg_follow_frozen_meipass(tmp_path, monkeypatch):
+    from core.media import ffmpeg_executable
+
+    monkeypatch.setattr(sys, "frozen", False, raising=False)
+    monkeypatch.delattr(sys, "_MEIPASS", raising=False)
+    assert paths.bundle_root() is None
+
+    monkeypatch.setattr(sys, "frozen", True, raising=False)
+    assert paths.bundle_root() is None
+
+    bundle = tmp_path / "meipass"
+    bundled_exe = bundle / "ffmpeg" / "ffmpeg-win64.exe"
+    bundled_exe.parent.mkdir(parents=True)
+    bundled_exe.write_bytes(b"exe")
+    monkeypatch.setattr(sys, "_MEIPASS", str(bundle), raising=False)
+    assert paths.bundle_root() == bundle
+
+    ffmpeg_executable.cache_clear()
+    try:
+        assert ffmpeg_executable() == str(bundled_exe)
+    finally:
+        ffmpeg_executable.cache_clear()
+
+
 def test_windows_unicode_model_uses_bytes(tmp_path, monkeypatch):
     from core.pose import engine as vision_pipeline  # P2：原 core/vision_pipeline.py
+
     model = tmp_path / "中文模型.task"
     model.write_bytes(b"model-data")
     monkeypatch.setattr(vision_pipeline.os, "name", "nt")

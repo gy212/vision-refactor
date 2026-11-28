@@ -12,7 +12,7 @@ import pytest
 
 import core.media.writer as media_writer
 import core.workflows.exam.clip as exam_clip
-from core.evaluation import estimate_action_range
+from core.evaluation import estimate_action_range, estimate_action_range_from_features
 from core.foundation.tasks import Cancelled, CancelToken
 from core.media import (
     first_frame_ok,
@@ -24,7 +24,6 @@ from core.media import (
 )
 from core.recording import StepContext, Transcode
 from core.workflows import ExamClipStep, align_frame_counts, prepare_exam_pair
-from core.workflows.exam.clip import estimate_action_range_from_feature_seq
 
 
 def test_align_frame_counts_min() -> None:
@@ -78,7 +77,7 @@ def test_estimate_action_range_from_motion_features() -> None:
     feats = np.zeros((t, j, 2), dtype=np.float32)
     for i in range(40, 80):
         feats[i, :, 0] = (i - 40) * 0.05
-    start, end, _ = estimate_action_range_from_feature_seq(feats, fps=30.0)
+    start, end, _ = estimate_action_range_from_features(feats, fps=30.0)
     assert start < 50
     assert end > 70
 

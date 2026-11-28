@@ -4,6 +4,7 @@
 控制器经 ``ExamHost``（组合根提供：录制与站位端口、开考预检、考试模式、手动录制锁、工作流路由、台账登记表）
 与主窗口协作，经 ``ExamView`` 更新界面与弹框。它自己实现 ``WorkflowUi``，供 ``CommandExecutor`` 回写状态。
 """
+
 from __future__ import annotations
 
 import time
@@ -16,6 +17,7 @@ from apps.tk.controllers.exam_rules import (
     NO_SCOREBOOK_TEXT,
     NO_SELECTION_TEXT,
     retest_refusal,
+    retest_resume_prompt,
     roi_problem,
     session_config,
     start_refusal,
@@ -27,6 +29,7 @@ from core.foundation import (
     PreferenceStore,
 )
 from core.workflows import (
+    IDLE_PHASES,
     Announcer,
     Command,
     CommandExecutor,
@@ -40,7 +43,7 @@ from core.workflows import (
     write_scorebook_xlsx,
 )
 
-IDLE_PHASES = frozenset({"idle", "ready", "completed", "aborted"})
+
 class ExamHost(Protocol):
     """主窗口为考试提供的公共接口。"""
 
@@ -74,15 +77,24 @@ class ExamView(Protocol):
 
 
 class ExamController:
-    def __init__(self, host: ExamHost, view: ExamView, *, prefs: dict | None = None,
-                 announcer: Any = None, restore: bool = True) -> None:
+    def __init__(
+        self,
+        host: ExamHost,
+        view: ExamView,
+        *,
+        prefs: dict | None = None,
+        announcer: Any = None,
+        restore: bool = True,
+    ) -> None:
         self.host = host
         self.view = view
         prefs = PreferenceStore().raw() if prefs is None else prefs
         self.session = ExamSession(session_config(prefs))
         self.roi = EXAM_ROI.read(prefs)
         self.run_dir: Path | None = None
-        self._announcer = announcer if announcer is not None else Announcer(on_text=self._on_announce_text)
+        self._announcer = (
+            announcer if announcer is not None else Announcer(on_text=self._on_announce_text)
+        )
         self.executor = CommandExecutor(host.exam_ports(ui=self, announcer=self._announcer))
         self.scorebook = None
         self._row_by_id: dict[str, ExamResultRow] = {}
@@ -111,7 +123,9 @@ class ExamController:
     # ------------------------------------------------------------------ 名单
     def can_import(self) -> bool:
         if self.session.phase not in IDLE_PHASES:
-            self.view.error("无法导入", f"当前阶段 {self.session.phase}，请先中止当前考试再更换名单")
+            self.view.error(
+                "无法导入", f"当前阶段 {self.session.phase}，请先中止当前考试再更换名单"
+            )
             return False
         return True
 
@@ -242,7 +256,9 @@ class ExamController:
             row = self._row_by_id.get(row_id)
             if row is not None or not student_id:
                 return row
-            return next((r for r in self.session.rows if r.candidate.student_id == student_id), None)
+            return next(
+                (r for r in self.session.rows if r.candidate.student_id == student_id), None
+            )
         current = self.session.current
         if current is not None and self.session.phase not in IDLE_PHASES:
             return current
@@ -274,14 +290,7 @@ class ExamController:
         self.view.set_status(summary)
         # 终态入队后 phase 会回到 ready，但不会自动叫号——这是现场最易踩坑处
         if self.session.phase == "ready" and phase_before in {"completed", "aborted"}:
-            tip = (
-                f"{summary}\n\n"
-                f"场次已从「{phase_before}」恢复为 ready。\n"
-                "重考不会自动叫号，必须再点一次「开始考试」。\n"
-                "（中止后会先续考名单中仍 pending 的人，重考行在队尾。）\n\n"
-                "是否现在开始考试？"
-            )
-            if self.view.ask("重考已入队", tip):
+            if self.view.ask("重考已入队", retest_resume_prompt(summary, phase_before)):
                 self.start_exam(save_roi)
             return
         if phase_before not in IDLE_PHASES:

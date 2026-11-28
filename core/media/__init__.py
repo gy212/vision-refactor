@@ -61,6 +61,7 @@ from core.media.transforms import apply_rotation, rotated_size
 from core.media.segment_layout import (
     CAPTURE_FILE,
     VIDEO_SUFFIXES,
+    VIEW_LABELS,
     SegmentLayout,
     role_for_view,
     view_for_role,
@@ -140,6 +141,7 @@ __all__ = [
     "trim_mjpeg_avi",
     "UndecodableFrame",
     "VIDEO_SUFFIXES",
+    "VIEW_LABELS",
     "VideoError",
     "VideoFpsUnavailable",
     "VideoMeta",

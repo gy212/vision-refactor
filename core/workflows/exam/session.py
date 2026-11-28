@@ -32,7 +32,7 @@ ExamCommandKind = CommandKind
 ExamCommand = Command
 
 BEGIN_FAILED_MESSAGE = "开录失败（请确认双摄已运行且空闲）"
-_IDLE_PHASES = frozenset({"idle", "ready", "completed", "aborted"})
+IDLE_PHASES = frozenset({"idle", "ready", "completed", "aborted"})
 
 
 @dataclass
@@ -74,8 +74,7 @@ class ExamSession:
 
     def load_roster(self, candidates: list[ExamCandidate]) -> list[ExamCommand]:
         self.rows = [
-            ExamResultRow(candidate=c, attempt_index=1, is_scoring_row=True)
-            for c in candidates
+            ExamResultRow(candidate=c, attempt_index=1, is_scoring_row=True) for c in candidates
         ]
         self.pointer = 0
         self.phase = "ready" if self.rows else "idle"
@@ -199,7 +198,9 @@ class ExamSession:
         # 若与 BEGIN_SEGMENT 同批且 BEGIN 失败触发 begin_failed，外层后续
         # UPDATE_ROW(recording) 会把 failed 盖回 recording。
         # "考试开始"等两路写出首帧（record_started）后才播报（D-27）。
-        return [ExamCommand("BEGIN_SEGMENT", {"row_id": row.row_id, "exam": self._segment_meta(row)})]
+        return [
+            ExamCommand("BEGIN_SEGMENT", {"row_id": row.row_id, "exam": self._segment_meta(row)})
+        ]
 
     def _segment_meta(self, row: ExamResultRow) -> dict[str, Any]:
         """写入片段结果 JSON 的考生信息（``ResultSpec.exam``），录后结果按其中的 run_id 回填台账。"""
@@ -284,7 +285,12 @@ class ExamSession:
         cmds.append(
             ExamCommand(
                 "UPDATE_ROW",
-                {"row_id": row.row_id, "status": "recording", "error_code": None, "error_message": None},
+                {
+                    "row_id": row.row_id,
+                    "status": "recording",
+                    "error_code": None,
+                    "error_message": None,
+                },
             )
         )
         return cmds
@@ -302,7 +308,7 @@ class ExamSession:
     def _on_session_stopped(self, *, now: float, **_: Any) -> list[ExamCommand]:
         """主会话停止：中止进行中的考试并解除占用与手动录制锁。"""
         cmds: list[ExamCommand] = []
-        if self.phase not in _IDLE_PHASES:
+        if self.phase not in IDLE_PHASES:
             cmds.extend(self._on_abort())
         self.run_active = False
         self.presence.disarm()
@@ -448,11 +454,7 @@ class ExamSession:
             ExamCommand("DISARM_OCCUPANCY"),
             ExamCommand(
                 "ANNOUNCE",
-                {
-                    "text": (
-                        f"{row.candidate.name} 开录失败，请重试上场或跳过"
-                    )
-                },
+                {"text": (f"{row.candidate.name} 开录失败，请重试上场或跳过")},
             ),
             ExamCommand(
                 "UPDATE_ROW",
@@ -474,7 +476,7 @@ class ExamSession:
         self.phase = "paused"
         self.presence.disarm()
         cmds = [ExamCommand("DISARM_OCCUPANCY")]
-        if self.paused_from == "recording":   # 录制中暂停同时暂停录像，输出时间扣除暂停区间（D-28）
+        if self.paused_from == "recording":  # 录制中暂停同时暂停录像，输出时间扣除暂停区间（D-28）
             cmds.append(ExamCommand("PAUSE_SEGMENT"))
         return cmds
 
@@ -486,7 +488,7 @@ class ExamSession:
         self.phase = prev
         cmds: list[ExamCommand] = []
         if prev == "wait_enter":
-            self.presence.arm_enter(ignore_before=now)   # 暂停前采到的样本不算（D-30）
+            self.presence.arm_enter(ignore_before=now)  # 暂停前采到的样本不算（D-30）
         elif prev == "recording":
             # 恢复录制：录像从新的源帧继续，最短录制时长从恢复时刻重新计
             self.presence.recording_started(now)
@@ -509,9 +511,7 @@ class ExamSession:
         cmds: list[ExamCommand] = [ExamCommand("DISARM_OCCUPANCY")]
         row = self.current
         if self._needs_discard_on_abort() and row is not None:
-            cmds.append(
-                ExamCommand("DISCARD_SEGMENT", {"row_id": row.row_id})
-            )
+            cmds.append(ExamCommand("DISCARD_SEGMENT", {"row_id": row.row_id}))
             # 中止时不再走 record_stopped 推进；直接标记当前行
             if row.status in {"recording", "pending", "processing"}:
                 row.status = "skipped"
@@ -541,9 +541,7 @@ class ExamSession:
 
     def append_retest_row(self, candidate: ExamCandidate) -> ExamResultRow:
         attempts = [
-            r.attempt_index
-            for r in self.rows
-            if r.candidate.student_id == candidate.student_id
+            r.attempt_index for r in self.rows if r.candidate.student_id == candidate.student_id
         ]
         next_attempt = (max(attempts) if attempts else 0) + 1
         row = ExamResultRow(

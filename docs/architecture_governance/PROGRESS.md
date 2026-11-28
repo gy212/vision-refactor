@@ -7,14 +7,21 @@
 
 | 指标 | Baseline (`a7caf10`) | 当前值 | 目标 |
 |---|---:|---:|---:|
-| `.harness-baseline.json` 登记键 / 违规总数 | 57 键 / 82 条 | 57 键 / 82 条 | 0 键 / 0 条 |
+| `.harness-baseline.json` 登记键 / 违规总数 | 57 键 / 82 条 | 55 键 / 80 条 | 0 键 / 0 条 |
 | `tests/test_architecture.py` 违规 | 0 | 0 | 0 |
-| `module_budget` 预警（> 600 行生产模块） | 8（`core/` 4 + `analysis/scripts` 4） | 8 | 0 |
-| `ruff check` 错误（非 `E402` 入口壳） | 32（8 `F821`, 14 `F401`, 9 `E731`, 1 `F841`） | 32 | 0 |
+| `module_budget` 预警（> 600 行生产模块） | 8（`core/` 4 + `analysis/scripts` 4） | 9（含 `recorder.py` 格式化后 617L） | 0 |
+| `ruff check` 错误（非 `E402` 入口壳） | 32（8 `F821`, 14 `F401`, 9 `E731`, 1 `F841`） | 9（仅 `E731`） | 0 |
 | `ruff check` `E402`（入口 `sys.path`） | 18 | 18 | 纳入 `ruff.toml` 显式管理 |
 | CI 门禁测试（golden + contract + arch） | 63 passed | 63 passed | 全绿零漂移 |
 
 ## 批次执行流水
+
+### Batch 1 — SSOT 归一与死导入/类型缺陷清理
+- **内容**：
+  1. `core/foundation/paths.py` 新增并导出 `bundle_root()` 统一解析 PyInstaller 冻结包根目录，`core/media/ffmpeg.py` 复用之，清零 `.harness-baseline.json` 全部 2 条 `fail_fast_defensive_getattr`（基线 57→55 键 / 82→80 条）。
+  2. `core/media/segment_layout.py` 定义并导出不可变 `VIEW_LABELS` 收口 6 处重复；`core/workflows/exam/session.py` 导出 `IDLE_PHASES` 供 Tk 控制器复用；`core/workflows/practice/session.py` 复用 `core.recording.TERMINAL_STATUSES`；`batch/` 统一复用 `core.media.VIDEO_SUFFIXES`；`core/pose/landmarks.py` 新增 `landmark_px` 收口 3 处 `_pt2d` 且 `yolo/adapter.py` 复用 `angle_deg`。
+  3. 删除 `core/workflows/exam/clip.py` 历史别名 `estimate_action_range_from_feature_seq`（迁移 2 处测试至 `core.evaluation.estimate_action_range_from_features`），解除 `core/services/__init__.py` 经 `templates.py` 中转导入并清除全仓所有 `F821`/`F401`/`F841` 及无效 `noqa`；抽离 `exam_rules.retest_resume_prompt` 保持 `apps/tk/controllers/exam.py` 格式化后 399 行。
+- **验证**：`ruff check --select F821,F401,F841` 全绿；`square check .` 通过（80 基线违规）；CI 门禁 + 扩展单测 401 passed；`scripts/sim_exam_flow.py` 37/37 `SIMULATION_OK`。
 
 ### Batch 0 — 架构审计基线与治理文档初始化
 - **内容**：完成全仓 274 模块（54,660 行）依赖图、状态所有权地图、技术栈与熵源盘点，建立 `ARCHITECTURE_MAP.md`、`ADRS.md`、`TASK_POOL.md`、`PROGRESS.md`。

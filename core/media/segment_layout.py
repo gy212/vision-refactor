@@ -10,14 +10,18 @@
 ``stamp`` 形如 ``20261011_093015_123456``（含微秒，快速重录不撞名）；日期父目录取 stamp 前 8 位，
 跨零点续写也落在开录当天。片段 id 是 ``record_<stamp>``。
 """
+
 from __future__ import annotations
 
 import os
+from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
+from types import MappingProxyType
 
 VIEWS = ("front", "side")
+VIEW_LABELS: Mapping[str, str] = MappingProxyType({"front": "正面", "side": "侧面"})
 VIDEO_SUFFIXES = frozenset({".mp4", ".avi", ".mkv", ".mov", ".wmv", ".m4v"})
 _ROLE_VIEWS = {"primary": "front", "secondary": "side"}
 _ID_PREFIX = "record_"
@@ -98,10 +102,12 @@ class SegmentLayout:
                 directory.glob(view + ".*"),
                 key=lambda p: (p.suffix.lower() != ".mp4", p.name),
             )
-            found.append(next(
-                (p for p in candidates if p.is_file() and p.suffix.lower() in VIDEO_SUFFIXES),
-                None,
-            ))
+            found.append(
+                next(
+                    (p for p in candidates if p.is_file() and p.suffix.lower() in VIDEO_SUFFIXES),
+                    None,
+                )
+            )
         return found[0], found[1]
 
     @staticmethod

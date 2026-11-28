@@ -17,6 +17,7 @@ from pathlib import Path
 from typing import Any, Literal
 
 from core.media import SegmentLayout
+from core.recording import TERMINAL_STATUSES as _TERMINAL
 from core.workflows.commands import Command
 from core.workflows.presence import PresenceGateConfig, PresenceRecordingCycle
 
@@ -32,9 +33,10 @@ PracticePhase = Literal[
 ]
 
 _WAITING = frozenset({"waiting_session", "waiting_enter"})
-_TERMINAL = frozenset({"completed", "failed", "skipped", "cancelled"})
 _IN_PROGRESS = frozenset({"queued", "transcoding", "validating"})
-_RECORDING_FAILED = "_recording_failed"   # CheckRecording 的失败码后缀（front_/side_recording_failed）
+_RECORDING_FAILED = (
+    "_recording_failed"  # CheckRecording 的失败码后缀（front_/side_recording_failed）
+)
 
 STATUS_WAIT_ENTER = "请进入正面预览黄框，站稳0.8秒后播报开始并自动录制"
 
@@ -100,7 +102,9 @@ class PracticeSession:
 
     @property
     def can_judge(self) -> bool:
-        return bool(self.segment and self.segment.ready) and not (self.busy or self.waiting or self.recording)
+        return bool(self.segment and self.segment.ready) and not (
+            self.busy or self.waiting or self.recording
+        )
 
     def row(self, _row_id: str) -> None:
         return None
@@ -148,7 +152,9 @@ class PracticeSession:
         self.presence.arm_enter(ignore_before=now)
         return [Command("ARM_OCCUPANCY"), _status(STATUS_WAIT_ENTER)]
 
-    def _on_start(self, *, now: float, session_ready: bool, launching: bool = False, **_: Any) -> list[Command]:
+    def _on_start(
+        self, *, now: float, session_ready: bool, launching: bool = False, **_: Any
+    ) -> list[Command]:
         """「开始」：会话已就绪则等待进入，否则等会话就绪（``launching`` 表示调用方正在启动会话）。"""
         if self.busy or self.phase in _WAITING or self.phase == "recording":
             return []
@@ -196,7 +202,7 @@ class PracticeSession:
         return [Command("BEGIN_SEGMENT", {})]
 
     def _on_record_started(self, *, now: float, segment: Any = None, **_: Any) -> list[Command]:
-        if self.phase != "waiting_enter" or not self.starting:   # 没有在等的开录：不是这次尝试的确认
+        if self.phase != "waiting_enter" or not self.starting:  # 没有在等的开录：不是这次尝试的确认
             return []
         self.starting = False
         self.phase = "recording"
@@ -206,7 +212,9 @@ class PracticeSession:
         self.record_id = None
         if segment is not None:
             directory = getattr(segment, "directory", None)
-            self.segment = PracticeSegment(segment.segment_id, Path(directory) if directory is not None else None)
+            self.segment = PracticeSegment(
+                segment.segment_id, Path(directory) if directory is not None else None
+            )
         return [
             Command("ANNOUNCE", {"text": "开始"}),
             _status("开始，录制中…离开黄框连续2秒自动结束，也可点「结束」"),
@@ -222,8 +230,12 @@ class PracticeSession:
         reason = f"\n原因：{message}" if message else ""
         return [
             Command("DISARM_OCCUPANCY"),
-            _status("开录失败，请重试「开始」", alert=f"无法开始录制，请确认双摄已就绪。{reason}", title="学生练习",
-                    error=True),
+            _status(
+                "开录失败，请重试「开始」",
+                alert=f"无法开始录制，请确认双摄已就绪。{reason}",
+                title="学生练习",
+                error=True,
+            ),
         ]
 
     def _abandon_start(self) -> list[Command]:
@@ -254,7 +266,12 @@ class PracticeSession:
             text = f"已停录：{segment.directory.name}，正在转码落盘，完成后可「动作评判」…"
         else:
             text = "录制已结束（未解析到片段目录，请重试）"
-        return [*cmds, Command("END_SEGMENT", {}), Command("ANNOUNCE", {"text": "结束"}), _status(text)]
+        return [
+            *cmds,
+            Command("END_SEGMENT", {}),
+            Command("ANNOUNCE", {"text": "结束"}),
+            _status(text),
+        ]
 
     def _on_segment_update(self, *, update: Any, **_: Any) -> list[Command]:
         """后处理终态：记录最终视频路径，再允许动作评判。"""
@@ -319,7 +336,9 @@ class PracticeSession:
             return [_status(alert="这段录像未绑定学生，请使用「导入旧视频」分析。", title=title)]
         self.token += 1
         self.active_token = self.token
-        self.active_student_id = self.identity.get("studentId") if isinstance(self.identity, dict) else None
+        self.active_student_id = (
+            self.identity.get("studentId") if isinstance(self.identity, dict) else None
+        )
         self.phase = "analyzing"
         return [
             Command(
@@ -357,8 +376,13 @@ class PracticeSession:
         return []
 
     def _on_analysis_saved(
-        self, *, token: int, student_id: str | None, record: dict[str, Any],
-        current_student_id: str | None = None, **_: Any,
+        self,
+        *,
+        token: int,
+        student_id: str | None,
+        record: dict[str, Any],
+        current_student_id: str | None = None,
+        **_: Any,
     ) -> list[Command]:
         """分析完成且已保存：按任务代次与当前学号双重拦截晚到或作废的结果。"""
         if self.active_token is None or token != self.active_token:
@@ -390,12 +414,15 @@ class PracticeSession:
             self.segment.ready, self.segment.front, self.segment.side = False, None, None
         self.phase = "idle"
         self.active_token = None
-        return [Command("DISARM_OCCUPANCY"), _status("已返回录制预览。进入黄框就位后请点击「开始」")]
+        return [
+            Command("DISARM_OCCUPANCY"),
+            _status("已返回录制预览。进入黄框就位后请点击「开始」"),
+        ]
 
     # ------------------------------------------------------------------ 会话与退出
     def _stop_waiting(self) -> list[Command]:
         self.presence.disarm()
-        self.starting = False   # 会话收尾时录制端结束这一段
+        self.starting = False  # 会话收尾时录制端结束这一段
         if self.phase in _WAITING:
             self.phase = self._rest_phase()
         elif self.phase == "recording":

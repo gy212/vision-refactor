@@ -5,19 +5,20 @@
 ## 一、可执行高价值治理批次
 
 - [x] **Batch 0 — 系统盘点与架构地图建立**：产出架构地图、依赖图、状态所有权地图、重复实现清单、ADR 与任务池。
-- [ ] **Batch 1 — SSOT 归一与死导入/类型缺陷清理**：
-  - 冻结包 `bundle_root()` 单一入口（`core/foundation/paths.py` → `core/media/ffmpeg.py`）
+- [x] **Batch 1 — SSOT 归一与死导入/类型缺陷清理**：
+  - 冻结包 `bundle_root()` 单一入口（`core/foundation/paths.py` → `core/media/ffmpeg.py`，清零 `fail_fast_defensive_getattr`）
   - 视角标签 `VIEW_LABELS`、`IDLE_PHASES`、`TERMINAL_STATUSES`、`VIDEO_SUFFIXES` 统一归口
-  - 清理 `usable_template`、`_pt2d`、`_iter_videos` 与 YOLO 后端重复常量
-  - 修复 `core/media/camera/pool.py` 8 处 `F821`、清理 `F401`/`F841`/无效 `noqa` 及无调用方残留别名
+  - 统一 `landmark_px`（`core/pose/landmarks.py`）与 `angle_deg`（`yolo/adapter.py`），解除 `services/__init__.py` 经 `templates.py` 的中转导入
+  - 修复 `core/media/camera/pool.py` 8 处 `F821`、清零全仓 `F401`/`F841`/无效 `noqa` 及 `exam/clip.py` 无调用方历史别名
 - [ ] **Batch 2 — 消除全部嵌套三元与赋值 Lambda**：
   - 清零 `.harness-baseline.json` 全部 10 键（11 处）`nested_ternary`
   - 清零全仓 9 处 `ruff E731` 赋值 lambda
 - [ ] **Batch 3 — 核心库超体量模块高内聚拆分（`core/` 全部 ≤ 600 行）**：
   - `core/pose/extract.py`（790L）拆出 `core/pose/pair_extract.py`
-  - `core/media/camera/pool.py`（707L）沿租约/池边界拆解
+  - `core/media/camera/pool.py`（692L）沿租约/池边界拆解
+  - `core/recording/recorder.py`（617L）沿单/多路录像边界拆解
   - `core/reporting/practice_model.py`（612L）拆出规范化/聚合边界
-  - `core/pose/backends/router.py`（603L）拆出路由契约常量/类型模块（同步消除后端常量重复）
+  - `core/pose/backends/router.py`（610L）拆出后端路由契约常量模块（同步消除后端常量重复）
 - [ ] **Batch 4 — 核心库 Fail-Fast 与可观测性治理（`core/` 21 文件 29 处 `silent_except` 清零）**：
   - 逐点审视异常语义，窄化异常并接入 `logging` 结构化日志，清零 `core/` 全部静默吞异常
 - [ ] **Batch 5 — 桌面端与分析脚本 Fail-Fast 治理（`apps/tk/` + `analysis/` 16 文件 32 处 `silent_except` 清零）**：

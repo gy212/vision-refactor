@@ -187,11 +187,16 @@ def model_availability_from_mapping(values: dict[str, Any] | None) -> ModelAvail
     yolo_supported = bool(values.get("yoloSupported", values.get("yolo_supported", True)))
     return ModelAvailability(
         yolo_realtime=bool(
-            values.get("yoloRealtime", values.get("yolo_realtime", values.get("yolo26n", values.get("yolo26s", False))))
+            values.get(
+                "yoloRealtime",
+                values.get("yolo_realtime", values.get("yolo26n", values.get("yolo26s", False))),
+            )
         ),
         yolo_realtime_model=str(
             values.get("yoloRealtimeModel", values.get("yolo_realtime_model", ""))
-        ).strip().lower(),
+        )
+        .strip()
+        .lower(),
         yolo26l=bool(values.get("yolo26L", values.get("yolo26l", values.get("yolo_l", False)))),
         yolo_supported=yolo_supported,
         reason=str(values.get("reason") or values.get("message") or ""),
@@ -200,7 +205,6 @@ def model_availability_from_mapping(values: dict[str, Any] | None) -> ModelAvail
 
 def route_backend(request: BackendRouteRequest) -> BackendRouteDecision:
     task_type = _normalize_task_type(request.task_type)
-    quality = _normalize_quality(request.quality_profile)
     score_mode = _normalize_score_mode(request.score_mode, task_type)
     required = _normalize_capabilities(request.requires_capabilities)
     availability = request.model_availability
@@ -219,7 +223,11 @@ def route_backend(request: BackendRouteRequest) -> BackendRouteDecision:
                 reason="requested capabilities exceed YOLO body-only preview; enableHands=false keeps hand landmarker disabled",
             )
         if availability.yolo_supported and availability.yolo_realtime:
-            realtime_model = availability.yolo_realtime_model if availability.yolo_realtime_model in {"yolo26n", "yolo26s"} else "yolo26n"
+            realtime_model = (
+                availability.yolo_realtime_model
+                if availability.yolo_realtime_model in {"yolo26n", "yolo26s"}
+                else "yolo26n"
+            )
             return _yolo_body_only(
                 required=required,
                 model_profile=realtime_model,
@@ -327,7 +335,9 @@ def validate_backend_layout(backend: str, feature_layout: str) -> BackendRouteDe
     feature_layout = str(feature_layout or FEATURE_LAYOUT_POSE33)
     if backend == BACKEND_YOLO:
         if feature_layout != FEATURE_LAYOUT_BODY_CORE:
-            raise ValueError("YOLO 后端仅支持 --feature-layout body_core_v1；不得使用 YOLO + pose33_v3")
+            raise ValueError(
+                "YOLO 后端仅支持 --feature-layout body_core_v1；不得使用 YOLO + pose33_v3"
+            )
         return _yolo_body_only(
             required=(CAPABILITY_BODY_ONLY,),
             model_profile=DEFAULT_YOLO_MODEL_NAME,
@@ -420,13 +430,6 @@ def _normalize_task_type(value: str) -> str:
     if normalized not in {item.value for item in TaskType}:
         return TaskType.REALTIME_PREVIEW.value
     return normalized
-
-
-def _normalize_quality(value: str) -> str:
-    normalized = str(value or QualityProfile.DEFAULT.value).strip().lower()
-    if normalized in {item.value for item in QualityProfile}:
-        return normalized
-    return QualityProfile.DEFAULT.value
 
 
 def _normalize_score_mode(value: str, task_type: str) -> str:
@@ -529,7 +532,9 @@ def _mediapipe_pose_only_partial(
     )
 
 
-def _mediapipe_body_core(reason: str, *, model_profile: str = "pose_body_core") -> BackendRouteDecision:
+def _mediapipe_body_core(
+    reason: str, *, model_profile: str = "pose_body_core"
+) -> BackendRouteDecision:
     return BackendRouteDecision(
         backend=BACKEND_MEDIAPIPE,
         model_profile=model_profile,
@@ -566,7 +571,9 @@ def _yolo_body_only(
         requires_capabilities=required,
         calibration_status=YOLO_CALIBRATION_STATUS,
         score_authorized=False,
-        display_scope=display_scope if display_scope in {DISPLAY_SCOPE_LIMITED, DISPLAY_SCOPE_INTERNAL} else DISPLAY_SCOPE_LIMITED,
+        display_scope=display_scope
+        if display_scope in {DISPLAY_SCOPE_LIMITED, DISPLAY_SCOPE_INTERNAL}
+        else DISPLAY_SCOPE_LIMITED,
         eval_completeness=EVAL_COMPLETENESS_BODY_ONLY,
         reason=reason,
         multi_person_detected=bool(multi_person_detected),

@@ -3,12 +3,13 @@
 
 放在姿态层而不是评估层：``render.render_pose`` 要调用它，且它只做姿态分类、不参与评分（设计文档 §6.4）。
 """
+
 from __future__ import annotations
 
 import numpy as np
 
 from core.foundation.geometry import angle_deg
-from core.pose.landmarks import visibility as _visibility
+from core.pose.landmarks import landmark_px as _pt2d, visibility as _visibility
 
 ACTION_LABELS_ZH = {
     "V_SIGN": "✌（V 手势）",
@@ -22,10 +23,6 @@ ACTION_LABELS_ZH = {
 def actions_text(actions: list[str]) -> str:
     """把标签列表转成界面上显示的中文文本；没有标签时为 ``-``。"""
     return ", ".join(ACTION_LABELS_ZH.get(a, a) for a in actions) if actions else "-"
-
-
-def _pt2d(lm, w: int, h: int) -> np.ndarray:
-    return np.array([lm.x * w, lm.y * h], dtype=np.float32)
 
 
 def _finger_extended(lm, w: int, h: int, mcp: int, pip: int, dip: int) -> bool:
@@ -93,8 +90,12 @@ def classify_pose_actions(landmarks, w: int, h: int) -> list[str]:
 
     actions: list[str] = []
 
-    left_hand_up = _visibility(l_wrist) > 0.5 and _visibility(l_sh) > 0.5 and (l_wrist.y < l_sh.y - 0.05)
-    right_hand_up = _visibility(r_wrist) > 0.5 and _visibility(r_sh) > 0.5 and (r_wrist.y < r_sh.y - 0.05)
+    left_hand_up = (
+        _visibility(l_wrist) > 0.5 and _visibility(l_sh) > 0.5 and (l_wrist.y < l_sh.y - 0.05)
+    )
+    right_hand_up = (
+        _visibility(r_wrist) > 0.5 and _visibility(r_sh) > 0.5 and (r_wrist.y < r_sh.y - 0.05)
+    )
     if left_hand_up and right_hand_up:
         actions.append("HANDS_UP")
     elif left_hand_up:
@@ -113,7 +114,9 @@ def classify_pose_actions(landmarks, w: int, h: int) -> list[str]:
             knee_lm = lm[R_KNEE]
             ankle_lm = lm[R_ANKLE]
 
-        v_ok = _visibility(hip_lm) > 0.5 and _visibility(knee_lm) > 0.5 and _visibility(ankle_lm) > 0.5
+        v_ok = (
+            _visibility(hip_lm) > 0.5 and _visibility(knee_lm) > 0.5 and _visibility(ankle_lm) > 0.5
+        )
         if not v_ok:
             return False
 

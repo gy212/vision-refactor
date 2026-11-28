@@ -25,7 +25,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 
 
 @dataclass(frozen=True)
@@ -73,9 +73,7 @@ class FeatureLayoutSpec:
             )
         for a, b in self.mirror_pairs:
             if not (0 <= a < j and 0 <= b < j):
-                raise ValueError(
-                    f"layout {self.name!r}: mirror_pairs ({a},{b}) 越界，J={j}"
-                )
+                raise ValueError(f"layout {self.name!r}: mirror_pairs ({a},{b}) 越界，J={j}")
 
     @property
     def num_joints(self) -> int:

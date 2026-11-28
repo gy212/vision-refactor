@@ -8,8 +8,8 @@ import numpy as np
 
 from core.evaluation.phase_instances import PhaseInstance
 from core.foundation.signal import contiguous_runs
+from core.media.segment_layout import VIEW_LABELS as _VIEW_LABELS
 
-_VIEW_LABELS = {"front": "正面", "side": "侧面"}
 _PHASE_LABELS = {
     "start": "起始护位",
     "end": "结束护位",
@@ -21,9 +21,7 @@ _PHASE_LABELS = {
 }
 
 
-def _expected_instances(
-    windows: dict, source_times, instances: Sequence[PhaseInstance]
-) -> dict:
+def _expected_instances(windows: dict, source_times, instances: Sequence[PhaseInstance]) -> dict:
     """保留识别来源的动作身份；无动作次数的站姿窗口按自己的时间范围登记。"""
     grouped = {key: [] for key in windows}
     for instance in instances:
@@ -119,11 +117,7 @@ def phase_correspondence(
             "ranges": ranges,
             "views": coverage,
             "reason": "；".join(reasons)
-            or (
-                "同步机位覆盖同一动作阶段"
-                if reliable
-                else "同步机位缺少该阶段的时间覆盖"
-            ),
+            or ("同步机位覆盖同一动作阶段" if reliable else "同步机位缺少该阶段的时间覆盖"),
         }
     return result
 
@@ -134,9 +128,7 @@ def missing_phase_coverage(coverage: dict, scope: str, views: Sequence[str]) -> 
         return ""
     per_view = coverage[scope]["views"]
     return "；".join(
-        per_view[view]["reason"]
-        if view in per_view
-        else f"缺少{_VIEW_LABELS[view]}视频"
+        per_view[view]["reason"] if view in per_view else f"缺少{_VIEW_LABELS[view]}视频"
         for view in views
         if view not in per_view or not per_view[view]["complete"]
     )

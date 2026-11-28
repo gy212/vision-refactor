@@ -31,6 +31,7 @@ from core.foundation.geometry import torso_length
 from core.foundation.paths import models_dir
 from core.foundation.signal import contiguous_runs
 from core.foundation.tasks import Cancelled, from_stopped
+from core.media.segment_layout import VIEW_LABELS as _VIEW_LABELS
 from core.media.video_source import (
     UndecodableFrame,
     VideoFpsUnavailable,
@@ -44,8 +45,6 @@ from core.pose.extract import (
     practice_v4_profile,
 )
 from core.pose.sequence import Coords, GapPolicy, PoseSequence
-
-_VIEW_LABELS = {"front": "正面", "side": "侧面"}
 
 
 def create_practice_engine(cfg: FeedbackConfig | None = None):
