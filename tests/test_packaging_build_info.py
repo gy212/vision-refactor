@@ -60,9 +60,7 @@ def repo(tmp_path: Path) -> Path:
 def test_clean_repo_passes_and_build_info_has_required_fields(repo: Path):
     model = repo / "m.task"
     model.write_bytes(b"model")
-    (repo / ".gitignore").write_text(
-        "m.task\n", encoding="utf-8"
-    )  # 根目录文件不在打包路径内
+    (repo / ".gitignore").write_text("m.task\n", encoding="utf-8")  # 根目录文件不在打包路径内
 
     build_info.require_clean(repo)
     info = build_info.collect(repo, [model], pyinstaller_version="6.22.3")
@@ -86,9 +84,7 @@ def test_dirty_source_refuses_build(repo: Path, make_dirty: str):
             'RULE_VERSION = "changed"\n', encoding="utf-8"
         )
     else:
-        (repo / "core" / "new_module.py").write_text(
-            "", encoding="utf-8"
-        )  # v4 曾从未跟踪源码出包
+        (repo / "core" / "new_module.py").write_text("", encoding="utf-8")  # v4 曾从未跟踪源码出包
 
     with pytest.raises(SystemExit, match="拒绝构建"):
         build_info.require_clean(repo)
@@ -99,7 +95,9 @@ def test_changes_outside_packaged_paths_do_not_block_build(repo: Path):
     (repo / "tests" / "keep.py").write_text("x = 1\n", encoding="utf-8")
     (repo / "notes.md").write_text("", encoding="utf-8")
 
-    build_info.require_clean(repo)
+    assert build_info.dirty_entries(repo) == []
+    assert build_info.require_clean(repo) is None
+    assert build_info.collect(repo, [], pyinstaller_version="x")["clean"] is True
 
 
 def test_real_rule_version_is_read_without_importing():
@@ -128,9 +126,7 @@ def test_delivery_assembles_exe_build_info_and_attachments(tmp_path: Path):
 
 def test_feedback_config_example_matches_current_defaults():
     example = json.loads(
-        (delivery.ATTACHMENTS_DIR / "feedback_config.example.json").read_text(
-            encoding="utf-8"
-        )
+        (delivery.ATTACHMENTS_DIR / "feedback_config.example.json").read_text(encoding="utf-8")
     )
     defaults = asdict(FeedbackConfig())
     defaults.pop("pose_variant")  # 由界面的分析模型下拉框决定
@@ -152,9 +148,9 @@ def test_missing_feedback_icon_is_reported(tmp_path: Path):
 
 def test_single_tk_spec_bundles_feedback_assets_and_build_info():
     assert not list(_REPO_ROOT.glob("*.spec"))
-    assert sorted(
-        p.name for p in (_REPO_ROOT / "packaging" / "pyinstaller").glob("*.spec")
-    ) == ["app_ui_onefile.spec"]
+    assert sorted(p.name for p in (_REPO_ROOT / "packaging" / "pyinstaller").glob("*.spec")) == [
+        "app_ui_onefile.spec"
+    ]
     text = SPEC.read_text(encoding="utf-8")
     assert '("assets/feedback", "assets/feedback")' in text
     assert "build_info.require_clean" in text

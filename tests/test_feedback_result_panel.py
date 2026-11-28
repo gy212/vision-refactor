@@ -165,9 +165,7 @@ def make_test_app(root):
         identity=lambda: {"studentId": app.window.practice.controls.student_id.get()},
     )
     app.recording.service = SimpleNamespace(state="idle")
-    app.practice.practice.segment = PracticeSegment(
-        "record_0", None, ready=True, terminal=True
-    )
+    app.practice.practice.segment = PracticeSegment("record_0", None, ready=True, terminal=True)
     app.window.left_container = Mock()
     app.window.preview.frame = Mock()
     app.window.result_panel = Mock()
@@ -295,9 +293,17 @@ def test_result_panel_clear_resets_content():
         )
         record = make_dummy_record()
         panel.set_record(record)
+        assert panel.record is record
+        assert len(panel.check_tree.get_children()) > 0
         panel.clear()
-        # 清空后再次调用 clear 也应安全
+        assert panel.record is None
+        assert panel.check_tree.get_children() == ()
+        assert panel.photo_count == 0
+        assert panel.actions.status_var.get() == ""
+        # 清空后再次调用 clear 也应安全且状态不变
         panel.clear()
+        assert panel.record is None
+        assert panel.check_tree.get_children() == ()
     finally:
         root.destroy()
 
@@ -356,6 +362,7 @@ def test_camera_tick_continues_when_preview_hidden(monkeypatch):
 
         # 隐藏宿主容器（模拟 grid_remove）
         container.pack_forget()
+        assert container.winfo_manager() == ""
 
         # 构造单帧测试图像并转为 PhotoImage
         import numpy as np
@@ -364,14 +371,17 @@ def test_camera_tick_continues_when_preview_hidden(monkeypatch):
         img = Image.fromarray(np.zeros((100, 100, 3), dtype=np.uint8))
         photo = ImageTk.PhotoImage(image=img, master=root)
 
-        # 核心断言：在隐藏控件上配置新画面绝不抛出任何异常
+        # 核心断言：在隐藏控件上配置新画面绝不抛出任何异常，且图像引用已生效
         preview_label.configure(image=photo)
         root.update_idletasks()
+        assert str(photo) in str(preview_label.cget("image"))
 
-        # 重新显示后继续配置，亦无异常
+        # 重新显示后继续配置，亦无异常且管理器恢复为 pack
         container.pack()
         preview_label.configure(image=photo)
         root.update_idletasks()
+        assert container.winfo_manager() == "pack"
+        assert str(photo) in str(preview_label.cget("image"))
     finally:
         root.destroy()
 
@@ -480,11 +490,7 @@ def test_practice_again_does_not_autostart_recording(root, monkeypatch):
 
 
 def _buttons_with_text(widget, text):
-    found = (
-        [widget]
-        if isinstance(widget, tk.Button) and text in str(widget.cget("text"))
-        else []
-    )
+    found = [widget] if isinstance(widget, tk.Button) and text in str(widget.cget("text")) else []
     for child in widget.winfo_children():
         found.extend(_buttons_with_text(child, text))
     return found
@@ -506,9 +512,7 @@ def test_assembled_result_page_returns_to_preview_without_resetting_segment(root
     buttons[0].invoke()
 
     assert not app.window.result_panel.grid_info()
-    assert (
-        app.window.left_container.grid_info() and app.window.preview.frame.grid_info()
-    )
+    assert app.window.left_container.grid_info() and app.window.preview.frame.grid_info()
     assert (
         session.segment.ready
         and session.segment.front == "front.mp4"
@@ -675,9 +679,7 @@ def test_practice_export_entries_write_html_only(root, monkeypatch, tmp_path, en
         controls.set_current(record)
         controls.export_button.invoke()
 
-    expected_filename = (
-        f"{record['studentId']}_{ACTIONS[record['action']]}_练习分析报告"
-    )
+    expected_filename = f"{record['studentId']}_{ACTIONS[record['action']]}_练习分析报告"
     assert asked["initialfile"] == expected_filename
     assert asked["defaultextension"] == ".html"
     assert asked["filetypes"] == [("HTML 图文报告", "*.html")]

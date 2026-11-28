@@ -23,10 +23,10 @@
   - 全量治理 `core/` L0–L5 全部 21 个文件静默吞异常：窄化可预期异常（`OSError`/`IndexError`/`TypeError` 等）并为非核心清理/硬件探针/回调边界接入标准库 `logging`；抽离 `RecordingController._release_writer_best_effort` 消除 3 处重复释放块；拆出 `core/services/benchmark_workers.py` 保持 `recording_benchmark.py` ≤ 600 行
 - [x] **Batch 5 — 桌面端与分析脚本 Fail-Fast 治理（`apps/tk/` + `analysis/` 16 文件 32 处 `silent_except` 清零）**：
   - 全量治理 Tk 控件/控制器与分析探针异常捕获，生产代码基线清零；收口 `widgets.focus_window`、`ExamController._run_cleanup`、`VIDEO_SUFFIXES`；拆出无 `tkinter` 依赖的 `apps/tk/controllers/session_config.py` 与 `analysis/offline_matching_report.py`
-- [ ] **Batch 6 — 测试契约债务清零（`.harness-baseline.json` 降至 0）**：
-  - 消除 2 处 `test_private_import` 与 6 处 `test_vacuous_assertion`，`entry_ceiling` 归零
-- [ ] **Batch 7 — 离线分析与模拟脚本去重与降体量（全仓生产模块 0 个 > 600 行）**：
-  - 消除 `analysis/` 对 `core/pose` 常量与 `_write_csv`/`collect_env` 的重复，拆分 4 个超 600 行脚本（`offline_matching_profile.py`、`spike_yolo_baseline.py`、`calibrate_body_core.py`、`sim_exam_flow.py`）
+- [x] **Batch 6 — 测试契约债务清零（`.harness-baseline.json` 降至 0）**：
+  - 消除 2 处 `test_private_import` 与 6 处 `test_vacuous_assertion`，`entry_ceiling` 归零（`square check .` 0 registered violations）
+- [ ] **Batch 7 — 批处理、离线分析与模拟脚本去重与降体量（全仓生产模块 0 个 > 600 行）**：
+  - 消除 `analysis/` 对 `core/pose` 常量与 `_write_csv`/`collect_env` 的重复，拆分全部 5 个超 600 行生产模块（`batch/batch_dual_compare.py`、`analysis/offline_matching_profile.py`、`analysis/spike_yolo_baseline.py`、`analysis/calibrate_body_core.py`、`scripts/sim_exam_flow.py`）
 - [ ] **Batch 8 — 自动化防回归门禁固化与文档收口**：
   - 补齐 `ruff.toml`、锁定 `.harness.json` `ratchet_ceiling: 0` 与 `atomic_io_allowed_paths`
   - 扩充 `tests/test_architecture.py` 原语守护（`_MEIPASS` 单一入口等）
@@ -45,3 +45,8 @@
   - 决策点：可在核心生产债务清零后作为独立测试治理专项分批推进。
 - [?] **P-4：`core/foundation/diag.py` 与标准 `logging` 两条观测通道是否统一**
   - 现状：系统存在 `diag.event(...)`（JSONL 结构化录制/摄像头事件）与标准库 `logging`（业务/错误日志）两套观测通道；两者目前分工清晰（机器解析指标 vs 运维排错日志），若要合并需确认离线性能分析脚本对 JSONL 格式的依赖。
+- [?] **P-5：`main (a7caf10)` 基线已存在的 3 项非门禁测试失败**
+  - `tests/test_evidence_contract.py::test_unpaired_front_punch_does_not_change_combination_evidence_number`（证据编号 `{1, 2} == {1}`）
+  - `tests/test_packaging_build_info.py::test_feedback_config_example_matches_current_defaults`（`packaging/pyinstaller/attachments/feedback_config.example.json` 落后于当前 `FeedbackConfig` 默认值）
+  - `tests/test_packaging_build_info.py::test_source_tree_has_all_feedback_icons_and_no_build_info`（当前 `assets/feedback/` 含 18 个图标，断言预期 24）
+  - 决策点：均涉及业务规则配置或交付产物清单，需单独按业务意图修复，不在架构治理分支顺手篡改断言。

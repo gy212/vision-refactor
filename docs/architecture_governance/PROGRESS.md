@@ -7,14 +7,21 @@
 
 | 指标 | Baseline (`a7caf10`) | 当前值 | 目标 |
 |---|---:|---:|---:|
-| `.harness-baseline.json` 登记键 / 违规总数 | 57 键 / 82 条 | 8 键 / 8 条（生产代码 0 条） | 0 键 / 0 条 |
+| `.harness-baseline.json` 登记键 / 违规总数 | 57 键 / 82 条 | **0 键 / 0 条（全仓清零）** | 0 键 / 0 条 |
 | `tests/test_architecture.py` 违规 | 0 | 0 | 0 |
-| `module_budget` 预警（> 600 行生产模块） | 8（`core/` 4 + `analysis/scripts` 4） | 4（`core/` 与 `apps/` 全域为 0） | 0 |
+| `module_budget` 预警（> 600 行生产模块） | 8（`core/` 4 + `analysis/scripts` 4） | 5（含 `batch_dual_compare.py` 格式化展开，Batch 7 统一拆解） | 0 |
 | `ruff check` 错误（非 `E402` 入口壳） | 32（8 `F821`, 14 `F401`, 9 `E731`, 1 `F841`） | 0 | 0 |
 | `ruff check` `E402`（入口 `sys.path`） | 18 | 18 | 纳入 `ruff.toml` 显式管理 |
 | CI 门禁测试（golden + contract + arch） | 63 passed | 63 passed | 全绿零漂移 |
 
 ## 批次执行流水
+
+### Batch 6 — 测试契约债务清零（`.harness-baseline.json` 归零）
+- **内容**：
+  1. 清零 2 处 `test_private_import`：`tests/test_exam_roster.py` 改为通过公开入口 `import_roster_xlsx` 端到端验证 5 种数字格式；`batch/batch_dual_compare.py` 将 `write_pose33_jsonl` 明确为公开 JSONL 契约写出函数并迁移 `tests/test_shared_action_records.py`。
+  2. 清零 6 处 `test_vacuous_assertion`：为 `test_camera_service.py`、`test_feedback_result_panel.py`（2 处）、`test_foundation_diag.py`、`test_packaging_build_info.py` 补全独立行为断言；将 `test_recording_benchmark.py` 的 `or True` 重言式替换为真实的摄像头池预热归还与二次接管验证。
+  3. 将 `.harness-baseline.json` 归零（`entry_ceiling: 0`、`entries: {}`）。
+- **验证**：`square check .` 通过（**0 registered violation(s)**）；73 项直接相关非 Tk 测试全绿；`test_feedback_result_panel.py` 通过语法编译（WSL 无 `tkinter`，UI 运行态待 Windows 环境复核）。另确认 `test_packaging_build_info.py` 中 2 项（`feedback_config.example.json` 漂移与 `check_feedback_icons == 24`）在 `main (a7caf10)` 基线上已存在失败。
 
 ### Batch 5 — 桌面端与分析脚本 Fail-Fast 治理（生产代码零基线债务）
 - **内容**：

@@ -250,29 +250,27 @@ def test_student_id_escaped_and_quoted_formats(tmp_path: Path) -> None:
 
 
 def test_student_id_hash_optional_placeholders(tmp_path: Path) -> None:
-    """###000 + 123 → 123（# 不强制补零）；超出宽度保留 ID- 前缀。"""
+    """###000 + 123 → 123（# 不强制补零）；超出宽度保留 ID- 前缀；#0 + 0 → 0。"""
     from openpyxl import Workbook
 
-    from core.workflows.exam.roster import _display_text_from_number_format
-
-    assert _display_text_from_number_format(123, "###000") == "123"
-    assert _display_text_from_number_format(123, "000000") == "000123"
-    assert _display_text_from_number_format(12345, '"ID-"000') == "ID-12345"
-    assert _display_text_from_number_format(5, "#0") == "5"
-    # 纯 # + 0：Excel 显示为空
-    assert _display_text_from_number_format(0, "###") == ""
-    assert _display_text_from_number_format(0, "#0") == "0"
-
+    cases = [
+        (1, 123, "###000", "123"),
+        (2, 123, "000000", "000123"),
+        (3, 12345, '"ID-"000', "ID-12345"),
+        (4, 5, "#0", "5"),
+        (5, 0, "#0", "0"),
+    ]
     path = tmp_path / "hash.xlsx"
     wb = Workbook()
     ws = wb.active
     ws.append(["序号", "学号", "姓名"])
-    ws.append([1, 123, "甲"])
-    ws.cell(row=2, column=2).number_format = "###000"
+    for idx, raw_val, fmt, _expected in cases:
+        ws.append([idx, raw_val, f"考生{idx}"])
+        ws.cell(row=idx + 1, column=2).number_format = fmt
     wb.save(path)
     wb.close()
     cands = import_roster_xlsx(path)
-    assert cands[0].student_id == "123"
+    assert [c.student_id for c in cands] == [expected for _, _, _, expected in cases]
 
 
 def test_student_id_pure_hash_zero_rejected(tmp_path: Path) -> None:

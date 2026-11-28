@@ -1,5 +1,6 @@
 # -*- coding: utf-8 -*-
 """core.foundation.diag：行格式、取值转义、关键字字段、stderr 与 desktop.log 两种出口、写失败静默。"""
+
 from __future__ import annotations
 
 import io
@@ -28,7 +29,14 @@ def _parse(line: str) -> dict[str, str]:
 def test_format_line_orders_fields_and_skips_none():
     line = diag.format_line(
         "device.state",
-        {"role": "front", "device": 0, "from_": "opening", "to": "ready", "lease": None, "elapsed_ms": 12.5},
+        {
+            "role": "front",
+            "device": 0,
+            "from_": "opening",
+            "to": "ready",
+            "lease": None,
+            "elapsed_ms": 12.5,
+        },
         ts=datetime(2026, 10, 4, 9, 30, 1, 234000),
     )
     assert line == (
@@ -38,15 +46,18 @@ def test_format_line_orders_fields_and_skips_none():
 
 
 def test_values_with_spaces_or_quotes_are_json_strings():
-    line = diag.format_line("camera.error", {
-        "device": "USB Camera 2",
-        "error": 'open "failed"=1',
-        "requested": {"w": 1280, "h": 720},
-        "actual": {"name": "USB Cam", "fps": 30},
-        "ok": False,
-        "empty": "",
-        "名称": "前置",
-    })
+    line = diag.format_line(
+        "camera.error",
+        {
+            "device": "USB Camera 2",
+            "error": 'open "failed"=1',
+            "requested": {"w": 1280, "h": 720},
+            "actual": {"name": "USB Cam", "fps": 30},
+            "ok": False,
+            "empty": "",
+            "名称": "前置",
+        },
+    )
     fields = _parse(line)
     assert json.loads(fields["device"]) == "USB Camera 2"
     assert json.loads(fields["error"]) == 'open "failed"=1'
@@ -76,9 +87,14 @@ def test_event_appends_desktop_log_without_stderr(monkeypatch, tmp_path):
 
 
 def test_event_never_raises(monkeypatch):
+    attempts: list[str] = []
+
     class Broken(io.StringIO):
-        def write(self, _text):
+        def write(self, text):
+            attempts.append(text)
             raise OSError("disk full")
 
     monkeypatch.setattr(sys, "stderr", Broken())
-    diag.event("finalize.state", stage="write")
+    assert diag.event("finalize.state", stage="write") is None
+    assert len(attempts) == 1
+    assert "event=finalize.state" in attempts[0] and "stage=write" in attempts[0]

@@ -1,18 +1,5 @@
 {
   "schema_version": "1.0",
-  "entry_ceiling": 8,
-  "entries": {
-    "test_private_import": {
-      "tests/test_exam_roster.py::priv_import:core.workflows.exam.roster._display_text_from_number_format": 1,
-      "tests/test_shared_action_records.py::priv_import:batch.batch_dual_compare._write_pose33_jsonl": 1
-    },
-    "test_vacuous_assertion": {
-      "tests/test_camera_service.py::fn:test_device_name_is_not_checked_without_media_foundation": 1,
-      "tests/test_feedback_result_panel.py::fn:test_camera_tick_continues_when_preview_hidden": 1,
-      "tests/test_feedback_result_panel.py::fn:test_result_panel_clear_resets_content": 1,
-      "tests/test_foundation_diag.py::fn:test_event_never_raises": 1,
-      "tests/test_packaging_build_info.py::fn:test_changes_outside_packaged_paths_do_not_block_build": 1,
-      "tests/test_recording_benchmark.py::tautology": 1
-    }
-  }
+  "entry_ceiling": 0,
+  "entries": {}
 }
