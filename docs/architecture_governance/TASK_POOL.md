@@ -27,9 +27,9 @@
   - 消除 2 处 `test_private_import` 与 6 处 `test_vacuous_assertion`，`entry_ceiling` 归零（`square check .` 0 registered violations）
 - [x] **Batch 7 — 批处理、离线分析与模拟脚本去重与降体量（全仓生产模块 0 个 > 600 行）**：
   - 导出 `core.pose.as_landmark_objects` 消除重复 `_RowView`/`_Pt`；`bench_annotate_yolo.py` 复用 `BODY_CONNECTIONS`；新建 `analysis/yolo_report.py`、`analysis/calibration_stats.py`、`batch/body_core_compare.py`、`scripts/exam_sim_harness.py`；全仓 `module_budget` 预警归零（0 warnings）
-- [ ] **Batch 8 — 自动化防回归门禁固化与文档收口**：
-  - 补齐 `ruff.toml`、锁定 `.harness.json` `ratchet_ceiling: 0` 与 `atomic_io_allowed_paths`
-  - 扩充 `tests/test_architecture.py` 原语守护（`_MEIPASS` 单一入口等）
+- [x] **Batch 8 — 自动化防回归门禁固化与文档收口**：
+  - 补齐 `ruff.toml`（`ruff check core apps batch analysis scripts` 0 错）、锁定 `.harness.json` `ratchet_ceiling: 0` 与 `atomic_io_allowed_paths`
+  - 扩充 `tests/test_architecture.py` 原语守护（`_MEIPASS` 单一入口仅允许 `core/foundation/paths.py`）
   - 同步 `AGENTS.md` 代码地图与 `change.md`
 
 ## 二、待确认事项（需产品/重大架构决策，本分支不擅自变更）

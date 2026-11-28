@@ -1,0 +1,22 @@
+# 全仓统一格式化与静态 Lint 规范（与 AGENTS.md 保持一致）
+line-length = 100
+indent-width = 4
+target-version = "py312"
+
+[format]
+quote-style = "double"
+indent-style = "space"
+
+[lint]
+select = ["E4", "E7", "E9", "F"]
+
+[lint.per-file-ignores]
+# 支持直接 `python apps/xxx.py` / `python batch/xxx.py` 运行的入口脚本，
+# 须在导入项目模块前将仓库根加入 sys.path。
+"apps/app_ui.py" = ["E402"]
+"apps/main.py" = ["E402"]
+"apps/make_template.py" = ["E402"]
+"apps/match_template.py" = ["E402"]
+"batch/batch_dual_compare.py" = ["E402"]
+"batch/batch_export_skeleton.py" = ["E402"]
+"batch/batch_tech_eval.py" = ["E402"]

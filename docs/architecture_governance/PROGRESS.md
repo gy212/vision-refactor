@@ -10,11 +10,19 @@
 | `.harness-baseline.json` 登记键 / 违规总数 | 57 键 / 82 条 | **0 键 / 0 条（全仓清零）** | 0 键 / 0 条 |
 | `tests/test_architecture.py` 违规 | 0 | 0 | 0 |
 | `module_budget` 预警（> 600 行生产模块） | 8（`core/` 4 + `analysis/scripts` 4） | **0（全仓生产模块清零）** | 0 |
-| `ruff check` 错误（非 `E402` 入口壳） | 32（8 `F821`, 14 `F401`, 9 `E731`, 1 `F841`） | 0 | 0 |
-| `ruff check` `E402`（入口 `sys.path`） | 18 | 18 | 纳入 `ruff.toml` 显式管理 |
-| CI 门禁测试（golden + contract + arch） | 63 passed | 63 passed（0 warnings） | 全绿零漂移 |
+| `ruff check` 错误（非 `E402` 入口壳） | 32（8 `F821`, 14 `F401`, 9 `E731`, 1 `F841`） | **0** | 0 |
+| `ruff check` `E402`（入口 `sys.path`） | 18 | **0（已纳入 `ruff.toml` 显式管理）** | 纳入 `ruff.toml` 显式管理 |
+| CI 门禁测试（golden + contract + arch） | 63 passed | **63 passed（0 warnings）** | 全绿零漂移 |
 
 ## 批次执行流水
+
+### Batch 8 — 自动化防回归门禁固化与文档收口
+- **内容**：
+  1. 锁定 `.harness.json`：`ratchet_ceiling: 0` 与 `atomic_io_allowed_paths: ["core/foundation/atomic_io.py"]`，固化零基线门禁。
+  2. 补齐 `ruff.toml`（100 列、双引号、4 空格、`E4/E7/E9/F` 及 7 个 `sys.path` 入口脚本显式 `per-file-ignores`），实现 `ruff check core apps batch analysis scripts` 零错误。
+  3. 在 `tests/test_architecture.py` 新增 `_MEIPASS` 单一入口原语守护（仅允许 `core/foundation/paths.py`）。
+  4. 同步 `AGENTS.md` 代码地图与 `change.md` 变更记录，收口全部治理文档。
+- **验证**：`square check .`（0 registered violations，0 `module_budget` warnings）；`ruff check core apps batch analysis scripts`（0 错）；`ruff format --check`（全部本分支改动/新增 `.py` 文件通过）；`git -c core.whitespace=cr-at-eol diff --check main HEAD`（0 错）；`scripts/sim_exam_flow.py`（37/37 `SIMULATION_OK`）；全套 CI 门禁与全部受影响非 Tk pytest 套件通过。
 
 ### Batch 7 — 批处理、离线分析与模拟脚本去重与降体量（全仓 0 个 > 600 行模块）
 - **内容**：

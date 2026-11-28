@@ -318,6 +318,12 @@ def _string(value: str):
     return lambda node: isinstance(node, ast.Constant) and node.value == value
 
 
+def _is_meipass(node: ast.AST) -> bool:
+    return (isinstance(node, ast.Attribute) and node.attr == "_MEIPASS") or (
+        isinstance(node, ast.Constant) and node.value == "_MEIPASS"
+    )
+
+
 # 原语 → (匹配器, 允许出现的位置)。位置是相对路径前缀或精确文件。
 PRIMITIVES = {
     "video_capture": (_call_ends("cv2.VideoCapture"), ("core/media/",)),
@@ -329,6 +335,7 @@ PRIMITIVES = {
     ),
     "subsequence_dtw": (_call_ends("subsequence_dtw"), ("core/evaluation/matching/",)),
     "file_replace": (_is_file_replace, ("core/foundation/atomic_io.py",)),
+    "meipass": (_is_meipass, ("core/foundation/paths.py",)),
     "user_prefs_literal": (_string("user_prefs.json"), ("core/foundation/",)),
     "thread": (
         _call_ends("threading.Thread"),
