@@ -27,8 +27,8 @@ class PunchObservation:
 
 
 @dataclass(frozen=True)
-class StraightReference:
-    """直拳观测真正使用的动作点与起始参照条件。"""
+class ArmMotionReference:
+    """手臂动作（直拳/摆拳）观测使用的动作点与起始参照条件。"""
 
     motion_landmarks: tuple[int, int]
     motion_frames: int
@@ -37,10 +37,16 @@ class StraightReference:
     reason: str = ""
 
 
-def straight_motion_landmarks(role: str, stance: str) -> tuple[int, int]:
-    """直拳位移的固定点与运动点，供选源和观测使用。"""
+StraightReference = ArmMotionReference
+
+
+def arm_motion_landmarks(role: str, stance: str) -> tuple[int, int]:
+    """手臂动作位移的固定点与运动点（肩、腕），供直拳与摆拳共用。"""
     shoulder, _, wrist, *_ = sides_for_stance(role, stance)
     return shoulder, wrist
+
+
+straight_motion_landmarks = arm_motion_landmarks
 
 
 def baseline_facing(
@@ -64,6 +70,33 @@ def baseline_facing(
     return direction_frames, facing, reason
 
 
+def arm_motion_reference(
+    lm: np.ndarray,
+    mask: np.ndarray,
+    torso: np.ndarray,
+    baseline: np.ndarray,
+    role: str,
+    stance: str,
+    view: str,
+    cfg: FeedbackConfig,
+    *,
+    action_label: str = "出拳",
+) -> ArmMotionReference:
+    """选源与识别共用必要输入契约：基线仅统计有效肩腕帧，侧面复用统一鼻髋朝向。"""
+    points = arm_motion_landmarks(role, stance)
+    visible = mask[baseline][:, points].all(axis=1) & (torso[baseline] > 1e-4)
+    motion_frames = int(visible.sum())
+    minimum = cfg.min_valid if view == "front" else 1
+    if motion_frames < minimum:
+        return ArmMotionReference(
+            points, motion_frames, 0, 0.0, f"起始护位肩腕点不足，无法确定{action_label}位移"
+        )
+    if view == "front":
+        return ArmMotionReference(points, motion_frames, 0, 0.0)
+    direction_frames, facing, reason = baseline_facing(lm, mask, torso, baseline, cfg)
+    return ArmMotionReference(points, motion_frames, direction_frames, facing, reason)
+
+
 def straight_reference(
     lm: np.ndarray,
     mask: np.ndarray,
@@ -75,18 +108,9 @@ def straight_reference(
     cfg: FeedbackConfig,
 ) -> StraightReference:
     """选源与识别共用必要输入契约，侧面方向只从有效鼻髋参照计算。"""
-    points = straight_motion_landmarks(role, stance)
-    visible = mask[baseline][:, points].all(axis=1) & (torso[baseline] > 1e-4)
-    motion_frames = int(visible.sum())
-    minimum = cfg.min_valid if view == "front" else 1
-    if motion_frames < minimum:
-        return StraightReference(
-            points, motion_frames, 0, 0.0, "起始护位肩腕点不足，无法确定出拳位移"
-        )
-    if view == "front":
-        return StraightReference(points, motion_frames, 0, 0.0)
-    direction_frames, facing, reason = baseline_facing(lm, mask, torso, baseline, cfg)
-    return StraightReference(points, motion_frames, direction_frames, facing, reason)
+    return arm_motion_reference(
+        lm, mask, torso, baseline, role, stance, view, cfg, action_label="出拳"
+    )
 
 
 def observe_straight(

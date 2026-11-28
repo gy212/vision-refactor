@@ -16,6 +16,14 @@
 
 ## 批次执行流水
 
+### Batch 10 — 模型注册表 SSOT、手臂参考克隆消除与核心库 `print()`/死代码清零
+- **内容**：
+  1. `core/pose/models.py` 新增并由 `core/pose/__init__.py` 导出 `find_model_spec` 与 `is_model_installed`；消除 `core/pose/engine.py` 硬编码 `HAND_MODEL_URL` 与重复遍历 `MEDIAPIPE_MODELS`，并将 `_ensure_file` 改为 `logging.info` + `atomic_target` 原子落盘；同步迁移 `core/recording/steps.py`、`apps/tk/controllers/recording.py` 与 `apps/tk/controllers/benchmark.py` 消除硬编码模型文件名与重复查找。
+  2. 在 `core/evaluation/punch_events.py` 抽离统一 `ArmMotionReference`、`arm_motion_landmarks`、`arm_motion_reference`，消除 `hook_events.py::hook_reference` 与 `straight_reference` 的 10 语句结构克隆（保留原名与文案兼容）。
+  3. 删除 `core/evaluation/scoring/kick_quality.py` 中 100 行死调试函数 `_demo()` 及 `print()`（`core/` 全域 0 处 `print()`），将其全部几何评分校验迁移为正式自动化回归测试 `tests/test_kick_quality.py`。
+  4. 同步将 `apps/tk/controllers/recording.py` 中无 `tkinter` 依赖的计划构建、预检组装与状态格式化抽离至 `apps/tk/controllers/recording_status.py`（消除 `recording.py → status_panel.py` 逆向依赖并保持格式化后 ≤ 400 行 Tk 控制器预算，同步 `app_ui_onefile.spec`）。
+- **验证**：`square check .`、`ruff check`、`ruff format --check`、CI 门禁 + `test_kick_quality.py` + `test_offline_desktop_paths.py` + `test_mediapipe_delegate_config.py` + `test_s5_hands_toggle.py` + `test_hook_and_step_rules.py` + `test_shared_motion_timing.py` + `test_recording_controller.py` + `test_recording_postprocess.py` + `test_tk_benchmark.py` 全绿。
+
 ### Batch 9 — Batches 0–8 独立复审补漏、打包 Spec 对齐与 BOM/文档修正
 - **内容**：
   1. 对 Batches 0–8 全部改动执行独立复审、Deletion Test 与全量非 Tk 回归（1,552 passed，0 回归；确认 5 项失败均在 `main a7caf10` 基线即存在）。

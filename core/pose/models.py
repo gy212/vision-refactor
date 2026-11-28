@@ -152,6 +152,13 @@ YOLO_MODELS: tuple[ModelSpec, ...] = (
 MODEL_SPECS: tuple[ModelSpec, ...] = MEDIAPIPE_MODELS + YOLO_MODELS
 
 
+def find_model_spec(
+    key: str, *, specs: tuple[ModelSpec, ...] = MEDIAPIPE_MODELS
+) -> ModelSpec | None:
+    """按稳定模型键（如 ``pose_heavy``、``hand``）从清单查找 ``ModelSpec``，未找到返回 None。"""
+    return next((spec for spec in specs if spec.key == key), None)
+
+
 def model_path(spec: ModelSpec) -> Path:
     """返回模型在本地 ``models/`` 目录下的目标路径。"""
     return models_dir() / spec.filename
@@ -161,6 +168,17 @@ def is_installed(spec: ModelSpec) -> bool:
     """模型是否已安装（文件存在且非空）。"""
     p = model_path(spec)
     return p.exists() and p.stat().st_size > 0
+
+
+def is_model_installed(key: str, *, directory: Path | None = None) -> bool:
+    """按模型键查询 MediaPipe 模型是否已安装（可选指定自定义目录）。"""
+    spec = find_model_spec(key)
+    if spec is None:
+        return False
+    if directory is None:
+        return is_installed(spec)
+    path = Path(directory) / spec.filename
+    return path.exists() and path.stat().st_size > 0
 
 
 def installed_size_mb(spec: ModelSpec) -> float | None:

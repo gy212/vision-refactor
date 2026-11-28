@@ -36,9 +36,9 @@
   - 消除 `recording_benchmark.py` 重复常量 `SESSION_START_S`；加固 `host.py::desktop_dir` 对 `ctypes.ArgumentError`/空指针边界的处理
   - 同步 `packaging/pyinstaller/app_ui_onefile.spec` 的 `hiddenimports`（补入新拆出的 7 个 UI 可达子模块，保持 YOLO 排除）
   - 清除 4 个顶层 `__init__.py` 的 UTF-8 BOM；修正 `ADRS.md` 与 `TASK_POOL.md` P-5 漂移
-- [ ] **Batch 10 — 模型注册表 SSOT 与核心库死调试代码/`print()` 清除**：
-  - 在 `core/pose/models.py` 抽离 `find_model_spec`/`is_model_installed`，消除 `engine.py`/`steps.py`/`recording.py`/`benchmark.py` 重复模型查找与 `HAND_MODEL_URL` 硬编码；消除 `engine.py` `print()`
-  - 消除 `punch_events.py::straight_reference` 与 `hook_events.py::hook_reference` 10 语句结构克隆
+- [x] **Batch 10 — 模型注册表 SSOT 与核心库死调试代码/`print()` 清除**：
+  - 在 `core/pose/models.py` 抽离 `find_model_spec`/`is_model_installed`，消除 `engine.py`/`steps.py`/`recording.py`/`benchmark.py` 重复模型查找与 `HAND_MODEL_URL` 硬编码；消除 `engine.py` `print()` 并接入 `atomic_target` 原子落盘
+  - 消除 `punch_events.py::straight_reference` 与 `hook_events.py::hook_reference` 10 语句结构克隆（统一为 `ArmMotionReference`/`arm_motion_reference`）
   - 将 `kick_quality.py::_demo()`（100L 死调试代码 + `print()`）转为真实 pytest 套件 `tests/test_kick_quality.py`
 - [ ] **Batch 11 — 报告/界面 Style A 视觉令牌 SSOT 与 Tk MVC 单向解耦**：
   - 在 `core/reporting/practice_types.py` 建立唯一 `STATUS_STYLE`，供 HTML 图标与 Tk 结果页共同消费

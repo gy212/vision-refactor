@@ -25,7 +25,7 @@ from core.media.video_source import first_frame_ok
 from core.media.writer import transcode_to_h264
 from core.pose.engine import missing_model_message
 from core.pose.pair_extract import can_parallel_pose_pair
-from core.pose.models import MEDIAPIPE_MODELS, is_installed
+from core.pose.models import is_model_installed
 from core.pose.raw_series import extract_pose_raw_series
 
 Lane = Literal["io", "analysis"]
@@ -121,8 +121,7 @@ def default_video_validator(path: Path) -> bool:
 
 
 def default_model_available() -> bool:
-    spec = next((item for item in MEDIAPIPE_MODELS if item.key == "pose_heavy"), None)
-    return bool(spec is not None and is_installed(spec))
+    return is_model_installed("pose_heavy")
 
 
 # --------------------------------------------------------------------------- #

@@ -130,6 +130,7 @@ hiddenimports += [
     "core.reporting.practice_types",
     "core.reporting.html",
     "core.reporting.html.renderer",
+    "apps.tk.controllers.recording_status",
     "apps.tk.controllers.session_config",
     "apps.tk.input_source",
     "pygrabber",

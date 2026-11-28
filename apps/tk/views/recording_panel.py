@@ -11,6 +11,8 @@ from pathlib import Path
 from tkinter import BooleanVar, DoubleVar, Listbox, StringVar, filedialog, ttk
 from typing import Any
 
+from apps.tk.controllers.recording_status import auto_compare_hint
+
 RECORD_BTN_TEXT = {
     "idle": "开始录制",
     "recording": "暂停录制",
@@ -34,18 +36,14 @@ class RecordingPanel:
         # 双摄默认「录制+检测一条龙」；骨架默认关（预览与录制都不叠骨架、不跑姿态推理）。
         self.auto_compare_var = BooleanVar(root, value=True)
         self.auto_compare_scale_var = DoubleVar(root, value=1.0)
-        self.auto_compare_hint_var = StringVar(
-            root, value="录制后自动比对（检测一条龙）"
-        )
+        self.auto_compare_hint_var = StringVar(root, value=auto_compare_hint(True))
         self.record_skeleton_var = BooleanVar(root, value=False)
         self.record_dir_var = StringVar(root, value=str(record_dir))
         self.template_status_var = StringVar(root, value="")
         self.pools: dict[str, Listbox] = {}
         group = self.frame = ttk.Labelframe(parent, text="录制", padding=8)
         group.pack(fill="x", pady=(10, 0))
-        self.record_btn = ttk.Button(
-            group, text=RECORD_BTN_TEXT["idle"], state="disabled"
-        )
+        self.record_btn = ttk.Button(group, text=RECORD_BTN_TEXT["idle"], state="disabled")
         self.record_btn.pack(fill="x")
         self.record_stop_btn = ttk.Button(group, text="结束录制", state="disabled")
         self.record_stop_btn.pack(fill="x", pady=(6, 0))
@@ -79,9 +77,7 @@ class RecordingPanel:
         )
         self.auto_compare_scale.pack(side="left", padx=(6, 6), fill="x", expand=True)
         ttk.Label(row, text="自动比对").pack(side="left")
-        ttk.Label(group, textvariable=self.auto_compare_hint_var).pack(
-            anchor="w", pady=(2, 0)
-        )
+        ttk.Label(group, textvariable=self.auto_compare_hint_var).pack(anchor="w", pady=(2, 0))
 
     def _build_pools(self, group: Any, seeds: dict[str, list[Path]]) -> None:
         """正/侧两个模板池（正对正、侧对侧，每边可多个动作模板；动作名 = 文件 stem）。"""
@@ -138,11 +134,7 @@ class RecordingPanel:
     # ------------------------------------------------------------------ 模板池
     def pool_paths(self, view: str) -> list[Path]:
         box = self.pools[view]
-        return [
-            Path(str(box.get(i)).strip())
-            for i in range(box.size())
-            if str(box.get(i)).strip()
-        ]
+        return [Path(str(box.get(i)).strip()) for i in range(box.size()) if str(box.get(i)).strip()]
 
     def add_pool_path(self, view: str, path: Path) -> None:
         self.pools[view].insert("end", str(path))
@@ -176,3 +168,23 @@ class RecordingPanel:
             self.record_dir_btn,
         ):
             widget.configure(state=state)
+
+    def set_manual_locked(
+        self, locked: bool, *, session_active: bool, recording_ready: bool
+    ) -> None:
+        """考试锁定/解锁手动录制控件：锁定时全部禁用并关骨架，解锁时按会话状态恢复。"""
+        if locked:
+            for widget in (
+                self.record_btn,
+                self.record_stop_btn,
+                self.record_skeleton_check,
+                self.auto_compare_scale,
+            ):
+                widget.configure(state="disabled")
+            self.record_skeleton_var.set(False)
+            return
+        if not session_active:
+            self.record_skeleton_check.configure(state="normal")
+        self.auto_compare_scale.configure(state="normal")
+        if recording_ready or session_active:
+            self.record_btn.configure(state="normal")

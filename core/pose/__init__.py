@@ -73,8 +73,10 @@ from core.pose.models import (
     MEDIAPIPE_MODELS,
     ModelSpec,
     download_model,
+    find_model_spec,
     installed_size_mb,
     is_installed,
+    is_model_installed,
 )
 from core.pose.normalize import (
     mirror_pose_features,
@@ -115,8 +117,10 @@ __all__ = [
     "MEDIAPIPE_MODELS",
     "ModelSpec",
     "download_model",
+    "find_model_spec",
     "installed_size_mb",
     "is_installed",
+    "is_model_installed",
     "ACTION_LABELS_ZH",
     "BODY_CONNECTIONS",
     "BODY_CORE_V1",

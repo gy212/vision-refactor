@@ -61,3 +61,23 @@ def test_windows_unicode_model_uses_bytes(tmp_path, monkeypatch):
     options = vision_pipeline._base_options(model, delegate="cpu")
     assert options.model_asset_buffer == b"model-data"
     assert options.model_asset_path is None
+
+
+def test_find_model_spec_and_is_model_installed(tmp_path):
+    from core.pose import find_model_spec, is_model_installed
+
+    heavy = find_model_spec("pose_heavy")
+    hand = find_model_spec("hand")
+    assert heavy is not None and heavy.filename == "pose_landmarker_heavy.task"
+    assert hand is not None and hand.filename == "hand_landmarker.task"
+    assert find_model_spec("nonexistent_model") is None
+
+    assert is_model_installed("pose_heavy", directory=tmp_path) is False
+    assert is_model_installed("nonexistent_model", directory=tmp_path) is False
+
+    target = tmp_path / heavy.filename
+    target.write_bytes(b"")
+    assert is_model_installed("pose_heavy", directory=tmp_path) is False
+
+    target.write_bytes(b"weights")
+    assert is_model_installed("pose_heavy", directory=tmp_path) is True
