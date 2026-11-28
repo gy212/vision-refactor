@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from dataclasses import replace
 
-from core.reporting.practice_model import NormalizedCheck
+from core.reporting.practice_types import NormalizedCheck
 
 _ATTACK_SEGMENTS = frozenset(
     {

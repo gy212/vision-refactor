@@ -13,12 +13,12 @@
 - [x] **Batch 2 — 消除全部嵌套三元与赋值 Lambda**：
   - 清零 `.harness-baseline.json` 全部 10 键（11 处）`nested_ternary`
   - 清零全仓 9 处 `ruff E731` 赋值 lambda，抽离共用 `apps/tk/views/widgets.py::guarded_post` 收口 4 处弹窗投递守卫，将 `close_extra_budget_s` 归位至 `apps/tk/shutdown.py`
-- [ ] **Batch 3 — 核心库超体量模块高内聚拆分（`core/` 全部 ≤ 600 行）**：
-  - `core/pose/extract.py`（790L）拆出 `core/pose/pair_extract.py`
-  - `core/media/camera/pool.py`（692L）沿租约/池边界拆解
-  - `core/recording/recorder.py`（617L）沿单/多路录像边界拆解
-  - `core/reporting/practice_model.py`（612L）拆出规范化/聚合边界
-  - `core/pose/backends/router.py`（610L）拆出后端路由契约常量模块（同步消除后端常量重复）
+- [x] **Batch 3 — 核心库超体量模块高内聚拆分（`core/` 全部 ≤ 600 行）**：
+  - `core/pose/extract.py`（790L→463L）拆出 `core/pose/pair_extract.py`（双摄并行提点与并发守卫）
+  - `core/pose/backends/router.py`（610L→454L）拆出 `core/pose/backends/contracts.py`（并消除了 4 个文件的后端/YOLO 常量重复）
+  - `core/media/camera/pool.py`（692L→483L）拆出 `core/media/camera/lease.py`（`CameraLease` + `LeaseClaimMixin` 租约协议）
+  - `core/recording/recorder.py`（617L→499L）拆出 `core/recording/segment_types.py`（不可变片段值对象）
+  - `core/reporting/practice_model.py`（610L→455L）拆出 `core/reporting/practice_types.py`（消除 `evidence_selection.py` 的 `TYPE_CHECKING` 绕行）
 - [ ] **Batch 4 — 核心库 Fail-Fast 与可观测性治理（`core/` 21 文件 29 处 `silent_except` 清零）**：
   - 逐点审视异常语义，窄化异常并接入 `logging` 结构化日志，清零 `core/` 全部静默吞异常
 - [ ] **Batch 5 — 桌面端与分析脚本 Fail-Fast 治理（`apps/tk/` + `analysis/` 16 文件 32 处 `silent_except` 清零）**：

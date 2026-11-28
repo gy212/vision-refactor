@@ -12,29 +12,19 @@ from typing import Any
 
 import numpy as np
 
+from core.pose.backends.contracts import (
+    CAPABILITY_BODY_ONLY as YOLO_CAPABILITY,
+    DEFAULT_YOLO_VALID_CONF_THR,
+    DISPLAY_SCOPE_INTERNAL as YOLO_DISPLAY_SCOPE_INTERNAL,
+    DISPLAY_SCOPE_LIMITED as YOLO_DISPLAY_SCOPE_LIMITED,
+    FEATURE_LAYOUT_BODY_CORE as YOLO_FEATURE_LAYOUT,
+    RAW_LAYOUT_YOLO_COCO17 as YOLO_RAW_LAYOUT,
+    YOLO_CALIBRATION_STATUS,
+    YOLO_CONFIDENCE_KIND,
+    YOLO_VALIDITY_POLICY,
+)
 
-# --------------------------------------------------------------------------- #
-# 常量：YOLO 侧 confidence / validity 策略
-# --------------------------------------------------------------------------- #
-# YOLO 侧 valid_conf_thr 已在 S3（#10）定为 0.6（替换 #7 占位值 0.5）。
-# 标定依据：docs/yolo_body_core_calibration.md（thr=0.6 时 YOLO↔MediaPipe body_core
-# 跨视频相关性 0.98、MAE 0.047、有效帧率 >= 0.87）。刻意与 MediaPipe 的
-# DEFAULT_VALID_CONF_THR 分开定义，避免把 YOLO keypoint confidence 当成 MediaPipe
-# visibility 复用同一阈值。S3 结论仍为仅预览 / 内部标定参考，YOLO-only 不进 full tech_eval。
-DEFAULT_YOLO_VALID_CONF_THR: float = 0.6
-
-YOLO_CONFIDENCE_KIND: str = "yolo_conf"
-YOLO_VALIDITY_POLICY: str = "confidence_thr"
-# S3（#10）已落 valid_conf_thr=0.6，但跨视频 go/no-go 未通过；仍不得对外评分。
-YOLO_CALIBRATION_STATUS: str = "unvalidated"
-YOLO_RAW_LAYOUT: str = "pose33_like_coco17"
-YOLO_FEATURE_LAYOUT: str = "body_core_v1"
-YOLO_CAPABILITY: str = "body_only"
-YOLO_DISPLAY_SCOPE_LIMITED: str = "limited"
-YOLO_DISPLAY_SCOPE_INTERNAL: str = "internal"
 YOLO_REALTIME_TARGET_POLICY: str = "select_main_person_largest_box_highest_score"
-
-DEFAULT_YOLO_MODEL_NAME: str = "yolo11n-pose.pt"
 
 # 段边界 track 重置说明（写入 meta，供下游与 #9 多人扩展参考）。
 TRACK_RESET_NOTE: str = (

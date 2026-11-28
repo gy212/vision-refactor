@@ -9,6 +9,11 @@ from core.reporting.evidence_selection import EvidenceSelection, evidence_captio
 from core.reporting.html import desensitize_paths, render_html_report
 from core.reporting.issue_groups import group_action_issues
 from core.reporting.practice_model import (
+    build_report_model,
+    get_headline_summary,
+    group_checks_by_reason,
+)
+from core.reporting.practice_types import (
     GroupedReason,
     HeadlineSummary,
     NormalizedCheck,
@@ -16,10 +21,7 @@ from core.reporting.practice_model import (
     PhaseTimelineItem,
     ReportHeader,
     StatusCounts,
-    build_report_model,
     format_local_datetime,
-    get_headline_summary,
-    group_checks_by_reason,
 )
 from core.reporting.renderers import ReportRenderer, practice_report_renderers
 from core.reporting.text import format_fusion, format_report

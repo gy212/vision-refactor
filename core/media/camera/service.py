@@ -15,7 +15,8 @@ from typing import Any, Callable, Mapping
 from core.foundation import diag
 from core.foundation.tasks import Cancelled, CancelToken, TaskGroup, TaskHandle
 from core.media.camera.devices import CatalogSnapshot, DeviceCatalog
-from core.media.camera.pool import CameraLease, CameraPool
+from core.media.camera.lease import CameraLease
+from core.media.camera.pool import CameraPool
 from core.media.camera.reader import CameraReadError, CaptureReader, FrameQueue
 from core.media.camera.spec import (
     PRIMARY,

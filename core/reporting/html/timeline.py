@@ -16,7 +16,7 @@ from core.reporting.html.icons import (
     COLOR_UNABLE_BG,
     COLOR_UNABLE_BORDER,
 )
-from core.reporting.practice_model import PhaseTimelineItem, StatusCounts
+from core.reporting.practice_types import PhaseTimelineItem, StatusCounts
 
 _FONT = "font-family=\"-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Microsoft YaHei UI', sans-serif\""
 _NODE_H = 68
@@ -55,9 +55,7 @@ def _svg_head(vb_w: int, vb_h: int) -> list[str]:
     ]
 
 
-def _node_style(
-    i: int, phase: PhaseTimelineItem
-) -> tuple[str, str, str, str, str, str]:
+def _node_style(i: int, phase: PhaseTimelineItem) -> tuple[str, str, str, str, str, str]:
     """节点的填充、描边、强调线、徽标文字、徽标底色与徽标描边。"""
     if phase.candidate_count > 0:
         return (
@@ -99,8 +97,8 @@ def _node_style(
 def _node(i: int, phase: PhaseTimelineItem, nx: int, node_w: int) -> list[str]:
     ny, node_h = _NODE_Y, _NODE_H
     step_num = f"{i + 1:02d}"
-    fill_color, stroke_color, accent_line, badge_text, badge_fill, badge_stroke = (
-        _node_style(i, phase)
+    fill_color, stroke_color, accent_line, badge_text, badge_fill, badge_stroke = _node_style(
+        i, phase
     )
     badge_w = 40 if len(badge_text) > 2 else 22
     badge_x = nx + node_w - badge_w - 6
@@ -124,9 +122,7 @@ def _node(i: int, phase: PhaseTimelineItem, nx: int, node_w: int) -> list[str]:
     ]
 
 
-def generate_phase_timeline_svg(
-    phases: list[PhaseTimelineItem], counts: StatusCounts
-) -> str:
+def generate_phase_timeline_svg(phases: list[PhaseTimelineItem], counts: StatusCounts) -> str:
     """Generate self-contained inline SVG timeline compliant with diagram-design Process/Timeline standard.
 
     Adheres strictly to:

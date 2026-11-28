@@ -9,12 +9,20 @@
 |---|---:|---:|---:|
 | `.harness-baseline.json` 登记键 / 违规总数 | 57 键 / 82 条 | 45 键 / 69 条 | 0 键 / 0 条 |
 | `tests/test_architecture.py` 违规 | 0 | 0 | 0 |
-| `module_budget` 预警（> 600 行生产模块） | 8（`core/` 4 + `analysis/scripts` 4） | 9（含 `recorder.py` 格式化后 617L） | 0 |
+| `module_budget` 预警（> 600 行生产模块） | 8（`core/` 4 + `analysis/scripts` 4） | 4（`core/` 已清零，仅余 `analysis/scripts`） | 0 |
 | `ruff check` 错误（非 `E402` 入口壳） | 32（8 `F821`, 14 `F401`, 9 `E731`, 1 `F841`） | 0 | 0 |
 | `ruff check` `E402`（入口 `sys.path`） | 18 | 18 | 纳入 `ruff.toml` 显式管理 |
 | CI 门禁测试（golden + contract + arch） | 63 passed | 63 passed | 全绿零漂移 |
 
 ## 批次执行流水
+
+### Batch 3 — 核心库 5 个超 600 行模块高内聚拆分与后端常量 SSOT 归一
+- **内容**：
+  1. `core/pose/extract.py`（790L→463L）拆出双摄并行原语模块 `core/pose/pair_extract.py`，保持 `resolve_engine_factory`/`extract_sequential` 单一构造点兼顾零漂移与测试打桩，全量迁移下游 4 处内部调用方与 `core/pose/__init__.py`。
+  2. `core/pose/backends/router.py`（610L→454L）拆出纯契约模块 `core/pose/backends/contracts.py`，同步消除 `body_core.py`、`yolo/mapping.py`、`techeval/contract.py` 全部后端/YOLO 常量重复。
+  3. `core/media/camera/pool.py`（692L→483L）拆出租约协议模块 `core/media/camera/lease.py`（`CameraLease` + `LeaseClaimMixin`），接口改为公开 `return_lease`/`restore_lease`。
+  4. `core/recording/recorder.py`（617L→499L）拆出不可变值对象 `core/recording/segment_types.py`；`core/reporting/practice_model.py`（610L→455L）拆出只读模型 `core/reporting/practice_types.py`（消除 `evidence_selection.py` 的 `TYPE_CHECKING` 绕行）。
+- **验证**：`core/` 全域 0 个 > 600 行模块（`module_budget` 警告 9→4）；`ruff check --select F,E731` 全绿；`square check .` 通过；344+ 回归测试与 CI 门禁全绿通过。
 
 ### Batch 2 — 消除全部嵌套三元与赋值 Lambda
 - **内容**：

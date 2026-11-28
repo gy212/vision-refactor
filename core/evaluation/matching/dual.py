@@ -34,7 +34,8 @@ from core.evaluation.scoring.cost import POSE33_BASELINE
 from core.evaluation.segmentation import split_front_side
 from core.evaluation.templates import COMPARE, Template, load_template, normalizer_for
 from core.foundation.tasks import Cancelled, from_stopped
-from core.pose.extract import FORMAL, extract_pose_pair, formal_engine, pose_cache
+from core.pose.extract import FORMAL, formal_engine, pose_cache
+from core.pose.pair_extract import extract_pose_pair
 from core.pose.features import ProgressCb, extract_features
 from core.pose.raw_series import extract_pose_raw_series, slice_pose_raw_series
 
@@ -311,8 +312,13 @@ def _warm_dual_streams(
     )
     try:
         extract_pose_pair(
-            front_video, side_video, formal_engine(pair.pose_variant), FORMAL,
-            parallel=parallel, cancel=from_stopped(stop_evt.is_set), progress=progress,
+            front_video,
+            side_video,
+            formal_engine(pair.pose_variant),
+            FORMAL,
+            parallel=parallel,
+            cancel=from_stopped(stop_evt.is_set),
+            progress=progress,
         )
     except Cancelled:
         raise InterruptedError("姿态特征提取已取消") from None
@@ -345,7 +351,12 @@ def compare_dual_streams(
     rule_action, rule_stance = _rule_target(enable_rules, rule_action, rule_stance)
     pair = _load_pair(Path(front_template_path), Path(side_template_path), pose_variant, workers)
     _warm_dual_streams(
-        front_video, side_video, pair, parallel=parallel, progress_cb=progress_cb, stop_evt=stop_evt,
+        front_video,
+        side_video,
+        pair,
+        parallel=parallel,
+        progress_cb=progress_cb,
+        stop_evt=stop_evt,
     )
 
     def features(template: Template, video: Path, label: str):

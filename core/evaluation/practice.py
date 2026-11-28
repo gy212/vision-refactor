@@ -39,11 +39,11 @@ from core.media.video_source import (
 )
 from core.pose.engine import create_engine
 from core.pose.extract import (
-    extract_pose_pair,
     extract_pose_sequence,
     practice_engine,
     practice_v4_profile,
 )
+from core.pose.pair_extract import extract_pose_pair
 from core.pose.sequence import Coords, GapPolicy, PoseSequence
 
 

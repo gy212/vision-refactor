@@ -1,5 +1,6 @@
 # -*- coding: utf-8 -*-
 """录制层（L4）的公共 API：多路同边界录制、录制服务、录后处理执行器与通用步骤。"""
+
 from core.recording.controller import RecordingController, RecordingSnapshot, RecordingState
 from core.recording.finalizer import (
     ProcessingPlan,
@@ -9,13 +10,12 @@ from core.recording.finalizer import (
     utc_timestamp,
     write_result_json,
 )
-from core.recording.recorder import (
-    START_CONFIRM_S,
+from core.recording.recorder import START_CONFIRM_S, SegmentRecorder
+from core.recording.segment_types import (
     BeginError,
     FinishedSegment,
     RecorderSnapshot,
     SegmentMeta,
-    SegmentRecorder,
     SegmentRef,
     SegmentState,
     StartConfirm,

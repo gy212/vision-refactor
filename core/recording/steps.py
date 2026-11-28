@@ -24,7 +24,7 @@ from core.media.segment_layout import VIEW_LABELS
 from core.media.video_source import first_frame_ok
 from core.media.writer import transcode_to_h264
 from core.pose.engine import missing_model_message
-from core.pose.extract import can_parallel_pose_pair
+from core.pose.pair_extract import can_parallel_pose_pair
 from core.pose.models import MEDIAPIPE_MODELS, is_installed
 from core.pose.raw_series import extract_pose_raw_series
 

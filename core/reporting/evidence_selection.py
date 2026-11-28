@@ -4,10 +4,8 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from dataclasses import dataclass, replace
-from typing import TYPE_CHECKING
 
-if TYPE_CHECKING:
-    from core.reporting.practice_model import NormalizedCheck
+from core.reporting.practice_types import NormalizedCheck
 
 
 @dataclass(frozen=True)

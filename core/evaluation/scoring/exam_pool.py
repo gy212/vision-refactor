@@ -39,7 +39,8 @@ from core.evaluation.templates import (
 )
 from core.evaluation.view_weights import normalized_pair
 from core.foundation.tasks import Cancelled, from_stopped
-from core.pose.extract import FORMAL, ParallelFlag, extract_pose_pair, formal_engine, pose_cache
+from core.pose.extract import FORMAL, formal_engine, pose_cache
+from core.pose.pair_extract import ParallelFlag, extract_pose_pair
 from core.pose.raw_series import extract_pose_raw_series, slice_pose_raw_series
 
 POSE_VARIANT = "heavy"  # 黑盒检测统一走精度最高的 heavy + pose33_v3 链路
