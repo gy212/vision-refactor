@@ -1,0 +1,46 @@
+# 架构优化任务池（Task Pool）
+
+状态图例：`[x]` 已闭环验证提交 · `[ ]` 待执行 · `[?]` 需产品/重大架构决策（暂挂起）
+
+## 一、可执行高价值治理批次
+
+- [x] **Batch 0 — 系统盘点与架构地图建立**：产出架构地图、依赖图、状态所有权地图、重复实现清单、ADR 与任务池。
+- [ ] **Batch 1 — SSOT 归一与死导入/类型缺陷清理**：
+  - 冻结包 `bundle_root()` 单一入口（`core/foundation/paths.py` → `core/media/ffmpeg.py`）
+  - 视角标签 `VIEW_LABELS`、`IDLE_PHASES`、`TERMINAL_STATUSES`、`VIDEO_SUFFIXES` 统一归口
+  - 清理 `usable_template`、`_pt2d`、`_iter_videos` 与 YOLO 后端重复常量
+  - 修复 `core/media/camera/pool.py` 8 处 `F821`、清理 `F401`/`F841`/无效 `noqa` 及无调用方残留别名
+- [ ] **Batch 2 — 消除全部嵌套三元与赋值 Lambda**：
+  - 清零 `.harness-baseline.json` 全部 10 键（11 处）`nested_ternary`
+  - 清零全仓 9 处 `ruff E731` 赋值 lambda
+- [ ] **Batch 3 — 核心库超体量模块高内聚拆分（`core/` 全部 ≤ 600 行）**：
+  - `core/pose/extract.py`（790L）拆出 `core/pose/pair_extract.py`
+  - `core/media/camera/pool.py`（707L）沿租约/池边界拆解
+  - `core/reporting/practice_model.py`（612L）拆出规范化/聚合边界
+  - `core/pose/backends/router.py`（603L）拆出路由契约常量/类型模块（同步消除后端常量重复）
+- [ ] **Batch 4 — 核心库 Fail-Fast 与可观测性治理（`core/` 21 文件 29 处 `silent_except` 清零）**：
+  - 逐点审视异常语义，窄化异常并接入 `logging` 结构化日志，清零 `core/` 全部静默吞异常
+- [ ] **Batch 5 — 桌面端与分析脚本 Fail-Fast 治理（`apps/tk/` + `analysis/` 16 文件 32 处 `silent_except` 清零）**：
+  - 逐点治理 Tk 控件/控制器清理与分析探针异常捕获，消除静默吞异常
+- [ ] **Batch 6 — 测试契约债务清零（`.harness-baseline.json` 降至 0）**：
+  - 消除 2 处 `test_private_import` 与 6 处 `test_vacuous_assertion`，`entry_ceiling` 归零
+- [ ] **Batch 7 — 离线分析与模拟脚本去重与降体量（全仓生产模块 0 个 > 600 行）**：
+  - 消除 `analysis/` 对 `core/pose` 常量与 `_write_csv`/`collect_env` 的重复，拆分 4 个超 600 行脚本（`offline_matching_profile.py`、`spike_yolo_baseline.py`、`calibrate_body_core.py`、`sim_exam_flow.py`）
+- [ ] **Batch 8 — 自动化防回归门禁固化与文档收口**：
+  - 补齐 `ruff.toml`、锁定 `.harness.json` `ratchet_ceiling: 0` 与 `atomic_io_allowed_paths`
+  - 扩充 `tests/test_architecture.py` 原语守护（`_MEIPASS` 单一入口等）
+  - 同步 `AGENTS.md` 代码地图与 `change.md`
+
+## 二、待确认事项（需产品/重大架构决策，本分支不擅自变更）
+
+- [?] **P-1：实验性 YOLO 后端是否下线归档**
+  - 现状：`core/pose/backends/yolo/`（~1,100 行）、`core/pose/backends/router.py`、`batch/batch_dual_compare.py --backend yolo` 及 `analysis/*yolo*` 已在 S5/S6 决议中裁定“默认链路保持 MediaPipe、UI/CLI No-Go”，但保留了 reopen 门禁与契约测试。
+  - 决策点：继续保留作为离线研发通道，或整体迁出/归档以大幅降低维护面？
+- [?] **P-2：历史文档断言型测试（`test_s3_calibration.py`、`test_s5_*`、`test_s6_*`、`test_tracking_issue_sync.py`）的存废**
+  - 现状：上述测试直接读取 `docs/*.md` 做字符串断言，触发 `square check` 约 20 条 `[WARNING][test_ungrounded_case]`，与 `specs/engineering_contract.md` 禁直读自然语言文档原则存在历史遗留冲突。
+  - 决策点：随 YOLO 决策归档删除，或保留作为项目治理审计记录？
+- [?] **P-3：测试套件超 800 行文件拆分与私有方法直调清理（`square check` 约 60 条测试侧 warning）**
+  - 现状：7 个测试文件超过 800 行（最大 `test_recording_postprocess.py` 1,897 行），另有 3 个临时命名测试文件（`test_adversarial_m1.py`、`test_m2_adversarial_stress.py`、`test_benchmark_probes.py`）及约 40 处测试直调私有方法 warning。
+  - 决策点：可在核心生产债务清零后作为独立测试治理专项分批推进。
+- [?] **P-4：`core/foundation/diag.py` 与标准 `logging` 两条观测通道是否统一**
+  - 现状：系统存在 `diag.event(...)`（JSONL 结构化录制/摄像头事件）与标准库 `logging`（业务/错误日志）两套观测通道；两者目前分工清晰（机器解析指标 vs 运维排错日志），若要合并需确认离线性能分析脚本对 JSONL 格式的依赖。
