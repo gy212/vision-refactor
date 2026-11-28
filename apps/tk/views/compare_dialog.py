@@ -25,7 +25,7 @@ from tkinter import (
 )
 
 from apps.tk.controllers.compare import CompareController, usable_template
-from apps.tk.views.widgets import CollapsibleSection, ProgressPanel, video_filetypes
+from apps.tk.views.widgets import CollapsibleSection, ProgressPanel, guarded_post, video_filetypes
 
 logger = logging.getLogger(__name__)
 
@@ -62,9 +62,7 @@ class CompareDialog:
         self.last_score: float | None = None
 
         # 后台线程只经 UiDispatcher 回到 Tk 线程；窗口已关时丢弃
-        self.controller = CompareController(
-            self, lambda cb: post(lambda: self._win.winfo_exists() and cb())
-        )
+        self.controller = CompareController(self, guarded_post(self._win, post))
         outer = ttk.Frame(self._win, padding=12)
         outer.pack(fill="both", expand=True)
         self._build_pool(outer)
@@ -114,17 +112,13 @@ class CompareDialog:
 
         pool_btns = ttk.Frame(pool_row)
         pool_btns.pack(side="left", fill="y", padx=(8, 0))
-        self.add_tpl_btn = ttk.Button(
-            pool_btns, text="添加模板…", command=self._add_templates
-        )
+        self.add_tpl_btn = ttk.Button(pool_btns, text="添加模板…", command=self._add_templates)
         self.add_tpl_btn.pack(fill="x")
         self.remove_tpl_btn = ttk.Button(
             pool_btns, text="移除选中", command=self._remove_selected_templates
         )
         self.remove_tpl_btn.pack(fill="x", pady=(6, 0))
-        self.clear_tpl_btn = ttk.Button(
-            pool_btns, text="清空", command=self._clear_templates
-        )
+        self.clear_tpl_btn = ttk.Button(pool_btns, text="清空", command=self._clear_templates)
         self.clear_tpl_btn.pack(fill="x", pady=(6, 0))
 
         self.build_tpl_btn = ttk.Button(
@@ -144,14 +138,10 @@ class CompareDialog:
         ttk.Entry(tgt_row, textvariable=self.target_video_var).grid(
             row=0, column=1, sticky="ew", padx=(8, 0)
         )
-        self.browse_target_btn = ttk.Button(
-            tgt_row, text="选择…", command=self._browse_target
-        )
+        self.browse_target_btn = ttk.Button(tgt_row, text="选择…", command=self._browse_target)
         self.browse_target_btn.grid(row=0, column=2, padx=(8, 0))
         tgt_row.columnconfigure(1, weight=1)
-        ttk.Label(tgt_row, text="线程数：").grid(
-            row=1, column=0, sticky="w", pady=(8, 0)
-        )
+        ttk.Label(tgt_row, text="线程数：").grid(row=1, column=0, sticky="w", pady=(8, 0))
         self.workers_spin = ttk.Spinbox(
             tgt_row, from_=1, to=16, textvariable=self.workers_var, width=6
         )
@@ -162,9 +152,7 @@ class CompareDialog:
         step3.pack(fill="x", pady=(12, 0))
         btn_row = ttk.Frame(step3)
         btn_row.pack(fill="x")
-        self.start_btn = ttk.Button(
-            btn_row, text="═══ 开始分析 ═══", command=self.start_compare
-        )
+        self.start_btn = ttk.Button(btn_row, text="═══ 开始分析 ═══", command=self.start_compare)
         self.start_btn.pack(side="left", fill="x", expand=True)
         self.stop_btn = ttk.Button(
             btn_row, text="停止", command=self.controller.stop, state="disabled"
@@ -272,9 +260,7 @@ class CompareDialog:
         try:
             workers = max(1, int(self.workers_var.get() or 1))
         except (TclError, TypeError, ValueError):
-            messagebox.showerror(
-                "配置错误", "线程数请输入 1 到 16 的整数。", parent=self._win
-            )
+            messagebox.showerror("配置错误", "线程数请输入 1 到 16 的整数。", parent=self._win)
             return
         self.controller.compare(templates, video, workers)
 
@@ -330,9 +316,7 @@ class CompareDialog:
         ):
             widget.configure(state=state)
         self.build_tpl_btn.configure(
-            state="normal"
-            if (not running and self._open_builder is not None)
-            else "disabled"
+            state="normal" if (not running and self._open_builder is not None) else "disabled"
         )
         if not running:
             self._progress.hide()
@@ -343,9 +327,7 @@ class CompareDialog:
         self.result_var.set("")
         self._clear_action_rows()
 
-    def show_scores(
-        self, actions: list[tuple[str, float]], match_info: str = ""
-    ) -> None:
+    def show_scores(self, actions: list[tuple[str, float]], match_info: str = "") -> None:
         """刷新综合分 + 逐动作成绩列表。actions = [(动作名, 0..1 分), ...]；综合分 = 各动作分平均。"""
         self._clear_action_rows()
         if not actions:

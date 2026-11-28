@@ -7,14 +7,20 @@
 
 | 指标 | Baseline (`a7caf10`) | 当前值 | 目标 |
 |---|---:|---:|---:|
-| `.harness-baseline.json` 登记键 / 违规总数 | 57 键 / 82 条 | 55 键 / 80 条 | 0 键 / 0 条 |
+| `.harness-baseline.json` 登记键 / 违规总数 | 57 键 / 82 条 | 45 键 / 69 条 | 0 键 / 0 条 |
 | `tests/test_architecture.py` 违规 | 0 | 0 | 0 |
 | `module_budget` 预警（> 600 行生产模块） | 8（`core/` 4 + `analysis/scripts` 4） | 9（含 `recorder.py` 格式化后 617L） | 0 |
-| `ruff check` 错误（非 `E402` 入口壳） | 32（8 `F821`, 14 `F401`, 9 `E731`, 1 `F841`） | 9（仅 `E731`） | 0 |
+| `ruff check` 错误（非 `E402` 入口壳） | 32（8 `F821`, 14 `F401`, 9 `E731`, 1 `F841`） | 0 | 0 |
 | `ruff check` `E402`（入口 `sys.path`） | 18 | 18 | 纳入 `ruff.toml` 显式管理 |
 | CI 门禁测试（golden + contract + arch） | 63 passed | 63 passed | 全绿零漂移 |
 
 ## 批次执行流水
+
+### Batch 2 — 消除全部嵌套三元与赋值 Lambda
+- **内容**：
+  1. 清零 `.harness-baseline.json` 全部 10 键（11 处）`anti_cheat_compression.nested_ternary`（`bench_annotate_metrics.py`、`practice_checks_dialog.py`、`practice.py`、`kick_quality.py`、`techeval/evaluate.py`、`yolo/adapter.py`、`evidence_selection.py`、`practice_model.py`、`reporting/text.py`），同步让 `practice_model.py` 复用 `VIEW_LABELS`。
+  2. 在 `apps/tk/views/widgets.py` 抽取共用 `guarded_post(win, post)` 收口 4 个弹窗重复的 `winfo_exists()` 投递守卫；消除 `apps/tk/app.py`、`benchmark_dialog.py`、`template_builder_dialog.py`、`core/services/templates.py` 全部 9 处 `E731`；将 `close_extra_budget_s` 归位至 `apps/tk/shutdown.py` 保持 `apps/tk/app.py` ≤ 300 行。
+- **验证**：`ruff check --select F,E731` 全仓 0 错；`square check .` 通过（基线 55→45 键 / 80→69 条）；CI 门禁 + 报告/黄金/证据测试 110 passed。
 
 ### Batch 1 — SSOT 归一与死导入/类型缺陷清理
 - **内容**：

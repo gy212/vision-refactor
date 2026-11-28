@@ -49,7 +49,12 @@ def _legacy_selection(check: NormalizedCheck, ref: str, catalog: dict) -> Eviden
     view = str(catalog.get(ref, {}).get("view", ref.partition(":")[0]))
     measurement = next((m for m in check.measurements if m.get("view") == view), {})
     observed = measurement.get("issueObserved")
-    purpose = "violation" if observed is True else "observation" if observed is False else "unknown"
+    if observed is True:
+        purpose = "violation"
+    elif observed is False:
+        purpose = "observation"
+    else:
+        purpose = "unknown"
     fusion = check.fusion or {}
     weights = fusion.get("effectiveWeights") or fusion.get("baseWeights") or {}
     return EvidenceSelection(

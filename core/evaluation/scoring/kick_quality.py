@@ -11,6 +11,7 @@
 
 校准旋钮（真实数据可调）：Q_BOUND / Q_PASS / 合格角。
 """
+
 from __future__ import annotations
 
 import numpy as np
@@ -19,22 +20,21 @@ from core.evaluation.body_sides import infer_kick_leg
 from core.pose.landmarks import L_ANKLE, L_HIP, L_KNEE, NOSE, R_ANKLE, R_HIP, R_KNEE
 
 # 校准旋钮
-Q_PASS = 0.6     # 高鞭：踢到腰（髋）高/夹角90°的合格分；踢到头（鼻）高=1.0
+Q_PASS = 0.6  # 高鞭：踢到腰（髋）高/夹角90°的合格分；踢到头（鼻）高=1.0
 MIN_VALID_FRAMES = 3
 PASS_ANGLE_DEG = 90.0  # 高鞭合格线：髋为顶点两踝张开角
 
 # 低鞭腿夹角评分旋钮（髋中点为顶点、站立腿↔踢腿两踝张开角，单位度）。
 # 实测三张到位低鞭腿 = 64/73/84°，用户口径：64~84 满分，超区间递减，≥90 直接 0。
-LOW_WHIP_FULL_MIN = 64.0   # 满分平台下界
-LOW_WHIP_FULL_MAX = 84.0   # 满分平台上界
+LOW_WHIP_FULL_MIN = 64.0  # 满分平台下界
+LOW_WHIP_FULL_MAX = 84.0  # 满分平台上界
 LOW_WHIP_ZERO_HIGH = 90.0  # 上侧归零角（劈叉过头/踢太高）
-LOW_WHIP_ZERO_LOW = 40.0   # 下侧归零角（踢得太低）
+LOW_WHIP_ZERO_LOW = 40.0  # 下侧归零角（踢得太低）
 
 
 def _y_up(lm_row: np.ndarray, idx: int) -> float:
     """up-positive 高度：图像 y 向下增大,取负使"越高越大"。"""
     return -float(lm_row[idx, 1])
-
 
 
 def _peak_frame(landmarks: np.ndarray, valid: np.ndarray, kick_ankle: int) -> int:
@@ -89,7 +89,10 @@ def _score_low_whip(lm, kick_ankle, kick_knee, stand_hip, stand_knee, wh) -> tup
         span = LOW_WHIP_FULL_MIN - LOW_WHIP_ZERO_LOW
         q = 1.0 - (LOW_WHIP_FULL_MIN - angle) / span if span > 1e-6 else 0.0
     q = float(np.clip(q, 0.0, 1.0))
-    return q, f"低鞭两腿张开角{angle:.0f}°({LOW_WHIP_FULL_MIN:.0f}~{LOW_WHIP_FULL_MAX:.0f}满分),质量{q:.2f}"
+    return (
+        q,
+        f"低鞭两腿张开角{angle:.0f}°({LOW_WHIP_FULL_MIN:.0f}~{LOW_WHIP_FULL_MAX:.0f}满分),质量{q:.2f}",
+    )
 
 
 def _score_high_whip(lm, kick_ankle, kick_knee, stand_hip, stand_knee, wh) -> tuple[float, str]:
@@ -118,7 +121,12 @@ def _height_map_score(lm, kick_ankle, stand_hip, stand_knee) -> tuple[float, str
         frac = 0.0 if abs(span) < 1e-6 else (ankle_h - knee_h) / span
         q = Q_PASS * float(np.clip(frac, 0.0, 1.0))
     q = float(np.clip(q, 0.0, 1.0))
-    level = "优秀(头平)" if ankle_h >= nose_h else ("合格(腰平)" if ankle_h >= hip_h else "未达腰平")
+    if ankle_h >= nose_h:
+        level = "优秀(头平)"
+    elif ankle_h >= hip_h:
+        level = "合格(腰平)"
+    else:
+        level = "未达腰平"
     return q, level
 
 
@@ -169,6 +177,7 @@ def score_kick_quality(
 
 def _demo() -> None:
     """合成峰值帧自检：只需踝/膝/髋/鼻的 y，其余填 0，valid 全 1。"""
+
     def frame(*, kick_ankle_y, stand_knee_y, stand_hip_y, nose_y, kick_side="L"):
         lm = np.zeros((33, 4), dtype=np.float32)
         ka, kk = (L_ANKLE, L_KNEE) if kick_side == "L" else (R_ANKLE, R_KNEE)
@@ -198,9 +207,11 @@ def _demo() -> None:
         """构造两腿张开角=deg 的峰值帧：髋中点(0.5,0.4)，站立踝正下方，踢腿踝按角度。
         用 width=height=1（正方形）自检，角度即几何张开角。"""
         import math
+
         hx, hy = 0.5, 0.4
         r = 0.3
         ang = math.radians(deg)
+
         # 峰值帧：踢腿踝在目标角度位置（此帧角度=deg，被 peak 选中）
         def mk(*, peak):
             lm = np.zeros((33, 4), dtype=np.float32)
@@ -213,6 +224,7 @@ def _demo() -> None:
                 # 非峰值帧：踢腿踝垂放在最低处（y 最大），不被选为峰值，且制造 x/y 位移
                 lm[L_ANKLE] = [hx - 0.02, hy + r + 0.2, 0, 0]
             return lm
+
         frames = [mk(peak=False) for _ in range(n - 1)]
         frames.append(mk(peak=True))
         return np.stack(frames), np.ones((n, 33), dtype=bool)

@@ -18,6 +18,7 @@ from core.evaluation.rules.sanda_v5 import (
     SEGMENT_LABELS,
     STANCES,
 )
+from core.media.segment_layout import VIEW_LABELS
 from core.reporting.saved_results import (
     MISSING_CHECKS_NOTE,
     saved_checks,
@@ -336,15 +337,12 @@ def group_checks_by_reason(checks: list[NormalizedCheck]) -> list[GroupedReason]
             for ref in item.evidence_refs:
                 if ":" in ref:
                     views.add(ref.split(":", 1)[0])
-        view_label = (
-            "正面/侧面"
-            if len(views) > 1
-            else (
-                {"front": "正面", "side": "侧面"}.get(next(iter(views)), "双视角")
-                if views
-                else "全部"
-            )
-        )
+        if len(views) > 1:
+            view_label = "正面/侧面"
+        elif views:
+            view_label = VIEW_LABELS.get(next(iter(views)), "双视角")
+        else:
+            view_label = "全部"
         grouped_list.append(
             GroupedReason(
                 reason=reason_text,

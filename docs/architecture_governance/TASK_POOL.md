@@ -10,9 +10,9 @@
   - 视角标签 `VIEW_LABELS`、`IDLE_PHASES`、`TERMINAL_STATUSES`、`VIDEO_SUFFIXES` 统一归口
   - 统一 `landmark_px`（`core/pose/landmarks.py`）与 `angle_deg`（`yolo/adapter.py`），解除 `services/__init__.py` 经 `templates.py` 的中转导入
   - 修复 `core/media/camera/pool.py` 8 处 `F821`、清零全仓 `F401`/`F841`/无效 `noqa` 及 `exam/clip.py` 无调用方历史别名
-- [ ] **Batch 2 — 消除全部嵌套三元与赋值 Lambda**：
+- [x] **Batch 2 — 消除全部嵌套三元与赋值 Lambda**：
   - 清零 `.harness-baseline.json` 全部 10 键（11 处）`nested_ternary`
-  - 清零全仓 9 处 `ruff E731` 赋值 lambda
+  - 清零全仓 9 处 `ruff E731` 赋值 lambda，抽离共用 `apps/tk/views/widgets.py::guarded_post` 收口 4 处弹窗投递守卫，将 `close_extra_budget_s` 归位至 `apps/tk/shutdown.py`
 - [ ] **Batch 3 — 核心库超体量模块高内聚拆分（`core/` 全部 ≤ 600 行）**：
   - `core/pose/extract.py`（790L）拆出 `core/pose/pair_extract.py`
   - `core/media/camera/pool.py`（692L）沿租约/池边界拆解

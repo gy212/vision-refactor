@@ -25,11 +25,19 @@ from core.foundation import TaskGroup, TaskHandle
 
 from apps.tk.dispatcher import UiDispatcher
 
-JOIN_TIMEOUT_S = (
-    3.0  # 基础等待预算；录后处理与台账回填的额外预算由 ``extra_budget_s`` 给出
-)
+JOIN_TIMEOUT_S = 3.0  # 基础等待预算；录后处理与台账回填的额外预算由 ``extra_budget_s`` 给出
 JOIN_SLICE_S = 0.05  # 每轮在 Tk 线程上最多阻塞的时长
 POLL_MS = 50
+
+
+def close_extra_budget_s(finalizer_budget_s: float, scorebooks: Any) -> float:
+    """考试裁剪、已移交台账（含刚移交的面板台账）的回填与落盘需要比基础预算更长的时间。"""
+    extra = finalizer_budget_s
+    if scorebooks.has_detached:
+        extra = max(extra, 8.0)
+    if scorebooks.has_processing:
+        extra = max(extra, 12.0)
+    return extra
 
 
 @dataclass(frozen=True)
@@ -48,9 +56,7 @@ class ShutdownSteps:
 class ShutdownCoordinator:
     """``request()`` 只生效一次；之后由 ``poll()`` 自行调度，直到 ``root.destroy()``。"""
 
-    def __init__(
-        self, root: Any, dispatcher: UiDispatcher, steps: ShutdownSteps
-    ) -> None:
+    def __init__(self, root: Any, dispatcher: UiDispatcher, steps: ShutdownSteps) -> None:
         self._root = root
         self._dispatcher = dispatcher
         self._steps = steps
@@ -77,9 +83,7 @@ class ShutdownCoordinator:
         _quietly(self._steps.prepare_workflows)
         self._dispatcher.close()
         self._steps.stop_session()
-        self.deadline = (
-            time.monotonic() + JOIN_TIMEOUT_S + float(self._steps.extra_budget_s())
-        )
+        self.deadline = time.monotonic() + JOIN_TIMEOUT_S + float(self._steps.extra_budget_s())
         self._release = self._tasks.spawn(
             "release",
             lambda _token: self._steps.release(),

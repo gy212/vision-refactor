@@ -411,20 +411,23 @@ def create_template_pair(
         if stop_evt is not None and stop_evt.is_set():
             raise InterruptedError("姿态特征提取已取消")
         video_path = Path(raw_video)
-        bounds_fn = lambda n_frames, fps, v=view: _pair_frame_bounds(
-            view=v,
-            n_frames=n_frames,
-            fps=fps,
-            start_s=start_s,
-            end_s=end_s,
-            frame_ranges=frame_ranges,
-        )
+
+        def _bounds(n_frames: int, fps: float, v: str = view) -> tuple[int, int]:
+            return _pair_frame_bounds(
+                view=v,
+                n_frames=n_frames,
+                fps=fps,
+                start_s=start_s,
+                end_s=end_s,
+                frame_ranges=frame_ranges,
+            )
+
         seg_feats, meta, quality, start_i, end_i, fps = _prepare_template_payload(
             video_path,
             pose_variant=pose_variant,
             auto_crop=False,
             validate_quality=True,
-            bounds_fn=bounds_fn,
+            bounds_fn=_bounds,
             progress_cb=progress_cb,
             stop_evt=stop_evt,
         )

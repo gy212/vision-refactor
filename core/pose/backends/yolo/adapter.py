@@ -430,11 +430,12 @@ def _read_series(
     with source, _cancelled_as_interrupted():
         m = source.meta
         out.fps, out.frame_count, out.width, out.height = m.fps, m.frame_count, m.width, m.height
-        end_i = (
-            int(end_frame)
-            if end_frame is not None
-            else (m.frame_count - 1 if m.frame_count > 0 else NO_END)
-        )
+        if end_frame is not None:
+            end_i = int(end_frame)
+        elif m.frame_count > 0:
+            end_i = m.frame_count - 1
+        else:
+            end_i = NO_END
         end_i = max(start_i, end_i)
         for frame in source:
             if frame.index > end_i:

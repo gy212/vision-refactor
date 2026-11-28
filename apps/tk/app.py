@@ -22,25 +22,13 @@ from apps.tk.controllers.practice import PracticeController
 from apps.tk.controllers.recording import RecordingController
 from apps.tk.controllers.session import SessionController, session_config
 from apps.tk.dispatcher import UiDispatcher
-from apps.tk.shutdown import ShutdownCoordinator, ShutdownSteps
+from apps.tk.shutdown import ShutdownCoordinator, ShutdownSteps, close_extra_budget_s
 from apps.tk.views.benchmark_dialog import BenchmarkDialog
 from apps.tk.views.compare_dialog import CompareDialog
 from apps.tk.views.exam_window import ExamWindow
 from apps.tk.views.main_window import MainWindow
 from apps.tk.views.settings_dialog import SettingsDialog
 from apps.tk.views.template_builder_dialog import TemplateBuilderDialog
-
-
-def close_extra_budget_s(
-    finalizer_budget_s: float, scorebooks: ScorebookRegistry
-) -> float:
-    """考试裁剪、已移交台账（含刚移交的面板台账）的回填与落盘需要比基础预算更长的时间。"""
-    extra = finalizer_budget_s
-    if scorebooks.has_detached:
-        extra = max(extra, 8.0)
-    if scorebooks.has_processing:
-        extra = max(extra, 12.0)
-    return extra
 
 
 class DesktopApp:
@@ -180,13 +168,19 @@ class DesktopApp:
             messagebox.showerror("打开失败", f"{title}创建失败：{exc}")
 
     def open_compare(self) -> None:
-        cb = lambda fn: self.open_template_builder(on_created=fn, pool_mode="single")
-        make = lambda: CompareDialog(self.root, self.ui.post, open_builder=cb)
-        self._open_dialog("compare", "动作比对窗口", make)
+        self._open_dialog(
+            "compare",
+            "动作比对窗口",
+            lambda: CompareDialog(
+                self.root,
+                self.ui.post,
+                open_builder=lambda fn: self.open_template_builder(
+                    on_created=fn, pool_mode="single"
+                ),
+            ),
+        )
 
-    def open_template_builder(
-        self, *, on_created: Any = None, pool_mode: str = "dual"
-    ) -> None:
+    def open_template_builder(self, *, on_created: Any = None, pool_mode: str = "dual") -> None:
         cb = self.recording.pools.add_created if on_created is None else on_created
         dlg = self._dialogs.get("template_builder")
         if dlg is not None and dlg.is_open():
@@ -197,30 +191,33 @@ class DesktopApp:
         if dlg is not None and dlg.is_busy():
             messagebox.showinfo("请稍候", "上一次模板生成正在停止收尾，请稍后再打开。")
             return
-        make = lambda: TemplateBuilderDialog(
-            self.root,
-            self.ui.post,
-            record_dir=self.recording.record_dir,
-            on_created=cb,
-            pool_mode=pool_mode,
+        self._open_dialog(
+            "template_builder",
+            "制作模板窗口",
+            lambda: TemplateBuilderDialog(
+                self.root,
+                self.ui.post,
+                record_dir=self.recording.record_dir,
+                on_created=cb,
+                pool_mode=pool_mode,
+            ),
         )
-        self._open_dialog("template_builder", "制作模板窗口", make)
 
     def open_settings(self) -> None:
         c = self.window.capture
-        make = lambda: SettingsDialog(
-            self.root,
-            self.ui.post,
-            current_pose=c.pose_var.get(),
-            hands_enabled=bool(c.enable_hands_var.get()),
+        self._open_dialog(
+            "settings",
+            "设置窗口",
+            lambda: SettingsDialog(
+                self.root,
+                self.ui.post,
+                current_pose=c.pose_var.get(),
+                hands_enabled=bool(c.enable_hands_var.get()),
+            ),
         )
-        self._open_dialog("settings", "设置窗口", make)
 
     def open_benchmark(self) -> None:
         c = self.window.capture
-        cfg = lambda: session_config(
-            self.modes.session_settings(self.session.collect_state())
-        )
         ctx = BenchmarkContext(
             cameras=self.cameras,
             session_active=self.session.active,
@@ -230,7 +227,9 @@ class DesktopApp:
             enable_hands=lambda: bool(c.enable_hands_var.get()),
             record_dir=self.recording.record_dir,
             post=self.ui.post,
-            session_config=cfg,
+            session_config=lambda: session_config(
+                self.modes.session_settings(self.session.collect_state())
+            ),
             preview=self.window.preview,
         )
         self._open_dialog(
@@ -242,20 +241,17 @@ class DesktopApp:
     # ------------------------------------------------------------------ 关窗
     def close(self) -> None:
         if self.shutdown is None:
-            self.shutdown = ShutdownCoordinator(
-                self.root, self.ui, self.shutdown_steps()
-            )
+            self.shutdown = ShutdownCoordinator(self.root, self.ui, self.shutdown_steps())
         self.shutdown.request()
 
     def shutdown_steps(self) -> ShutdownSteps:
         rec, live = self.recording, self.session.live
-        budget = lambda: close_extra_budget_s(
-            rec.service.finalizer.close_budget_s(), self.scorebooks
-        )
         return ShutdownSteps(
             prepare_workflows=self._close_workflows,
             stop_session=self._enter_closing,
-            extra_budget_s=budget,
+            extra_budget_s=lambda: close_extra_budget_s(
+                rec.service.finalizer.close_budget_s(), self.scorebooks
+            ),
             release=self._release_for_close,
             wait_session_idle=live.wait_idle,
             finalizer_idle=lambda: rec.service.finalizer.idle,

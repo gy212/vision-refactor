@@ -37,12 +37,9 @@ class PracticeChecksDialog:
         self._on_saved = on_saved
         self._bulk_updating = False
         self.groups: list[CheckGroup] = build_check_groups(stance)
-        self._all_ids: list[str] = [
-            item["id"] for group in self.groups for item in group.items
-        ]
+        self._all_ids: list[str] = [item["id"] for group in self.groups for item in group.items]
         self._group_ids: dict[str, tuple[str, ...]] = {
-            group.key: tuple(item["id"] for item in group.items)
-            for group in self.groups
+            group.key: tuple(item["id"] for item in group.items) for group in self.groups
         }
         self.vars: dict[str, BooleanVar] = {}
         self.group_frames: list[ttk.Labelframe] = []
@@ -80,18 +77,14 @@ class PracticeChecksDialog:
         canvas.configure(yscrollcommand=scroll.set)
         content = ttk.Frame(canvas, padding=(0, 0, 6, 0))
         window = canvas.create_window((0, 0), window=content, anchor="nw")
-        content.bind(
-            "<Configure>", lambda _e: canvas.configure(scrollregion=canvas.bbox("all"))
-        )
-        canvas.bind(
-            "<Configure>", lambda e: canvas.itemconfigure(window, width=e.width)
-        )
-        self._win.bind(
-            "<MouseWheel>",
-            lambda e: self._scroll_canvas(canvas, -1 if e.delta > 0 else 1)
-            if e.delta
-            else None,
-        )
+        content.bind("<Configure>", lambda _e: canvas.configure(scrollregion=canvas.bbox("all")))
+        canvas.bind("<Configure>", lambda e: canvas.itemconfigure(window, width=e.width))
+
+        def _on_mousewheel(event) -> None:
+            if event.delta:
+                self._scroll_canvas(canvas, -1 if event.delta > 0 else 1)
+
+        self._win.bind("<MouseWheel>", _on_mousewheel)
         self._win.bind("<Button-4>", lambda _e: self._scroll_canvas(canvas, -1))
         self._win.bind("<Button-5>", lambda _e: self._scroll_canvas(canvas, 1))
         return content

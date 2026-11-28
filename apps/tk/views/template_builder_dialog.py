@@ -35,6 +35,7 @@ from apps.tk.views.widgets import (
     ProgressPanel,
     SyncRangePanel,
     build_scrolled_text,
+    guarded_post,
     video_filetypes,
 )
 
@@ -86,9 +87,8 @@ class TemplateBuilderDialog:
         self.status_var = StringVar(value="请选择双摄录制目录或单个视频文件")
         self.progress_text_var = StringVar(value="")
 
-        guarded = lambda cb: post(lambda: self._win.winfo_exists() and cb())
         self.controller = (controller_factory or TemplateBuilderController)(
-            self, guarded
+            self, guarded_post(self._win, post)
         )
 
         outer = ttk.Frame(self._win, padding=12)
@@ -150,13 +150,9 @@ class TemplateBuilderDialog:
         box.pack(fill="x")
         row = ttk.Frame(box)
         row.pack(fill="x")
-        self.pick_dir_btn = ttk.Button(
-            row, text="选择双摄录制目录…", command=self._choose_dir
-        )
+        self.pick_dir_btn = ttk.Button(row, text="选择双摄录制目录…", command=self._choose_dir)
         self.pick_dir_btn.pack(side="left")
-        self.pick_file_btn = ttk.Button(
-            row, text="选择单视频…", command=self._choose_file
-        )
+        self.pick_file_btn = ttk.Button(row, text="选择单视频…", command=self._choose_file)
         self.pick_file_btn.pack(side="left", padx=(8, 0))
         ttk.Label(row, text="单视频视角：").pack(side="left", padx=(16, 4))
         self.single_view_combo = ttk.Combobox(
@@ -167,9 +163,7 @@ class TemplateBuilderDialog:
             width=14,
         )
         self.single_view_combo.pack(side="left")
-        self.single_view_combo.bind(
-            "<<ComboboxSelected>>", self._on_single_view_changed
-        )
+        self.single_view_combo.bind("<<ComboboxSelected>>", self._on_single_view_changed)
         ttk.Label(
             box, textvariable=self.source_info_var, foreground="#444444", wraplength=760
         ).pack(anchor="w", pady=(6, 0))
@@ -216,9 +210,7 @@ class TemplateBuilderDialog:
             width=28,
         )
         self.action_combo.pack(side="left", fill="x", expand=True, padx=(6, 0))
-        self.action_name_var.trace_add(
-            "write", lambda *_args: self._refresh_output_hint()
-        )
+        self.action_name_var.trace_add("write", lambda *_args: self._refresh_output_hint())
 
         self.output_hint_label = ttk.Label(
             box, textvariable=self.output_hint_var, foreground="#555555", wraplength=760
@@ -269,9 +261,7 @@ class TemplateBuilderDialog:
 
         btn_row = ttk.Frame(box)
         btn_row.pack(fill="x")
-        self.generate_btn = ttk.Button(
-            btn_row, text="开始生成", command=self.start_generate
-        )
+        self.generate_btn = ttk.Button(btn_row, text="开始生成", command=self.start_generate)
         self.generate_btn.pack(side="left", fill="x", expand=True)
         self.stop_btn = ttk.Button(
             btn_row, text="停止", command=self.controller.stop, state="disabled"
@@ -294,9 +284,7 @@ class TemplateBuilderDialog:
     def _selected_single_view(self) -> str:
         return _SINGLE_VIEW_MAP.get(self.single_view_label_var.get(), "front")
 
-    def _load_with(
-        self, picker: Callable[[], str], loader: Callable[[str], Any]
-    ) -> None:
+    def _load_with(self, picker: Callable[[], str], loader: Callable[[str], Any]) -> None:
         if self.controller.busy:
             return
         path = picker()
@@ -354,9 +342,7 @@ class TemplateBuilderDialog:
 
     def _schedule_preview(self) -> None:
         self._cancel_preview_debounce()
-        self._preview_after_id = self._win.after(
-            _PREVIEW_DEBOUNCE_MS, self._render_preview
-        )
+        self._preview_after_id = self._win.after(_PREVIEW_DEBOUNCE_MS, self._render_preview)
 
     def _cancel_preview_debounce(self) -> None:
         if self._preview_after_id is not None:
@@ -422,9 +408,7 @@ class TemplateBuilderDialog:
             if self._auto_add_forced_off:
                 self.auto_add_var.set(self._saved_auto_add)
                 self._auto_add_forced_off = False
-            self.auto_add_check.configure(
-                state="disabled" if self._running else "normal"
-            )
+            self.auto_add_check.configure(state="disabled" if self._running else "normal")
             self.auto_add_hint_var.set("")
         if self._pool_mode == "single" and is_dual_dir:
             self.compare_backfill_frame.pack(side="left")
@@ -481,15 +465,10 @@ class TemplateBuilderDialog:
         self.generate_btn.configure(state=state)
         self.stop_btn.configure(state="normal" if running else "disabled")
         for widget in self._lockable_widgets:
-            if (
-                widget in (self.single_view_combo, self.compare_backfill_combo)
-                and not running
-            ):
+            if widget in (self.single_view_combo, self.compare_backfill_combo) and not running:
                 widget.configure(state="readonly")
             elif widget in self._range_widgets and not running:
-                widget.configure(
-                    state="normal" if self.controller.metas else "disabled"
-                )
+                widget.configure(state="normal" if self.controller.metas else "disabled")
             else:
                 widget.configure(state=state)
         if not running:
@@ -515,9 +494,7 @@ class TemplateBuilderDialog:
             self.compare_backfill_var.get(),
         )
         if cb is not None and auto_add:
-            picked = filter_backfill_results(
-                results, pool_mode=pool_mode, backfill_choice=choice
-            )
+            picked = filter_backfill_results(results, pool_mode=pool_mode, backfill_choice=choice)
             if picked:
                 cb(picked)
 

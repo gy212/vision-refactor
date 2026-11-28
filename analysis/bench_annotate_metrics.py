@@ -82,7 +82,9 @@ def _torch_env() -> dict[str, Any]:
         env["torch"] = torch.__version__
         env["torch_cuda_version"] = getattr(torch.version, "cuda", None)
         env["torch_cuda_available"] = bool(torch.cuda.is_available())
-        env["torch_cuda_device_count"] = int(torch.cuda.device_count()) if torch.cuda.is_available() else 0
+        env["torch_cuda_device_count"] = (
+            int(torch.cuda.device_count()) if torch.cuda.is_available() else 0
+        )
         env["torch_cuda_device_name"] = (
             torch.cuda.get_device_name(0) if torch.cuda.is_available() else None
         )
@@ -169,7 +171,9 @@ def _percentile_ms(values_sec: tuple[float, ...] | list[float], pct: float) -> f
     return round(float(np.percentile(arr_ms, pct)), 3)
 
 
-def _latency_stats(prefix: str, values_sec: tuple[float, ...] | list[float]) -> dict[str, float | None]:
+def _latency_stats(
+    prefix: str, values_sec: tuple[float, ...] | list[float]
+) -> dict[str, float | None]:
     return {
         f"{prefix}_p50": _percentile_ms(values_sec, 50),
         f"{prefix}_p90": _percentile_ms(values_sec, 90),
@@ -182,11 +186,12 @@ def timing_metrics(
     timed: FrameLoopStats,
     warmup: FrameLoopStats,
 ) -> dict[str, Any]:
-    cold_first_infer = (
-        warmup.infer_latencies_sec[0]
-        if warmup.infer_latencies_sec
-        else (warmup.wall_latencies_sec[0] if warmup.wall_latencies_sec else None)
-    )
+    if warmup.infer_latencies_sec:
+        cold_first_infer = warmup.infer_latencies_sec[0]
+    elif warmup.wall_latencies_sec:
+        cold_first_infer = warmup.wall_latencies_sec[0]
+    else:
+        cold_first_infer = None
     cold_first_annotate = warmup.wall_latencies_sec[0] if warmup.wall_latencies_sec else None
     return {
         "frames": timed.frames,

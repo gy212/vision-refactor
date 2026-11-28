@@ -1,6 +1,7 @@
 # -*- coding: utf-8 -*-
 """关窗流程：组合根注入给 ``ShutdownCoordinator`` 的步骤（停会话、禁用录制、收尾片段、取消后处理、释放摄像头、
 回填并关闭台账），以及有界等待后销毁窗口。取代 test_app_ui_lifecycle 中的关窗用例。"""
+
 from __future__ import annotations
 
 import threading
@@ -81,17 +82,27 @@ def test_close_permanently_closes_camera_pool(root):
 def test_close_poll_window_disables_recording_controls_and_rejects_toggle(root):
     app = _closing_app(root)
     release_prepare = threading.Event()
-    app.cameras.service = CameraService(pool=SimpleNamespace(
-        release_all=lambda: None, close=lambda: release_prepare.wait(2.0), wait_released=lambda _timeout: True,
-    ))
+    app.cameras.service = CameraService(
+        pool=SimpleNamespace(
+            release_all=lambda: None,
+            close=lambda: release_prepare.wait(2.0),
+            wait_released=lambda _timeout: True,
+        )
+    )
     queued = attach_queued_close(app)
     panel = app.window.recording
     try:
         app.close()
         assert app.shutdown.releasing
         assert queued.after_calls[0][0] == shutdown.POLL_MS
-        controls = (panel.record_btn, panel.record_stop_btn, panel.auto_compare_scale, panel.record_skeleton_check,
-                    panel.record_dir_entry, panel.record_dir_btn)
+        controls = (
+            panel.record_btn,
+            panel.record_stop_btn,
+            panel.auto_compare_scale,
+            panel.record_skeleton_check,
+            panel.record_dir_entry,
+            panel.record_dir_btn,
+        )
         assert all(str(control.cget("state")) == "disabled" for control in controls)
         app.recording.toggle()
         assert app.recording.service.snapshot().segment is None
@@ -101,7 +112,9 @@ def test_close_poll_window_disables_recording_controls_and_rejects_toggle(root):
     assert not app.shutdown.releasing
 
 
-def test_close_waits_for_single_camera_transcode_without_blocking_tk_loop(root, monkeypatch, tmp_path):
+def test_close_waits_for_single_camera_transcode_without_blocking_tk_loop(
+    root, monkeypatch, tmp_path
+):
     entered, finish = _blocking_transcode(monkeypatch)
     app = _single_recording_app(root, tmp_path)
     app.recording.end()
@@ -123,7 +136,9 @@ def test_close_waits_for_single_camera_transcode_without_blocking_tk_loop(root, 
 def test_close_destroys_window_after_bounded_deadline(root, monkeypatch):
     finalizer = FinalizerDouble()
     finalizer.busy = True
-    app = _closing_app(root, finalizer, live=FakeLive("running", ends_on_stop=False))   # 会话线程一直不结束
+    app = _closing_app(
+        root, finalizer, live=FakeLive("running", ends_on_stop=False)
+    )  # 会话线程一直不结束
     clock = [0.0]
     monkeypatch.setattr(shutdown.time, "monotonic", lambda: clock[0])
     queued = attach_queued_close(app)
@@ -204,14 +219,18 @@ def test_close_flush_backfills_scorebook_updates_posted_during_close(root, monke
     applied: list[str] = []
     # 关窗时已移交的台账仍需回填
     app.scorebooks = app.workflows.scorebooks = SimpleNamespace(
-        apply=lambda update: applied.append(update.segment_id), has_detached=True, has_processing=False,
+        apply=lambda update: applied.append(update.segment_id),
+        has_detached=True,
+        has_processing=False,
         close_all=lambda: None,
     )
     monkeypatch.setattr(shutdown.time, "monotonic", lambda: 0.0)
     queued = attach_queued_close(app)
     app.close()
     app.shutdown.join_release(1.0)
-    app.recording.post_update(SegmentUpdate("record_late", "completed", "done", combined_percent=80))
+    app.recording.post_update(
+        SegmentUpdate("record_late", "completed", "done", combined_percent=80)
+    )
     finalizer.busy = False
     _delay, poll = queued.after_calls.pop(0)
     poll()
@@ -290,7 +309,7 @@ def test_close_deadline_is_set_before_blocking_cancel_work(root, tmp_path):
 
 
 def test_close_extra_budget_covers_exam_backfill():
-    from apps.tk.app import close_extra_budget_s
+    from apps.tk.shutdown import close_extra_budget_s
 
     registry = SimpleNamespace(has_detached=False, has_processing=False)
     assert close_extra_budget_s(1.5, registry) == 1.5
@@ -332,19 +351,34 @@ def test_app_close_registers_open_panel_scorebook_for_flush_close(tmp_path):
     modes: list[bool] = []
     announcer_closed: list[str] = []
     host = SimpleNamespace(
-        exam_scorebooks=registry, workflows=WorkflowHost(registry), set_exam_mode=modes.append,
+        exam_scorebooks=registry,
+        workflows=WorkflowHost(registry),
+        set_exam_mode=modes.append,
         lock_manual_record=lambda _locked: None,
         exam_ports=lambda *, ui, announcer: WorkflowPorts(
-            recorder=SimpleNamespace(), occupancy=SimpleNamespace(arm=lambda _armed: None),
-            announcer=announcer, ui=ui,
+            recorder=SimpleNamespace(),
+            occupancy=SimpleNamespace(arm=lambda _armed: None),
+            announcer=announcer,
+            ui=ui,
         ),
         exam_closed=lambda c: setattr(host, "exam_panel", None) if host.exam_panel is c else None,
     )
-    view = SimpleNamespace(status="", set_roi=lambda _roi: None, set_phase=lambda _t: None,
-                           set_present=lambda _t: None, is_open=lambda: True, destroy=lambda: None)
+    view = SimpleNamespace(
+        status="",
+        set_roi=lambda _roi: None,
+        set_phase=lambda _t: None,
+        set_present=lambda _t: None,
+        is_open=lambda: True,
+        destroy=lambda: None,
+    )
     view.set_status = lambda text: setattr(view, "status", text)
-    panel = ExamController(host, view, prefs={}, restore=False,
-                           announcer=SimpleNamespace(close=lambda: announcer_closed.append("close")))
+    panel = ExamController(
+        host,
+        view,
+        prefs={},
+        restore=False,
+        announcer=SimpleNamespace(close=lambda: announcer_closed.append("close")),
+    )
     panel.session.phase = "completed"
     panel.scorebook = book
     host.exam_panel = panel

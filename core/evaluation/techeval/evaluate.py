@@ -1,5 +1,6 @@
 # -*- coding: utf-8 -*-
 """技术指标的视频级编排：提取姿态与视角分数、切正侧段、逐项评估并补齐契约，产出 ``TechEvalResult`` 或 JSON 字典。"""
+
 from __future__ import annotations
 
 from dataclasses import replace
@@ -26,7 +27,13 @@ from core.evaluation.techeval.force_sequence import eval_force_sequence
 from core.evaluation.techeval.retract import eval_retract_speed_side
 from core.evaluation.techeval.wrist import eval_wrist_angle
 from core.foundation import to_jsonable
-from core.pose import DEFAULT_VALID_CONF_THR, MEDIAPIPE_VALIDITY_POLICY, GapPolicy, formal_end_frame, formal_sequence
+from core.pose import (
+    DEFAULT_VALID_CONF_THR,
+    MEDIAPIPE_VALIDITY_POLICY,
+    GapPolicy,
+    formal_end_frame,
+    formal_sequence,
+)
 
 
 def extract_pose_and_view_scores(
@@ -93,7 +100,9 @@ def _slice(arr: np.ndarray, seg, empty_shape: tuple, dtype) -> np.ndarray:
     return arr[slice(seg[0], seg[1] + 1)] if seg is not None else np.zeros(empty_shape, dtype=dtype)
 
 
-def _indicators(landmarks, full_mask, front_seg, side_seg, fps: float, stance: str) -> dict[str, Any]:
+def _indicators(
+    landmarks, full_mask, front_seg, side_seg, fps: float, stance: str
+) -> dict[str, Any]:
     """各项指标（未补契约）；缺正面或侧面段的项给出"无法判定"。"""
     front_lm = _slice(landmarks, front_seg, (0, 33, 4), np.float32)
     side_lm = _slice(landmarks, side_seg, (0, 33, 4), np.float32)
@@ -101,7 +110,9 @@ def _indicators(landmarks, full_mask, front_seg, side_seg, fps: float, stance: s
     side_mask = _slice(full_mask, side_seg, (0, 33), bool)
     # 重心评估：方案1+2（侧面优先）+ 方案3（CoM分段质心）
     if side_seg is not None:
-        cog_side, cog_com = eval_cog_side_prefer_punch_windows(side_lm, fps=fps, use_com=True, valid_mask=side_mask)
+        cog_side, cog_com = eval_cog_side_prefer_punch_windows(
+            side_lm, fps=fps, use_com=True, valid_mask=side_mask
+        )
     else:
         cog_side = IndicatorResult(status="无法判定", reason="侧面段缺失")
         # 无侧面段时，全段使用CoM评估作为参考
@@ -110,17 +121,41 @@ def _indicators(landmarks, full_mask, front_seg, side_seg, fps: float, stance: s
         cog_front = eval_cog_front(front_lm, fps=fps, stance=str(stance), valid_mask=front_mask)
     else:
         cog_front = IndicatorResult(status="无法判定", reason="正面段缺失")
-    retract = eval_retract_speed_side(side_lm, fps=fps, valid_mask=side_mask) if side_seg is not None else IndicatorResult(status="无法判定", reason="侧面段缺失")
+    retract = (
+        eval_retract_speed_side(side_lm, fps=fps, valid_mask=side_mask)
+        if side_seg is not None
+        else IndicatorResult(status="无法判定", reason="侧面段缺失")
+    )
     if side_seg is not None:
         wrist_src, wrist_mask = side_lm, side_mask
     else:
         wrist_src, wrist_mask = front_lm, front_mask
-    wrist = eval_wrist_angle(wrist_src, fps=fps, valid_mask=wrist_mask) if wrist_src.size != 0 else IndicatorResult(status="无法判定", reason="无有效帧")
-    force = eval_force_sequence(front_lm, side_lm, fps=fps, stance=str(stance),
-                                front_valid_mask=front_mask, side_valid_mask=side_mask)
-    return {"cog_side": cog_side, "cog_front": cog_front, "cog_final": cog_side if cog_side.status != "无法判定" else cog_front,
-            "cog_com": cog_com, "retract": retract, "wrist": wrist, "force": force,
-            "front_mask": front_mask, "side_mask": side_mask, "wrist_mask": wrist_mask, "wrist_empty": wrist_src.size == 0}
+    wrist = (
+        eval_wrist_angle(wrist_src, fps=fps, valid_mask=wrist_mask)
+        if wrist_src.size != 0
+        else IndicatorResult(status="无法判定", reason="无有效帧")
+    )
+    force = eval_force_sequence(
+        front_lm,
+        side_lm,
+        fps=fps,
+        stance=str(stance),
+        front_valid_mask=front_mask,
+        side_valid_mask=side_mask,
+    )
+    return {
+        "cog_side": cog_side,
+        "cog_front": cog_front,
+        "cog_final": cog_side if cog_side.status != "无法判定" else cog_front,
+        "cog_com": cog_com,
+        "retract": retract,
+        "wrist": wrist,
+        "force": force,
+        "front_mask": front_mask,
+        "side_mask": side_mask,
+        "wrist_mask": wrist_mask,
+        "wrist_empty": wrist_src.size == 0,
+    }
 
 
 def _with_contracts(r: dict[str, Any], full_mask, front_seg, side_seg) -> dict[str, Any]:
@@ -128,19 +163,36 @@ def _with_contracts(r: dict[str, Any], full_mask, front_seg, side_seg) -> dict[s
     front_mask, side_mask = r["front_mask"], r["side_mask"]
     masks = [m for m in (front_mask, side_mask) if m is not None and m.shape[0] > 0]
     force_mask = np.concatenate(masks, axis=0) if masks else None
-    cog_side = attach_contract(r["cog_side"], COG_REQUIRED_INDICES, mask=side_mask if side_seg is not None else None)
+    cog_side = attach_contract(
+        r["cog_side"], COG_REQUIRED_INDICES, mask=side_mask if side_seg is not None else None
+    )
+    if side_seg is not None and cog_side.status != "无法判定":
+        cog_final_mask = side_mask
+    elif front_seg is not None:
+        cog_final_mask = front_mask
+    else:
+        cog_final_mask = None
+    if r["cog_com"] is None:
+        cog_com = None
+    else:
+        cog_com_mask = side_mask if side_seg is not None else full_mask
+        cog_com = attach_contract(r["cog_com"], COG_COM_REQUIRED_INDICES, mask=cog_com_mask)
     out = {
         "cog_side": cog_side,
-        "cog_front": attach_contract(r["cog_front"], COG_REQUIRED_INDICES, mask=front_mask if front_seg is not None else None),
-        # cog_final 跟随被采用的视角口径。
-        "cog_final": attach_contract(
-            r["cog_final"], COG_REQUIRED_INDICES,
-            mask=(side_mask if (side_seg is not None and cog_side.status != "无法判定") else (front_mask if front_seg is not None else None)),
+        "cog_front": attach_contract(
+            r["cog_front"], COG_REQUIRED_INDICES, mask=front_mask if front_seg is not None else None
         ),
-        "cog_com": None if r["cog_com"] is None else attach_contract(
-            r["cog_com"], COG_COM_REQUIRED_INDICES, mask=(side_mask if side_seg is not None else full_mask)),
-        "retract": attach_contract(r["retract"], RETRACT_REQUIRED_INDICES, mask=side_mask if side_seg is not None else None),
-        "wrist": attach_contract(r["wrist"], WRIST_REQUIRED_INDICES, mask=(None if r["wrist_empty"] else r["wrist_mask"])),
+        # cog_final 跟随被采用的视角口径。
+        "cog_final": attach_contract(r["cog_final"], COG_REQUIRED_INDICES, mask=cog_final_mask),
+        "cog_com": cog_com,
+        "retract": attach_contract(
+            r["retract"], RETRACT_REQUIRED_INDICES, mask=side_mask if side_seg is not None else None
+        ),
+        "wrist": attach_contract(
+            r["wrist"],
+            WRIST_REQUIRED_INDICES,
+            mask=(None if r["wrist_empty"] else r["wrist_mask"]),
+        ),
         "force": attach_contract(r["force"], FORCE_REQUIRED_INDICES, mask=force_mask),
     }
     return out
@@ -170,7 +222,12 @@ def evaluate_arrays(
     mask_thr = float(meta.get("valid_conf_thr") or DEFAULT_VALID_CONF_THR)
     full_mask = resolve_mask(landmarks, valid_mask, mask_thr)
     front_seg, side_seg, view_mode = _segments(int(landmarks.shape[0]), view_scores, fps, view_hint)
-    r = _with_contracts(_indicators(landmarks, full_mask, front_seg, side_seg, fps, stance), full_mask, front_seg, side_seg)
+    r = _with_contracts(
+        _indicators(landmarks, full_mask, front_seg, side_seg, fps, stance),
+        full_mask,
+        front_seg,
+        side_seg,
+    )
     if not keep_detail:
         r = {k: _strip(v) for k, v in r.items()}
     return TechEvalResult(
@@ -198,7 +255,9 @@ def evaluate_video_assets(
     view_hint: str = "auto",
     valid_mask: np.ndarray | None = None,
 ) -> tuple[TechEvalResult, np.ndarray, np.ndarray, dict[str, Any]]:
-    landmarks, view_scores, meta = extract_pose_and_view_scores(video_path, pose_variant=str(pose_variant))
+    landmarks, view_scores, meta = extract_pose_and_view_scores(
+        video_path, pose_variant=str(pose_variant)
+    )
     res = evaluate_arrays(
         landmarks,
         view_scores,
@@ -221,7 +280,11 @@ def evaluate_video_detail(
     valid_mask: np.ndarray | None = None,
 ) -> TechEvalResult:
     res, _lm, _vs, _meta = evaluate_video_assets(
-        video_path, pose_variant=pose_variant, stance=stance, view_hint=view_hint, valid_mask=valid_mask
+        video_path,
+        pose_variant=pose_variant,
+        stance=stance,
+        view_hint=view_hint,
+        valid_mask=valid_mask,
     )
     return res
 
@@ -235,7 +298,11 @@ def evaluate_video(
     valid_mask: np.ndarray | None = None,
 ) -> TechEvalResult:
     detail = evaluate_video_detail(
-        video_path, pose_variant=pose_variant, stance=stance, view_hint=view_hint, valid_mask=valid_mask
+        video_path,
+        pose_variant=pose_variant,
+        stance=stance,
+        view_hint=view_hint,
+        valid_mask=valid_mask,
     )
     return TechEvalResult(
         video_path=str(video_path),
@@ -263,15 +330,23 @@ def evaluate_video_full(
     valid_mask: np.ndarray | None = None,
 ) -> dict[str, Any]:
     res, _landmarks, _view_scores, meta = evaluate_video_assets(
-        video_path, pose_variant=pose_variant, stance=stance, view_hint=view_hint, valid_mask=valid_mask
+        video_path,
+        pose_variant=pose_variant,
+        stance=stance,
+        view_hint=view_hint,
+        valid_mask=valid_mask,
     )
     return {
         "video_path": str(video_path),
         "pose_variant": str(pose_variant),
         "fps": float(res.fps),
         "view_mode": str(res.view_mode),
-        "front_segment": None if res.front_segment is None else [int(res.front_segment[0]), int(res.front_segment[1])],
-        "side_segment": None if res.side_segment is None else [int(res.side_segment[0]), int(res.side_segment[1])],
+        "front_segment": None
+        if res.front_segment is None
+        else [int(res.front_segment[0]), int(res.front_segment[1])],
+        "side_segment": None
+        if res.side_segment is None
+        else [int(res.side_segment[0]), int(res.side_segment[1])],
         "meta": meta,
         "cog_side": to_jsonable(res.cog_side),
         "cog_front": to_jsonable(res.cog_front),

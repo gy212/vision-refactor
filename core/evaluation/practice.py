@@ -245,13 +245,11 @@ def _fuse(
     else:
         c["reason"] = "正侧加权证据接近，暂不能确定，请教师复核"
         return
-    c["reason"] = (
-        "按动作与检查项权重、有效帧比例融合；权重待标定"
-        if c["fusion"]["method"] == "weighted_support"
-        else "本项按"
-        + ("正面" if weights["front"] else "侧面")
-        + "的检查结果判断；不要求另一面也单独判断这一项"
-    )
+    if c["fusion"]["method"] == "weighted_support":
+        c["reason"] = "按动作与检查项权重、有效帧比例融合；权重待标定"
+    else:
+        primary_label = "正面" if weights["front"] else "侧面"
+        c["reason"] = f"本项按{primary_label}的检查结果判断；不要求另一面也单独判断这一项"
 
 
 def _evaluate_check(
@@ -456,13 +454,12 @@ def _summarize_practice(
     """根据检查结果与重复次数生成练习总评状态、摘要与次数记录。"""
     unable = any(c["status"] == "unable" for c in checks)
     issues = any(c["status"] == "candidate" for c in checks)
-    summary = (
-        "规则检查发现待教师确认的问题"
-        if issues
-        else "证据不足，请重新录制"
-        if unable
-        else "已检查项目未发现明显问题，不代表全部项目合格"
-    )
+    if issues:
+        summary = "规则检查发现待教师确认的问题"
+    elif unable:
+        summary = "证据不足，请重新录制"
+    else:
+        summary = "已检查项目未发现明显问题，不代表全部项目合格"
     repetitions = _repetitions(action, diagnostics)
     if repetitions is not None and repetitions["detected"] != repetitions["expected"]:
         summary += f"；检测到 {repetitions['detected']} 次动作，应做 {repetitions['expected']} 次"
