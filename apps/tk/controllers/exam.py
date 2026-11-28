@@ -192,6 +192,7 @@ class ExamController:
         try:
             roi = tuple(float(v) for v in values())
         except Exception:
+            _logger.debug("解析考试 ROI 数值失败", exc_info=True)
             self.view.error("ROI", "ROI 数值无效")
             return False
         problem = roi_problem(roi)
@@ -203,6 +204,7 @@ class ExamController:
         try:
             rotate = int(self.host.exam_primary_rotation())
         except Exception:
+            _logger.debug("读取考试主摄旋转角度失败，按 0° 保存", exc_info=True)
             rotate = 0
         PreferenceStore().update({EXAM_ROI: self.roi, EXAM_ROI_ROTATE: rotate})
         self.view.set_roi(self.roi)

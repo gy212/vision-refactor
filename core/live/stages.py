@@ -191,6 +191,7 @@ class OnlineMatchStage:
             templates = load_template_library(templates_dir() / "online")
             self._matcher = OnlineActionMatcher(templates, on_result) if templates else None
         except Exception:
+            _logger.warning("加载在线动作模板库失败，已禁用实时动作识别", exc_info=True)
             self._matcher = None
 
     def process(self, packet: FramePacket, ctx: StageContext) -> FramePacket:

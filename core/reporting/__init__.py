@@ -14,6 +14,7 @@ from core.reporting.practice_model import (
     group_checks_by_reason,
 )
 from core.reporting.practice_types import (
+    REVIEW_LABELS,
     STATUS_LABELS,
     STATUS_STYLE,
     GroupedReason,
@@ -36,6 +37,7 @@ __all__ = [
     "NormalizedReportModel",
     "PhaseTimelineItem",
     "EvidenceSelection",
+    "REVIEW_LABELS",
     "ReportHeader",
     "ReportRenderer",
     "STATUS_LABELS",

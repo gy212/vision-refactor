@@ -17,7 +17,14 @@ STATUS_LABELS: Mapping[str, str] = MappingProxyType(
     }
 )
 
-# Style A 状态视觉令牌唯一事实来源（HTML 报告图标/时间线与桌面结果页共用）。
+REVIEW_LABELS: Mapping[str, str] = MappingProxyType(
+    {
+        "confirmed": "教师已确认",
+        "revoked": "教师已撤销",
+    }
+)
+
+# Style A 状态视觉令牌唯一事实来源（HTML 报告图标/时间线、图标脚本与桌面结果页共用）。
 STATUS_STYLE: Mapping[str, Mapping[str, str]] = MappingProxyType(
     {
         "candidate": MappingProxyType(
@@ -49,7 +56,7 @@ STATUS_STYLE: Mapping[str, Mapping[str, str]] = MappingProxyType(
                 "fg": "#6B7280",
                 "bg": "#F9FAFB",
                 "border": "#E5E7EB",
-                "text": "教师已撤销",
+                "text": REVIEW_LABELS["revoked"],
             }
         ),
     }

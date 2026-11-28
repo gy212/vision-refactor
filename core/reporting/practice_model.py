@@ -19,6 +19,7 @@ from core.evaluation.rules.sanda_v5 import (
 )
 from core.media.segment_layout import VIEW_LABELS
 from core.reporting.practice_types import (
+    REVIEW_LABELS,
     STATUS_LABELS,
     GroupedReason,
     HeadlineSummary,
@@ -36,7 +37,6 @@ from core.reporting.saved_results import (
 )
 from core.reporting.text import format_fusion
 
-_REVIEW_LABELS = {"confirmed": "教师已确认", "revoked": "教师已撤销"}
 _RERECORD_HINT = " 请重新录制：全身及拳脚入画、光线充足、减少遮挡，保留开始和结束实战式。"
 
 
@@ -279,7 +279,7 @@ def _normalize_check(cid: str, c: dict, audit_logs: list[dict]) -> NormalizedChe
         status=status,
         status_display=STATUS_LABELS[status],
         review=review,
-        review_display=_REVIEW_LABELS.get(review, ""),
+        review_display=REVIEW_LABELS.get(review, ""),
         reason=reason,
         evidence_refs=c.get("evidence", []) if isinstance(c.get("evidence"), list) else [],
         evidence_details=(

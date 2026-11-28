@@ -325,6 +325,7 @@ def enumerate_cameras(
     try:
         device_names = names()
     except Exception:
+        _logger.debug("枚举摄像头设备名称失败，回退逐编号探测", exc_info=True)
         device_names = []
 
     if device_names:

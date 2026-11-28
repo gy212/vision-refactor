@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import csv
+import logging
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import datetime
@@ -199,6 +200,7 @@ def _read_npz_meta(path: Path) -> dict:
     try:
         return npz_meta(load_npz(path))
     except Exception:  # noqa: BLE001 - stale/corrupt skipped files still get a manifest row.
+        logging.getLogger(__name__).debug("读取已有骨架 NPZ 元信息失败：%s", path, exc_info=True)
         return {}
 
 

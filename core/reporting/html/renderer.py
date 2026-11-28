@@ -7,6 +7,7 @@ Base64 JPEG 内嵌；样式表含 A4 打印规则。模板用 ``string.Template`
 
 from __future__ import annotations
 
+import logging
 from functools import lru_cache
 from pathlib import Path
 from string import Template
@@ -34,6 +35,7 @@ from core.reporting.practice_types import (
     format_local_datetime,
 )
 
+_logger = logging.getLogger(__name__)
 _TEMPLATE_DIR = Path(__file__).resolve().parent / "templates"
 
 
@@ -108,6 +110,7 @@ class _EvidenceEmbedder:
                 return None, f"{caption}（截帧解码失败）"
             data_uri = frame_to_data_uri(frame, max_edge=self._max_edge)
         except Exception:
+            _logger.debug("提取或编码证据帧失败：%s frame=%s", video_path, frame_idx, exc_info=True)
             return None, f"{caption}（截帧解码失败）"
         self._cache[cache_key] = data_uri
         self._embedded += 1

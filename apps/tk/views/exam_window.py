@@ -211,7 +211,8 @@ class ExamWindow:
             return None
         try:
             values = self.tree.item(sel[0], "values")
-        except Exception:
+        except TclError:
+            _logger.debug("读取考试列表选中项失败：%s", sel[0], exc_info=True)
             values = ()
         return str(sel[0]), (str(values[1]) if len(values) > 1 else "")
 

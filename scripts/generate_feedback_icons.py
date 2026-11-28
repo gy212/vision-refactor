@@ -1,13 +1,26 @@
 """Generate local static PNG icons for student feedback states (Style A, geometric line)."""
 
-from pathlib import Path
 import math
+import sys
+from pathlib import Path
+
 from PIL import Image, ImageDraw
 
+_REPO_ROOT = Path(__file__).resolve().parents[1]
+if str(_REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(_REPO_ROOT))
+
+from core.reporting import STATUS_STYLE  # noqa: E402
+
+
+def _hex_to_rgba(hex_color: str) -> tuple[int, int, int, int]:
+    raw = hex_color.lstrip("#")
+    return (int(raw[0:2], 16), int(raw[2:4], 16), int(raw[4:6], 16), 255)
+
+
 COLORS = {
-    "candidate": (146, 64, 14, 255),  # #92400E
-    "not_observed": (22, 101, 52, 255),  # #166534
-    "unable": (71, 85, 105, 255),  # #475569
+    state: _hex_to_rgba(STATUS_STYLE[state]["fg"])
+    for state in ("candidate", "not_observed", "unable")
 }
 
 SIZES = [24, 32, 48]
