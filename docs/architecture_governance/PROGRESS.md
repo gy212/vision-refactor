@@ -12,11 +12,35 @@
 | `module_budget` 预警（> 600 行生产模块） | 8（`core/` 4 + `analysis/scripts` 4） | **0（全仓生产模块清零）** | 0 |
 | `ruff check` 错误（非 `E402` 入口壳） | 32（8 `F821`, 14 `F401`, 9 `E731`, 1 `F841`） | **0** | 0 |
 | `ruff check` `E402`（入口 `sys.path`） | 18 | **0（已纳入 `ruff.toml` 显式管理）** | 纳入 `ruff.toml` 显式管理 |
-| CI 门禁测试（golden + contract + arch） | 63 passed | **68 passed（新增 5 项架构守护与自检，0 warnings）** | 全绿零漂移 |
+| CI 门禁测试（golden + contract + arch） | 63 passed | **69 passed（新增 6 项架构守护与自检，0 warnings）** | 全绿零漂移 |
 | `apps/tk/controllers/ → views/` 逆向依赖 | 3 处 | **0（机器防回归锁定）** | 0 |
-| `core/` 内 `print()` / 生产源码 UTF-8 BOM | 2 处 `print()` / 4 处 BOM | **0 / 0（机器防回归锁定）** | 0 / 0 |
+| `core/` 内 `print()` / 仓库源码与测试 UTF-8 BOM | 2 处 `print()` / 5 处 BOM | **0 / 0（机器防回归锁定）** | 0 |
+| `packaging/pyinstaller/app_ui_onefile.spec` 失效 hiddenimports / `SyntaxWarning` | 1 失效 + 1 警告 | **0 / 0（机器防回归锁定）** | 0 |
 
 ## 批次执行流水
+
+### Batch 16 — 批处理执行/CSV/评分 SSOT、打包 Spec 修复与防回归门禁增强
+- **内容**：
+  1. 将 `run_in_order` 从实验模块 `batch/body_core_compare.py` 归位至共享 `batch/backend_options.py`，并在同处新增统一 `write_dict_csv`；全量迁移 `batch_dual_compare.py`、`body_core_compare.py`、`batch_tech_eval.py`、`batch_export_skeleton.py`，消除反向导入、3 处平行 `ThreadPoolExecutor` 与 4 处重复 `csv.DictWriter`；补充单元测试。
+  2. `analysis/calibration_stats.py::_score` 与 `analysis/offline_matching_profile.py::_score` 改委托权威实现 `core.evaluation.score_from_avg_cost`。
+  3. 修复 `packaging/pyinstaller/app_ui_onefile.spec`：删除早已不存在的 `"core.evaluation.rules.formal_v1"` 僵尸条目，并将首行 docstring 改为原始字符串 `r"""` 消除 `SyntaxWarning`；清除 `tests/__init__.py` UTF-8 BOM。
+  4. 增强 `tests/test_architecture.py`：`_is_raw_visibility_compare` 补充链式下标 `lm[0][3]` 检测；UTF-8 BOM 检查扩围至全仓源码、打包脚本与 `tests/`（`test_no_utf8_bom_in_source_and_tests`）；新增 `test_pyinstaller_spec_hiddenimports_exist_and_exclude_yolo` 机器校验 spec 语法无告警、全部内部 `hiddenimports` 真实存在且不泄露 YOLO。
+  5. 同步修正 `PROGRESS.md`、`TASK_POOL.md`、`ADRS.md`、`AGENTS.md` 与 `change.md`。
+- **验证**：`square check .`、`ruff check core apps batch analysis scripts`、`ruff format --check`（全部本分支改动/新增 `.py` 文件）、`git -c core.whitespace=cr-at-eol diff --check main HEAD`、`scripts/sim_exam_flow.py`（37/37 `SIMULATION_OK`）、CI 门禁（69 passed）及全量可收集非 Tk pytest 套件零回归通过。
+
+### Batch 15 — Style A 视觉与复核标签 SSOT 收口及残留静默异常治理
+- **内容**：
+  1. 在 `core/reporting/practice_types.py` 新增并由 `core/reporting/__init__.py` 导出不可变 `REVIEW_LABELS`，统一替代 `core/reporting/practice_model.py`、`apps/tk/views/practice_result/review_box.py` 与 `apps/tk/views/practice_history.py` 3 处重复复核文案映射。
+  2. 补齐 `STATUS_STYLE` / `STYLE_A` 遗漏调用方：`core/reporting/html/timeline.py` 改用已导入的 `COLOR_*` 常量（HTML 黄金快照零字节漂移）；`apps/tk/views/practice_result/{review_box,action_bar}.py` 改用 `STYLE_A` 令牌；`scripts/generate_feedback_icons.py` 改为直接从 `core.reporting.STATUS_STYLE` 派生 RGBA 颜色（与原色值逐字节一致）。
+  3. 治理 7 处未记录日志的静默降级 `except Exception:`：`core/live/stages.py`、`core/media/camera/devices.py`、`core/reporting/html/renderer.py`、`apps/tk/controllers/exam.py`（2 处）、`batch/batch_export_skeleton.py` 接入结构化诊断日志；`apps/tk/views/exam_window.py` 与 `apps/tk/views/practice_history.py` 收窄至 `TclError`。
+- **验证**：`ruff check`、`ruff format --check`、`py_compile`、`scripts.generate_feedback_icons.COLORS` 精确色值校验、`square check .`、144 passed（HTML 黄金/报告/摄像头/会话/批处理/架构）+ 14 passed（`test_exam_panel.py` 无头）。
+
+### Batch 14 — 模型注册表 SSOT 补漏、基准控制器无 Tk 解耦与浅封装清理
+- **内容**：
+  1. 删除 `apps/tk/controllers/recording_status.py::build_preflight_context` 浅透传封装（未通过 Deletion Test），并将 `recording_status_text` 接入 `core.media.VIEW_LABELS` 与空视图防御；删除 `apps/tk/controllers/recording.py` 重复的 `model_installed` 实现，直接复用 `core.pose.is_model_installed`（`recording.py` 由 400L 降至 394L）。
+  2. `apps/tk/controllers/benchmark.py` 改直接导入 `core.pose.is_model_installed`/`pose_model_path`，彻底切断 `benchmark.py → recording.py → tkinter` 传递耦合并清除硬编码模型文件名兜底；将 `tests/test_tk_benchmark.py` 的 `importorskip("tkinter")` 下沉至 2 项真实 Tk 窗口用例，使全部 10 项纯控制器/负载测试在无头 WSL 环境真实运行通过（修正此前 Batch 10 该套件实际整文件 skipped 的误报）。
+  3. `core/pose/engine.py::pose_model_path` 改为查 `find_model_spec` 注册表，`_ensure_file` 增加 0 字节空文件拒止校验；同步迁移 `analysis/spike_yolo_baseline.py` 与 `analysis/bench_annotate_yolo.py` 消除硬编码模型文件名；在 `tests/test_offline_desktop_paths.py` 补齐 `create_engine(..., download=True)` 原子下载、断网清理、0 字节拒止与缓存复用单测。
+- **验证**：`ruff check`、`ruff format --check`、`square check .`（0 registered violations，零新增 warning），`test_tk_benchmark.py`（10 passed, 2 skipped real-Tk）+ `test_recording_status.py` + `test_offline_desktop_paths.py` + `test_s5_hands_toggle.py` + `test_mediapipe_delegate_config.py` + `test_architecture.py` 共 61 passed, 2 skipped。
 
 ### Batch 13 — 自动化防回归门禁增强与全量收口复审
 - **内容**：
@@ -45,7 +69,7 @@
   2. 在 `core/evaluation/punch_events.py` 抽离统一 `ArmMotionReference`、`arm_motion_landmarks`、`arm_motion_reference`，消除 `hook_events.py::hook_reference` 与 `straight_reference` 的 10 语句结构克隆（保留原名与文案兼容）。
   3. 删除 `core/evaluation/scoring/kick_quality.py` 中 100 行死调试函数 `_demo()` 及 `print()`（`core/` 全域 0 处 `print()`），将其全部几何评分校验迁移为正式自动化回归测试 `tests/test_kick_quality.py`。
   4. 同步将 `apps/tk/controllers/recording.py` 中无 `tkinter` 依赖的计划构建、预检组装与状态格式化抽离至 `apps/tk/controllers/recording_status.py`（消除 `recording.py → status_panel.py` 逆向依赖并保持格式化后 ≤ 400 行 Tk 控制器预算，同步 `app_ui_onefile.spec`）。
-- **验证**：`square check .`、`ruff check`、`ruff format --check`、CI 门禁 + `test_kick_quality.py` + `test_offline_desktop_paths.py` + `test_mediapipe_delegate_config.py` + `test_s5_hands_toggle.py` + `test_hook_and_step_rules.py` + `test_shared_motion_timing.py` + `test_recording_controller.py` + `test_recording_postprocess.py` + `test_tk_benchmark.py` 全绿。
+- **验证**：`square check .`、`ruff check`、`ruff format --check`、CI 门禁 + `test_kick_quality.py` + `test_offline_desktop_paths.py` + `test_mediapipe_delegate_config.py` + `test_s5_hands_toggle.py` + `test_hook_and_step_rules.py` + `test_shared_motion_timing.py` + `test_recording_controller.py` + `test_recording_postprocess.py` 全绿（注：`test_tk_benchmark.py` 当时因文件级 `importorskip("tkinter")` 在 WSL 上被整文件跳过，已于 Batch 14 解耦并在无头环境实跑通过 10 项）。
 
 ### Batch 9 — Batches 0–8 独立复审补漏、打包 Spec 对齐与 BOM/文档修正
 - **内容**：

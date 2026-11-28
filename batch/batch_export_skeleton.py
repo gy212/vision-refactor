@@ -3,14 +3,11 @@
 from __future__ import annotations
 
 import argparse
-import csv
 import logging
-from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 import sys
-from typing import Iterable
 
 import cv2
 import numpy as np
@@ -30,6 +27,8 @@ from batch.backend_options import (
     is_default_pose33_path,
     meta_for_backend,
     normalize_backend_layout,
+    run_in_order,
+    write_dict_csv,
 )
 
 
@@ -152,22 +151,6 @@ def _extract_body_core_features(
         if key in backend_meta:
             meta[key] = backend_meta[key]
     return features, meta
-
-
-def _write_manifest(rows: Iterable[dict], out_path: Path) -> None:
-    rows = list(rows)
-    if not rows:
-        return
-    fieldnames: list[str] = []
-    for row in rows:
-        for key in row.keys():
-            if key not in fieldnames:
-                fieldnames.append(key)
-    out_path.parent.mkdir(parents=True, exist_ok=True)
-    with out_path.open("w", encoding="utf-8-sig", newline="") as f:
-        w = csv.DictWriter(f, fieldnames=fieldnames, extrasaction="ignore")
-        w.writeheader()
-        w.writerows(rows)
 
 
 def _manifest_row(
@@ -337,15 +320,10 @@ def main() -> None:
     def process(item: _ExportItem) -> dict:
         return _export_one(item, args, pose33=pose33, backend=backend, total=len(videos))
 
-    video_workers = max(1, int(args.workers))
-    if video_workers <= 1:
-        manifest_rows = [process(item) for item in items]
-    else:
-        with ThreadPoolExecutor(max_workers=video_workers) as ex:
-            manifest_rows = list(ex.map(process, items))
+    manifest_rows = run_in_order(items, process, int(args.workers))
 
     manifest_path = out_dir / "manifest.csv"
-    _write_manifest(manifest_rows, manifest_path)
+    write_dict_csv(manifest_path, manifest_rows)
     print(f"Saved manifest: {manifest_path}")
     print(f"Saved skeleton data: {out_dir}")
 

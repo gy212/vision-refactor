@@ -48,6 +48,15 @@
 - [x] **Batch 13 — 自动化防回归门禁增强与全量收口复审**：
   - 在 `tests/test_architecture.py` 新增 6 项机器防回归守护（`"feedback_config.json"` 单一入口、Tk `controllers ↛ views`、`core/` 禁 `print()`、`core/evaluation/` 禁私有关键点可见性比较、源码禁 UTF-8 BOM，连同 Batch 8 的 `_MEIPASS` 守护）
   - 锁定 `.harness.json` `subprocess_allowed_paths` 至 7 个真实边界模块；同步 `AGENTS.md`、`change.md` 与治理文档并完成全量非 Tk 回归复验
+- [x] **Batch 14 — 模型注册表 SSOT 补漏、基准控制器无 Tk 解耦与浅封装清理**：
+  - 删除 `recording_status.py::build_preflight_context` 浅封装并接入 `VIEW_LABELS`；`recording.py`/`benchmark.py` 直接复用 `core.pose.is_model_installed` 切断 `benchmark.py → recording.py → tkinter` 耦合，解锁 `tests/test_tk_benchmark.py` 10 项无头测试实跑通过
+  - `pose_model_path` 归口查注册表、`_ensure_file` 增补 0 字节下载拒止与原子落盘测试，迁移 `spike_yolo_baseline.py` 与 `bench_annotate_yolo.py`
+- [x] **Batch 15 — Style A 视觉与复核标签 SSOT 收口及残留静默异常治理**：
+  - `core/reporting/practice_types.py` 新增导出不可变 `REVIEW_LABELS` 收口 3 处重复；补全 `timeline.py`、`review_box.py`、`action_bar.py` 与 `scripts/generate_feedback_icons.py` 消费 `STATUS_STYLE`/`STYLE_A`（HTML 黄金快照零漂移）
+  - 治理 `core/live/stages.py`、`core/media/camera/devices.py`、`core/reporting/html/renderer.py`、`apps/tk/controllers/exam.py`、`apps/tk/views/{exam_window,practice_history}.py`、`batch/batch_export_skeleton.py` 7 处残留静默降级 `except Exception:`
+- [x] **Batch 16 — 批处理执行/CSV/评分 SSOT、打包 Spec 修复与门禁增强**：
+  - `run_in_order` 与 `write_dict_csv` 统一归位 `batch/backend_options.py`（消除 `batch_dual_compare → body_core_compare` 反向依赖与 4 处 CSV/线程池重复）；`calibration_stats.py` 与 `offline_matching_profile.py` 复用 `core.evaluation.score_from_avg_cost`
+  - 移除 `app_ui_onefile.spec` 失效条目 `"core.evaluation.rules.formal_v1"` 并消除 `SyntaxWarning`；清除 `tests/__init__.py` UTF-8 BOM；`tests/test_architecture.py` 增补 spec `hiddenimports` 有效性/禁 YOLO 守护、链式下标可见性检测与含 `tests/`/`packaging/` 的全仓无 BOM 守护
 
 ## 二、待确认事项（需产品/重大架构决策，本分支不擅自变更）
 

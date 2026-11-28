@@ -9,6 +9,7 @@
 from __future__ import annotations
 
 import ast
+import importlib.util
 import re
 import warnings
 from collections import Counter, defaultdict
@@ -667,14 +668,20 @@ def _is_raw_visibility_compare(node: ast.AST) -> bool:
     for expr in (node.left, *node.comparators):
         if isinstance(expr, ast.Attribute) and expr.attr == "visibility":
             return True
-        if (
-            isinstance(expr, ast.Subscript)
-            and isinstance(expr.slice, ast.Tuple)
-            and expr.slice.elts
-            and isinstance(expr.slice.elts[-1], ast.Constant)
-            and expr.slice.elts[-1].value == 3
-        ):
-            return True
+        if isinstance(expr, ast.Subscript):
+            if (
+                isinstance(expr.slice, ast.Tuple)
+                and expr.slice.elts
+                and isinstance(expr.slice.elts[-1], ast.Constant)
+                and expr.slice.elts[-1].value == 3
+            ):
+                return True
+            if (
+                isinstance(expr.value, ast.Subscript)
+                and isinstance(expr.slice, ast.Constant)
+                and expr.slice.value == 3
+            ):
+                return True
     return False
 
 
@@ -692,14 +699,57 @@ def test_evaluation_uses_derive_valid_mask_not_raw_visibility():
     )
 
 
-def test_no_utf8_bom_in_production_modules():
-    """生产源码统一使用无 BOM UTF-8，防止标准 AST 工具链解析失败。"""
+def test_no_utf8_bom_in_source_and_tests():
+    """源码、打包脚本与测试统一使用无 BOM UTF-8，防止标准 AST 工具链解析失败。"""
     bad = [
-        mod.rel
-        for mod in modules().values()
-        if (ROOT / mod.rel).read_bytes().startswith(b"\xef\xbb\xbf")
+        path.relative_to(ROOT).as_posix()
+        for top in (*SCAN_DIRS, "packaging", "tests")
+        if (ROOT / top).exists()
+        for path in sorted((ROOT / top).rglob("*.py"))
+        if "__pycache__" not in path.parts and path.read_bytes().startswith(b"\xef\xbb\xbf")
     ]
-    assert not bad, "以下生产模块含 UTF-8 BOM，请改用无 BOM UTF-8：\n" + "\n".join(bad)
+    assert not bad, "以下模块含 UTF-8 BOM，请改用无 BOM UTF-8：\n" + "\n".join(bad)
+
+
+def test_pyinstaller_spec_hiddenimports_exist_and_exclude_yolo():
+    """PyInstaller 单文件 spec 声明的内部 hiddenimports 须真实存在、无语法告警且不混入 YOLO。"""
+    spec_path = ROOT / "packaging" / "pyinstaller" / "app_ui_onefile.spec"
+    src = spec_path.read_text(encoding="utf-8")
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always", SyntaxWarning)
+        compile(src, str(spec_path), "exec")
+    syntax_warns = [str(w.message) for w in caught if issubclass(w.category, SyntaxWarning)]
+    assert not syntax_warns, f"{spec_path.name} 存在 SyntaxWarning：{syntax_warns}"
+
+    declared = [
+        elt.value
+        for node in ast.parse(src, filename=str(spec_path)).body
+        if isinstance(node, ast.AugAssign)
+        and isinstance(node.target, ast.Name)
+        and node.target.id == "hiddenimports"
+        and isinstance(node.value, ast.List)
+        for elt in node.value.elts
+        if isinstance(elt, ast.Constant) and isinstance(elt.value, str)
+    ]
+    assert declared, "未能从 app_ui_onefile.spec 解析到 hiddenimports 列表"
+    known = modules()
+    internal = [name for name in declared if name.startswith(("core.", "apps."))]
+    yolo_leaks = [
+        name
+        for name in internal
+        if name == "core.pose.backends.yolo" or name.startswith("core.pose.backends.yolo.")
+    ]
+    missing = [
+        name
+        for name in internal
+        if name not in yolo_leaks
+        and (
+            name not in known
+            or (name.startswith("core.") and importlib.util.find_spec(name) is None)
+        )
+    ]
+    assert not yolo_leaks, f"桌面 EXE hiddenimports 不得包含 YOLO 模块：{yolo_leaks}"
+    assert not missing, f"app_ui_onefile.spec 存在无效 hiddenimports：{missing}"
 
 
 # --------------------------------------------------------------------------- #
@@ -718,7 +768,13 @@ def test_ratchet_rejects_growth_and_stale_limits():
 
 
 def test_raw_visibility_matcher_catches_thresholds_and_allows_xy():
-    for bad in ("lm[0, 3] >= 0.5", "lm[:, 3] < thr", "0.5 <= lm[idx, 3]", "pt.visibility >= 0.5"):
+    for bad in (
+        "lm[0, 3] >= 0.5",
+        "lm[:, 3] < thr",
+        "0.5 <= lm[idx, 3]",
+        "lm[0][3] >= 0.5",
+        "pt.visibility >= 0.5",
+    ):
         expr = ast.parse(bad, mode="eval").body
         assert _is_raw_visibility_compare(expr), f"未拦截：{bad}"
     for ok in ("lm[0, 0] >= 0.5", "lm[:, 1] < 0.2", "x == 3", "arr[3] >= 0"):

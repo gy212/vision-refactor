@@ -15,7 +15,7 @@ from pathlib import Path
 import numpy as np
 
 from analysis.yolo_report import YOLO_ARTIFACT_METADATA, write_dict_csv
-from core.evaluation import POSE33_BASELINE, match_query
+from core.evaluation import POSE33_BASELINE, match_query, score_from_avg_cost
 from core.foundation import find_active_range, motion_energy
 
 # pass/fail 参照阈值（预注册口径，见报告头部）：pose33 分数 >= 该值视为 "pass(相似)"。
@@ -58,7 +58,7 @@ def _match(query_feats: np.ndarray, seq_feats: np.ndarray) -> float | None:
 def _score(avg_cost: float | None, baseline: float) -> float | None:
     if avg_cost is None:
         return None
-    return float(baseline / (baseline + float(avg_cost)))
+    return score_from_avg_cost(float(avg_cost), float(baseline))
 
 
 def pairwise_matrix(

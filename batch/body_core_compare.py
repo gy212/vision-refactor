@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""批处理 body_core_v1 / YOLO 调试标定通道与保序并发执行原语。
+"""批处理 body_core_v1 / YOLO 调试标定通道。
 
 供 ``batch/batch_dual_compare.py`` 在非默认 ``pose33_v3`` 路径下调用；所有输出明确标记
 ``score_authorized=False``，分数只写 ``*_debug_score``，不混入对外成绩列。
@@ -7,9 +7,7 @@
 
 from __future__ import annotations
 
-import csv
 import json
-from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 from typing import Any
 
@@ -18,22 +16,12 @@ from batch.backend_options import (
     FEATURE_LAYOUT_BODY_CORE,
     csv_meta_fields,
     meta_for_backend,
+    run_in_order,
+    write_dict_csv,
 )
 from core.evaluation import COMPARE, load_template
 from core.foundation import to_jsonable
 from core.media import iter_videos
-
-
-def run_in_order(items: list, process, workers: int) -> list:
-    """逐个或用线程池处理输入项，结果严格按输入顺序返回。"""
-    if workers <= 1:
-        return [process(item) for item in items]
-    results: dict[int, Any] = {}
-    with ThreadPoolExecutor(max_workers=workers) as ex:
-        futures = {ex.submit(process, item): i for i, item in enumerate(items)}
-        for fut in as_completed(futures):
-            results[futures[fut]] = fut.result()
-    return [results[i] for i in range(len(items))]
 
 
 def _load_npz_meta(path: Path) -> dict[str, Any]:
@@ -170,10 +158,7 @@ def _write_body_core_outputs(out_dir: Path, results: list[tuple[dict, dict]]) ->
             jf.write(json.dumps(to_jsonable(payload), ensure_ascii=False) + "\n")
     rows = [row for row, _payload in results]
     csv_path = out_dir / "compare_results.csv"
-    with csv_path.open("w", encoding="utf-8-sig", newline="") as f:
-        w = csv.DictWriter(f, fieldnames=list(rows[0].keys()))
-        w.writeheader()
-        w.writerows(rows)
+    write_dict_csv(csv_path, rows)
     return csv_path, jsonl_path
 
 

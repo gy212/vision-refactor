@@ -708,3 +708,30 @@ def test_tech_eval_full_jsonl_meta_marks_unvalidated(tmp_path, monkeypatch):
     assert payload["skip_reason"] == "unvalidated_body_core_v1"
     assert payload["score_authorized"] is False
     assert payload["meta"]["calibration_status"] == "unvalidated"
+
+
+def test_batch_run_in_order_and_write_dict_csv(tmp_path):
+    from batch.backend_options import run_in_order, write_dict_csv
+
+    def slow_first(x: int) -> int:
+        if x == 0:
+            time.sleep(0.03)
+        return x * 10
+
+    assert run_in_order([0, 1, 2], slow_first, workers=1) == [0, 10, 20]
+    assert run_in_order([0, 1, 2], slow_first, workers=3) == [0, 10, 20]
+
+    out = tmp_path / "nested" / "out.csv"
+    write_dict_csv(out, [{"a": 1, "b": "甲"}, {"a": 2, "c": "乙"}])
+    raw = out.read_bytes()
+    assert raw.startswith(b"\xef\xbb\xbf")
+    parsed = list(csv.DictReader(out.open(encoding="utf-8-sig")))
+    assert parsed == [{"a": "1", "b": "甲", "c": ""}, {"a": "2", "b": "", "c": "乙"}]
+
+    empty_out = tmp_path / "empty.csv"
+    write_dict_csv(empty_out, [])
+    assert not empty_out.exists()
+
+    header_only = tmp_path / "header_only.csv"
+    write_dict_csv(header_only, [], fieldnames=["col1", "col2"])
+    assert header_only.read_text(encoding="utf-8-sig").strip() == "col1,col2"

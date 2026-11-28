@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import argparse
-import csv
 import json
 import re
 from datetime import datetime
@@ -22,8 +21,10 @@ from batch.backend_options import (
     add_backend_layout_args,
     is_default_pose33_path,
     normalize_backend_layout,
+    run_in_order,
+    write_dict_csv,
 )
-from batch.body_core_compare import run_body_core_batch, run_in_order
+from batch.body_core_compare import run_body_core_batch
 from core.evaluation import (
     ACTIONS,
     DEFAULT_STANCE,
@@ -389,14 +390,6 @@ def _work_items(student_dir: Path, paired_mode: bool) -> list:
     return paired_students
 
 
-def _write_dict_csv(path: Path, rows: list[dict[str, Any]], fieldnames: list[str]) -> None:
-    """UTF-8 BOM（Excel 直接打开）的 CSV。"""
-    with path.open("w", encoding="utf-8-sig", newline="") as f:
-        w = csv.DictWriter(f, fieldnames=fieldnames)
-        w.writeheader()
-        w.writerows(rows)
-
-
 def _save_raw(path: Path, arr, meta: dict) -> None:
     np.savez_compressed(path, landmarks=arr, meta=np.array(meta, dtype=object))
 
@@ -474,13 +467,13 @@ def _run_pose33_batch(
 
     rows = [r[1] for r in results]
     csv_path = out_dir / "compare_results.csv"
-    _write_dict_csv(csv_path, rows, list(rows[0].keys()))
+    write_dict_csv(csv_path, rows, list(rows[0].keys()))
     if enable_error_analysis and bool(args.rules):
-        _write_dict_csv(
+        write_dict_csv(
             out_dir / "error_rules.csv", [x for r in results for x in r[2]], _ERROR_RULE_FIELDS
         )
     if enable_error_analysis:
-        _write_dict_csv(
+        write_dict_csv(
             out_dir / "error_joints.csv", [x for r in results for x in r[3]], _ERROR_JOINT_FIELDS
         )
 

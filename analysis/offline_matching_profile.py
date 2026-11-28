@@ -39,6 +39,7 @@ from core.evaluation import (  # noqa: E402
     match_body_core_template,
     match_query,
     multi_subsequence_matches,
+    score_from_avg_cost,
     select_representative_cycle,
     split_front_side,
 )
@@ -62,7 +63,7 @@ from core.pose import create_engine, formal_engine  # noqa: E402
 def _score(avg_cost: float | None, baseline: float) -> float:
     if avg_cost is None:
         return 0.0
-    return float(float(baseline) / (float(baseline) + float(avg_cost)))
+    return score_from_avg_cost(float(avg_cost), float(baseline))
 
 
 def _safe_ratio(num: float, den: float) -> float:

@@ -4,9 +4,7 @@
 from __future__ import annotations
 
 import argparse
-import csv
 import json
-from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from pathlib import Path
 import sys
@@ -27,6 +25,8 @@ from batch.backend_options import (
     is_default_pose33_path,
     meta_for_backend,
     normalize_backend_layout,
+    run_in_order,
+    write_dict_csv,
 )
 
 
@@ -176,23 +176,12 @@ def _tech_video(v: Path, args, debug_dir: Path) -> tuple[dict[str, Any], dict[st
     return _tech_row(v, res), full_data
 
 
-def _write_rows_csv(path: Path, rows: list[dict[str, Any]]) -> None:
-    with path.open("w", encoding="utf-8-sig", newline="") as f:
-        w = csv.DictWriter(f, fieldnames=list(rows[0].keys()))
-        w.writeheader()
-        w.writerows(rows)
-
-
 def _run_pose33_tech_eval(videos: list[Path], out_dir: Path, args) -> None:
     """默认 MediaPipe 路径：逐个（或多线程按输入顺序）评估，写 ``tech_report.csv`` 与可选完整 JSONL。"""
     debug_dir = out_dir / "debug_videos"
     if args.debug_video:
         debug_dir.mkdir(parents=True, exist_ok=True)
-    if args.workers <= 1:
-        results = [_tech_video(v, args, debug_dir) for v in videos]
-    else:
-        with ThreadPoolExecutor(max_workers=int(args.workers)) as ex:
-            results = list(ex.map(lambda v: _tech_video(v, args, debug_dir), videos))
+    results = run_in_order(videos, lambda v: _tech_video(v, args, debug_dir), int(args.workers))
 
     full_jsonl = out_dir / "tech_report_full.jsonl"
     if args.full:
@@ -201,7 +190,7 @@ def _run_pose33_tech_eval(videos: list[Path], out_dir: Path, args) -> None:
                 if full_data is not None:
                     full_f.write(json.dumps(full_data, ensure_ascii=False) + "\n")
     csv_path = out_dir / "tech_report.csv"
-    _write_rows_csv(csv_path, [row for row, _full in results])
+    write_dict_csv(csv_path, [row for row, _full in results])
     print(f"Saved report: {csv_path}")
     if args.full:
         print(f"Saved full:   {full_jsonl}")
@@ -338,7 +327,7 @@ def _run_unvalidated_body_core_batch(
             full_f.close()
 
     csv_path = out_dir / "tech_report.csv"
-    _write_rows_csv(csv_path, rows)
+    write_dict_csv(csv_path, rows)
 
     print(f"Saved report: {csv_path}")
     if args.full:
