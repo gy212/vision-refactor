@@ -20,7 +20,13 @@ from typing import Any
 from core.foundation import CancelToken, TaskGroup, desktop_dir, models_dir, repo_root
 from core.live import SessionConfig
 from core.media import PRIMARY, SECONDARY
-from core.pose import create_engine, find_model_spec, missing_model_message
+from core.pose import (
+    create_engine,
+    find_model_spec,
+    is_model_installed,
+    missing_model_message,
+    pose_model_path,
+)
 from core.services import (
     BENCHMARK_PHASES,
     BenchmarkSetup,
@@ -31,7 +37,6 @@ from core.services import (
 
 from apps.tk.build_info import load_build_info
 from apps.tk.controllers.benchmark_load import BenchmarkSessionLoad
-from apps.tk.controllers.recording import model_installed
 
 MIN_FREE_GB = 3.0  # 每段写盘约 1 GB（两路 1080p × 30 s），段末删除
 FALLBACK_FOLDER = "录制性能测试"
@@ -47,13 +52,19 @@ def total_seconds() -> int:
     return int(sum(phase.seconds for phase in BENCHMARK_PHASES) + BenchmarkSystemProbes().seconds)
 
 
-def _model_filename(key: str, fallback: str) -> str:
+def _model_filename(key: str, pose_variant: str | None = None) -> str:
     spec = find_model_spec(key)
-    return spec.filename if spec is not None else fallback
+    if spec is not None:
+        return spec.filename
+    if pose_variant is not None:
+        return pose_model_path(pose_variant, Path()).name
+    raise RuntimeError(f"MEDIAPIPE_MODELS 缺少 {key!r} 模型声明")
 
 
 def missing_models(
-    pose_variant: str, enable_hands: bool, installed: Callable[[str], bool] = model_installed
+    pose_variant: str,
+    enable_hands: bool,
+    installed: Callable[[str], bool] = is_model_installed,
 ) -> dict[str, str]:
     """本机缺的、测试要用的模型：``lite``（站位检测；考试与练习也都离不开）与 ``skeleton``（按当前设置的骨架识别），
     值是给用户看的提示。"""
@@ -62,8 +73,8 @@ def missing_models(
         missing["lite"] = missing_model_message("benchmark_lite")
     pose_key = f"pose_{pose_variant}"
     candidates = (
-        (pose_key, _model_filename(pose_key, f"pose_landmarker_{pose_variant}.task")),
-        ("hand", _model_filename("hand", "hand_landmarker.task")),
+        (pose_key, _model_filename(pose_key, pose_variant)),
+        ("hand", _model_filename("hand")),
     )
     absent = [
         name for key, name in candidates if (key != "hand" or enable_hands) and not installed(key)

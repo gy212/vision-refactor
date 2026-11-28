@@ -9,7 +9,6 @@ from apps.tk.controllers.flags import LiveFlags
 from apps.tk.controllers.recording_status import (
     EMPTY_SCORES,
     auto_compare_hint,
-    build_preflight_context,
     build_recording_plan,
     collect_recording_errors,
     compare_display,
@@ -82,8 +81,19 @@ def test_collect_recording_errors_and_status_text():
     stopping = RecorderSnapshot(state="stopping", session_active=True, segment=None, views={})
     assert recording_status_text(stopping) == "正在结束录制…"
 
+    paused_empty = RecorderSnapshot(state="paused", session_active=True, segment=None, views={})
+    assert recording_status_text(paused_empty) == ""
 
-def test_build_recording_plan_and_preflight_context(tmp_path):
+    paused_single = RecorderSnapshot(
+        state="paused",
+        session_active=True,
+        segment=None,
+        views={"front": RecordingSnapshot("paused", Path("a/front.mp4"), 5, None)},
+    )
+    assert recording_status_text(paused_single) == "已暂停：a/front.mp4"
+
+
+def test_build_recording_plan(tmp_path):
     flags = LiveFlags(
         dual_active=True,
         recording_ready=True,
@@ -101,14 +111,3 @@ def test_build_recording_plan_and_preflight_context(tmp_path):
         seg, flags, auto_compare=True, front_templates=(), side_templates=()
     )
     assert plan is not None and len(plan.steps) == 1
-
-    ctx = build_preflight_context(
-        flags,
-        skeleton_on=False,
-        front_templates=[tmp_path / "f.npz"],
-        side_templates=[],
-        model_installed=lambda key: key == "pose_heavy",
-    )
-    assert ctx.dual_active is True
-    assert ctx.front_templates == (tmp_path / "f.npz",)
-    assert ctx.model_installed("pose_heavy") is True

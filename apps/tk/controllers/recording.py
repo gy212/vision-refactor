@@ -15,7 +15,7 @@ from tkinter import messagebox
 from typing import Any
 
 from core.foundation import outputs_dir, save_record_dir
-from core.pose import find_model_spec, is_installed
+from core.pose import is_model_installed as model_installed
 from core.recording import (
     STOP_WAIT_S,
     BeginError,
@@ -33,7 +33,6 @@ from core.workflows import ModeManager, PreflightContext, SegmentIntent, Workflo
 from apps.tk.controllers.flags import LiveFlags
 from apps.tk.controllers.recording_status import (
     auto_compare_hint,
-    build_preflight_context,
     build_recording_plan,
     collect_recording_errors,
     compare_display,
@@ -41,12 +40,6 @@ from apps.tk.controllers.recording_status import (
     recording_status_text,
 )
 from apps.tk.controllers.template_pools import TemplatePools
-
-
-def model_installed(key: str) -> bool:
-    """按模型键（如 ``pose_lite``）查询 MediaPipe 模型是否已安装。"""
-    spec = find_model_spec(key)
-    return spec is not None and is_installed(spec)
 
 
 class RecordingController:
@@ -389,11 +382,12 @@ class RecordingController:
             self.view.recording.record_skeleton_var.get()
         )
         front, side = self.pools.lists() if (not practice and self.flags.dual_active) else ([], [])
-        return build_preflight_context(
-            self.flags,
+        return PreflightContext(
+            dual_active=self.flags.dual_active,
+            recording_ready=self.flags.recording_ready,
             skeleton_on=skeleton_on,
-            front_templates=front,
-            side_templates=side,
+            front_templates=tuple(front),
+            side_templates=tuple(side),
             model_installed=model_installed,
             identity_error=identity_error,
             cameras_error=cameras_error,

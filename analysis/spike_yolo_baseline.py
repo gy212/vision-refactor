@@ -72,11 +72,11 @@ def run_mediapipe(video_path: Path, *, pose_variant: str, models_dir: Path) -> B
     source = open_video(video_path)  # 打不开时抛 VideoOpenError
     fps = source.meta.fps
 
-    pose_path = models_dir / f"pose_landmarker_{pose_variant}.task"
+    from core.pose import missing_model_message, pose_model_path  # 模型路径与提示文案唯一来源
+
+    pose_path = pose_model_path(pose_variant, models_dir)
     if not pose_path.exists():
         source.close()
-        from core.pose import missing_model_message  # 提示文案唯一来源
-
         raise FileNotFoundError(missing_model_message("pose_path", path=pose_path))
 
     t_init = time.perf_counter()

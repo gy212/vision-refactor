@@ -81,3 +81,66 @@ def test_find_model_spec_and_is_model_installed(tmp_path):
 
     target.write_bytes(b"weights")
     assert is_model_installed("pose_heavy", directory=tmp_path) is True
+
+
+def test_create_engine_atomic_model_download_and_cleanup(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    import pytest
+    from core.pose import EngineSpec, create_engine, engine as engine_mod, pose_model_path
+
+    fake_mp = SimpleNamespace(
+        tasks=SimpleNamespace(
+            BaseOptions=lambda **kw: SimpleNamespace(**kw),
+            vision=SimpleNamespace(
+                RunningMode=SimpleNamespace(VIDEO="VIDEO", IMAGE="IMAGE"),
+                PoseLandmarker=SimpleNamespace(
+                    create_from_options=lambda opts: SimpleNamespace(opts=opts, close=lambda: None)
+                ),
+                PoseLandmarkerOptions=lambda **kw: SimpleNamespace(**kw),
+            ),
+        )
+    )
+    monkeypatch.setattr(engine_mod, "mediapipe", lambda: fake_mp)
+
+    target = pose_model_path("lite", tmp_path)
+    assert target.name == "pose_landmarker_lite.task"
+
+    # 1) 中断异常：临时文件应被清理且不留下目标文件
+    def failing_retrieve(_url, dest):
+        Path(dest).write_bytes(b"partial")
+        raise OSError("network dropped")
+
+    monkeypatch.setattr(engine_mod.urllib.request, "urlretrieve", failing_retrieve)
+    with pytest.raises(OSError, match="network dropped"):
+        create_engine(EngineSpec(pose_variant="lite"), models_dir=tmp_path, download=True)
+    assert not target.exists()
+    assert list(tmp_path.glob("*.tmp")) == []
+
+    # 2) 下载产出 0 字节文件：拒绝提交并清理临时文件
+    def empty_retrieve(_url, dest):
+        Path(dest).write_bytes(b"")
+
+    monkeypatch.setattr(engine_mod.urllib.request, "urlretrieve", empty_retrieve)
+    with pytest.raises(OSError, match="为空"):
+        create_engine(EngineSpec(pose_variant="lite"), models_dir=tmp_path, download=True)
+    assert not target.exists()
+    assert list(tmp_path.glob("*.tmp")) == []
+
+    # 3) 正常下载：经临时文件原子落盘，无 .tmp 残留；二次创建直接复用不再下载
+    calls: list[str] = []
+
+    def ok_retrieve(url, dest):
+        calls.append(url)
+        assert Path(dest) != target and Path(dest).suffix == ".tmp"
+        Path(dest).write_bytes(b"valid-model-bytes")
+
+    monkeypatch.setattr(engine_mod.urllib.request, "urlretrieve", ok_retrieve)
+    eng = create_engine(EngineSpec(pose_variant="lite"), models_dir=tmp_path, download=True)
+    eng.close()
+    assert target.read_bytes() == b"valid-model-bytes"
+    assert list(tmp_path.glob("*.tmp")) == []
+    assert len(calls) == 1
+
+    eng2 = create_engine(EngineSpec(pose_variant="lite"), models_dir=tmp_path, download=True)
+    eng2.close()
+    assert len(calls) == 1

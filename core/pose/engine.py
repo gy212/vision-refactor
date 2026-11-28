@@ -87,7 +87,9 @@ PipelineConfig = EngineSpec
 
 
 def pose_model_path(variant: str, directory: Path) -> Path:
-    return Path(directory) / f"pose_landmarker_{variant}.task"
+    spec = find_model_spec(f"pose_{(variant or '').strip().lower()}")
+    filename = spec.filename if spec is not None else f"pose_landmarker_{variant}.task"
+    return Path(directory) / filename
 
 
 def _pose_model_url(variant: str) -> str:
@@ -112,6 +114,8 @@ def _ensure_file(url: str, path: Path) -> None:
     _logger.info("正在下载模型至：%s", path)
     with atomic_target(path) as temporary:
         urllib.request.urlretrieve(url, temporary)  # nosec - official model asset
+        if not temporary.is_file() or temporary.stat().st_size == 0:
+            raise OSError(f"下载的模型文件为空：{path}")
 
 
 def _normalize_delegate(delegate: str) -> str:

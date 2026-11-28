@@ -1,11 +1,12 @@
 # -*- coding: utf-8 -*-
-"""录制与自动比对的纯配置与状态格式化：处理计划构建、模式预检组装、状态文案、分数回显与错误归集（无 ``tkinter`` 依赖）。"""
+"""录制与自动比对的纯配置与状态格式化：处理计划构建、状态文案、分数回显与错误归集（无 ``tkinter`` 依赖）。"""
 
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 
+from core.media import VIEW_LABELS
 from core.recording import (
     TERMINAL_STATUSES,
     FinishedSegment,
@@ -13,7 +14,7 @@ from core.recording import (
     RecorderSnapshot,
     SegmentUpdate,
 )
-from core.workflows import PlanSettings, PreflightContext, build_segment_plan
+from core.workflows import PlanSettings, build_segment_plan
 
 from apps.tk.controllers.flags import LiveFlags
 
@@ -80,12 +81,18 @@ def collect_recording_errors(pending: list[str], snapshot_errors: Mapping[str, s
 def recording_status_text(recorder: RecorderSnapshot) -> str:
     """根据录制器快照生成状态栏录制状态与路径说明文字。"""
     if recorder.state in ("recording", "paused"):
-        multi = len(recorder.views) > 1
         texts = [
             str(snap.result_path) if snap.result_path is not None else "（准备中）"
             for snap in recorder.views.values()
         ]
-        path_text = f"正面 {texts[0]}；侧面 {texts[1]}" if multi else texts[0]
+        if not texts:
+            return ""
+        multi = len(texts) > 1
+        path_text = (
+            f"{VIEW_LABELS['front']} {texts[0]}；{VIEW_LABELS['side']} {texts[1]}"
+            if multi
+            else texts[0]
+        )
         prefix = "录制中" if recorder.state == "recording" else "已暂停"
         return f"{prefix}：{path_text}"
     return "正在结束录制…" if recorder.state == "stopping" else ""
@@ -117,26 +124,3 @@ def build_recording_plan(
             enable_hands=flags.enable_hands,
         )
     return build_segment_plan(segment, settings)
-
-
-def build_preflight_context(
-    flags: LiveFlags,
-    *,
-    skeleton_on: bool,
-    front_templates: Sequence[Path],
-    side_templates: Sequence[Path],
-    model_installed: Callable[[str], bool],
-    identity_error: str | None = None,
-    cameras_error: str | None = None,
-) -> PreflightContext:
-    """按录制标志与模板列表构造模式预检上下文。"""
-    return PreflightContext(
-        dual_active=flags.dual_active,
-        recording_ready=flags.recording_ready,
-        skeleton_on=skeleton_on,
-        front_templates=tuple(front_templates),
-        side_templates=tuple(side_templates),
-        model_installed=model_installed,
-        identity_error=identity_error,
-        cameras_error=cameras_error,
-    )
