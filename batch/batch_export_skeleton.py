@@ -19,7 +19,7 @@ _REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
-from core.media import VIDEO_SUFFIXES, probe_video
+from core.media import iter_videos, probe_video
 from core.foundation import load_npz, npz_meta, outputs_dir
 from core.pose import FORMAL, GapPolicy, draw_skeleton, extract_pose_sequence, formal_engine
 from batch.backend_options import (
@@ -30,29 +30,6 @@ from batch.backend_options import (
     meta_for_backend,
     normalize_backend_layout,
 )
-
-
-def _iter_videos(root: Path, *, skip_keywords: tuple[str, ...]) -> list[Path]:
-    videos: list[Path] = []
-    for p in root.rglob("*"):
-        if not p.is_file():
-            continue
-        if p.suffix.lower() not in VIDEO_SUFFIXES:
-            continue
-        if _should_skip(p, skip_keywords=skip_keywords):
-            continue
-        videos.append(p)
-    return sorted(videos)
-
-
-def _should_skip(path: Path, *, skip_keywords: tuple[str, ...]) -> bool:
-    if not skip_keywords:
-        return False
-    for part in path.parts:
-        for kw in skip_keywords:
-            if kw and kw in part:
-                return True
-    return False
 
 
 def _sanitize_name(name: str) -> str:
@@ -350,7 +327,7 @@ def main() -> None:
     out_dir.mkdir(parents=True, exist_ok=True)
 
     skip_keywords = tuple(k.strip() for k in str(args.skip_keywords).split(",") if k.strip())
-    videos = _iter_videos(source_dir, skip_keywords=skip_keywords)
+    videos = iter_videos(source_dir, recursive=True, skip_keywords=skip_keywords)
     if not videos:
         raise FileNotFoundError(f"No videos found in: {source_dir}")
     items = _export_items(videos, source_dir, out_dir, args, pose33=pose33, backend=backend)

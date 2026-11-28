@@ -5,6 +5,7 @@
 ``GetTickCount64``，分辨率 15.6 ms，约半个 30 fps 帧周期；``perf_counter`` 基于系统范围的 QPC，
 采集子进程与主进程取到的值可以直接比较（设计文档 §8.8）。
 """
+
 from __future__ import annotations
 
 import time
@@ -14,6 +15,7 @@ from typing import Any
 import numpy as np
 
 FrameSet = dict[str, np.ndarray]
+NS_PER_S = 1_000_000_000
 
 
 def capture_clock_ns() -> int:
@@ -23,7 +25,7 @@ def capture_clock_ns() -> int:
 
 def monotonic_of_capture(captured_at_ns: int) -> float:
     """把采集时刻换算到 ``time.monotonic`` 的秒数（工作流与界面用的时钟），误差在 ``monotonic`` 的分辨率以内。"""
-    return time.monotonic() - (capture_clock_ns() - captured_at_ns) / 1e9
+    return time.monotonic() - (capture_clock_ns() - captured_at_ns) / NS_PER_S
 
 
 @dataclass(frozen=True)
@@ -50,4 +52,11 @@ def is_valid_bgr(frame: Any) -> bool:
     )
 
 
-__all__ = ["CapturedFrame", "FrameSet", "capture_clock_ns", "is_valid_bgr", "monotonic_of_capture"]
+__all__ = [
+    "CapturedFrame",
+    "FrameSet",
+    "NS_PER_S",
+    "capture_clock_ns",
+    "is_valid_bgr",
+    "monotonic_of_capture",
+]

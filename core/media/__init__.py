@@ -44,6 +44,7 @@ from core.media.camera import (
     probe_camera,
 )
 from core.media.frames import (
+    NS_PER_S,
     CapturedFrame,
     FrameSet,
     capture_clock_ns,
@@ -63,6 +64,7 @@ from core.media.segment_layout import (
     VIDEO_SUFFIXES,
     VIEW_LABELS,
     SegmentLayout,
+    iter_videos,
     role_for_view,
     view_for_role,
 )
@@ -112,12 +114,14 @@ __all__ = [
     "FrameSet",
     "is_mjpeg_avi",
     "is_valid_bgr",
+    "iter_videos",
     "LatestSlot",
     "list_device_names",
     "make_label",
     "MjpegPipeWriter",
     "monotonic_of_capture",
     "NO_END",
+    "NS_PER_S",
     "open_video",
     "open_recording_writer",
     "open_video_writer",

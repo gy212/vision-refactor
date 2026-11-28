@@ -1,5 +1,6 @@
 # -*- coding: utf-8 -*-
 """P4 录制层的新契约：片段路径往返、多路同边界、finalizer 终态唯一与关窗取消、单摄关窗后转码、台账脱离面板后回填。"""
+
 from __future__ import annotations
 
 import json
@@ -84,9 +85,10 @@ def test_segment_layout_generated_paths_resolve_back_to_same_segment(tmp_path):
         segment_dir / "front.mp4",
         segment_dir / "side.avi",
     )
-    assert SegmentLayout.resolve_contained(tmp_path, "20261011", segment_id, "front.mp4") == (
-        segment_dir / "front.mp4"
-    ).resolve()
+    assert (
+        SegmentLayout.resolve_contained(tmp_path, "20261011", segment_id, "front.mp4")
+        == (segment_dir / "front.mp4").resolve()
+    )
 
 
 @pytest.mark.parametrize("name", ["", ".", "..", "../x.mp4", "a/b.mp4", "a\\b.mp4", None, 3])
@@ -102,6 +104,33 @@ def test_segment_layout_directory_keys_are_stable_for_same_directory(tmp_path):
     assert SegmentLayout.directory_keys(directory) == SegmentLayout.directory_keys(
         directory / ".." / "record_x"
     )
+
+
+def test_iter_videos_supports_flat_recursive_and_skip_keywords(tmp_path):
+    from core.media import iter_videos
+
+    (tmp_path / "b.MP4").write_bytes(b"x")
+    (tmp_path / "a.avi").write_bytes(b"x")
+    (tmp_path / "notes.txt").write_bytes(b"x")
+    sub = tmp_path / "nested"
+    sub.mkdir()
+    (sub / "c.mov").write_bytes(b"x")
+    skipped = tmp_path / "skip_me"
+    skipped.mkdir()
+    (skipped / "d.mp4").write_bytes(b"x")
+
+    assert [p.name for p in iter_videos(tmp_path)] == ["a.avi", "b.MP4"]
+    assert [p.name for p in iter_videos(tmp_path, recursive=True)] == [
+        "a.avi",
+        "b.MP4",
+        "c.mov",
+        "d.mp4",
+    ]
+    assert [p.name for p in iter_videos(tmp_path, recursive=True, skip_keywords=("skip_me",))] == [
+        "a.avi",
+        "b.MP4",
+        "c.mov",
+    ]
 
 
 # ---------------------------------------------------------------- SegmentRecorder
@@ -273,7 +302,7 @@ def test_service_finish_and_close_cancel_never_interleave(tmp_path):
     assert service.start(SegmentMeta(tmp_path))
     service.cancel_all()
 
-    assert service.finish() is not None     # 结束不等待；写完时提交被拒绝
+    assert service.finish() is not None  # 结束不等待；写完时提交被拒绝
     assert service.wait_idle(1.0)
     assert finalizer.wait_idle(1.0)
     assert updates == []
@@ -298,14 +327,22 @@ def test_scorebook_backfills_after_panel_detached(tmp_path):
 
     applied = registry.apply(
         SegmentUpdate(
-            "record_1", "completed", "done",
-            front_score=0.8, side_score=0.9, combined_percent=85, exam_run_id="run-1",
+            "record_1",
+            "completed",
+            "done",
+            front_score=0.8,
+            side_score=0.9,
+            combined_percent=85,
+            exam_run_id="run-1",
         )
     )
     assert applied == (book, first)
     assert first.status == "completed" and first.combined_percent == 85
     # 没带 run_id 的更新按片段 id 在全部台账里找
-    assert registry.apply(SegmentUpdate("record_2", "failed", "bad", error_code="x")) == (book, second)
+    assert registry.apply(SegmentUpdate("record_2", "failed", "bad", error_code="x")) == (
+        book,
+        second,
+    )
     assert second.status == "failed"
     assert not registry.has_processing
     assert registry.apply(SegmentUpdate("record_unknown", "completed", "done")) is None

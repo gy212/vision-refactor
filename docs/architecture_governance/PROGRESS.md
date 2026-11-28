@@ -16,6 +16,13 @@
 
 ## 批次执行流水
 
+### Batch 12 — 媒体时钟常量、批处理视频扫描与离线样本读取 SSOT
+- **内容**：
+  1. 在 `core/media/frames.py` 定义并导出唯一 `NS_PER_S = 1_000_000_000`，消除 `core/media/frame_clock.py` 与 `core/media/pacing.py` 重复定义。
+  2. 在 `core/media/segment_layout.py` 新增并由 `core/media/__init__.py` 导出 `iter_videos(root, *, recursive=False, skip_keywords=())`，收口 `batch/batch_export_skeleton.py`、`batch/batch_tech_eval.py`、`batch/batch_dual_compare.py`（2 处）与 `batch/body_core_compare.py` 全部 5 处视频目录扫描，移除冗余 `_iter_videos`/`_should_skip` 及 `tests/test_batch_backend_args.py` 中 3 处 `_iter_videos` 桩函数。
+  3. `analysis/spike_yolo_baseline.py::load_samples` 改复用 `analysis/bench_annotate_cases.py::load_samples`，消除重复的样本清单 JSON 解析；在 `tests/test_segment_recording.py` 补充 `iter_videos` 单测。
+- **验证**：`square check .`、`ruff check`、`ruff format --check`、CI 门禁 + `test_media_pacing.py` + `test_segment_recording.py` + `test_batch_backend_args.py` + `test_yolo_analysis_artifact_metadata.py` 全绿。
+
 ### Batch 11 — 报告/界面 Style A 视觉令牌 SSOT 与 Tk MVC 单向解耦
 - **内容**：
   1. 在 `core/reporting/practice_types.py` 定义不可变 `STATUS_STYLE`（关联 `STATUS_LABELS` 与 4 态前景/底色/边线令牌）并由 `core/reporting/__init__.py` 导出；`core/reporting/html/icons.py`、`apps/tk/views/practice_result/style.py` 与 `header.py` 统一消费该唯一来源（HTML 黄金快照零字节漂移）。

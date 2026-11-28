@@ -55,6 +55,25 @@ def role_for_view(view: str) -> str:
     raise ValueError(f"未知视角：{view!r}")
 
 
+def iter_videos(
+    root: Path | str,
+    *,
+    recursive: bool = False,
+    skip_keywords: tuple[str, ...] = (),
+) -> list[Path]:
+    """列出目录下所有受支持视频后缀的文件（按路径排序）；可选递归遍历并按路径段关键词跳过。"""
+    base = Path(root)
+    entries = base.rglob("*") if recursive else base.iterdir()
+    videos: list[Path] = []
+    for path in entries:
+        if not path.is_file() or path.suffix.lower() not in VIDEO_SUFFIXES:
+            continue
+        if skip_keywords and any(kw and kw in part for part in path.parts for kw in skip_keywords):
+            continue
+        videos.append(path)
+    return sorted(videos)
+
+
 @dataclass(frozen=True)
 class SegmentLayout:
     """以录制根目录为基准的片段路径。"""

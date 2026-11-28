@@ -32,7 +32,7 @@ from core.evaluation import (
     STANCES,
 )
 from core.foundation import outputs_dir, to_jsonable
-from core.media import VIDEO_SUFFIXES
+from core.media import iter_videos
 from core.pose import extract_pose_raw
 from core.services import compare_dual, create_template_from_video
 
@@ -115,9 +115,7 @@ def _find_standard_video(std_dir: Path, *, kind: str) -> Path:
     if kind not in ("front", "side"):
         raise ValueError("kind must be 'front' or 'side'")
 
-    vids = sorted(
-        [p for p in std_dir.iterdir() if p.is_file() and p.suffix.lower() in VIDEO_SUFFIXES]
-    )
+    vids = iter_videos(std_dir)
     if not vids:
         raise FileNotFoundError(f"No videos found in: {std_dir}")
 
@@ -380,9 +378,7 @@ def _pose33_student(
 
 
 def _work_items(student_dir: Path, paired_mode: bool) -> list:
-    student_videos = sorted(
-        [p for p in student_dir.iterdir() if p.is_file() and p.suffix.lower() in VIDEO_SUFFIXES]
-    )
+    student_videos = iter_videos(student_dir)
     if not student_videos:
         raise FileNotFoundError(f"No student videos found in: {student_dir}")
     if not paired_mode:

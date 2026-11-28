@@ -21,7 +21,7 @@ from batch.backend_options import (
 )
 from core.evaluation import COMPARE, load_template
 from core.foundation import to_jsonable
-from core.media import VIDEO_SUFFIXES
+from core.media import iter_videos
 
 
 def run_in_order(items: list, process, workers: int) -> list:
@@ -191,9 +191,7 @@ def run_body_core_batch(
         template_meta.setdefault("model_name", yolo_model_name)
     batch_meta = meta_for_backend(backend, template_meta, pose_variant=args.pose)
 
-    student_videos = sorted(
-        [p for p in student_dir.iterdir() if p.is_file() and p.suffix.lower() in VIDEO_SUFFIXES]
-    )
+    student_videos = iter_videos(student_dir)
     if not student_videos:
         raise FileNotFoundError(f"No student videos found in: {student_dir}")
 

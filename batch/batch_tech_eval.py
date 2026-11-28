@@ -19,7 +19,7 @@ if str(_REPO_ROOT) not in sys.path:
 
 from core.evaluation import evaluate_video_assets, evaluate_video_detail, export_debug_video
 from core.foundation import outputs_dir, to_jsonable
-from core.media import VIDEO_SUFFIXES
+from core.media import iter_videos
 from batch.backend_options import (
     FEATURE_LAYOUT_BODY_CORE,
     add_backend_layout_args,
@@ -28,17 +28,6 @@ from batch.backend_options import (
     meta_for_backend,
     normalize_backend_layout,
 )
-
-
-def _iter_videos(root: Path) -> list[Path]:
-    out: list[Path] = []
-    for p in root.iterdir():
-        if not p.is_file():
-            continue
-        if p.suffix.lower() not in VIDEO_SUFFIXES:
-            continue
-        out.append(p)
-    return sorted(out)
 
 
 # (状态列, 说明/原因/缺失列的前缀, 结果字段)：CSV 列顺序即此顺序，CoM 列排在 backend 之后（见 _tech_row）。
@@ -228,7 +217,7 @@ def main() -> None:
     ts = datetime.now().strftime("%Y%m%d_%H%M%S")
     out_dir = Path(args.out_dir) if args.out_dir else (outputs_dir() / f"tech_eval_{ts}")
     out_dir.mkdir(parents=True, exist_ok=True)
-    videos = _iter_videos(video_dir)
+    videos = iter_videos(video_dir)
     if not videos:
         raise FileNotFoundError(f"No videos found in: {video_dir}")
 

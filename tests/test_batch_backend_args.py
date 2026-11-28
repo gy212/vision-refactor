@@ -492,9 +492,6 @@ def test_export_skeleton_body_core_npz_meta_contains_issue24_fields(tmp_path, mo
     video = src / "demo.mp4"
     video.write_bytes(b"fake")
 
-    def fake_iter(_root: Path, *, skip_keywords: tuple[str, ...]):
-        return [video]
-
     def fake_extract(video_path: Path, *, backend: str, pose_variant: str):
         assert backend == "yolo"
         assert pose_variant == "full"
@@ -514,7 +511,6 @@ def test_export_skeleton_body_core_npz_meta_contains_issue24_fields(tmp_path, mo
         )
         return features, meta
 
-    monkeypatch.setattr(batch_export_skeleton, "_iter_videos", fake_iter)
     monkeypatch.setattr(batch_export_skeleton, "_extract_body_core_features", fake_extract)
     monkeypatch.setattr(
         sys,
@@ -567,9 +563,6 @@ def test_export_skeleton_skip_existing_body_core_keeps_manifest_meta(tmp_path, m
         meta=np.array(existing_meta, dtype=object),
     )
 
-    def fake_iter(_root: Path, *, skip_keywords: tuple[str, ...]):
-        return [old_video, new_video]
-
     def fake_extract(video_path: Path, *, backend: str, pose_variant: str):
         features = np.zeros((2, 12, 2), dtype=np.float32)
         meta = yolo_batch_meta({"model_name": "new-yolo.pt"})
@@ -587,7 +580,6 @@ def test_export_skeleton_skip_existing_body_core_keeps_manifest_meta(tmp_path, m
         )
         return features, meta
 
-    monkeypatch.setattr(batch_export_skeleton, "_iter_videos", fake_iter)
     monkeypatch.setattr(batch_export_skeleton, "_extract_body_core_features", fake_extract)
     monkeypatch.setattr(
         sys,
@@ -628,9 +620,6 @@ def test_export_skeleton_parallel_workers_keep_manifest_order(tmp_path, monkeypa
     fast.write_bytes(b"fake")
     out_dir = tmp_path / "out"
 
-    def fake_iter(_root: Path, *, skip_keywords: tuple[str, ...]):
-        return [slow, fast]
-
     def fake_extract(video_path: Path, *, backend: str, pose_variant: str):
         if video_path.name.startswith("a_"):
             time.sleep(0.05)
@@ -650,7 +639,6 @@ def test_export_skeleton_parallel_workers_keep_manifest_order(tmp_path, monkeypa
         )
         return features, meta
 
-    monkeypatch.setattr(batch_export_skeleton, "_iter_videos", fake_iter)
     monkeypatch.setattr(batch_export_skeleton, "_extract_body_core_features", fake_extract)
     monkeypatch.setattr(
         sys,

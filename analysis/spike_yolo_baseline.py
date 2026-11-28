@@ -403,17 +403,9 @@ def process_video(
 
 
 def load_samples(samples_json: Path) -> list[Path]:
-    data = json.loads(samples_json.read_text(encoding="utf-8"))
-    items = data.get("samples", []) if isinstance(data, dict) else data
-    paths: list[Path] = []
-    base = samples_json.resolve().parent.parent  # 仓库根（docs/ 的上一级）
-    for it in items:
-        p = it["path"] if isinstance(it, dict) else str(it)
-        pp = Path(p)
-        if not pp.is_absolute():
-            pp = base / pp
-        paths.append(pp)
-    return paths
+    from analysis.bench_annotate_cases import load_samples as _load_sample_entries
+
+    return [sample.path for sample in _load_sample_entries(samples_json)]
 
 
 def main(argv: list[str] | None = None) -> int:
