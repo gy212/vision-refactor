@@ -58,6 +58,7 @@ from core.pose.landmarks import (
     R_PINKY,
     R_SHOULDER,
     R_WRIST,
+    as_landmark_objects,
     landmarks_to_array,
 )
 from core.pose.layouts import (
@@ -168,6 +169,7 @@ __all__ = [
     "SmoothedLandmark",
     "SourceMeta",
     "actions_text",
+    "as_landmark_objects",
     "can_parallel_pose_pair",
     "classify_pose_actions",
     "create_engine",

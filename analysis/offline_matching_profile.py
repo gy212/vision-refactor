@@ -48,6 +48,7 @@ from core.pose import BODY_CORE_V1, POSE33_V3  # noqa: E402
 from core.media import DecodeOptions, open_video  # noqa: E402
 from core.pose import (  # noqa: E402
     DEFAULT_VALID_CONF_THR,
+    as_landmark_objects,
     derive_valid_mask,
     normalize_pose_body_core_v1,
     normalize_pose_xy,
@@ -56,26 +57,6 @@ from core.pose import (  # noqa: E402
     pose_view_score,
 )
 from core.pose import create_engine, formal_engine  # noqa: E402
-
-
-class _Pt:
-    __slots__ = ("x", "y", "z", "visibility")
-
-    def __init__(self, row: np.ndarray) -> None:
-        self.x = float(row[0])
-        self.y = float(row[1])
-        self.z = float(row[2]) if row.shape[0] > 2 else 0.0
-        self.visibility = float(row[3]) if row.shape[0] > 3 else 0.0
-
-
-class _RowView:
-    __slots__ = ("_row",)
-
-    def __init__(self, row: np.ndarray) -> None:
-        self._row = np.asarray(row, dtype=np.float32)
-
-    def __getitem__(self, idx: int) -> _Pt:
-        return _Pt(self._row[idx])
 
 
 def _score(avg_cost: float | None, baseline: float) -> float:
@@ -116,7 +97,7 @@ def _normalize_pose33_from_raw(
     last_view = 0.0
     zero = np.zeros(tuple(int(x) for x in POSE33_V3.shape), dtype=np.float32)
     for row in np.asarray(landmarks, dtype=np.float32):
-        rv = _RowView(row)
+        rv = as_landmark_objects(row)
         with stages.time("feature_normalization_pose33"):
             f = normalizer(rv)
         if f is None:

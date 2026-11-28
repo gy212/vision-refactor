@@ -25,8 +25,8 @@
   - 全量治理 Tk 控件/控制器与分析探针异常捕获，生产代码基线清零；收口 `widgets.focus_window`、`ExamController._run_cleanup`、`VIDEO_SUFFIXES`；拆出无 `tkinter` 依赖的 `apps/tk/controllers/session_config.py` 与 `analysis/offline_matching_report.py`
 - [x] **Batch 6 — 测试契约债务清零（`.harness-baseline.json` 降至 0）**：
   - 消除 2 处 `test_private_import` 与 6 处 `test_vacuous_assertion`，`entry_ceiling` 归零（`square check .` 0 registered violations）
-- [ ] **Batch 7 — 批处理、离线分析与模拟脚本去重与降体量（全仓生产模块 0 个 > 600 行）**：
-  - 消除 `analysis/` 对 `core/pose` 常量与 `_write_csv`/`collect_env` 的重复，拆分全部 5 个超 600 行生产模块（`batch/batch_dual_compare.py`、`analysis/offline_matching_profile.py`、`analysis/spike_yolo_baseline.py`、`analysis/calibrate_body_core.py`、`scripts/sim_exam_flow.py`）
+- [x] **Batch 7 — 批处理、离线分析与模拟脚本去重与降体量（全仓生产模块 0 个 > 600 行）**：
+  - 导出 `core.pose.as_landmark_objects` 消除重复 `_RowView`/`_Pt`；`bench_annotate_yolo.py` 复用 `BODY_CONNECTIONS`；新建 `analysis/yolo_report.py`、`analysis/calibration_stats.py`、`batch/body_core_compare.py`、`scripts/exam_sim_harness.py`；全仓 `module_budget` 预警归零（0 warnings）
 - [ ] **Batch 8 — 自动化防回归门禁固化与文档收口**：
   - 补齐 `ruff.toml`、锁定 `.harness.json` `ratchet_ceiling: 0` 与 `atomic_io_allowed_paths`
   - 扩充 `tests/test_architecture.py` 原语守护（`_MEIPASS` 单一入口等）

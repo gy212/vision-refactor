@@ -17,18 +17,25 @@ _REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
-from batch import batch_dual_compare, batch_export_skeleton, batch_tech_eval  # noqa: E402
+from batch import (  # noqa: E402
+    batch_dual_compare,
+    batch_export_skeleton,
+    batch_tech_eval,
+    body_core_compare,
+)
 from batch.backend_options import meta_for_backend, normalize_backend_layout, yolo_batch_meta  # noqa: E402
 from core.evaluation import SCHEMES, DualCompareResult, RepetitionMatch  # noqa: E402
 
 
 def _by_scheme(**fakes):
     """``compare_dual`` 的替身：按计分方案名分派；用到未登记的方案即失败（如 paired 模式误走 DUAL_TEMPLATE）。"""
+
     def compare_dual(scheme, *args, **kwargs):
         assert scheme in SCHEMES.values()
         if scheme.name.upper() not in fakes:
             pytest.fail(f"不应使用计分方案 {scheme.name}")
         return fakes[scheme.name.upper()](*args, **kwargs)
+
     return compare_dual
 
 
@@ -121,7 +128,7 @@ def test_dual_compare_body_core_row_keeps_debug_scores_out_of_outward_columns(tm
         multi_person_frames=0,
     )
 
-    row = batch_dual_compare._body_core_row(tmp_path / "student.mp4", front, side, meta=meta)
+    row = body_core_compare.body_core_row(tmp_path / "student.mp4", front, side, meta=meta)
 
     assert row["backend"] == "yolo"
     assert row["feature_layout"] == "body_core_v1"
@@ -130,7 +137,7 @@ def test_dual_compare_body_core_row_keeps_debug_scores_out_of_outward_columns(tm
     assert row["front_debug_score"] == pytest.approx(0.42)
     assert "front_score" not in row
     assert "combined_percent" not in row
-    debug = batch_dual_compare._body_core_result_dict(front, meta=meta)
+    debug = body_core_compare.body_core_result_dict(front, meta=meta)
     assert debug["raw_layout"] == "pose33_like_coco17"
     assert debug["capability"] == "body_only"
     assert debug["display_scope"] == "internal"
@@ -155,7 +162,7 @@ def test_dual_compare_body_core_row_marks_multi_person_review(tmp_path):
         multi_person_frames=0,
     )
 
-    row = batch_dual_compare._body_core_row(tmp_path / "student.mp4", front, side, meta=meta)
+    row = body_core_compare.body_core_row(tmp_path / "student.mp4", front, side, meta=meta)
 
     assert row["review_required"] is True
     assert row["review_status"] == "需人工复核"
@@ -164,7 +171,9 @@ def test_dual_compare_body_core_row_marks_multi_person_review(tmp_path):
     assert row["multi_person_frames"] == 4
 
 
-def test_dual_compare_parallel_video_workers_keep_order_and_inner_workers_one(tmp_path, monkeypatch):
+def test_dual_compare_parallel_video_workers_keep_order_and_inner_workers_one(
+    tmp_path, monkeypatch
+):
     front = tmp_path / "front.mp4"
     side = tmp_path / "side.mp4"
     front.write_bytes(b"fake")
@@ -183,7 +192,9 @@ def test_dual_compare_parallel_video_workers_keep_order_and_inner_workers_one(tm
         np.savez_compressed(
             out_path,
             features=np.zeros((2, 22, 2), dtype=np.float32),
-            meta=np.array({"pose_variant": pose_variant, "feature_layout": "pose33_v3"}, dtype=object),
+            meta=np.array(
+                {"pose_variant": pose_variant, "feature_layout": "pose33_v3"}, dtype=object
+            ),
         )
         return Path(out_path)
 
@@ -232,8 +243,14 @@ def test_dual_compare_parallel_video_workers_keep_order_and_inner_workers_one(tm
 
     rows = list(csv.DictReader((out_dir / "compare_results.csv").open(encoding="utf-8-sig")))
     assert [Path(row["video"]).name for row in rows] == ["a_slow.mp4", "b_fast.mp4"]
-    payloads = [json.loads(line) for line in (out_dir / "compare_results.jsonl").read_text(encoding="utf-8").splitlines()]
-    assert [Path(payload["video_path"]).name for payload in payloads] == ["a_slow.mp4", "b_fast.mp4"]
+    payloads = [
+        json.loads(line)
+        for line in (out_dir / "compare_results.jsonl").read_text(encoding="utf-8").splitlines()
+    ]
+    assert [Path(payload["video_path"]).name for payload in payloads] == [
+        "a_slow.mp4",
+        "b_fast.mp4",
+    ]
     assert sorted(calls) == [("a_slow.mp4", 1), ("b_fast.mp4", 1)]
 
 
@@ -281,7 +298,9 @@ def test_dual_compare_pair_students_keeps_directories_isolated(tmp_path, capsys)
     assert "class_b" in out
 
 
-def test_dual_compare_paired_mode_uses_dual_streams_and_skips_raw_export(tmp_path, monkeypatch, capsys):
+def test_dual_compare_paired_mode_uses_dual_streams_and_skips_raw_export(
+    tmp_path, monkeypatch, capsys
+):
     front = tmp_path / "front.mp4"
     side = tmp_path / "side.mp4"
     front.write_bytes(b"fake")
@@ -298,7 +317,9 @@ def test_dual_compare_paired_mode_uses_dual_streams_and_skips_raw_export(tmp_pat
         np.savez_compressed(
             out_path,
             features=np.zeros((2, 22, 2), dtype=np.float32),
-            meta=np.array({"pose_variant": pose_variant, "feature_layout": "pose33_v3"}, dtype=object),
+            meta=np.array(
+                {"pose_variant": pose_variant, "feature_layout": "pose33_v3"}, dtype=object
+            ),
         )
         return Path(out_path)
 
@@ -326,7 +347,9 @@ def test_dual_compare_paired_mode_uses_dual_streams_and_skips_raw_export(tmp_pat
         )
 
     monkeypatch.setattr(batch_dual_compare, "create_template_from_video", fake_template)
-    monkeypatch.setattr(batch_dual_compare, "compare_dual", _by_scheme(DUAL_STREAM=fake_compare_dual_streams))
+    monkeypatch.setattr(
+        batch_dual_compare, "compare_dual", _by_scheme(DUAL_STREAM=fake_compare_dual_streams)
+    )
     monkeypatch.setattr(
         batch_dual_compare,
         "extract_pose_raw",
@@ -357,9 +380,15 @@ def test_dual_compare_paired_mode_uses_dual_streams_and_skips_raw_export(tmp_pat
     rows = list(csv.DictReader((out_dir / "compare_results.csv").open(encoding="utf-8-sig")))
     assert [row["video"] for row in rows] == ["a", "b"]
     assert [int(row["combined_percent"]) for row in rows] == [75, 85]
-    payloads = [json.loads(line) for line in (out_dir / "compare_results.jsonl").read_text(encoding="utf-8").splitlines()]
+    payloads = [
+        json.loads(line)
+        for line in (out_dir / "compare_results.jsonl").read_text(encoding="utf-8").splitlines()
+    ]
     assert [payload["student_id"] for payload in payloads] == ["a", "b"]
-    assert [Path(payload["front_video_path"]).name for payload in payloads] == ["a_front.mp4", "b_front.mp4"]
+    assert [Path(payload["front_video_path"]).name for payload in payloads] == [
+        "a_front.mp4",
+        "b_front.mp4",
+    ]
     assert sorted(calls) == [
         ("a_front.mp4", "a_side.mp4", 1),
         ("b_front.mp4", "b_side.mp4", 1),
@@ -427,12 +456,12 @@ def test_dual_compare_body_core_parallel_keeps_order_and_yolo_metadata(tmp_path,
             },
         )
 
-    # batch_dual_compare 在函数内从各包 __init__ 导入，补丁打在这些公共入口上
+    # body_core_compare 在函数内从各包 __init__ 导入，补丁打在这些公共入口上
     monkeypatch.setattr(services, "create_body_core_template", fake_create_body_core_template)
     monkeypatch.setattr(backends, "extract_body_core_features", fake_extract_body_core_features)
     monkeypatch.setattr(evaluation, "match_body_core_template", fake_match_body_core_template)
 
-    batch_dual_compare._run_body_core_batch(
+    body_core_compare.run_body_core_batch(
         args=SimpleNamespace(pose="full", rules=False, workers=2),
         backend="yolo",
         front_video=tmp_path / "front.mp4",
@@ -445,8 +474,14 @@ def test_dual_compare_body_core_parallel_keeps_order_and_yolo_metadata(tmp_path,
     assert [Path(row["video"]).name for row in rows] == ["a_slow.mp4", "b_fast.mp4"]
     assert all(row["score_authorized"] == "False" for row in rows)
 
-    payloads = [json.loads(line) for line in (out_dir / "compare_results.jsonl").read_text(encoding="utf-8").splitlines()]
-    assert [Path(payload["video_path"]).name for payload in payloads] == ["a_slow.mp4", "b_fast.mp4"]
+    payloads = [
+        json.loads(line)
+        for line in (out_dir / "compare_results.jsonl").read_text(encoding="utf-8").splitlines()
+    ]
+    assert [Path(payload["video_path"]).name for payload in payloads] == [
+        "a_slow.mp4",
+        "b_fast.mp4",
+    ]
     assert all(payload["front_debug_match"]["score_authorized"] is False for payload in payloads)
     assert all(payload["front_debug_match"]["display_scope"] == "internal" for payload in payloads)
 

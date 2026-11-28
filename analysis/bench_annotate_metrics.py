@@ -143,7 +143,7 @@ def _nvidia_smi_info() -> dict[str, Any]:
             encoding="utf-8",
             errors="replace",
         )
-    except FileNotFoundError:
+    except OSError:
         return {"nvidia_smi_available": False}
     info: dict[str, Any] = {
         "nvidia_smi_available": proc.returncode == 0,

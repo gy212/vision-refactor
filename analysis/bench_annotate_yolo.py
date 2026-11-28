@@ -14,27 +14,12 @@ import cv2
 import numpy as np
 
 from analysis.bench_annotate_metrics import round_or_none
-from core.pose import draw_hands
+from core.pose import BODY_CONNECTIONS, draw_hands
 from core.pose.backends.yolo import (
     BODY_CORE_V1_VALID_INDICES,
     FrameResult,
     YoloPoseAdapter,
     evaluate_multi_person_gate,
-)
-
-BODY_CONNECTIONS: tuple[tuple[int, int], ...] = (
-    (11, 12),
-    (11, 13),
-    (13, 15),
-    (12, 14),
-    (14, 16),
-    (11, 23),
-    (12, 24),
-    (23, 24),
-    (23, 25),
-    (25, 27),
-    (24, 26),
-    (26, 28),
 )
 
 
@@ -143,7 +128,8 @@ class YoloPreviewAnnotator:
             "yolo_raw_infer_sec": round(self.yolo_raw_infer_sec, 4),
             "yolo_raw_infer_fps": (
                 round(self.frames / self.yolo_raw_infer_sec, 3)
-                if self.yolo_raw_infer_sec > 0 else 0.0
+                if self.yolo_raw_infer_sec > 0
+                else 0.0
             ),
             "yolo_miss_rate": round_or_none(miss_rate),
             "yolo_body_core_full_valid_rate": round_or_none(full_valid_rate),

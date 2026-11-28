@@ -9,12 +9,20 @@
 |---|---:|---:|---:|
 | `.harness-baseline.json` 登记键 / 违规总数 | 57 键 / 82 条 | **0 键 / 0 条（全仓清零）** | 0 键 / 0 条 |
 | `tests/test_architecture.py` 违规 | 0 | 0 | 0 |
-| `module_budget` 预警（> 600 行生产模块） | 8（`core/` 4 + `analysis/scripts` 4） | 5（含 `batch_dual_compare.py` 格式化展开，Batch 7 统一拆解） | 0 |
+| `module_budget` 预警（> 600 行生产模块） | 8（`core/` 4 + `analysis/scripts` 4） | **0（全仓生产模块清零）** | 0 |
 | `ruff check` 错误（非 `E402` 入口壳） | 32（8 `F821`, 14 `F401`, 9 `E731`, 1 `F841`） | 0 | 0 |
 | `ruff check` `E402`（入口 `sys.path`） | 18 | 18 | 纳入 `ruff.toml` 显式管理 |
-| CI 门禁测试（golden + contract + arch） | 63 passed | 63 passed | 全绿零漂移 |
+| CI 门禁测试（golden + contract + arch） | 63 passed | 63 passed（0 warnings） | 全绿零漂移 |
 
 ## 批次执行流水
+
+### Batch 7 — 批处理、离线分析与模拟脚本去重与降体量（全仓 0 个 > 600 行模块）
+- **内容**：
+  1. `core/pose/__init__.py` 导出 `as_landmark_objects`：消除 `analysis/offline_matching_profile.py` 与 `analysis/calibrate_body_core.py` 两份重复的 `_RowView`/`_Pt`（`offline_matching_profile.py` 612L→593L）；`analysis/bench_annotate_yolo.py` 改为复用 `core.pose.BODY_CONNECTIONS`。
+  2. 新增 `analysis/yolo_report.py` 统一收口 `YOLO_ARTIFACT_METADATA`（源自 `core.pose.backends.yolo` 权威常量）、`collect_analysis_env()`、`write_dict_csv()` 与 Spike 导出/汇总；`analysis/spike_yolo_baseline.py` 复用 `core.pose.backends.yolo` 映射常量并降至 ≤ 450L；从 `analysis/calibrate_body_core.py` 拆出成对统计与输出模块 `analysis/calibration_stats.py` 并降至 ≤ 450L；同步修复 `analysis/bench_annotate_metrics.py` 对 `nvidia-smi` `PermissionError` 的捕获（`OSError`）。
+  3. 从 `batch/batch_dual_compare.py` 拆出实验性 `body_core_v1` 批处理模块 `batch/body_core_compare.py`，消除重复的 `_jsonable`（复用 `core.foundation.to_jsonable`）与 `_VIDEO_SUFFIXES`（复用 `core.media.VIDEO_SUFFIXES`）；迁移 `tests/test_batch_backend_args.py` 与 `tests/test_yolo_analysis_artifact_metadata.py` 改用公开接口（顺带清除 9 条测试私调 warning）。
+  4. 从 `scripts/sim_exam_flow.py` 拆出模拟驱动原语 `scripts/exam_sim_harness.py` 并抽离共用 `_make_exam`，满足模块与函数行数双预算。
+- **验证**：`ruff check core/ apps/ batch/ analysis/ scripts/ --select F,E731` 全绿；`square check .` 通过（0 registered violations，0 `module_budget` warnings）；`scripts/sim_exam_flow.py` 37/37 `SIMULATION_OK`；12 套回归/架构/契约测试 **135 passed, 0 warnings**。
 
 ### Batch 6 — 测试契约债务清零（`.harness-baseline.json` 归零）
 - **内容**：
