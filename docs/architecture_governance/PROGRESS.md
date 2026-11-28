@@ -12,7 +12,7 @@
 | `module_budget` 预警（> 600 行生产模块） | 8（`core/` 4 + `analysis/scripts` 4） | **0（全仓生产模块清零）** | 0 |
 | `ruff check` 错误（非 `E402` 入口壳） | 32（8 `F821`, 14 `F401`, 9 `E731`, 1 `F841`） | **0** | 0 |
 | `ruff check` `E402`（入口 `sys.path`） | 18 | **0（已纳入 `ruff.toml` 显式管理）** | 纳入 `ruff.toml` 显式管理 |
-| CI 门禁测试（golden + contract + arch + format gate） | 63 passed | **80 passed（含 6 项新增架构守护与 11 项格式门禁单测，0 warnings）** | 全绿零漂移 |
+| CI 门禁测试（golden + contract + arch + format gate） | 63 passed | **81 passed（含 6 项新增架构守护与 12 项格式门禁单测，0 warnings）** | 全绿零漂移 |
 | CI 静态规范强制执行（`gates.yml`） | 缺失 `check_format.py` 与 `ruff check` | **已闭环（增量格式 + `ruff check` + 格式门禁自测）** | 全绿零漂移 |
 | `apps/tk/controllers/ → views/` 逆向依赖 | 3 处 | **0（机器防回归锁定）** | 0 |
 | `core/` 内 `print()` / 仓库源码与测试 UTF-8 BOM | 2 处 `print()` / 5 处 BOM | **0 / 0（机器防回归锁定）** | 0 |
@@ -20,13 +20,13 @@
 
 ## 批次执行流水
 
-### Batch 17 — CI/本地格式与 Lint 门禁闭环及治理文档准确性收口
+### Batch 17 — CI/本地格式与 Lint 门禁闭环、边界加固及治理文档准确性收口
 - **内容**：
-  1. 落地增量格式检查脚本 `scripts/check_format.py`：以 `git diff --name-only -z --diff-filter=ACMR` 识别相对 `base`（及可选 `--head`）的新增/复制/修改/重命名 `.py`/`.pyi` 文件，排除已删除文件、支持全 0 SHA 自动转 Git 空树、UTF-8 解码中文/空格路径，并按文件数与字符数分批调用 `ruff format --check --diff` 防 Windows 命令行超限；同步登记至 `.harness.json` `subprocess_allowed_paths`（8 处合法子进程边界）。
+  1. 落地增量格式检查脚本 `scripts/check_format.py`：以 `git diff --name-only -z --diff-filter=ACMR` 识别相对 `base`（及可选 `--head`）的新增/复制/修改/重命名 `.py`/`.pyi` 文件，排除已删除文件；严格校验 40/64 位全 0 SHA 转空树并拒止短零串、`-` 开头选项注入及无效 `--root` 目录；当基线与目标均为提交时经 `git merge-base` 取共同祖先，避免上游前进引发无关旧文件误报；`--head <rev>` 下洁净文件走分批磁盘检查、与工作区不一致或已删除文件经 `git cat-file blob` + `ruff format --stdin-filename` 真正按目标提交快照检验；按文件数/字符数分批且错误退出码（如语法错 `2`）优先于格式差异（`1`）；CLI 入口统一配置 UTF-8 `stdout`/`stderr` 避免英文 Windows `cp1252` 下 `--help`/中文报错崩溃或乱码；同步登记至 `.harness.json` `subprocess_allowed_paths`（8 处合法子进程边界），并在 `ruff.toml` 固定 `required-version = "==0.14.3"` 与 `line-ending = "auto"`。
   2. 更新 `.github/workflows/gates.yml` 接入 `scripts/check_format.py "$env:FORMAT_BASE" --head HEAD` 增量格式检查、`ruff check core apps batch analysis scripts packaging` 静态 Lint 检查与 `tests/test_check_format.py` 格式门禁自测，确保 `ruff.toml` 规范与零 Lint 成果在 CI 强制防回归。
-  3. 新增 `tests/test_check_format.py`（11 项真实 Git 临时仓 + 真实 `ruff` + 真实 CLI 子进程测试），覆盖根目录/嵌套 `.py`/`.pyi` 生命周期、未暂存与已暂存新文件、删除排除与重命名、无 Python 改动跳过、全 0 SHA 空树、`--head=HEAD` 隔离、中文/空格路径（含 `core.quotepath=true`）、分批上限与布尔参数拒止、空基线/无效引用 Fail-Fast 及 `.github/workflows/gates.yml`/`.harness.json` 门禁配置契约（保持 `tests/test_architecture.py` 798 行不变，零超线预警）。
+  3. 新增 `tests/test_check_format.py`（12 项真实 Git 临时仓 + 真实 `ruff` + 真实 CLI 子进程测试），覆盖根目录/嵌套 `.py`/`.pyi` 生命周期、未暂存/`git add -N`/已暂存新文件、删除排除与重命名、无 Python 改动跳过、40/64 位全 0 SHA 与短零拒止、`--head` 双向工作区隔离与历史删除提交快照、上游分叉 `merge-base`、中文/空格/`-` 开头文件名与 CRLF、分批上限/布尔参数拒止与跨批次退出码优先级（`2` 覆盖 `1`）、`-` 选项注入/无效目录与 `PYTHONIOENCODING=cp1252` 下 `--help`/报错输出，以及 `gates.yml`（剥离注释校验）/`ruff.toml` 版本锁定/README 外机读配置契约（保持 `tests/test_architecture.py` 798 行不变，零超线预警）。
   4. 补充 `ARCHITECTURE_MAP.md` §4.1 第 5 条复核注记，明确 `exam_pool.py::usable_template` 与 `compare.py::usable_template`（后者已复用前者并附加 UI 入池去重语义）、以及 `recording/controller.py::_default_writer_factory` 与 `recording_benchmark.py::_default_writer_factory`（3 参 `open_video_writer` vs 4 参含 `rotation` 的 `open_recording_writer`，分属隔离 L4 平级包）并非重复实现，避免误导后续开发者与 Agent；同步更新 `AGENTS.md`、`ADRS.md`、`TASK_POOL.md`、`PROGRESS.md` 与 `change.md`。
-- **验证**：`scripts/check_format.py origin/main`（覆盖全分支 159 个变更/新增 `.py` 文件全通过）、`ruff check core apps batch analysis scripts packaging tests/test_check_format.py`（0 错）、`square check .`（0 registered violations，0 `module_budget` warnings，新文件 0 warnings）、CI 门禁全套 pytest（**80 passed**，0 warnings）与 `git -c core.whitespace=cr-at-eol diff --check origin/main HEAD`（0 空白错误）。
+- **验证**：`scripts/check_format.py origin/main --head HEAD` 与 `scripts/check_format.py origin/main`（覆盖全分支 159 个变更/新增 `.py` 文件全通过）、`ruff check core apps batch analysis scripts packaging tests/test_check_format.py`（0 错）、`square check .`（0 registered violations，0 `module_budget` warnings，新文件 0 warnings）、CI 门禁全套 pytest（**81 passed**，0 warnings，含 `PYTHONIOENCODING=cp1252` 复跑 `test_check_format.py` 12/12 通过）与 `git -c core.whitespace=cr-at-eol diff --check origin/main HEAD`（0 空白错误）。
 
 ### Batch 16 — 批处理执行/CSV/评分 SSOT、打包 Spec 修复与防回归门禁增强
 - **内容**：
