@@ -1,6 +1,7 @@
 # -*- coding: utf-8 -*-
 from __future__ import annotations
 
+import ast
 import sys
 from pathlib import Path
 
@@ -9,6 +10,8 @@ import pytest
 _REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
+
+from apps.cli import main as app_cli_main  # noqa: E402
 
 from core.pose.backends import (  # noqa: E402
     BACKEND_MEDIAPIPE,
@@ -194,3 +197,87 @@ def test_validate_backend_layout_keeps_batch_yolo_body_core_constraint():
     assert decision.feature_layout == FEATURE_LAYOUT_BODY_CORE
     with pytest.raises(ValueError, match="YOLO 后端仅支持"):
         validate_backend_layout("yolo", "pose33_v3")
+
+
+def test_apps_main_keeps_mediapipe_only_cli_surface():
+    source = Path(app_cli_main.__file__).read_text(encoding="utf-8")
+    tree = ast.parse(source)
+
+    parser_args = [
+        node.args[0].value
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Attribute)
+        and node.func.attr == "add_argument"
+        and node.args
+        and isinstance(node.args[0], ast.Constant)
+        and isinstance(node.args[0].value, str)
+    ]
+
+    assert "--backend" not in parser_args
+    assert "--feature-layout" not in parser_args
+    assert "--rules-backend" not in parser_args
+    assert "YoloPoseAdapter" not in source
+    assert "yolo_adapter" not in source
+    assert "SessionRunner" in source
+    assert "create_engine" not in source
+
+
+def test_app_ui_keeps_mediapipe_only_ui_surface():
+    """Tk 桌面（入口壳与 apps/tk/ 下的组合根、控制器、视图）不出现 YOLO 后端选择与不完整评分提示。"""
+    tk_sources = (
+        _REPO_ROOT / "apps" / "app_ui.py",
+        *sorted((_REPO_ROOT / "apps" / "tk").rglob("*.py")),
+    )
+    import_names: list[str] = []
+    string_literals: list[str] = []
+    for path in tk_sources:
+        for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
+            if isinstance(node, ast.ImportFrom):
+                import_names.append(node.module or "")
+                import_names.extend(alias.name for alias in node.names)
+            elif isinstance(node, ast.Import):
+                import_names.extend(alias.name for alias in node.names)
+            elif isinstance(node, ast.Constant) and isinstance(node.value, str):
+                string_literals.append(node.value)
+
+    joined_imports = "\n".join(import_names)
+    joined_strings = "\n".join(string_literals)
+
+    for forbidden in (
+        "YoloPoseAdapter",
+        "core.yolo_adapter",
+        "core.pose.backends.yolo",
+        "batch.backend_options",
+    ):
+        assert forbidden not in joined_imports
+
+    for forbidden in (
+        "YOLO",
+        BACKEND_YOLO,
+        FEATURE_LAYOUT_BODY_CORE,
+        "feature_layout",
+        "calibration_status",
+        "score_authorized",
+        "后端选择",
+        "不完整评分",
+    ):
+        assert forbidden not in joined_strings
+
+
+def test_no_hybrid_runtime_code_path_exists():
+    runtime_roots = ("apps", "batch", "core", "analysis")
+    hits: list[Path] = []
+    for root_name in runtime_roots:
+        for path in (_REPO_ROOT / root_name).rglob("*.py"):
+            if "yolo_body_mp_pose_supplement" in path.read_text(encoding="utf-8"):
+                hits.append(path.relative_to(_REPO_ROOT))
+    assert hits == []
+    decision = route_for_analysis(
+        enable_hands=False,
+        do_compare=False,
+        do_tech_eval=True,
+        model_availability=ModelAvailability(yolo_supported=True, yolo26l=True, yolo_realtime=True),
+    )
+    assert decision.backend == BACKEND_MEDIAPIPE
+    assert "yolo_body_mp_pose_supplement" not in decision.model_profile

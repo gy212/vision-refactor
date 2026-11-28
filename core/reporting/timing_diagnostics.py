@@ -3,31 +3,30 @@
 from __future__ import annotations
 
 from collections import Counter
+import math
+from numbers import Real
 
 from core.evaluation.action_catalog import PHASES, SEGMENT_LABELS
 
 _VIEWS = {"front": "正面", "side": "侧面"}
 
 
+def _is_finite_number(value: object) -> bool:
+    return not isinstance(value, bool) and isinstance(value, Real) and math.isfinite(value)
+
+
 def _count_text(counts: dict) -> str:
     return "、".join(
-        f"{SEGMENT_LABELS.get(action, action)}{count}次"
-        for action, count in counts.items()
+        f"{SEGMENT_LABELS.get(action, action)}{count}次" for action, count in counts.items()
     )
 
 
 def _event_text(event: dict) -> str:
-    name = SEGMENT_LABELS.get(
-        event.get("segment", ""), event.get("segment", "动作未记录")
-    )
+    name = SEGMENT_LABELS.get(event.get("segment", ""), event.get("segment", "动作未记录"))
     times = []
     for key, label in (("start", "开始"), ("peak", "峰值"), ("end", "结束")):
         value = event.get(key)
-        times.append(
-            f"{label}{value:.3f}秒"
-            if isinstance(value, (int, float))
-            else f"{label}时刻未记录"
-        )
+        times.append(f"{label}{value:.3f}秒" if _is_finite_number(value) else f"{label}时刻未记录")
     ending = "；未观察到收回" if event.get("ending") == "held" else ""
     return f"{name}；{'，'.join(times)}{ending}"
 
@@ -68,9 +67,7 @@ def _correspondence_lines(diagnostics: dict, alignment: dict) -> list[str]:
         borrowing = [
             _VIEWS[name]
             for name, diagnostic in diagnostics.items()
-            if name in _VIEWS
-            and diagnostic.get("timingSource") == view
-            and name != view
+            if name in _VIEWS and diagnostic.get("timingSource") == view and name != view
         ]
         reason = (
             f"供{'、'.join(borrowing)}共用阶段时间，未作独立事件配对"
@@ -123,7 +120,7 @@ def format_timing_diagnostics(diagnostics: dict, alignment: dict) -> list[str]:
         }.get(alignment.get("method"), "对应方法未记录")
         parts = [f"时间对应：{method}"]
         offset = alignment.get("sideOffsetSeconds")
-        if isinstance(offset, (int, float)):
+        if _is_finite_number(offset):
             parts.append(f"侧面时间偏移{offset:.3f}秒")
         if "reliable" in alignment:
             parts.append("可对应" if alignment["reliable"] else "存在对应限制")

@@ -136,7 +136,8 @@ def test_feedback_config_example_matches_current_defaults():
 
 
 def test_source_tree_has_all_feedback_icons_and_no_build_info():
-    assert check_feedback_icons(_REPO_ROOT) == 24
+    assert check_feedback_icons(_REPO_ROOT) == 18
+    assert len(list((_REPO_ROOT / "assets" / "feedback").glob("*.png"))) == 18
     assert load_build_info(_REPO_ROOT) is None
 
 

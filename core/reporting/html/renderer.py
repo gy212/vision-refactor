@@ -1,8 +1,9 @@
 # -*- coding: utf-8 -*-
 """学生练习图文报告的渲染器：报告模型 + ``templates/`` 下的 HTML 模板 → 自包含的单文件离线报告。
 
-不发起任何外部请求；所有动态文字经 ``safe_clean`` 脱敏与转义；证据帧以有界数量、有界尺寸的
-Base64 JPEG 内嵌；样式表含 A4 打印规则。模板用 ``string.Template`` 的 ``${名字}`` 占位。
+不发起任何外部请求；所有动态文字经 ``safe_clean`` 脱敏与转义；证据帧默认按问题完整内嵌正侧代表画面
+（按 ``max_image_edge`` 缩略编码为 Base64 JPEG，传入 ``max_images`` 时按公共优先级限额）；
+样式表含 A4 打印规则。模板用 ``string.Template`` 的 ``${名字}`` 占位。
 """
 
 from __future__ import annotations
@@ -51,7 +52,7 @@ def _fill(template: str, /, **values: object) -> str:
 
 
 class _EvidenceEmbedder:
-    """按报告的数量与尺寸上限截取证据帧；同一视角、帧号、高亮关节只截一次。"""
+    """按报告尺寸上限（及可选数量上限）截取证据帧；同一视角、帧号、高亮关节只截一次。"""
 
     def __init__(
         self,
@@ -59,7 +60,7 @@ class _EvidenceEmbedder:
         model: NormalizedReportModel,
         history_root: Path | None,
         max_image_edge: int,
-        max_images: int,
+        max_images: int | None,
     ) -> None:
         self._videos = record.get("videos", {})
         self._model = model
@@ -91,7 +92,7 @@ class _EvidenceEmbedder:
         cache_key = (view, frame_idx, highlight_joints)
         if cache_key in self._cache:
             return self._cache[cache_key], caption
-        if self._embedded >= self._max_images:
+        if self._max_images is not None and self._embedded >= self._max_images:
             return None, f"{caption}（图片数量已达上限，本阶段此机位图片已省略）"
         video_path = resolve_record_video_path(
             self._root, self._model.header.record_id, view, self._videos
@@ -335,7 +336,7 @@ def render_html_report(
     *,
     history_root: Path | None = None,
     max_image_edge: int = 480,
-    max_images: int = 12,
+    max_images: int | None = None,
 ) -> str:
     """Render 100% offline, self-contained single-file HTML graphic report.
 
@@ -343,7 +344,8 @@ def render_html_report(
     - Zero external HTTP/HTTPS requests (no CDN, no web fonts, no external scripts).
     - Strict html.escape(quote=True) on all user and dynamic text.
     - Strips local absolute machine paths.
-    - Embeds Base64 JPEG evidence thumbnails with memory and count limits.
+    - Embeds Base64 JPEG evidence thumbnails for all issues by default (front + side when available),
+      with optional ``max_images`` budget limit and ``max_image_edge`` downsampling.
     - Built-in @media print A4 printable stylesheet.
     """
     model = build_report_model(record)

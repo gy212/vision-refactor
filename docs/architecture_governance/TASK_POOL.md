@@ -61,24 +61,28 @@
   - 落地增量格式检查脚本 `scripts/check_format.py`（支持 40/64 位全 0 SHA 空树、上游分叉 `merge-base`、`--head` 目标提交快照隔离、`--diff-filter=ACMR` 排除已删除文件、`-z` UTF-8 中文/空格/`-` 文件名、Windows `cp1252` 安全 UTF-8 输出、`-` 选项注入拒止与保留错误码优先级的防 Windows 命令行超限分批）并登记至 `.harness.json` `subprocess_allowed_paths`（8 处合法子进程边界）；在 `ruff.toml` 锁定 `required-version = "==0.14.3"` 与 `line-ending = "auto"`
   - 更新 `.github/workflows/gates.yml` 接入 `scripts/check_format.py` 增量格式检查、`ruff check core apps batch analysis scripts packaging` 静态 Lint 检查与 `tests/test_check_format.py` 格式门禁自测（不改动 798 行的 `tests/test_architecture.py`）
   - 补充 `ARCHITECTURE_MAP.md` §4.1 第 5 条关于 `usable_template` 与 `_default_writer_factory` 非重复实现的复核注记，并同步 `AGENTS.md`、`ADRS.md`、`PROGRESS.md`、`TASK_POOL.md` 与 `change.md`
+- [x] **Batch 18 — P-1 至 P-5 决议落地、历史文档断言测试清理与 P-5 五项基线失败全量闭环**：
+  - **P-2 落地**：删除 `tests/test_s6_default_switch_decision.py`、`tests/test_tracking_issue_sync.py`、`tests/test_s5_cli_no_go.py`、`tests/test_s5_ui_no_go.py`、`tests/test_s5_hybrid_decision.py`（共 5 份过时决策文档测试）及 `test_s3_calibration.py`、`test_s5_gpu_recheck.py` 中共 15 项直读 `docs/*.md` 字面断言；将 3 项真实代码入口契约测试（CLI/Tk MediaPipe-only 表面与无 Hybrid 运行路径）迁入 `tests/test_backend_routing_contract.py`，保留 `test_s3_calibration.py`、`test_s5_gpu_recheck.py`、`test_s5_hands_toggle.py`、`test_s5_offline_profile.py`、`test_s5_realtime_latest_frame.py` 全部真实代码测试（`square check .` 警告 130→112）
+  - **P-5 落地**：
+    1. **HTML 报告全量正侧截图**：`core/reporting/html/renderer.py::render_html_report` 默认 `max_images: int | None = None`（默认按问题全量内嵌、不再以 12/8 张截断，仍支持显式 `max_images` 限额）；`core/evaluation/rules/evidence.py::build_rule_evidence` 直接依据 `outcome.spec.view`（双视角 `any` 规则在练习/考试/batch 统一跳过，免去额外参数透传）在双摄场景下为单视角规则补充同采样时刻的另一视角 `observation` 画面（含 `NaN`/1-ULP 丢帧/非重叠时间接缝守卫，不改规则结论与权重，缺路/遮挡/失同步优雅省略）；`core/reporting/evidence_selection.py` 令 HTML 与 Tk 统一按 `reference_for` 择优配对同刻正侧画面（单帧伴随漏检时优先选后续同刻成对帧、拒绝悬空错配）；刷新 `tests/fixtures/report_html/evidence_images.html`（第 7 项恢复完整正侧两图，其余 13 份 HTML 黄金零漂移）并同步 `test_feedback_report_adversarial.py`、`test_evidence_budget.py`、`test_evidence_contract.py`
+    2. **组合未配对前手独立事件契约**：同步 `tests/test_evidence_contract.py::test_unpaired_front_punch_does_not_change_combination_evidence_number` 对齐 `7e9d2e0` 独立基础事件序号（`front_straight` `{1, 2}`、`rear_straight` `{1}`）与组合计次/步法 `{1}` 契约
+    3. **异常时间偏移健壮性**：加固 `core/reporting/timing_diagnostics.py` 拒绝 `bool`/`NaN`/`Inf` 与非法字符串（不崩溃、不伪造 `0.000` 偏移），同步 `test_string_side_offset_seconds_graceful` 与 `test_timing_diagnostics.py`
+    4. **交付配置样例同步**：同步 `packaging/delivery/feedback_config.example.json` 对齐当前 `FeedbackConfig` 全部 64 项默认值（不含 `pose_variant`）
+    5. **反馈状态图标基线同步**：对齐 `ea9470f` 废除 `pending_rule` 后的三态 18 图标契约，更新 `test_source_tree_has_all_feedback_icons_and_no_build_info` 校验精确 18 枚图标且无残留文件
 
-## 二、待确认事项（需产品/重大架构决策，本分支不擅自变更）
+## 二、待确认事项决议归档（均已由用户明确决策）
 
-- [?] **P-1：实验性 YOLO 后端是否下线归档**
-  - 现状：`core/pose/backends/yolo/`（~1,100 行）、`core/pose/backends/router.py`、`batch/batch_dual_compare.py --backend yolo` 及 `analysis/*yolo*` 已在 S5/S6 决议中裁定“默认链路保持 MediaPipe、UI/CLI No-Go”，但保留了 reopen 门禁与契约测试。
-  - 决策点：继续保留作为离线研发通道，或整体迁出/归档以大幅降低维护面？
-- [?] **P-2：历史文档断言型测试（`test_s3_calibration.py`、`test_s5_*`、`test_s6_*`、`test_tracking_issue_sync.py`）的存废**
-  - 现状：上述测试直接读取 `docs/*.md` 做字符串断言，触发 `square check` 约 20 条 `[WARNING][test_ungrounded_case]`，与 `specs/engineering_contract.md` 禁直读自然语言文档原则存在历史遗留冲突。
-  - 决策点：随 YOLO 决策归档删除，或保留作为项目治理审计记录？
-- [?] **P-3：测试套件超 800 行文件拆分与私有方法直调清理（`square check` 约 60 条测试侧 warning）**
-  - 现状：8 个测试文件超过 800 行（最大 `test_recording_postprocess.py` 1,897 行），另有 3 个临时命名测试文件（`test_adversarial_m1.py`、`test_m2_adversarial_stress.py`、`test_benchmark_probes.py`）及约 40 处测试直调私有方法 warning。
-  - 决策点：可在核心生产债务清零后作为独立测试治理专项分批推进。
-- [?] **P-4：`core/foundation/diag.py` 与标准 `logging` 两条观测通道是否统一**
-  - 现状：系统存在 `diag.event(...)`（JSONL 结构化录制/摄像头事件）与标准库 `logging`（业务/错误日志）两套观测通道；两者目前分工清晰（机器解析指标 vs 运维排错日志），若要合并需确认离线性能分析脚本对 JSONL 格式的依赖。
-- [?] **P-5：`main (a7caf10)` 基线已存在的 5 项非门禁测试失败**
-  - `tests/test_evidence_contract.py::test_unpaired_front_punch_does_not_change_combination_evidence_number`（证据编号 `{1, 2} == {1}`）
-  - `tests/test_feedback_report_adversarial.py::TestLargeEvidenceSimulation::test_max_images_capping_and_thumbnail_downsampling`（嵌入图片数 `16 == 8`）
-  - `tests/test_feedback_report_adversarial.py::TestMalformedRecordRobustness::test_string_side_offset_seconds_graceful`（HTML 缺少 `"0.000s"`）
-  - `tests/test_packaging_build_info.py::test_feedback_config_example_matches_current_defaults`（`packaging/pyinstaller/attachments/feedback_config.example.json` 落后于当前 `FeedbackConfig` 默认值）
-  - `tests/test_packaging_build_info.py::test_source_tree_has_all_feedback_icons_and_no_build_info`（当前 `assets/feedback/` 含 18 个图标，断言预期 24）
-  - 决策点：均经实测在 `main (a7caf10)` 基线即已失败，涉及业务规则配置、报告渲染语义或交付产物清单，需单独按业务意图修复，不在架构治理分支顺手篡改断言。
+- [x] **P-1：实验性 YOLO 后端是否下线归档 — 决议：保留**
+  - 用户确认继续保留 `core/pose/backends/yolo/`、`core/pose/backends/router.py`、`batch/batch_dual_compare.py --backend yolo` 及 `analysis/*yolo*` 作为离线研发通道（默认路径与 UI/CLI 维持 MediaPipe-only 契约不变）。
+- [x] **P-2：历史文档断言型测试的存废 — 决议：删除（已于 Batch 18 闭环）**
+  - 已删除全部 15 项直读 `docs/*.md` 的字符串断言与 5 份过时文档审计测试文件，3 项真实代码表面守护迁入 `tests/test_backend_routing_contract.py`，未误删任何真实代码契约测试。
+- [x] **P-3：测试套件超 800 行文件拆分、临时命名测试与私有方法直调 warning — 决议：暂不处理**
+  - 用户确认当前暂不拆分或重构测试侧 warning，保持既有测试结构稳定。
+- [x] **P-4：`core/foundation/diag.py` 与标准 `logging` 两条观测通道是否统一 — 决议：不合并**
+  - 用户确认保持两条通道职责分离（`diag.event(...)` 负责 JSONL 结构化录制/摄像头性能事件，`logging` 负责业务与错误排错日志）。
+- [x] **P-5：`main (a7caf10)` 基线已存在的 5 项非门禁测试失败 — 决议：全量修复（已于 Batch 18 闭环）**
+  - `tests/test_feedback_report_adversarial.py::TestLargeEvidenceSimulation::test_max_images_capping_and_thumbnail_downsampling`：按用户“有多少问题就给多少张（double，正侧都要）”改造为默认不设总图数上限且双摄单视角检查补充同刻另一视角观测图，显式 `max_images` 预算仍保留。
+  - `tests/test_evidence_contract.py::test_unpaired_front_punch_does_not_change_combination_evidence_number`：同步对齐 `7e9d2e0` 独立基础事件编号与组合计次契约。
+  - `tests/test_feedback_report_adversarial.py::TestMalformedRecordRobustness::test_string_side_offset_seconds_graceful`：加固 `timing_diagnostics.py` 数值边界并同步无伪造零值契约。
+  - `tests/test_packaging_build_info.py::test_feedback_config_example_matches_current_defaults`：同步 `packaging/delivery/feedback_config.example.json` 至当前 `FeedbackConfig` 默认值。
+  - `tests/test_packaging_build_info.py::test_source_tree_has_all_feedback_icons_and_no_build_info`：对齐 `ea9470f` 废除 `pending_rule` 后的 18 图标三态清单。

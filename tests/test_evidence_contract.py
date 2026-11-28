@@ -342,10 +342,24 @@ def test_public_evaluation_to_html_keeps_side_judgment_and_correct_arm(monkeypat
     record = make_html_test_record(action="rear_straight")
     record["result"] = {**result, "checks": [check]}
 
-    requested, _ = _render_requests(monkeypatch, record)
+    requested, rendered = _render_requests(monkeypatch, record)
 
-    assert [view for view, _, _ in requested] == ["side", "side"]
-    assert all(joints == {11, 13, 15} for _, _, joints in requested)
+    assert [view for view, _, _ in requested] == ["side", "front"]
+    assert requested[0][1] == requested[1][1]
+    assert requested[0][2] == {11, 13, 15}
+    assert requested[1][2] is None
+    assert "侧面问题依据" in rendered and "正面观测画面" in rendered
+
+    # 单摄（仅侧面）不补造正面画面，保持侧面问题依据与高亮部位。
+    side_only = evaluate_series("rear_straight", "left", {"side": deepcopy(series)})
+    side_check = next(
+        c for c in side_only["checks"] if c["id"] == "stance:start:front:stance_elbow"
+    )
+    side_record = make_html_test_record(action="rear_straight")
+    side_record["result"] = {**side_only, "checks": [side_check]}
+    side_requested, _ = _render_requests(monkeypatch, side_record)
+    assert [view for view, _, _ in side_requested] == ["side", "side"]
+    assert all(joints == {11, 13, 15} for _, _, joints in side_requested)
 
 
 def test_public_paired_width_records_reference_shoulders_when_feet_are_occluded():
@@ -404,14 +418,23 @@ def test_unpaired_front_punch_does_not_change_combination_evidence_number():
     )
 
     assert result["repetitions"]["detected"] == 1
-    for segment in ("front_straight", "rear_straight"):
+    assert result["diagnostics"]["side"]["unpairedEventIds"] == [
+        "front_straight:1",
+        "front_straight:2",
+    ]
+    # 基础事件各自保留真实序号（前手 2 次、后手 1 次），组合级步法与计次保持 1 次不变。
+    for segment, phase, expected in (
+        ("front_straight", "finish", {1, 2}),
+        ("rear_straight", "finish", {1}),
+        ("step_footwork", "motion", {1}),
+    ):
         details = [
             detail
             for check in result["checks"]
-            if check["segment"] == segment and check["phase"] == "finish"
+            if check["segment"] == segment and check["phase"] == phase
             for detail in check.get("evidenceDetails", [])
         ]
-        assert details and {detail["repetition"] for detail in details} == {1}
+        assert details and {detail["repetition"] for detail in details} == expected
 
 
 def test_four_motion_instances_keep_each_repetition_in_final_html(monkeypatch):
@@ -466,3 +489,249 @@ def test_old_missing_or_empty_checklist_never_imports_todays_rules(checks_presen
         assert "未保存详细检查清单" in output
         assert "80°" not in output and "试用" not in output
     assert record == original
+
+
+def test_dual_view_html_embeds_both_views_for_every_issue_without_capping(monkeypatch):
+    series = _series(1)
+    angle = np.deg2rad(65)
+    series["landmarks"][:, 11, :2] = (0.5, 0.3)
+    series["landmarks"][:, 13, :2] = (0.5, 0.5)
+    series["landmarks"][:, 15, :2] = (0.5 + 0.2 * np.sin(angle), 0.5 - 0.2 * np.cos(angle))
+    # 模拟双摄轻微帧率差异（29.97fps vs 30fps），伴随视角仍按同采样时刻匹配。
+    front = deepcopy(series)
+    front["times"] = [t * (30.0 / 29.97) for t in front["times"]]
+    result = evaluate_series("step_straight_combo", "left", {"front": front, "side": series})
+    record = make_html_test_record(action="step_straight_combo")
+    record["result"] = result
+
+    model = build_report_model(record)
+    issues = group_action_issues(model.candidate_checks, model.header.action)
+    assert len(issues) > 6
+    for issue in issues:
+        picked = select_evidence(issue, model.evidence_catalog)
+        assert {item.view for item in picked} == {"front", "side"}
+        # HTML 与 Tk 按视图筛选取到同一时刻的正侧配对。
+        front_pick = select_evidence(issue, model.evidence_catalog, view="front")[0]
+        side_pick = select_evidence(issue, model.evidence_catalog, view="side")[0]
+        assert (front_pick.view, side_pick.view) == ("front", "side")
+        t_front = model.evidence_catalog[front_pick.ref]["timeSeconds"]
+        t_side = model.evidence_catalog[side_pick.ref]["timeSeconds"]
+        assert abs(t_front - t_side) <= 0.04
+
+    requested, rendered = _render_requests(monkeypatch, record)
+    assert len(requested) >= len(issues) * 2
+    assert "图片数量已达上限" not in rendered
+
+
+def test_companion_observation_matches_selected_primary_sample_across_html_and_tk():
+    record = _record_with_evidence()
+    check = record["result"]["checks"][0]
+    check["evidence"] = ["front:10", "front:11", "side:10", "side:11"]
+    check["evidenceDetails"] = [
+        {
+            "ref": "side:10",
+            "checkId": check["id"],
+            "phaseLabel": check["phaseLabel"],
+            "view": "side",
+            "highlightJoints": [11, 13, 15],
+            "purpose": "violation",
+            "weight": 0.6,
+        },
+        {
+            "ref": "side:11",
+            "checkId": check["id"],
+            "phaseLabel": check["phaseLabel"],
+            "view": "side",
+            "highlightJoints": [11, 13, 15],
+            "purpose": "violation",
+            "weight": 1.0,
+        },
+        # 正面列表中 front:10 排在 front:11 前，但主图选中 side:11，伴随图必须跟随匹配 front:11。
+        {
+            "ref": "front:10",
+            "checkId": check["id"],
+            "phaseLabel": check["phaseLabel"],
+            "view": "front",
+            "highlightJoints": [],
+            "purpose": "observation",
+            "referenceFor": "side:10",
+            "weight": 0.0,
+        },
+        {
+            "ref": "front:11",
+            "checkId": check["id"],
+            "phaseLabel": check["phaseLabel"],
+            "view": "front",
+            "highlightJoints": [],
+            "purpose": "observation",
+            "referenceFor": "side:11",
+            "weight": 0.0,
+        },
+    ]
+    model = build_report_model(record)
+    picked_all = select_evidence(model.all_checks[0], model.evidence_catalog)
+    picked_front = select_evidence(model.all_checks[0], model.evidence_catalog, view="front")
+    picked_side = select_evidence(model.all_checks[0], model.evidence_catalog, view="side")
+    assert [item.ref for item in picked_all] == ["side:11", "front:11"]
+    assert [item.ref for item in picked_side] == ["side:11"]
+    assert [item.ref for item in picked_front] == ["front:11"]
+
+
+def test_single_frame_companion_hiccup_picks_synchronized_pair_and_never_pairs_dangling():
+    series = _series(1)
+    angle = np.deg2rad(65)
+    series["landmarks"][:, 11, :2] = (0.5, 0.3)
+    series["landmarks"][:, 13, :2] = (0.5, 0.5)
+    series["landmarks"][:, 15, :2] = (0.5 + 0.2 * np.sin(angle), 0.5 - 0.2 * np.cos(angle))
+    baseline = evaluate_series("rear_straight", "left", {"front": deepcopy(series), "side": series})
+    base_check = next(c for c in baseline["checks"] if c["id"] == "stance:start:front:stance_elbow")
+    first_side_frame = next(
+        d["frame"] for d in base_check["evidenceDetails"] if d["view"] == "side"
+    )
+
+    # 伴随视角仅首帧漏检时，HTML 与 Tk 均须择优选中后续同刻成对帧，而非拼凑不同时刻的正侧画面。
+    front_hiccup = deepcopy(series)
+    front_hiccup["valid_mask"][first_side_frame] = False
+    result = evaluate_series(
+        "rear_straight", "left", {"front": front_hiccup, "side": deepcopy(series)}
+    )
+    check = next(c for c in result["checks"] if c["id"] == "stance:start:front:stance_elbow")
+    record = make_html_test_record(action="rear_straight")
+    record["result"] = {**result, "checks": [check]}
+    model = build_report_model(record)
+    picked = select_evidence(model.all_checks[0], model.evidence_catalog)
+    front_pick = select_evidence(model.all_checks[0], model.evidence_catalog, view="front")[0]
+    side_pick = select_evidence(model.all_checks[0], model.evidence_catalog, view="side")[0]
+    assert [item.ref for item in picked] == [side_pick.ref, front_pick.ref]
+    assert side_pick.ref != f"side:{first_side_frame}"
+    assert front_pick.reference_for == side_pick.ref
+    assert (
+        model.evidence_catalog[front_pick.ref]["timeSeconds"]
+        == model.evidence_catalog[side_pick.ref]["timeSeconds"]
+    )
+
+    # 高权重主图无伴随帧时，不得把低权重主图的悬空伴随图错配到高权重主图上。
+    dangling = _record_with_evidence()
+    dc = dangling["result"]["checks"][0]
+    dc["evidence"] = ["front:10", "side:10", "side:11"]
+    dc["evidenceDetails"] = [
+        {
+            "ref": "front:10",
+            "checkId": dc["id"],
+            "phaseLabel": dc["phaseLabel"],
+            "view": "front",
+            "highlightJoints": [],
+            "purpose": "observation",
+            "referenceFor": "side:10",
+            "weight": 0.0,
+        },
+        {
+            "ref": "side:10",
+            "checkId": dc["id"],
+            "phaseLabel": dc["phaseLabel"],
+            "view": "side",
+            "highlightJoints": [11, 13, 15],
+            "purpose": "violation",
+            "weight": 0.6,
+        },
+        {
+            "ref": "side:11",
+            "checkId": dc["id"],
+            "phaseLabel": dc["phaseLabel"],
+            "view": "side",
+            "highlightJoints": [11, 13, 15],
+            "purpose": "violation",
+            "weight": 1.0,
+        },
+    ]
+    dm = build_report_model(dangling)
+    assert [item.ref for item in select_evidence(dm.all_checks[0], dm.evidence_catalog)] == [
+        "side:11",
+        "side:10",
+    ]
+    assert select_evidence(dm.all_checks[0], dm.evidence_catalog, view="front") == []
+
+
+def test_companion_observation_handles_dropped_frame_and_rejects_disjoint_seam():
+    from core.evaluation import FeedbackConfig, rule_profile
+    from core.evaluation.rule_checks import judge_views
+    from core.evaluation.rules.evidence import build_rule_evidence
+    from core.evaluation.rules.spec import RuleEvidence, RuleOutcome
+
+    # 30fps 伴随视角丢帧（含浮点 1-ULP 临界帧 45）仍须正常匹配伴随观测图。
+    series = _series(1)
+    front_drop = deepcopy(series)
+    keep = [i for i in range(len(series["times"])) if i not in (1, 2, 45)]
+    front_drop["landmarks"] = front_drop["landmarks"][keep]
+    front_drop["valid_mask"] = front_drop["valid_mask"][keep]
+    front_drop["frames"] = [front_drop["frames"][i] for i in keep]
+    front_drop["times"] = [front_drop["times"][i] for i in keep]
+    spec = next(
+        sp
+        for sp in rule_profile("rear_straight", "left", FeedbackConfig()).rules
+        if sp.code == "stance:start:front:stance_elbow"
+    )
+    dropped_bundle = build_rule_evidence(
+        {"id": spec.code, "segment": "stance", "phase": "start"},
+        "side",
+        RuleOutcome(
+            spec,
+            "violation",
+            None,
+            1.0,
+            3,
+            3,
+            evidence_frames=(45,),
+            evidence_instances=(RuleEvidence(45, purpose="violation"),),
+        ),
+        {"front": front_drop, "side": series},
+        {},
+    )
+    assert [d["view"] for d in dropped_bundle.details] == ["side", "front"]
+    assert dropped_bundle.details[1]["referenceFor"] == "side:45"
+    assert abs(dropped_bundle.details[1]["timeSeconds"] - 45 / 30.0) <= 1 / 30.0 + 1e-6
+
+    # 时间区间互不重叠（[0..1.967s] vs [2.0..3.967s]）不得在接缝处跨段误配伴随画面。
+    f_dis = {
+        "landmarks": np.zeros((60, 33, 4)),
+        "valid_mask": np.ones((60, 33), bool),
+        "frames": list(range(60)),
+        "times": [i / 30.0 for i in range(60)],
+    }
+    s_dis = {
+        "landmarks": np.zeros((60, 33, 4)),
+        "valid_mask": np.ones((60, 33), bool),
+        "frames": list(range(60)),
+        "times": [2.0 + i / 30.0 for i in range(60)],
+    }
+    bundle = build_rule_evidence(
+        {"id": spec.code, "segment": "stance", "phase": "start"},
+        "side",
+        RuleOutcome(
+            spec,
+            "violation",
+            None,
+            1.0,
+            3,
+            3,
+            evidence_frames=(0,),
+            evidence_instances=(RuleEvidence(0, purpose="violation"),),
+        ),
+        {"front": f_dis, "side": s_dis},
+        {},
+    )
+    assert [d["view"] for d in bundle.details] == ["side"]
+
+    # 双视角规则（spec.view == "any"）在 judge_views（考试/batch）下不得重复附带另一视角空高亮伴随图。
+    judged = judge_views(
+        {"front": deepcopy(series), "side": deepcopy(series)},
+        "front_hook",
+        "left",
+        FeedbackConfig(),
+    )
+    for view in ("front", "side"):
+        hook_check = next(
+            c for c in judged[view][0] if c.check_id == "front_hook:finish:front:shoulder_level"
+        )
+        assert hook_check.evidence_details
+        assert {d["view"] for d in hook_check.evidence_details} == {view}

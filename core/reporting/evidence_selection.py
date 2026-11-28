@@ -77,9 +77,12 @@ def _member_candidates(check: NormalizedCheck, catalog: dict) -> list[EvidenceSe
         for ref in dict.fromkeys(check.evidence_refs)
         if ref not in saved_refs
     )
-    # 支持结论的画面优先；共同测量的参照面保留；权重只使用记录保存值。
+    # 支持结论的画面优先；共同测量的参照面保留；主观测先于伴随观测；权重只使用记录保存值。
     priority = {"violation": 0, "diagnostic": 0, "reference": 1, "observation": 2, "unknown": 3}
-    return sorted(result, key=lambda item: (priority.get(item.purpose, 3), -item.weight))
+    return sorted(
+        result,
+        key=lambda item: (priority.get(item.purpose, 3), bool(item.reference_for), -item.weight),
+    )
 
 
 def _reference_matches(
@@ -98,12 +101,52 @@ def _reference_matches(
 def _instance_representatives(
     group: list[EvidenceSelection], catalog: dict[str, dict]
 ) -> list[EvidenceSelection]:
-    """每个机位取一张，双面测量参照必须属于所选主图的同一采样。"""
+    """每个机位取一张；同级主图优先选能正侧成对的采样，参照或伴随观测只配已选主图。"""
     primary = [candidate for candidate in group if candidate.purpose != "reference"]
-    views = dict.fromkeys(candidate.view for candidate in primary)
-    selected = [next(c for c in primary if c.view == name) for name in views]
+    paired_by_source: dict[str, set[str]] = {}
     for candidate in group:
-        if candidate.purpose != "reference" or candidate.view in views:
+        if candidate.reference_for:
+            paired_by_source.setdefault(candidate.reference_for, set()).add(candidate.view)
+    views = dict.fromkeys(candidate.view for candidate in primary)
+    selected: list[EvidenceSelection] = []
+    for name in views:
+        view_candidates = [candidate for candidate in primary if candidate.view == name]
+        if selected:
+            matched = next(
+                (
+                    candidate
+                    for candidate in view_candidates
+                    if candidate.reference_for
+                    and any(candidate.reference_for == item.ref for item in selected)
+                ),
+                None,
+            )
+            if matched is not None:
+                selected.append(matched)
+                continue
+            independent = next(
+                (candidate for candidate in view_candidates if not candidate.reference_for),
+                None,
+            )
+            if independent is not None:
+                selected.append(independent)
+            continue
+        top = view_candidates[0]
+        chosen = next(
+            (
+                candidate
+                for candidate in view_candidates
+                if candidate.purpose == top.purpose
+                and candidate.weight == top.weight
+                and bool(candidate.reference_for) == bool(top.reference_for)
+                and bool(paired_by_source.get(candidate.ref, set()) - {candidate.view})
+            ),
+            top,
+        )
+        selected.append(chosen)
+    selected_views = {item.view for item in selected}
+    for candidate in group:
+        if candidate.purpose != "reference" or candidate.view in selected_views:
             continue
         source = next(
             (
@@ -115,7 +158,7 @@ def _instance_representatives(
         )
         if source is not None:
             selected.append(replace(candidate, reference_for=source.ref))
-            views[candidate.view] = None
+            selected_views.add(candidate.view)
     return selected
 
 
@@ -126,12 +169,12 @@ def select_evidence(
     selected = []
     for member in check.members or (check,):
         candidates = _member_candidates(member, catalog)
-        if view is not None:
-            candidates = [candidate for candidate in candidates if candidate.view == view]
         for repetition in dict.fromkeys(candidate.repetition for candidate in candidates):
             group = [candidate for candidate in candidates if candidate.repetition == repetition]
-            picks = _instance_representatives(group, catalog) if view is None else group[:1]
-            if view is None and len(picks) == 1:
+            picks = _instance_representatives(group, catalog)
+            if view is not None:
+                picks = [candidate for candidate in picks if candidate.view == view]
+            elif len(picks) == 1:
                 extras = [c for c in group if c.view == picks[0].view and c not in picks]
                 picks.extend(extras[:1])
             selected.extend(picks)

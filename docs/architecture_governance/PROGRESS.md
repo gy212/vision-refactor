@@ -17,8 +17,18 @@
 | `apps/tk/controllers/ → views/` 逆向依赖 | 3 处 | **0（机器防回归锁定）** | 0 |
 | `core/` 内 `print()` / 仓库源码与测试 UTF-8 BOM | 2 处 `print()` / 5 处 BOM | **0 / 0（机器防回归锁定）** | 0 |
 | `packaging/pyinstaller/app_ui_onefile.spec` 失效 hiddenimports / `SyntaxWarning` | 1 失效 + 1 警告 | **0 / 0（机器防回归锁定）** | 0 |
+| `square check .` 警告数（含历史文档断言） | 141（含 18 条历史决策/文档断言） | **112（0 条文档字面断言）** | 持续收敛 |
+| 全量可收集非 Tk 回归测试失败数 | 5 failed（`main a7caf10` 既有） | **0 failed（全绿）** | 0 failed |
 
 ## 批次执行流水
+
+### Batch 18 — 清理历史文档断言测试、修复 P-5 五项基线失败并落地双摄全量正侧报告截图
+- **内容**：
+  1. **P-2 历史文档断言清理（不误删真实代码契约）**：删除 `tests/test_s6_default_switch_decision.py`、`tests/test_tracking_issue_sync.py`、`tests/test_s5_cli_no_go.py`、`tests/test_s5_ui_no_go.py`、`tests/test_s5_hybrid_decision.py` 5 份过时文档审计测试文件，以及 `tests/test_s3_calibration.py`（2 项）与 `tests/test_s5_gpu_recheck.py`（1 项）中共 15 项直读 `docs/*.md` 的字符串断言；将 3 项真实代码契约测试（CLI/Tk 保持 MediaPipe-only 表面与无 Hybrid 运行路径）迁入 `tests/test_backend_routing_contract.py`，保留其余全部真实代码测试（`square check .` 警告 130→112）。
+  2. **P-5 #1 HTML 报告按问题全量输出正侧双视角截图**：将 `core/reporting/html/renderer.py::render_html_report` 默认 `max_images` 改为 `None`（默认有多少问题就完整内嵌多少组截图，不再以 12/8 张截断；显式传入 `max_images` 时仍按公共优先级限额并输出准确省略提示）；在 `core/evaluation/rules/evidence.py::build_rule_evidence` 新增 `_companion_observations`，直接依据唯一真相源 `outcome.spec.view` 区分单/双视角规则（练习、考试与 batch `judge_views` 全入口一致，双视角 `any` 规则不重复附带伴随图），双摄录制下为单视角规则按同采样周期（含 `NaN`、1-ULP 丢帧容差与非重叠时间接缝拒止守卫）补充另一视角 `observation` 画面（不影响规则结论/测量/权重，单摄、遮挡或失同步时静默省略）；更新 `core/reporting/evidence_selection.py` 使 HTML 与 Tk 在同级主图中优先选出可正侧成对的采样并拒绝悬空伴随错配；刷新 `tests/fixtures/report_html/evidence_images.html`（第 7 项补齐正侧两图，其余 13 份 HTML 黄金零漂移）并同步扩充 `test_feedback_report_adversarial.py`、`test_evidence_budget.py` 与 `test_evidence_contract.py`。
+  3. **P-5 #2–#5 其余 4 项基线失败修复**：同步 `tests/test_evidence_contract.py::test_unpaired_front_punch_does_not_change_combination_evidence_number` 对齐 `7e9d2e0` 独立基础事件编号（前手 `{1, 2}`、后手 `{1}`）与组合计次/步法 `{1}` 契约；加固 `core/reporting/timing_diagnostics.py` 以 `numbers.Real` 拒绝 `bool`/`np.bool_`/`NaN`/`Inf` 与非法字符串（优雅省略不伪造零值，同时兼容 NumPy 实数标量）并同步 `test_string_side_offset_seconds_graceful` 与 `test_timing_diagnostics.py`；同步 `packaging/delivery/feedback_config.example.json` 匹配当前 `FeedbackConfig` 全部 64 项默认字段（不含 `pose_variant`）；更新 `tests/test_packaging_build_info.py::test_source_tree_has_all_feedback_icons_and_no_build_info` 对齐 `ea9470f` 废除 `pending_rule` 后的三态 18 图标基线并校验目录无多余图标。
+  4. **P-1 至 P-5 决议归档**：在 `TASK_POOL.md`、`PROGRESS.md` 与 `change.md` 登记全部 5 项决议（P-1 保留 YOLO、P-2 删除文档断言测试、P-3 暂不管测试侧 warning、P-4 保持 `diag.py` 与 `logging` 分工不合并、P-5 全量闭环）。
+- **验证**：`scripts/check_format.py origin/main --head HEAD`（全部 168 个变更/新增 `.py` 文件通过）、`ruff check core apps batch analysis scripts packaging` 及全部修改测试文件（0 错）、`square check .`（0 registered violations，0 `module_budget` warnings，总警告 130→112）、`git -c core.whitespace=cr-at-eol diff --check origin/main HEAD`（0 空白错误）、CI 门禁全套 pytest（**81 passed**，含 `test_pose33_v3_golden.py` 等 0 漂移）、受影响 33 套测试（**594 passed, 2 skipped, 3 deselected**，含 14 份 HTML 黄金快照、双摄全量正侧截帧、1-ULP 丢帧与非重叠接缝、单帧漏检同刻成对、`judge_views` 双视角规则一致性及 `NaN`/`bool`/NumPy 标量边界）与 `scripts/sim_exam_flow.py`（37/37 `SIMULATION_OK`）。
 
 ### Batch 17 — CI/本地格式与 Lint 门禁闭环、边界加固及治理文档准确性收口
 - **内容**：

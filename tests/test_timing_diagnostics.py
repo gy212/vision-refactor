@@ -91,11 +91,45 @@ def test_projected_view_is_not_reported_as_independent_zero_count():
 
 
 def test_legacy_missing_event_data_is_not_fabricated():
+    import numpy as np
+
     assert format_timing_diagnostics({"front": {"reason": "旧说明"}}, {}) == []
     lines = format_timing_diagnostics({}, {"method": "video_timestamps"})
     assert lines == ["时间对应：录像时间。"]
     lines = format_timing_diagnostics({"front": {"eventDetails": []}}, {})
     assert lines == ["正面独立检测：0次。"]
+    # 非法/布尔/非有限数值偏移与事件时刻不得伪造或输出 nan/inf/1.000秒。
+    for bad in ("invalid", True, np.bool_(True), float("nan"), float("inf"), np.float32("nan")):
+        lines = format_timing_diagnostics(
+            {
+                "front": {
+                    "eventDetails": [
+                        {"segment": "rear_straight", "start": bad, "peak": 1.0, "end": bad}
+                    ]
+                }
+            },
+            {"method": "video_timestamps", "sideOffsetSeconds": bad, "reliable": True},
+        )
+        assert lines[0] == "时间对应：录像时间；可对应。"
+        assert "开始时刻未记录，峰值1.000秒，结束时刻未记录" in lines[2]
+    # 合法 NumPy 实数标量（如未做 JSON 往返的内存结果）正常格式化。
+    valid_lines = format_timing_diagnostics(
+        {
+            "front": {
+                "eventDetails": [
+                    {
+                        "segment": "rear_straight",
+                        "start": np.float32(0.5),
+                        "peak": np.float64(1.0),
+                        "end": np.int64(2),
+                    }
+                ]
+            }
+        },
+        {"method": "video_timestamps", "sideOffsetSeconds": np.float32(0.125), "reliable": True},
+    )
+    assert valid_lines[0] == "时间对应：录像时间；侧面时间偏移0.125秒；可对应。"
+    assert "开始0.500秒，峰值1.000秒，结束2.000秒" in valid_lines[2]
 
 
 def test_shared_timeline_is_reported_once_in_text_html_and_tk_model():

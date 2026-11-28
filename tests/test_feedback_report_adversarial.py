@@ -8,15 +8,18 @@ Empirical verification of:
 4. Large evidence simulation (Base64 embedding cap, memory and size limits).
 5. Corrupt file and malformed record resilience (graceful degradation without tracebacks).
 """
+
 from __future__ import annotations
 
+import base64
 from html.parser import HTMLParser
+import io
 from pathlib import Path
 import re
-from typing import Any
 
 import cv2
 import numpy as np
+from PIL import Image
 import pytest
 
 from core.reporting import (
@@ -27,22 +30,22 @@ from tests.test_feedback_html_export import make_html_test_record
 
 
 ADVERSARIAL_XSS_PAYLOADS = [
-    '<script>alert(1)</script>',
-    '<img src=x onerror=alert(1)>',
+    "<script>alert(1)</script>",
+    "<img src=x onerror=alert(1)>",
     '"><svg onload=alert(1)>',
-    'javascript:void(0)',
-    'javascript:alert(1)',
+    "javascript:void(0)",
+    "javascript:alert(1)",
     '"><script>alert(document.domain)</script>',
-    '</title><script>alert(1)</script>',
-    '</style><script>alert(1)</script>',
+    "</title><script>alert(1)</script>",
+    "</style><script>alert(1)</script>",
     '"><input onfocus=alert(1) autofocus>',
     '<iframe src="javascript:alert(1)">',
-    '<body onload=alert(1)>',
-    '--> <script>alert(1)</script>',
-    '\"><svg onload=alert(1)>',
+    "<body onload=alert(1)>",
+    "--> <script>alert(1)</script>",
+    '"><svg onload=alert(1)>',
     '"><div style="background-image: url(javascript:alert(1))">',
-    '&lt;script&gt;alert(1)&lt;/script&gt;',
-    '\' onmouseover=\'alert(1)\'',
+    "&lt;script&gt;alert(1)&lt;/script&gt;",
+    "' onmouseover='alert(1)'",
     '" onfocus="alert(1)"',
     '<a href="javascript:alert(1)">click me</a>',
     '<svg><script xlink:href="data:text/javascript,alert(1)"/>',
@@ -82,13 +85,18 @@ def assert_no_xss_in_html(html_content: str):
     """Strictly assert that no dangerous tags or executable event handlers exist in HTML DOM."""
     parser = XSSAuditParser()
     parser.feed(html_content)
-    assert len(parser.dangerous_tags) == 0, f"XSS Failure: Found dangerous unescaped tags: {parser.dangerous_tags}"
-    assert len(parser.dangerous_attributes) == 0, f"XSS Failure: Found dangerous executable attributes: {parser.dangerous_attributes}"
+    assert len(parser.dangerous_tags) == 0, (
+        f"XSS Failure: Found dangerous unescaped tags: {parser.dangerous_tags}"
+    )
+    assert len(parser.dangerous_attributes) == 0, (
+        f"XSS Failure: Found dangerous executable attributes: {parser.dangerous_attributes}"
+    )
 
 
 # ===========================================================================
 # 1. Adversarial XSS & Attribute Breakout Vectors
 # ===========================================================================
+
 
 class TestAdversarialXSS:
     """Stress-test all entry points for potential unescaped HTML/script execution."""
@@ -152,6 +160,7 @@ class TestAdversarialXSS:
 # ===========================================================================
 # 2. Path Desensitization & Privacy Leak Vectors
 # ===========================================================================
+
 
 class TestPathDesensitization:
     """Challenge path desensitization across all fields and path types."""
@@ -230,6 +239,7 @@ class TestPathDesensitization:
 # 3. Offline Zero-Network Compliance
 # ===========================================================================
 
+
 class TestOfflineZeroNetwork:
     """Verify zero external network calls or URL references across rendered HTML."""
 
@@ -252,41 +262,45 @@ class TestOfflineZeroNetwork:
 # 4. Large Evidence Simulation & Memory Robustness
 # ===========================================================================
 
-class TestLargeEvidenceSimulation:
-    """Verify Base64 embedding cap and large evidence handling."""
 
-    def test_max_images_capping_and_thumbnail_downsampling(self, tmp_path: Path):
-        history_root = tmp_path / "history"
-        rec_id = "e" * 32
-        rec_dir = history_root / rec_id
-        rec_dir.mkdir(parents=True)
+def _build_dual_large_record(tmp_path: Path, issue_count: int) -> tuple[Path, dict]:
+    history_root = tmp_path / "history"
+    rec_id = "e" * 32
+    rec_dir = history_root / rec_id
+    rec_dir.mkdir(parents=True)
 
-        # Create a video with large frames (1920x1080)
-        vid_file = rec_dir / "front.mp4"
-        writer = cv2.VideoWriter(str(vid_file), cv2.VideoWriter_fourcc(*"mp4v"), 10, (1920, 1080))
-        for i in range(20):
-            frame = np.full((1080, 1920, 3), (i * 12) % 255, dtype=np.uint8)
+    # Create real 1920x1080 front and side videos with distinct frames per issue
+    for name, color_offset in (("front.mp4", 0), ("side.mp4", 80)):
+        writer = cv2.VideoWriter(
+            str(rec_dir / name), cv2.VideoWriter_fourcc(*"mp4v"), 10, (1920, 1080)
+        )
+        for i in range(issue_count):
+            frame = np.full((1080, 1920, 3), (i * 7 + color_offset) % 255, dtype=np.uint8)
             writer.write(frame)
         writer.release()
 
-        record = make_html_test_record()
-        record["id"] = rec_id
-        record["videos"] = {"front": "front.mp4"}
+    record = make_html_test_record()
+    record["id"] = rec_id
+    record["videos"] = {"front": "front.mp4", "side": "side.mp4"}
 
-        # Add 30 evidence items and 30 checks
-        evidence_list = []
-        checks_list = []
-        for i in range(30):
-            ev_id = f"front:{i % 20}"
-            evidence_list.append({
-                "id": ev_id,
-                "view": "front",
-                "frame": i % 20,
-                "timeSeconds": i * 0.1,
-                "landmarks": [[0.5, 0.5, 0.0, 1.0]] * 33,
-                "validMask": [True] * 33,
-            })
-            checks_list.append({
+    evidence_list = []
+    checks_list = []
+    for i in range(issue_count):
+        front_id = f"front:{i}"
+        side_id = f"side:{i}"
+        for view, ev_id in (("front", front_id), ("side", side_id)):
+            evidence_list.append(
+                {
+                    "id": ev_id,
+                    "view": view,
+                    "frame": i,
+                    "timeSeconds": i * 0.1,
+                    "landmarks": [[0.5, 0.5, 0.0, 1.0]] * 33,
+                    "validMask": [True] * 33,
+                }
+            )
+        checks_list.append(
+            {
                 "id": f"check_large_{i}",
                 "code": "stance_elbow",
                 "name": f"大负荷测试项_{i}",
@@ -299,31 +313,55 @@ class TestLargeEvidenceSimulation:
                 "status": "candidate",
                 "review": "pending",
                 "reason": f"疑似异常_{i}",
-                "evidence": [ev_id],
-            })
+                "evidence": [front_id, side_id],
+            }
+        )
 
-        record["result"]["evidence"] = evidence_list
-        record["result"]["checks"] = checks_list
+    record["result"]["evidence"] = evidence_list
+    record["result"]["checks"] = checks_list
+    return history_root, record
 
-        # Render with max_images=8
-        max_imgs = 8
-        out = render_html_report(record, history_root=history_root, max_images=max_imgs)
 
-        # Count embedded data URIs
-        b64_matches = re.findall(r"data:image/jpeg;base64,[A-Za-z0-9+/=]+", out)
-        assert len(b64_matches) == max_imgs, f"Expected {max_imgs} embedded images, got {len(b64_matches)}"
+class TestLargeEvidenceSimulation:
+    """Verify full dual-view embedding (front + side per issue), optional cap, and thumbnail downsampling."""
 
-        # Verify omitted notice exists
-        assert "已省略次要截图以精简报告体积" in out
+    def test_max_images_capping_and_thumbnail_downsampling(self, tmp_path: Path):
+        issue_count = 30
+        history_root, record = _build_dual_large_record(tmp_path, issue_count)
 
-        # Verify total file size is well under 500 KB
-        html_size_kb = len(out.encode("utf-8")) / 1024
-        assert html_size_kb < 500
+        # 默认不限张数：有多少问题就给多少组正侧双视角截图（30 项 × 正侧 = 60 张）
+        out = render_html_report(record, history_root=history_root)
+
+        b64_matches = re.findall(r"data:image/jpeg;base64,([A-Za-z0-9+/=]+)", out)
+        assert len(b64_matches) == issue_count * 2, (
+            f"Expected {issue_count * 2} embedded front+side images, got {len(b64_matches)}"
+        )
+        assert out.count("正面历史画面") == issue_count * 2  # alt + caption 各出现一次
+        assert out.count("侧面历史画面") == issue_count * 2
+        assert "图片数量已达上限" not in out
+        assert "已省略次要截图" not in out
+
+        # 校验真实解码后的缩略图长边不超过默认 max_image_edge=480（从 1920x1080 真实降采样）
+        for encoded in (b64_matches[0], b64_matches[-1]):
+            with Image.open(io.BytesIO(base64.b64decode(encoded))) as img:
+                assert max(img.size) <= 480
+                assert img.size == (480, 270)
+
+        # 显式传入 max_images=8 时仍按预算截断并展示准确省略说明；max_images=0 嵌入 0 张
+        capped = render_html_report(record, history_root=history_root, max_images=8)
+        capped_matches = re.findall(r"data:image/jpeg;base64,[A-Za-z0-9+/=]+", capped)
+        assert len(capped_matches) == 8
+        assert "图片数量已达上限，本阶段此机位图片已省略" in capped
+
+        zero_capped = render_html_report(record, history_root=history_root, max_images=0)
+        assert re.findall(r"data:image/jpeg;base64,[A-Za-z0-9+/=]+", zero_capped) == []
+        assert "图片数量已达上限，本阶段此机位图片已省略" in zero_capped
 
 
 # ===========================================================================
 # 5. Missing / Corrupt Video & Malformed Record Robustness
 # ===========================================================================
+
 
 class TestCorruptAndMissingFiles:
     """Verify graceful degradation when media or metadata are corrupt or missing."""
@@ -355,7 +393,7 @@ class TestCorruptAndMissingFiles:
         rec_id = "c" * 32
         rec_dir = history_root / rec_id
         rec_dir.mkdir(parents=True)
-        (rec_dir / "front.mp4").write_bytes(b"\x00\x01\x02\x03\xFF\xFE\xFD" * 1000)
+        (rec_dir / "front.mp4").write_bytes(b"\x00\x01\x02\x03\xff\xfe\xfd" * 1000)
 
         record = make_html_test_record()
         record["id"] = rec_id
@@ -424,15 +462,23 @@ class TestMalformedRecordRobustness:
         out = render_html_report(record)
         assert "0.0fps" in out
 
-    def test_string_side_offset_seconds_graceful(self):
+    @pytest.mark.parametrize("bad_offset", ["invalid_offset", True, float("nan"), float("inf")])
+    def test_string_side_offset_seconds_graceful(self, bad_offset):
         record = make_html_test_record()
         record["result"]["alignment"] = {
             "method": "dtw",
-            "sideOffsetSeconds": "invalid_offset",
+            "sideOffsetSeconds": bad_offset,
             "reliable": True,
         }
         out = render_html_report(record)
-        assert "0.000s" in out
+        # 异常或非有限偏移值须优雅省略，不崩溃、不回显脏值、也不伪造 0.000 偏移。
+        assert "时间对应：对应方法未记录；可对应。" in out
+        assert "侧面时间偏移" not in out
+        assert "invalid_offset" not in out
+
+        record["result"]["alignment"]["sideOffsetSeconds"] = 0.125
+        valid_out = render_html_report(record)
+        assert "侧面时间偏移0.125秒" in valid_out
 
     def test_string_revision_graceful(self):
         record = make_html_test_record()

@@ -43,7 +43,15 @@ def test_two_slots_keep_process_and_finish_problem_images(monkeypatch):
 def test_default_remaining_two_slots_keep_both_stages(monkeypatch):
     record = _record_with_evidence(grouped=True)
     _add_prior_issues(record, 10)
-    requested, rendered = _render_requests(monkeypatch, record)
+    # 默认不设总图数上限：全部问题的正侧截图均完整内嵌。
+    default_requested, default_rendered = _render_requests(monkeypatch, record)
+    assert len(default_requested) == 14
+    assert ("front", 10) in _decoded(default_requested)
+    assert ("front", 20) in _decoded(default_requested)
+    assert "图片数量已达上限" not in default_rendered
+
+    # 显式传入 max_images=12 时，剩余两个名额仍优先保留过程与结束两阶段主图。
+    requested, rendered = _render_requests(monkeypatch, record, max_images=12)
 
     assert _decoded(requested) == [("side", 100), ("side", 10), ("side", 20)] + [
         ("side", 100 + i) for i in range(1, 10)
@@ -180,7 +188,15 @@ def test_customer_sized_report_keeps_finish_diagnostic_with_default_budget(monke
     record["result"]["checks"] = checks
     record["result"]["evidence"] = catalog
 
-    requested, rendered = _render_requests(monkeypatch, record)
+    # 默认不截断：17 项检查 × 正侧双视角 = 34 张全部输出。
+    full_requested, full_rendered = _render_requests(monkeypatch, record)
+    assert len(full_requested) == 34
+    assert "图片数量已达上限" not in full_rendered
+    assert "动作结束瞬间 · 侧面未能判定的取帧 · 3.733s · 第112帧" in full_rendered
+    assert "动作结束瞬间 · 正面测量参照 · 3.733s · 第112帧" in full_rendered
+
+    # 显式设置 max_images=12 时，仍按公共优先级保留动作结束瞬间诊断图。
+    requested, rendered = _render_requests(monkeypatch, record, max_images=12)
 
     assert len(requested) == 12
     assert ("side", 112) in _decoded(requested)
