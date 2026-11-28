@@ -5,8 +5,10 @@
 ``__init__`` 里建立的 ``_condition``、``_slots``、``_retired``、``_clock`` 等状态，
 以及池上的 ``_emit``、``_slot_is_current`` 等方法；代码从 ``pool.py`` 原样搬来，逻辑不变。
 """
+
 from __future__ import annotations
 
+import logging
 import threading
 from typing import Any
 
@@ -14,6 +16,8 @@ from core.media.camera.reader import read_stamped
 from core.media.camera.slot import WarmupSlot
 from core.media.camera.spec import CameraWarmupError, CameraWarmupStopped
 from core.media.frames import CapturedFrame, is_valid_bgr
+
+_logger = logging.getLogger(__name__)
 
 
 class SlotLifecycle:
@@ -31,14 +35,10 @@ class SlotLifecycle:
             if cap is None:
                 cap = self._open(slot)
             if cap is None:
-                raise CameraWarmupError(
-                    f"{slot.role} camera {slot.index} returned no capture"
-                )
+                raise CameraWarmupError(f"{slot.role} camera {slot.index} returned no capture")
             is_opened = getattr(cap, "isOpened", None)
             if callable(is_opened) and not bool(is_opened()):
-                raise CameraWarmupError(
-                    f"{slot.role} camera {slot.index} could not be opened"
-                )
+                raise CameraWarmupError(f"{slot.role} camera {slot.index} could not be opened")
 
             with self._condition:
                 if not self._slot_is_current(slot) or slot.stop_event.is_set():
@@ -61,7 +61,11 @@ class SlotLifecycle:
                         break
                     slot.sequence += 1
                     slot.latest = CapturedFrame(
-                        slot.role, slot.sequence, captured_at_ns, frame, slot.generation,
+                        slot.role,
+                        slot.sequence,
+                        captured_at_ns,
+                        frame,
+                        slot.generation,
                     )
                     opened_at = slot.open_started_at
                     self._condition.notify_all()
@@ -185,7 +189,7 @@ class SlotLifecycle:
             try:
                 interrupt()
             except Exception:
-                pass
+                _logger.debug("中断摄像头 %s 阻塞读取失败", slot.index, exc_info=True)
 
     def _detach_slot(self, slot: WarmupSlot) -> None:
         """只发停止与中断信号，释放交给 reader/reaper，调用线程（可能是 Tk）不碰驱动。"""
@@ -300,9 +304,7 @@ class SlotLifecycle:
         if thread is not None and thread.is_alive():
             return False
         attempted = slot.release_attempted_at
-        return attempted is None or (
-            self._clock() - attempted >= self._release_retry_interval
-        )
+        return attempted is None or (self._clock() - attempted >= self._release_retry_interval)
 
 
 __all__ = ["SlotLifecycle"]

@@ -6,13 +6,17 @@
   不打断池里的预热。
 - ``backend_candidates`` 是后端解析的唯一实现，在采集子进程里调用。
 """
+
 from __future__ import annotations
 
+import logging
 import sys
 from dataclasses import dataclass
 from typing import Callable, Iterator
 
 from core.foundation.tasks import TaskGroup
+
+_logger = logging.getLogger(__name__)
 
 # 扫描上限与探测超时（见 requirements.md 需求 1.5 / 1.7）
 DEFAULT_SCAN_LIMIT = 5
@@ -126,9 +130,12 @@ class _MediaFoundation:
             length = W.UINT(0)
             # IMFActivate::GetAllocatedString = vtable index 13
             hr = self.vcall(
-                activate, 13,
+                activate,
+                13,
                 [C.c_void_p, C.POINTER(C.c_wchar_p), C.POINTER(W.UINT)],
-                C.byref(key), C.byref(buf), C.byref(length),
+                C.byref(key),
+                C.byref(buf),
+                C.byref(length),
             )
             names.append(buf.value if hr == 0 and buf.value else "")
             if buf:
@@ -145,9 +152,16 @@ class _MediaFoundation:
             return None
         try:
             # IMFAttributes::SetGUID = vtable index 24
-            if self.vcall(attrs, 24, [C.c_void_p, C.c_void_p],
-                          C.byref(self.guid(_KEY_SRCTYPE)),
-                          C.byref(self.guid(_VAL_VIDCAP))) != 0:
+            if (
+                self.vcall(
+                    attrs,
+                    24,
+                    [C.c_void_p, C.c_void_p],
+                    C.byref(self.guid(_KEY_SRCTYPE)),
+                    C.byref(self.guid(_VAL_VIDCAP)),
+                )
+                != 0
+            ):
                 return None
             devices = C.POINTER(C.c_void_p)()
             count = W.UINT(0)
@@ -188,6 +202,7 @@ def media_foundation_names() -> list[str] | None:
             if co_inited:
                 api.ole32.CoUninitialize()
     except Exception:
+        _logger.debug("Media Foundation 摄像头名称枚举失败", exc_info=True)
         return None
 
 
@@ -197,6 +212,7 @@ def _directshow_names() -> list[str] | None:
 
         return list(FilterGraph().get_input_devices())
     except Exception:
+        _logger.debug("DirectShow 摄像头名称枚举失败", exc_info=True)
         return None
 
 
@@ -273,6 +289,7 @@ def probe_camera(index: int, timeout_s: float = PROBE_TIMEOUT_S) -> bool:
             return bool(ok and frame is not None and getattr(frame, "size", 0) > 0)
         except Exception:
             # 驱动错误等：视为不可用（需求 1.3）。
+            _logger.debug("探测摄像头 %d 失败", index, exc_info=True)
             return False
         finally:
             # 无论成功与否都释放资源（需求 1.6）。
@@ -280,7 +297,7 @@ def probe_camera(index: int, timeout_s: float = PROBE_TIMEOUT_S) -> bool:
                 try:
                     cap.release()
                 except Exception:
-                    pass
+                    _logger.debug("释放探测摄像头 %d 句柄失败", index, exc_info=True)
 
     handle = _probe_tasks.spawn(f"probe-{index}", _work, owner="catalog")
     if not handle.join(timeout_s):
@@ -355,6 +372,7 @@ class DeviceCatalog:
         try:
             devices = enumerate_cameras(self._scan_limit, self._probe, self._names, busy)
         except Exception:
+            _logger.warning("刷新摄像头设备目录失败，沿用上次结果", exc_info=True)
             return CatalogSnapshot(self._snapshot.devices, ok=False)
         self._snapshot = CatalogSnapshot(tuple(devices), ok=True)
         return self._snapshot

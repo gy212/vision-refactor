@@ -21,8 +21,10 @@
   交出之前放弃（结束、失败、关闭）的 writer 由 ``WriterOpener`` 释放，从未写过。段末释放 writer 出错（封装进程
   异常退出、没按时写完文件）时这一段失败。``capture.json`` 的 ``writer`` 记下编码、封装方式与每帧写出耗时。
 """
+
 from __future__ import annotations
 
+import logging
 import math
 import threading
 import time
@@ -30,7 +32,6 @@ from collections import deque
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Callable, Protocol
-
 
 from core.foundation.tasks import CancelToken, TaskGroup
 from core.foundation.timing import ms_summary
@@ -48,17 +49,21 @@ from core.media import (
 )
 from core.recording.controller import RecordingController, RecordingSnapshot, VideoWriterLike
 
-QUEUE_CAPACITY = 8          # 每路录像队列容量（D-27；甲方实测峰值 2 帧）
-COMMAND_GRACE_S = 0.6       # 边界之后这么久还没有新帧，就按已到的帧执行边界
-STOP_WAIT_S = 3.0           # 结束一段时等录像线程确认的上限
-WRITER_OPEN_TIMEOUT_S = 1.5  # 开录时后台打开 writer 的上限（本机 1080p avc1 两路同时打开 0.2～0.6 s）；
-                             # 加上去抖前瞻仍小于 START_CONFIRM_S，失败时报的是打开的原因而不是"没有写出首帧"
-PRIME_WAIT_S = 1.0          # 会话开始时等每路录像线程拿到首帧的上限（开录要用边界之前的帧）
+_logger = logging.getLogger(__name__)
+
+QUEUE_CAPACITY = 8  # 每路录像队列容量（D-27；甲方实测峰值 2 帧）
+COMMAND_GRACE_S = 0.6  # 边界之后这么久还没有新帧，就按已到的帧执行边界
+STOP_WAIT_S = 3.0  # 结束一段时等录像线程确认的上限
+WRITER_OPEN_TIMEOUT_S = (
+    1.5  # 开录时后台打开 writer 的上限（本机 1080p avc1 两路同时打开 0.2～0.6 s）；
+)
+# 加上去抖前瞻仍小于 START_CONFIRM_S，失败时报的是打开的原因而不是"没有写出首帧"
+PRIME_WAIT_S = 1.0  # 会话开始时等每路录像线程拿到首帧的上限（开录要用边界之前的帧）
 IDLE_POLL_S = 0.05
-WRITE_SAMPLES = 9000        # 每帧写出耗时最多留这么多个样本（30 fps 下 5 分钟）
+WRITE_SAMPLES = 9000  # 每帧写出耗时最多留这么多个样本（30 fps 下 5 分钟）
 _NS = 1_000_000_000
 
-StartCallback = Callable[[str | None], None]   # 写出首帧时 None，首帧之前失败时为原因
+StartCallback = Callable[[str | None], None]  # 写出首帧时 None，首帧之前失败时为原因
 # 录像 writer 工厂：(目标路径, 帧率, 转正后的 (宽, 高), 旋转度数) → (writer, 实际落盘路径, codec 标签)；
 # writer 的 ``write`` 收未转正的源帧，按旋转转正后写出。默认 ``open_recording_writer``。
 ViewWriterFactory = Callable[[Path, float, tuple[int, int], int], tuple[VideoWriterLike, Path, str]]
@@ -75,7 +80,9 @@ def _no_lazy_writer(_path: Path, _fps: float, _size: tuple[int, int]):
 class FrameFeed(Protocol):
     """录像线程要的帧来源（``CameraStream`` 满足）：按角色订阅之后的每一帧、退订、查询断流原因。"""
 
-    def subscribe(self, role: str, capacity: int, *, watermark: int | None = None) -> FrameQueue: ...
+    def subscribe(
+        self, role: str, capacity: int, *, watermark: int | None = None
+    ) -> FrameQueue: ...
     def unsubscribe(self, role: str, tap: FrameQueue) -> None: ...
     def failure(self, role: str) -> BaseException | None: ...
 
@@ -93,7 +100,7 @@ class ViewResult:
 
 @dataclass(eq=False)
 class _Command:
-    kind: str                       # start / pause / resume / stop
+    kind: str  # start / pause / resume / stop
     at_ns: int
     target: Path | None = None
     rotation: int = 0
@@ -105,15 +112,26 @@ class _Command:
 class ViewWorker:
     """一路的录像线程；``start``/``pause``/``resume``/``request_stop`` 不等待，``wait_stop``/``stop`` 等这一段写完（最多 ``STOP_WAIT_S``）。"""
 
-    def __init__(self, view: str, role: str, feed: FrameFeed, *, fps: float, tasks: TaskGroup,
-                 writer_factory: ViewWriterFactory | None = None, capacity: int = QUEUE_CAPACITY) -> None:
+    def __init__(
+        self,
+        view: str,
+        role: str,
+        feed: FrameFeed,
+        *,
+        fps: float,
+        tasks: TaskGroup,
+        writer_factory: ViewWriterFactory | None = None,
+        capacity: int = QUEUE_CAPACITY,
+    ) -> None:
         self.view = view
         self.role = role
         self._feed = feed
         self._fps = float(fps)
         self._capacity = int(capacity)
         self._writer_factory = writer_factory or _default_view_writer
-        self._controller = RecordingController(writer_factory=_no_lazy_writer, path_provider=self._target_path)
+        self._controller = RecordingController(
+            writer_factory=_no_lazy_writer, path_provider=self._target_path
+        )
         self._controller.begin_session(fps=self._fps, size=(0, 0))
         self._tasks = tasks
         self._backlog_limit = math.ceil(WRITER_OPEN_TIMEOUT_S * self._fps)
@@ -121,11 +139,11 @@ class ViewWorker:
         self._lock = threading.Condition()
         self._commands: deque[_Command] = deque()
         self._error: str | None = None
-        self._open = False              # 有一段已开录（命令已发出）且尚未结束
+        self._open = False  # 有一段已开录（命令已发出）且尚未结束
         self._overflow_base = 0
         self._dead = False
         self._closing = False
-        self._primed = threading.Event()   # 已有去抖后的帧，可以开录
+        self._primed = threading.Event()  # 已有去抖后的帧，可以开录
         # 以下只在录像线程里读写
         self._last: CapturedFrame | None = None
         self._timeline: Timeline | None = None
@@ -134,16 +152,20 @@ class ViewWorker:
         self._target: Path | None = None
         self._rotation = 0
         self._on_started: StartCallback | None = None
-        self._opening: WriterOpener | None = None      # 本段的 writer 还在后台打开
+        self._opening: WriterOpener | None = None  # 本段的 writer 还在后台打开
         self._backlog: deque[CapturedFrame] = deque()  # writer 接上并追平之前的输出帧
         self._writer_info: dict[str, Any] = {}
-        self._attached: Any = None                     # 本段接上的 writer（取它的说明写进 capture.json）
+        self._attached: Any = None  # 本段接上的 writer（取它的说明写进 capture.json）
         self._write_ms: deque[float] = deque(maxlen=WRITE_SAMPLES)
         self._queue = feed.subscribe(role, self._capacity)
-        self._handle = tasks.spawn(f"record-{view}", self._run, owner="recording", close_budget_s=STOP_WAIT_S)
+        self._handle = tasks.spawn(
+            f"record-{view}", self._run, owner="recording", close_budget_s=STOP_WAIT_S
+        )
 
     # ------------------------------------------------------------------ 命令（调用方线程）
-    def start(self, at_ns: int, target: Path, rotation: int, on_started: StartCallback | None = None) -> None:
+    def start(
+        self, at_ns: int, target: Path, rotation: int, on_started: StartCallback | None = None
+    ) -> None:
         """开录；``on_started`` 在录像线程里回调一次：写出本段首帧时为 None，之前失败时为原因。"""
         with self._lock:
             self._error = None
@@ -169,8 +191,11 @@ class ViewWorker:
         with self._lock:
             if self._dead:
                 self._open = False
-                command.result = ViewResult(self._target, self._controller.snapshot().frames_written,
-                                            self._error or "录像线程已退出")
+                command.result = ViewResult(
+                    self._target,
+                    self._controller.snapshot().frames_written,
+                    self._error or "录像线程已退出",
+                )
                 command.done.set()
             else:
                 self._enqueue(command)
@@ -183,7 +208,9 @@ class ViewWorker:
         with self._lock:
             self._open = False
         snap = self._controller.snapshot()
-        return ViewResult(snap.result_path, snap.frames_written, self._error or "录像线程未按时结束")
+        return ViewResult(
+            snap.result_path, snap.frames_written, self._error or "录像线程未按时结束"
+        )
 
     def close(self, timeout: float = STOP_WAIT_S) -> bool:
         """退订并停止线程（会话结束时，在 ``stop`` 之后调用）；按时退出返回 True。"""
@@ -229,7 +256,9 @@ class ViewWorker:
                 elif self._queue.closed:
                     self._drain_closed()
                     with self._lock:
-                        self._lock.wait_for(lambda: self._commands or self._closing or token.cancelled, IDLE_POLL_S)
+                        self._lock.wait_for(
+                            lambda: self._commands or self._closing or token.cancelled, IDLE_POLL_S
+                        )
                 else:
                     self._apply_overdue()
                 self._advance_writer()
@@ -257,7 +286,9 @@ class ViewWorker:
             return
         for released in self._clock.flush():
             self._route(released)
-        while (command := self._head()) is not None and capture_clock_ns() - command.at_ns >= COMMAND_GRACE_S * _NS:
+        while (
+            command := self._head()
+        ) is not None and capture_clock_ns() - command.at_ns >= COMMAND_GRACE_S * _NS:
             self._apply(command)
 
     def _drain_closed(self) -> None:
@@ -292,7 +323,9 @@ class ViewWorker:
             pass
         elif command.kind == "pause" and self._timeline.recording:
             self._write(self._timeline.pause(boundary))
-        elif command.kind == "resume" and not self._timeline.recording and not self._timeline.stopped:
+        elif (
+            command.kind == "resume" and not self._timeline.recording and not self._timeline.stopped
+        ):
             self._write(self._timeline.resume(boundary))
         if command.kind == "stop":
             command.result = self._end(boundary)
@@ -315,7 +348,7 @@ class ViewWorker:
         self._open_writer(seed)
 
     def _end(self, boundary: int) -> ViewResult:
-        with self._lock:   # 先记下：结束时写积压期间溢出的是边界之后的帧，不算本段
+        with self._lock:  # 先记下：结束时写积压期间溢出的是边界之后的帧，不算本段
             overflows = self._queue.overflows - self._overflow_base
         timeline = self._timeline
         if timeline is not None and self.error is None:
@@ -348,13 +381,18 @@ class ViewWorker:
             self._write_now(frames)
             return
         self._backlog.extend(frames)
-        self._writer_info["backlog_peak"] = max(self._writer_info.get("backlog_peak", 0), len(self._backlog))
+        self._writer_info["backlog_peak"] = max(
+            self._writer_info.get("backlog_peak", 0), len(self._backlog)
+        )
         if len(self._backlog) > self._backlog_limit:
-            self._fail(self._open_too_slow() if self._opening is not None
-                       else f"开录积压超过 {self._backlog_limit} 帧，写盘跟不上采集")
+            self._fail(
+                self._open_too_slow()
+                if self._opening is not None
+                else f"开录积压超过 {self._backlog_limit} 帧，写盘跟不上采集"
+            )
 
     def _write_now(self, frames: list[CapturedFrame]) -> None:
-        for frame in frames:      # 时间轴补帧时同一帧重复出现，writer 复用它的编码
+        for frame in frames:  # 时间轴补帧时同一帧重复出现，writer 复用它的编码
             started = time.perf_counter()
             self._controller.write_frame(frame.bgr)
             self._write_ms.append((time.perf_counter() - started) * 1000.0)
@@ -369,12 +407,21 @@ class ViewWorker:
         """按开录时的旋转与首帧转正后的尺寸，在任务线程里打开本段的 writer。"""
         height, width = seed.bgr.shape[:2]
         size = rotated_size(int(width), int(height), self._rotation)
-        target, fps, rotation, factory = self._target, self._fps, self._rotation, self._writer_factory
+        target, fps, rotation, factory = (
+            self._target,
+            self._fps,
+            self._rotation,
+            self._writer_factory,
+        )
         self._writer_info = {"backlog_peak": 0}
         self._write_ms.clear()
-        self._opening = WriterOpener(lambda: factory(target, fps, size, rotation), self._tasks,
-                                     name=f"open-writer-{self.view}", owner="recording",
-                                     close_budget_s=WRITER_OPEN_TIMEOUT_S)
+        self._opening = WriterOpener(
+            lambda: factory(target, fps, size, rotation),
+            self._tasks,
+            name=f"open-writer-{self.view}",
+            owner="recording",
+            close_budget_s=WRITER_OPEN_TIMEOUT_S,
+        )
 
     def _attach_opened(self, timeout: float) -> bool:
         """取后台打开的结果：成功则交给控制器并返回 True；失败、超时使本段失败；仍在打开返回 False。"""
@@ -395,8 +442,8 @@ class ViewWorker:
             return True
         try:
             opened.writer.release()
-        except Exception:  # noqa: BLE001 - 释放失败不影响报错
-            pass
+        except Exception:
+            _logger.debug("放弃状态已变更的录像 writer 释放失败", exc_info=True)
         self._fail("录像文件打开后录制状态已变化，未能接上")
         return False
 
@@ -459,7 +506,7 @@ class ViewWorker:
             try:
                 callback(error)
             except Exception:
-                pass
+                _logger.warning("录像开录确认回调执行失败", exc_info=True)
 
     def _finish_dead(self) -> None:
         with self._lock:
@@ -472,7 +519,9 @@ class ViewWorker:
             if command.kind == "start" and command.on_started is not None:
                 command.on_started(self.error or "录像线程已退出")
             if command.kind == "stop":
-                command.result = ViewResult(snap.result_path, snap.frames_written, self.error or "录像线程已退出")
+                command.result = ViewResult(
+                    snap.result_path, snap.frames_written, self.error or "录像线程已退出"
+                )
             command.done.set()
 
     def _target_path(self) -> Path:
@@ -481,5 +530,14 @@ class ViewWorker:
         return self._target
 
 
-__all__ = ["COMMAND_GRACE_S", "FrameFeed", "PRIME_WAIT_S", "QUEUE_CAPACITY", "STOP_WAIT_S", "ViewResult", "ViewWorker",
-           "ViewWriterFactory", "WRITER_OPEN_TIMEOUT_S"]
+__all__ = [
+    "COMMAND_GRACE_S",
+    "FrameFeed",
+    "PRIME_WAIT_S",
+    "QUEUE_CAPACITY",
+    "STOP_WAIT_S",
+    "ViewResult",
+    "ViewWorker",
+    "ViewWriterFactory",
+    "WRITER_OPEN_TIMEOUT_S",
+]

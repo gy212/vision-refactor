@@ -11,6 +11,7 @@ io 线与 analysis 线都是守护线程，超出关窗预算也不拖住进程�
 
 from __future__ import annotations
 
+import logging
 import threading
 import time
 from collections import deque
@@ -33,6 +34,8 @@ from core.recording.steps import (
     PostprocessError,
     Terminal,
 )
+
+_logger = logging.getLogger(__name__)
 
 _EXAM_KEYS = ("exam_run_id", "student_id", "student_name", "student_order", "attempt_index")
 
@@ -459,7 +462,7 @@ class SegmentFinalizer:
         try:
             self._on_update(update)
         except Exception:
-            pass
+            _logger.warning("录后处理进度订阅回调执行失败：%s", update.segment_id, exc_info=True)
 
 
 def _update_from_payload(payload: dict[str, Any], message: str) -> SegmentUpdate:

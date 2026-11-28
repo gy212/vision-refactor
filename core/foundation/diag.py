@@ -8,9 +8,11 @@
 - 源码运行写 stderr；冻结包里 ``desktop_launcher`` 已把 stderr 重定向到 ``desktop.log``，
   没有可用的 stderr 时直接追加 ``<repo_root>/desktop.log``。写失败静默，诊断不影响业务。
 """
+
 from __future__ import annotations
 
 import json
+import logging
 import sys
 import threading
 from datetime import datetime
@@ -18,6 +20,7 @@ from typing import Any, TextIO
 
 from core.foundation import paths
 
+_logger = logging.getLogger(__name__)
 _lock = threading.Lock()
 _UNSAFE = set(" \t\r\n=\"'")
 
@@ -63,4 +66,4 @@ def event(name: str, **fields: Any) -> None:
         with _lock:
             _write(line, sys.stderr)
     except Exception:
-        pass
+        _logger.debug("诊断事件写入失败：%s", name, exc_info=True)

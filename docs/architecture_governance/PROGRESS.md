@@ -7,14 +7,20 @@
 
 | 指标 | Baseline (`a7caf10`) | 当前值 | 目标 |
 |---|---:|---:|---:|
-| `.harness-baseline.json` 登记键 / 违规总数 | 57 键 / 82 条 | 45 键 / 69 条 | 0 键 / 0 条 |
+| `.harness-baseline.json` 登记键 / 违规总数 | 57 键 / 82 条 | 24 键 / 38 条 | 0 键 / 0 条 |
 | `tests/test_architecture.py` 违规 | 0 | 0 | 0 |
-| `module_budget` 预警（> 600 行生产模块） | 8（`core/` 4 + `analysis/scripts` 4） | 4（`core/` 已清零，仅余 `analysis/scripts`） | 0 |
+| `module_budget` 预警（> 600 行生产模块） | 8（`core/` 4 + `analysis/scripts` 4） | 4（`core/` 全域为 0） | 0 |
 | `ruff check` 错误（非 `E402` 入口壳） | 32（8 `F821`, 14 `F401`, 9 `E731`, 1 `F841`） | 0 | 0 |
 | `ruff check` `E402`（入口 `sys.path`） | 18 | 18 | 纳入 `ruff.toml` 显式管理 |
 | CI 门禁测试（golden + contract + arch） | 63 passed | 63 passed | 全绿零漂移 |
 
 ## 批次执行流水
+
+### Batch 4 — 核心库 Fail-Fast 与可观测性治理（`core/` 零基线债务）
+- **内容**：
+  1. 逐点治理 `core/` L0–L5 全部 21 个文件的静默吞异常（基线 45→24 键 / 69→38 条，`core/` 全域清零）：窄化 `host.py`、`practice/session.py`、`workflows/presence.py` 异常边界，为其余非核心清理、硬件探测与外部回调边界接入 `logging.getLogger(__name__)` 结构化诊断日志。
+  2. 抽离 `RecordingController._release_writer_best_effort` 合并 3 处重复的 writer 释放块；将录制性能测试工作线程原语拆至 `core/services/benchmark_workers.py`，保持 `recording_benchmark.py`（470L）与 `core/` 全域 0 个超 600 行模块。
+- **验证**：`ruff check core` 全绿（0 错）；`square check .` 通过（基线 38 条，`core/` 0 项）；受影响 16 套 pytest 共 313 passed + 超时单测验证全绿。
 
 ### Batch 3 — 核心库 5 个超 600 行模块高内聚拆分与后端常量 SSOT 归一
 - **内容**：

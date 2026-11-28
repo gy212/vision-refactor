@@ -9,6 +9,7 @@ runner 在自己的线程里依次调用，stage 之间只通过 ``FramePacket``
 
 from __future__ import annotations
 
+import logging
 from dataclasses import dataclass, field
 from typing import Callable, Protocol
 
@@ -28,6 +29,8 @@ from core.pose import (
     render_pose,
 )
 from core.live.config import LiveControls, SessionConfig
+
+_logger = logging.getLogger(__name__)
 
 _MATCH_SUFFIXES = ("_正面", "_侧面", "_左侧", "_右侧")
 
@@ -149,7 +152,7 @@ class PoseStage:
             try:
                 engine.close()
             except Exception:
-                pass
+                _logger.warning("关闭姿态推理引擎失败", exc_info=True)
         self._engines = {}
 
 
@@ -239,7 +242,7 @@ class RoiStage:
             try:
                 draw_roi(packet.out[ctx.config.roles[0]], settings.roi)
             except Exception:
-                pass
+                _logger.debug("绘制站位 ROI 叠加框失败", exc_info=True)
         return packet
 
     def close(self) -> None:

@@ -73,10 +73,7 @@ class PresenceGate:
             if present:
                 if self._present_since is None:
                     self._present_since = now
-                elif (
-                    not self._enter_fired
-                    and (now - self._present_since) >= cfg.enter_stable_s
-                ):
+                elif not self._enter_fired and (now - self._present_since) >= cfg.enter_stable_s:
                     self._enter_fired = True
                     events.append(PresenceEvent("enter_stable", now))
             else:
@@ -183,7 +180,7 @@ def hip_midpoint_in_roi(
             lm = landmarks[idx]
             vis = float(getattr(lm, "visibility", getattr(lm, "presence", 1.0)))
             return float(lm.x), float(lm.y), vis
-        except Exception:
+        except (IndexError, KeyError, TypeError, ValueError, AttributeError):
             return None
 
     left = _get(left_hip_idx)

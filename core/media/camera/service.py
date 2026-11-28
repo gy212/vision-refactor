@@ -10,6 +10,7 @@
 
 from __future__ import annotations
 
+import logging
 from typing import Any, Callable, Mapping
 
 from core.foundation import diag
@@ -26,6 +27,8 @@ from core.media.camera.spec import (
     CaptureSpec,
 )
 from core.media.frames import CapturedFrame
+
+_logger = logging.getLogger(__name__)
 
 RoleSpecs = Mapping[str, CaptureSpec]
 
@@ -262,7 +265,9 @@ class CameraStream:
                 try:
                     self._pool.cancel(role, generation=generation)
                 except Exception:
-                    pass
+                    _logger.debug(
+                        "取消摄像头 %s (gen=%s) 预热失败", role, generation, exc_info=True
+                    )
             return
         for reader in self._readers.values():
             reader.request_stop()

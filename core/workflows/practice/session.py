@@ -11,6 +11,7 @@
 
 from __future__ import annotations
 
+import logging
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
@@ -20,6 +21,8 @@ from core.media import SegmentLayout
 from core.recording import TERMINAL_STATUSES as _TERMINAL
 from core.workflows.commands import Command
 from core.workflows.presence import PresenceGateConfig, PresenceRecordingCycle
+
+_logger = logging.getLogger(__name__)
 
 PracticePhase = Literal[
     "idle",
@@ -296,8 +299,8 @@ class PracticeSession:
             try:
                 f2, s2 = SegmentLayout.resolve_videos(segment.directory)
                 front, side = front or f2, side or s2
-            except Exception:
-                pass
+            except OSError:
+                _logger.debug("解析练习片段目录视频失败：%s", segment.directory, exc_info=True)
         segment.front, segment.side = front, side
         # 单路仍可检查可见项目；缺视角的规则明确标记无法判断
         segment.ready = _readable(front) is not None or _readable(side) is not None

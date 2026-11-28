@@ -19,8 +19,8 @@
   - `core/media/camera/pool.py`（692L→483L）拆出 `core/media/camera/lease.py`（`CameraLease` + `LeaseClaimMixin` 租约协议）
   - `core/recording/recorder.py`（617L→499L）拆出 `core/recording/segment_types.py`（不可变片段值对象）
   - `core/reporting/practice_model.py`（610L→455L）拆出 `core/reporting/practice_types.py`（消除 `evidence_selection.py` 的 `TYPE_CHECKING` 绕行）
-- [ ] **Batch 4 — 核心库 Fail-Fast 与可观测性治理（`core/` 21 文件 29 处 `silent_except` 清零）**：
-  - 逐点审视异常语义，窄化异常并接入 `logging` 结构化日志，清零 `core/` 全部静默吞异常
+- [x] **Batch 4 — 核心库 Fail-Fast 与可观测性治理（`core/` 21 文件 29 处 `silent_except` 清零）**：
+  - 全量治理 `core/` L0–L5 全部 21 个文件静默吞异常：窄化可预期异常（`OSError`/`IndexError`/`TypeError` 等）并为非核心清理/硬件探针/回调边界接入标准库 `logging`；抽离 `RecordingController._release_writer_best_effort` 消除 3 处重复释放块；拆出 `core/services/benchmark_workers.py` 保持 `recording_benchmark.py` ≤ 600 行
 - [ ] **Batch 5 — 桌面端与分析脚本 Fail-Fast 治理（`apps/tk/` + `analysis/` 16 文件 32 处 `silent_except` 清零）**：
   - 逐点治理 Tk 控件/控制器清理与分析探针异常捕获，消除静默吞异常
 - [ ] **Batch 6 — 测试契约债务清零（`.harness-baseline.json` 降至 0）**：

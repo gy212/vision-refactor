@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import base64
 import io
+import logging
 import math
 from pathlib import Path
 import re
@@ -19,6 +20,8 @@ from PIL import Image
 
 from core.media.segment_layout import SegmentLayout
 from core.media.video_source import read_frame_at
+
+_logger = logging.getLogger(__name__)
 
 SKELETON_BONES = [
     (11, 13),
@@ -139,6 +142,7 @@ def extract_evidence_frame(
     try:
         frame = read_frame_at(video_path, int(frame_idx))
     except Exception:
+        _logger.debug("读取证据帧失败：%s#%s", video_path, frame_idx, exc_info=True)
         return None
     if frame is None:
         return None

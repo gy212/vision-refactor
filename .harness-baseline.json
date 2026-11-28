@@ -1,6 +1,6 @@
 {
   "schema_version": "1.0",
-  "entry_ceiling": 45,
+  "entry_ceiling": 24,
   "entries": {
     "fail_fast_silent_swallowing": {
       "analysis/bench_annotate_fps.py::silent_except": 1,
@@ -18,28 +18,7 @@
       "apps/tk/views/main_window.py::silent_except": 1,
       "apps/tk/views/practice_checks_dialog.py::silent_except": 1,
       "apps/tk/views/practice_controls.py::silent_except": 2,
-      "apps/tk/views/settings_dialog.py::silent_except": 1,
-      "core/evaluation/matching/online.py::silent_except": 1,
-      "core/foundation/diag.py::silent_except": 1,
-      "core/foundation/host.py::silent_except": 1,
-      "core/live/presence.py::silent_except": 1,
-      "core/live/runner.py::silent_except": 1,
-      "core/live/stages.py::silent_except": 2,
-      "core/media/camera/devices.py::silent_except": 3,
-      "core/media/camera/pool.py::silent_except": 1,
-      "core/media/camera/service.py::silent_except": 1,
-      "core/media/camera/slot_lifecycle.py::silent_except": 1,
-      "core/media/writer_opener.py::silent_except": 1,
-      "core/pose/parallel.py::silent_except": 1,
-      "core/recording/controller.py::silent_except": 3,
-      "core/recording/finalizer.py::silent_except": 1,
-      "core/recording/worker.py::silent_except": 2,
-      "core/reporting/evidence.py::silent_except": 1,
-      "core/services/recording_benchmark.py::silent_except": 2,
-      "core/workflows/announcer.py::silent_except": 2,
-      "core/workflows/exam/scorebook.py::silent_except": 3,
-      "core/workflows/practice/session.py::silent_except": 1,
-      "core/workflows/presence.py::silent_except": 1
+      "apps/tk/views/settings_dialog.py::silent_except": 1
     },
     "test_private_import": {
       "tests/test_exam_roster.py::priv_import:core.workflows.exam.roster._display_text_from_number_format": 1,

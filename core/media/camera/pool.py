@@ -15,6 +15,7 @@ reader 线程、设备释放与隔离重试见 :mod:`slot_lifecycle`，参数校
 
 from __future__ import annotations
 
+import logging
 import threading
 import time
 from typing import Any, Callable, Final, Mapping
@@ -34,6 +35,8 @@ from core.media.camera.spec import (
     CaptureSpec,
 )
 from core.media.frames import CapturedFrame
+
+_logger = logging.getLogger(__name__)
 
 _RELEASE_RETRY_INTERVAL_S: Final = 1.0
 
@@ -459,7 +462,7 @@ class CameraPool(LeaseClaimMixin, SlotLifecycle, PoolArgumentChecks):
         try:
             self._log(payload)
         except Exception:
-            pass
+            _logger.debug("摄像头池事件日志回调失败：%s", event, exc_info=True)
 
     @staticmethod
     def _frame_size(frame: Any) -> str | None:

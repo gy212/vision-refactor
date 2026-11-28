@@ -20,8 +20,10 @@
 - 输出严格按 ``submit`` 分配的帧序号重排，保证录制/显示帧顺序正确。被丢弃的帧不分配
   序号，因此不会在重排序列里留下空洞。
 """
+
 from __future__ import annotations
 
+import logging
 import threading
 from dataclasses import dataclass
 from pathlib import Path
@@ -32,20 +34,19 @@ import numpy as np
 
 from core.pose.engine import EngineSpec, create_engine
 
+_logger = logging.getLogger(__name__)
+
 
 class _AnnotatePipeline(Protocol):
     """引擎依赖 ``annotate``/``close``；``defer_draw`` 模式下额外依赖 ``infer``。"""
 
     def annotate(
         self, frame_bgr: np.ndarray, *, timestamp_ms: int | None = None
-    ) -> tuple[np.ndarray, list[str]]:
-        ...
+    ) -> tuple[np.ndarray, list[str]]: ...
 
-    def infer(self, frame_bgr: np.ndarray, *, timestamp_ms: int | None = None):
-        ...
+    def infer(self, frame_bgr: np.ndarray, *, timestamp_ms: int | None = None): ...
 
-    def close(self) -> None:
-        ...
+    def close(self) -> None: ...
 
 
 @dataclass(frozen=True)
@@ -67,7 +68,11 @@ PipelineFactory = Callable[[], _AnnotatePipeline]
 
 
 def default_pipeline_factory(
-    *, models_dir: Path, pose_variant: str, enable_hands: bool, delegate: str = "cpu",
+    *,
+    models_dir: Path,
+    pose_variant: str,
+    enable_hands: bool,
+    delegate: str = "cpu",
     draw_joint_angles: bool = False,
 ) -> PipelineFactory:
     """返回一个创建 IMAGE 模式推理引擎的工厂。
@@ -331,7 +336,7 @@ class ParallelPoseEngine:
                 try:
                     pipe.close()
                 except Exception:
-                    pass
+                    _logger.debug("关闭并行姿态推理 worker 管线失败", exc_info=True)
 
     def _collector_loop(self) -> None:
         """把乱序的 worker 结果按 ``index`` 重排后送入有序输出队列。"""
@@ -403,9 +408,7 @@ def _merge_delegate_payloads(payloads: list[dict[str, object]]) -> dict[str, obj
     requested = str(payloads[0].get("requested") or "cpu")
     active_values = {str(item.get("active") or requested) for item in payloads}
     fallback_reasons = [
-        str(item.get("fallbackReason"))
-        for item in payloads
-        if item.get("fallbackReason")
+        str(item.get("fallbackReason")) for item in payloads if item.get("fallbackReason")
     ]
     payload: dict[str, object] = {
         "requested": requested,
