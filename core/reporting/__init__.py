@@ -14,6 +14,8 @@ from core.reporting.practice_model import (
     group_checks_by_reason,
 )
 from core.reporting.practice_types import (
+    STATUS_LABELS,
+    STATUS_STYLE,
     GroupedReason,
     HeadlineSummary,
     NormalizedCheck,
@@ -36,6 +38,8 @@ __all__ = [
     "EvidenceSelection",
     "ReportHeader",
     "ReportRenderer",
+    "STATUS_LABELS",
+    "STATUS_STYLE",
     "StatusCounts",
     "build_report_model",
     "desensitize_paths",

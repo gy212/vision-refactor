@@ -92,3 +92,9 @@ def retest_resume_prompt(summary: str, phase_before: str) -> str:
         "（中止后会先续考名单中仍 pending 的人，重考行在队尾。）\n\n"
         "是否现在开始考试？"
     )
+
+
+def row_values(row: ExamResultRow) -> tuple:
+    """将考试成绩行格式化为表格显示列元组（无 ``tkinter`` 依赖，供视图与无头单测共用）。"""
+    score = "" if row.combined_percent is None else str(row.combined_percent)
+    return (row.candidate.order, row.candidate.student_id, row.candidate.name, row.status, score)

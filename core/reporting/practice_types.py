@@ -3,15 +3,57 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
+from types import MappingProxyType
 from typing import Any
 
-STATUS_LABELS = {
-    "candidate": "发现疑似问题",
-    "not_observed": "已检查未发现问题",
-    "unable": "暂无法判断",
-}
+STATUS_LABELS: Mapping[str, str] = MappingProxyType(
+    {
+        "candidate": "发现疑似问题",
+        "not_observed": "已检查未发现问题",
+        "unable": "暂无法判断",
+    }
+)
+
+# Style A 状态视觉令牌唯一事实来源（HTML 报告图标/时间线与桌面结果页共用）。
+STATUS_STYLE: Mapping[str, Mapping[str, str]] = MappingProxyType(
+    {
+        "candidate": MappingProxyType(
+            {
+                "fg": "#92400E",
+                "bg": "#FFF7ED",
+                "border": "#FED7AA",
+                "text": STATUS_LABELS["candidate"],
+            }
+        ),
+        "not_observed": MappingProxyType(
+            {
+                "fg": "#166534",
+                "bg": "#F0FDF4",
+                "border": "#BBF7D0",
+                "text": STATUS_LABELS["not_observed"],
+            }
+        ),
+        "unable": MappingProxyType(
+            {
+                "fg": "#475569",
+                "bg": "#F1F5F9",
+                "border": "#E2E8F0",
+                "text": STATUS_LABELS["unable"],
+            }
+        ),
+        "revoked": MappingProxyType(
+            {
+                "fg": "#6B7280",
+                "bg": "#F9FAFB",
+                "border": "#E5E7EB",
+                "text": "教师已撤销",
+            }
+        ),
+    }
+)
 
 
 @dataclass(frozen=True)

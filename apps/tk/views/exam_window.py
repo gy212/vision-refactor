@@ -15,6 +15,7 @@ from typing import Any
 from core.workflows import ExamResultRow, write_import_template
 
 from apps.tk.controllers.exam import ExamController, ExamHost
+from apps.tk.controllers.exam_rules import row_values
 
 _logger = logging.getLogger(__name__)
 
@@ -32,11 +33,6 @@ _COLUMNS = (
     ("status", "状态", 90),
     ("score", "综合分", 60),
 )
-
-
-def row_values(row: ExamResultRow) -> tuple:
-    score = "" if row.combined_percent is None else str(row.combined_percent)
-    return (row.candidate.order, row.candidate.student_id, row.candidate.name, row.status, score)
 
 
 class ExamWindow:

@@ -19,10 +19,10 @@ from core.workflows import ModeManager
 
 from apps.tk.input_source import InputSourceState
 from apps.tk.controllers.flags import LiveFlags
-from apps.tk.views.capture_panel import NO_SECOND_CAMERA
 
 _logger = logging.getLogger(__name__)
 
+NO_SECOND_CAMERA = "无（单摄像头）"  # 第二摄像头下拉的「不选」项（双摄双面视图，issue #57）
 JOIN_TIMEOUT_S = 0.05  # 取消预热时每次 join 的片段，避免 Tk 主线程长时间无响应
 RELEASE_WAIT_S = 3.0  # 关窗时等待采集进程真实退出的预算
 

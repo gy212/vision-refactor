@@ -28,8 +28,8 @@ from core.workflows import (
 from apps.tk.controllers.flags import LiveFlags
 from apps.tk.controllers.practice_checks import validate_action_checks
 from apps.tk.controllers.session_config import OccupancyPort
-from apps.tk.views.practice_block import READY_TEXT
 
+READY_TEXT = "请选择正/侧双摄后点「开始」"
 INTRO_TEXT = (
     "动作问题说明由MediaPipe关键点与几何规则计算，候选问题待教师确认，不打分。\n"
     "流程：填学号、选择动作与左/右式 → 开始 → 进入黄框站稳，播报开始并录制 → 离开2秒，播报结束 → 动作评判。\n"

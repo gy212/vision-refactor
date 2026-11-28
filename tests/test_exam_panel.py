@@ -1,5 +1,6 @@
 # -*- coding: utf-8 -*-
 """考试控制器：名单导入/恢复、换名单时的台账移交、表格刷新、重考与开考、关窗收尾（假视图 + 假主窗口）。"""
+
 from __future__ import annotations
 
 from pathlib import Path
@@ -58,7 +59,7 @@ class _View:
         pass
 
     def show_rows(self, rows) -> None:
-        from apps.tk.views.exam_window import row_values
+        from apps.tk.controllers.exam_rules import row_values
 
         self.order = [r.row_id for r in rows]
         self.rows = {r.row_id: row_values(r) for r in rows}
@@ -79,12 +80,16 @@ class _View:
         self.destroyed = True
 
 
-def _controller(session: ExamSession | None = None, lifecycle: list | None = None, **host_kw) -> ExamController:
+def _controller(
+    session: ExamSession | None = None, lifecycle: list | None = None, **host_kw
+) -> ExamController:
     """命令经真实 CommandExecutor 执行，端口与主窗口回调记录到 ``lifecycle``。"""
     events = lifecycle if lifecycle is not None else []
     registry = ScorebookRegistry()
     host = SimpleNamespace(
-        workflows=SimpleNamespace(activate=lambda *_a: None, deactivate=lambda s: events.append(("deactivated", s))),
+        workflows=SimpleNamespace(
+            activate=lambda *_a: None, deactivate=lambda s: events.append(("deactivated", s))
+        ),
         exam_scorebooks=registry,
         exam_ports=lambda *, ui, announcer: WorkflowPorts(
             recorder=SimpleNamespace(),
@@ -105,8 +110,10 @@ def _controller(session: ExamSession | None = None, lifecycle: list | None = Non
     )
     for key, value in host_kw.items():
         setattr(host, key, value)
-    announcer = SimpleNamespace(announce=lambda text: events.append(("announce", text)),
-                                close=lambda: events.append(("announcer_closed",)))
+    announcer = SimpleNamespace(
+        announce=lambda text: events.append(("announce", text)),
+        close=lambda: events.append(("announcer_closed",)),
+    )
     controller = ExamController(host, _View(), prefs={}, announcer=announcer, restore=False)
     if session is not None:
         controller.session = session
@@ -186,7 +193,9 @@ def test_replacing_roster_hands_processing_scorebook_to_registry() -> None:
     book = _Book("processing")
     registered = []
     lifecycle: list = []
-    controller = _controller(lifecycle=lifecycle, exam_scorebooks=SimpleNamespace(detach=registered.append))
+    controller = _controller(
+        lifecycle=lifecycle, exam_scorebooks=SimpleNamespace(detach=registered.append)
+    )
     controller.scorebook = book
     controller.run_dir = Path("old-run")
 
@@ -241,7 +250,9 @@ def _book_session(candidates, phase: str, *, pointer: int = 0, run_id: str | Non
 
 def test_aborted_retest_becomes_startable_without_skipping_remaining_roster(tmp_path: Path) -> None:
     book, session = _book_session(
-        [ExamCandidate(1, "S1", "甲"), ExamCandidate(2, "S2", "乙")], "aborted", run_id="run-existing",
+        [ExamCandidate(1, "S1", "甲"), ExamCandidate(2, "S2", "乙")],
+        "aborted",
+        run_id="run-existing",
     )
     first = book.rows[0]
     book.update_row(first, status="skipped", error_code="exam_aborted")
@@ -272,14 +283,21 @@ def test_aborted_retest_becomes_startable_without_skipping_remaining_roster(tmp_
     assert controller.run_dir == tmp_path
     # 沿用的台账登记到新场次，录后结果按 run_id 回填到它
     registry = controller.host.exam_scorebooks
-    assert registry.apply(SimpleNamespace(segment_id="none", exam_run_id="run-existing", status="queued")) is None
+    assert (
+        registry.apply(
+            SimpleNamespace(segment_id="none", exam_run_id="run-existing", status="queued")
+        )
+        is None
+    )
     assert registry._by_run["run-existing"] is book
     assert any(command.kind == "ANNOUNCE" for command in commands)
     book.close()
 
 
 def test_completed_retest_can_auto_start_when_confirmed(tmp_path: Path) -> None:
-    book, session = _book_session([ExamCandidate(1, "S1", "甲")], "completed", pointer=1, run_id="run-done")
+    book, session = _book_session(
+        [ExamCandidate(1, "S1", "甲")], "completed", pointer=1, run_id="run-done"
+    )
     first = book.rows[0]
     book.update_row(first, status="completed", combined_percent=88, combined_score=0.88)
     controller = _controller(session)
@@ -327,7 +345,9 @@ def test_retest_rejects_pure_pending_candidate() -> None:
 
 
 def test_retest_falls_back_to_session_current_when_no_selection() -> None:
-    book, session = _book_session([ExamCandidate(1, "S1", "甲"), ExamCandidate(2, "S2", "乙")], "wait_enter")
+    book, session = _book_session(
+        [ExamCandidate(1, "S1", "甲"), ExamCandidate(2, "S2", "乙")], "wait_enter"
+    )
     book.update_row(book.rows[0], status="failed", error_code="begin_failed")
     controller = _controller(session)
     controller.scorebook = book
@@ -360,7 +380,9 @@ def test_nonempty_aborted_session_does_not_claim_roster_is_missing() -> None:
 
 
 def test_retest_and_start_refusal_texts() -> None:
-    row = SimpleNamespace(candidate=SimpleNamespace(name="甲"), status="processing", attempt_index=1)
+    row = SimpleNamespace(
+        candidate=SimpleNamespace(name="甲"), status="processing", attempt_index=1
+    )
     assert "processing" in exam_mod.retest_refusal(row, [row])
     row.status = "completed"
     assert exam_mod.retest_refusal(row, [row]) is None

@@ -12,9 +12,9 @@ from apps.tk.views.practice_result.style import STYLE_A, card, label
 
 _TITLE_COLORS = {
     "error": "#B91C1C",
-    "warning": "#92400E",
+    "warning": STYLE_A["candidate"]["fg"],
     "info": "#1D4ED8",
-    "success": "#166534",
+    "success": STYLE_A["not_observed"]["fg"],
 }
 
 
@@ -25,9 +25,9 @@ class HeaderCard:
         self.frame = card(parent)
         self.frame.pack(fill="x", pady=(0, 8))
         self.meta_var = StringVar(value="尚未加载记录")
-        label(
-            self.frame, size=10, textvariable=self.meta_var, anchor="w", justify="left"
-        ).pack(fill="x")
+        label(self.frame, size=10, textvariable=self.meta_var, anchor="w", justify="left").pack(
+            fill="x"
+        )
         self.sub_var = StringVar(value="")
         label(
             self.frame,

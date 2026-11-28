@@ -14,9 +14,11 @@ from typing import Any
 
 from PIL import Image, ImageTk
 
+from core.reporting import STATUS_STYLE
+
 logger = logging.getLogger(__name__)
 
-STYLE_A = {
+STYLE_A: dict[str, Any] = {
     "bg_page": "#F5F7FB",
     "bg_card": "#FFFFFF",
     "border": "#D8E0EA",
@@ -25,30 +27,7 @@ STYLE_A = {
     "accent_blue": "#2563EB",
     "accent_blue_bg": "#EFF6FF",
     "accent_blue_border": "#BFDBFE",
-    "candidate": {
-        "fg": "#92400E",
-        "bg": "#FFF7ED",
-        "border": "#FED7AA",
-        "text": "发现疑似问题",
-    },
-    "not_observed": {
-        "fg": "#166534",
-        "bg": "#F0FDF4",
-        "border": "#BBF7D0",
-        "text": "已检查未发现问题",
-    },
-    "unable": {
-        "fg": "#475569",
-        "bg": "#F1F5F9",
-        "border": "#E2E8F0",
-        "text": "暂无法判断",
-    },
-    "revoked": {
-        "fg": "#6B7280",
-        "bg": "#F9FAFB",
-        "border": "#E5E7EB",
-        "text": "教师已撤销",
-    },
+    **{key: dict(tokens) for key, tokens in STATUS_STYLE.items()},
 }
 
 FONT = "Microsoft YaHei UI"

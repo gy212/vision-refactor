@@ -3,18 +3,20 @@
 
 from __future__ import annotations
 
-COLOR_CANDIDATE = "#92400E"  # Foreground alert
-COLOR_CANDIDATE_BG = "#FFF7ED"  # Light bg
-COLOR_CANDIDATE_BORDER = "#FED7AA"  # Border
-COLOR_NOT_OBSERVED = "#166534"  # Success green
-COLOR_NOT_OBSERVED_BG = "#F0FDF4"
-COLOR_NOT_OBSERVED_BORDER = "#BBF7D0"
-COLOR_UNABLE = "#475569"  # Muted slate
-COLOR_UNABLE_BG = "#F1F5F9"
-COLOR_UNABLE_BORDER = "#E2E8F0"
-COLOR_REVOKED = "#6B7280"  # Gray
-COLOR_REVOKED_BG = "#F9FAFB"
-COLOR_REVOKED_BORDER = "#E5E7EB"
+from core.reporting.practice_types import STATUS_STYLE
+
+COLOR_CANDIDATE = STATUS_STYLE["candidate"]["fg"]  # Foreground alert
+COLOR_CANDIDATE_BG = STATUS_STYLE["candidate"]["bg"]  # Light bg
+COLOR_CANDIDATE_BORDER = STATUS_STYLE["candidate"]["border"]  # Border
+COLOR_NOT_OBSERVED = STATUS_STYLE["not_observed"]["fg"]  # Success green
+COLOR_NOT_OBSERVED_BG = STATUS_STYLE["not_observed"]["bg"]
+COLOR_NOT_OBSERVED_BORDER = STATUS_STYLE["not_observed"]["border"]
+COLOR_UNABLE = STATUS_STYLE["unable"]["fg"]  # Muted slate
+COLOR_UNABLE_BG = STATUS_STYLE["unable"]["bg"]
+COLOR_UNABLE_BORDER = STATUS_STYLE["unable"]["border"]
+COLOR_REVOKED = STATUS_STYLE["revoked"]["fg"]  # Gray
+COLOR_REVOKED_BG = STATUS_STYLE["revoked"]["bg"]
+COLOR_REVOKED_BORDER = STATUS_STYLE["revoked"]["border"]
 
 _ICON_BODIES = {
     "candidate": (

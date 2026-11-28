@@ -16,6 +16,13 @@
 
 ## 批次执行流水
 
+### Batch 11 — 报告/界面 Style A 视觉令牌 SSOT 与 Tk MVC 单向解耦
+- **内容**：
+  1. 在 `core/reporting/practice_types.py` 定义不可变 `STATUS_STYLE`（关联 `STATUS_LABELS` 与 4 态前景/底色/边线令牌）并由 `core/reporting/__init__.py` 导出；`core/reporting/html/icons.py`、`apps/tk/views/practice_result/style.py` 与 `header.py` 统一消费该唯一来源（HTML 黄金快照零字节漂移）。
+  2. 彻底清除 `apps/tk/controllers/ → apps/tk/views/` 全部剩余逆向依赖：`NO_SECOND_CAMERA` 归位至 `apps/tk/controllers/cameras.py`、`READY_TEXT` 归位至 `apps/tk/controllers/practice.py`、纯表格行格式化 `row_values` 归位至 `apps/tk/controllers/exam_rules.py`（各视图原名继续导出保持 100% 兼容）。
+  3. `tests/test_exam_panel.py` 迁移至 `apps.tk.controllers.exam_rules.row_values`，使该套件全部 11 项纯控制器测试摆脱 `tkinter` 隐式耦合，可在无头环境直接通过。
+- **验证**：`square check .`、`ruff check`、`ruff format --check`、CI 门禁 + `test_report_html_golden.py` + `test_feedback_report.py` + `test_feedback_html_export.py` + `test_exam_panel.py`（除 1 项真实 Tk 窗口用例外全部通过）全绿。
+
 ### Batch 10 — 模型注册表 SSOT、手臂参考克隆消除与核心库 `print()`/死代码清零
 - **内容**：
   1. `core/pose/models.py` 新增并由 `core/pose/__init__.py` 导出 `find_model_spec` 与 `is_model_installed`；消除 `core/pose/engine.py` 硬编码 `HAND_MODEL_URL` 与重复遍历 `MEDIAPIPE_MODELS`，并将 `_ensure_file` 改为 `logging.info` + `atomic_target` 原子落盘；同步迁移 `core/recording/steps.py`、`apps/tk/controllers/recording.py` 与 `apps/tk/controllers/benchmark.py` 消除硬编码模型文件名与重复查找。

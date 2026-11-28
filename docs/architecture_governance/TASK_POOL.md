@@ -40,9 +40,9 @@
   - 在 `core/pose/models.py` 抽离 `find_model_spec`/`is_model_installed`，消除 `engine.py`/`steps.py`/`recording.py`/`benchmark.py` 重复模型查找与 `HAND_MODEL_URL` 硬编码；消除 `engine.py` `print()` 并接入 `atomic_target` 原子落盘
   - 消除 `punch_events.py::straight_reference` 与 `hook_events.py::hook_reference` 10 语句结构克隆（统一为 `ArmMotionReference`/`arm_motion_reference`）
   - 将 `kick_quality.py::_demo()`（100L 死调试代码 + `print()`）转为真实 pytest 套件 `tests/test_kick_quality.py`
-- [ ] **Batch 11 — 报告/界面 Style A 视觉令牌 SSOT 与 Tk MVC 单向解耦**：
-  - 在 `core/reporting/practice_types.py` 建立唯一 `STATUS_STYLE`，供 HTML 图标与 Tk 结果页共同消费
-  - 消除全部 3 处 `apps/tk/controllers/ → apps/tk/views/` 逆向依赖（`NO_SECOND_CAMERA`、`READY_TEXT`、`EMPTY_SCORES`）并将纯函数 `row_values` 归位至 `exam_rules.py`
+- [x] **Batch 11 — 报告/界面 Style A 视觉令牌 SSOT 与 Tk MVC 单向解耦**：
+  - 在 `core/reporting/practice_types.py` 建立唯一 `STATUS_STYLE`（`core/reporting/__init__.py` 导出），供 HTML 图标与 Tk 结果页 `STYLE_A`/`HeaderCard` 共同消费
+  - 消除全部 3 处 `apps/tk/controllers/ → apps/tk/views/` 逆向依赖（`NO_SECOND_CAMERA`、`READY_TEXT`、`EMPTY_SCORES`）并将纯函数 `row_values` 归位至 `exam_rules.py`（使 `tests/test_exam_panel.py` 11 项控制器测试可在无头环境运行通过）
 - [ ] **Batch 12 — 媒体时钟常量、批处理视频扫描与离线样本读取 SSOT**：
   - 统一 `NS_PER_S` 至 `core/media/frames.py`；抽离 `core/media/segment_layout.py::iter_videos` 收口 4 处批处理目录扫描；`spike_yolo_baseline.py` 复用 `bench_annotate_cases.load_samples`
 - [ ] **Batch 13 — 自动化防回归门禁增强与全量收口复审**：

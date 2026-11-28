@@ -11,9 +11,9 @@ from collections.abc import Callable
 from tkinter import BooleanVar, IntVar, StringVar, ttk
 from typing import Any
 
+from apps.tk.controllers.cameras import NO_SECOND_CAMERA
 from apps.tk.controllers.session_config import default_workers
 
-NO_SECOND_CAMERA = "无（单摄像头）"  # 第二摄像头下拉的「不选」项（双摄双面视图，issue #57）
 POSE_VARIANTS = ("lite", "full", "heavy")
 
 
