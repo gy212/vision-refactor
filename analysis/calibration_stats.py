@@ -14,9 +14,9 @@ from pathlib import Path
 
 import numpy as np
 
-from analysis.yolo_report import YOLO_ARTIFACT_METADATA, write_dict_csv
+from analysis.yolo_report import YOLO_ARTIFACT_METADATA
 from core.evaluation import POSE33_BASELINE, match_query, score_from_avg_cost
-from core.foundation import find_active_range, motion_energy
+from core.foundation import find_active_range, motion_energy, write_dict_csv
 
 # pass/fail 参照阈值（预注册口径，见报告头部）：pose33 分数 >= 该值视为 "pass(相似)"。
 PASS_SCORE_THR: float = 0.55

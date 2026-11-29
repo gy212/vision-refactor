@@ -113,8 +113,10 @@ def test_calibration_outputs_include_yolo_authorization_metadata(tmp_path: Path)
             **{f"yolo_{key}": value for key, value in meta.items()},
         }
     ]
+    from core.foundation import write_dict_csv
+
     csv_path = tmp_path / "calibration_pairwise.csv"
-    yolo_report.write_dict_csv(csv_path, rows)
+    write_dict_csv(csv_path, rows)
     exported = list(csv.DictReader(csv_path.open(encoding="utf-8-sig")))
     assert exported[0]["yolo_backend"] == "yolo"
     assert exported[0]["yolo_score_authorized"] == "False"
@@ -133,7 +135,7 @@ def test_calibration_outputs_include_yolo_authorization_metadata(tmp_path: Path)
         }
     ]
     gate_csv_path = tmp_path / "calibration_multi_person_gate.csv"
-    yolo_report.write_dict_csv(gate_csv_path, gate_rows)
+    write_dict_csv(gate_csv_path, gate_rows)
     gate_exported = list(csv.DictReader(gate_csv_path.open(encoding="utf-8-sig")))
     assert gate_exported[0]["yolo_backend"] == "yolo"
     assert gate_exported[0]["yolo_score_authorized"] == "False"

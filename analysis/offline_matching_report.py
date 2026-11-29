@@ -3,7 +3,6 @@
 
 from __future__ import annotations
 
-import csv
 import json
 import platform
 import sys
@@ -14,6 +13,8 @@ from pathlib import Path
 from typing import Any, Iterator
 
 import cv2
+
+from core.foundation import write_dict_csv
 
 
 @dataclass
@@ -190,37 +191,38 @@ def decision_table(summary: dict[str, Any]) -> list[dict[str, str]]:
     return rows
 
 
-def _write_csv(path: Path, records: list[dict[str, Any]]) -> None:
-    cols = [
-        "profile_id",
-        "target",
-        "mode",
-        "stage",
-        "seconds",
-        "percent",
-        "count",
-        "frames",
-        "fps",
-        "combined_percent",
-        "score",
-    ]
-    with path.open("w", newline="", encoding="utf-8-sig") as fh:
-        writer = csv.DictWriter(fh, fieldnames=cols, extrasaction="ignore")
-        writer.writeheader()
-        for rec in records:
-            base = {
-                "profile_id": rec.get("profile_id"),
-                "target": rec.get("target"),
-                "mode": rec.get("mode"),
-                "frames": rec.get("frames"),
-                "fps": rec.get("fps"),
-                "combined_percent": rec.get("combined_percent"),
-                "score": rec.get("score"),
-            }
-            for stage in rec.get("stages", []):
-                row = dict(base)
-                row.update(stage)
-                writer.writerow(row)
+_PROFILE_CSV_COLUMNS: tuple[str, ...] = (
+    "profile_id",
+    "target",
+    "mode",
+    "stage",
+    "seconds",
+    "percent",
+    "count",
+    "frames",
+    "fps",
+    "combined_percent",
+    "score",
+)
+
+
+def _profile_stage_rows(records: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    rows: list[dict[str, Any]] = []
+    for rec in records:
+        base = {
+            "profile_id": rec.get("profile_id"),
+            "target": rec.get("target"),
+            "mode": rec.get("mode"),
+            "frames": rec.get("frames"),
+            "fps": rec.get("fps"),
+            "combined_percent": rec.get("combined_percent"),
+            "score": rec.get("score"),
+        }
+        for stage in rec.get("stages", []):
+            row = dict(base)
+            row.update(stage)
+            rows.append(row)
+    return rows
 
 
 def write_profile(out_dir: Path, payload: dict[str, Any]) -> tuple[Path, Path]:
@@ -228,5 +230,10 @@ def write_profile(out_dir: Path, payload: dict[str, Any]) -> tuple[Path, Path]:
     json_path = out_dir / "offline_matching_profile.json"
     csv_path = out_dir / "offline_matching_profile.csv"
     json_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
-    _write_csv(csv_path, payload["records"])
+    write_dict_csv(
+        csv_path,
+        _profile_stage_rows(payload["records"]),
+        _PROFILE_CSV_COLUMNS,
+        extrasaction="ignore",
+    )
     return json_path, csv_path

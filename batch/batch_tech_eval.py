@@ -16,7 +16,7 @@ if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
 from core.evaluation import evaluate_video_assets, evaluate_video_detail, export_debug_video
-from core.foundation import outputs_dir, to_jsonable
+from core.foundation import outputs_dir, to_jsonable, write_dict_csv
 from core.media import iter_videos
 from batch.backend_options import (
     FEATURE_LAYOUT_BODY_CORE,
@@ -26,7 +26,6 @@ from batch.backend_options import (
     meta_for_backend,
     normalize_backend_layout,
     run_in_order,
-    write_dict_csv,
 )
 
 

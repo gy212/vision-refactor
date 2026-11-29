@@ -1,13 +1,11 @@
 # -*- coding: utf-8 -*-
-"""批处理入口共用的后端/布局 CLI 参数、保序并发执行与 UTF-8-SIG 字典 CSV 写出。"""
+"""批处理入口共用的后端/布局 CLI 参数与保序并发执行。"""
 
 from __future__ import annotations
 
 import argparse
-from collections.abc import Callable, Iterable, Sequence
+from collections.abc import Callable, Sequence
 from concurrent.futures import ThreadPoolExecutor, as_completed
-import csv
-from pathlib import Path
 from typing import Any, TypeVar
 
 from core.pose.backends import (
@@ -93,37 +91,19 @@ def csv_meta_fields(meta: dict[str, Any]) -> dict[str, Any]:
 
 
 def run_in_order(items: Sequence[_T], process: Callable[[_T], _R], workers: int) -> list[_R]:
-    """逐个或用线程池处理输入项，结果严格按输入顺序返回。"""
+    """逐个或用线程池处理输入项，结果严格按输入顺序返回；遇异常立即取消排队任务快速失败。"""
     max_workers = max(1, int(workers))
     if max_workers <= 1:
         return [process(item) for item in items]
     results: dict[int, _R] = {}
-    with ThreadPoolExecutor(max_workers=max_workers) as ex:
-        futures = {ex.submit(process, item): i for i, item in enumerate(items)}
+    executor = ThreadPoolExecutor(max_workers=max_workers)
+    try:
+        futures = {executor.submit(process, item): i for i, item in enumerate(items)}
         for fut in as_completed(futures):
             results[futures[fut]] = fut.result()
-    return [results[i] for i in range(len(items))]
-
-
-def write_dict_csv(
-    path: Path,
-    rows: Iterable[dict[str, Any]],
-    fieldnames: Sequence[str] | None = None,
-) -> None:
-    """将字典行写为 UTF-8-SIG（Excel 可直接打开）CSV；未指定列序时按出现顺序合并全部键。"""
-    row_list = list(rows)
-    if fieldnames is None:
-        if not row_list:
-            return
-        cols: list[str] = []
-        for row in row_list:
-            for key in row:
-                if key not in cols:
-                    cols.append(key)
+    except BaseException:
+        executor.shutdown(wait=True, cancel_futures=True)
+        raise
     else:
-        cols = list(fieldnames)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with path.open("w", encoding="utf-8-sig", newline="") as fh:
-        writer = csv.DictWriter(fh, fieldnames=cols, extrasaction="ignore")
-        writer.writeheader()
-        writer.writerows(row_list)
+        executor.shutdown(wait=True)
+    return [results[i] for i in range(len(items))]

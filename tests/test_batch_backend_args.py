@@ -711,7 +711,36 @@ def test_tech_eval_full_jsonl_meta_marks_unvalidated(tmp_path, monkeypatch):
 
 
 def test_batch_run_in_order_and_write_dict_csv(tmp_path):
-    from batch.backend_options import run_in_order, write_dict_csv
+    import threading
+    from analysis import (
+        bench_annotate_metrics,
+        calibration_stats,
+        offline_matching_report,
+        yolo_report,
+    )
+    from batch import (
+        backend_options,
+        batch_dual_compare,
+        batch_export_skeleton,
+        batch_tech_eval,
+        body_core_compare,
+    )
+    from batch.backend_options import run_in_order
+    from core.foundation import write_dict_csv
+
+    # batch 与 analysis 跨入口统一复用 L0 core.foundation.write_dict_csv，不再保留各自私造版本
+    assert not hasattr(backend_options, "write_dict_csv")
+    assert not hasattr(yolo_report, "write_dict_csv")
+    for mod in (
+        batch_dual_compare,
+        batch_export_skeleton,
+        batch_tech_eval,
+        body_core_compare,
+        calibration_stats,
+        bench_annotate_metrics,
+        offline_matching_report,
+    ):
+        assert mod.write_dict_csv is write_dict_csv
 
     def slow_first(x: int) -> int:
         if x == 0:
@@ -721,17 +750,49 @@ def test_batch_run_in_order_and_write_dict_csv(tmp_path):
     assert run_in_order([0, 1, 2], slow_first, workers=1) == [0, 10, 20]
     assert run_in_order([0, 1, 2], slow_first, workers=3) == [0, 10, 20]
 
-    out = tmp_path / "nested" / "out.csv"
+    # 并发模式遇首异常立即取消排队 Future，不把后续队列全量跑完
+    started: list[int] = []
+    started_lock = threading.Lock()
+    second_started = threading.Event()
+
+    def failing_worker(idx: int) -> int:
+        with started_lock:
+            started.append(idx)
+        if idx == 0:
+            second_started.wait(timeout=2.0)
+            raise RuntimeError("boom-0")
+        second_started.set()
+        time.sleep(0.15)
+        return idx
+
+    with pytest.raises(RuntimeError, match="boom-0"):
+        run_in_order(list(range(8)), failing_worker, workers=2)
+    assert len(started) < 8
+    assert set(started) <= {0, 1, 2}
+
+    # L0 write_dict_csv：自动建父目录、UTF-8-SIG、异构键按首次出现顺序合并
+    out = tmp_path / "nested" / "sub" / "out.csv"
     write_dict_csv(out, [{"a": 1, "b": "甲"}, {"a": 2, "c": "乙"}])
     raw = out.read_bytes()
     assert raw.startswith(b"\xef\xbb\xbf")
     parsed = list(csv.DictReader(out.open(encoding="utf-8-sig")))
     assert parsed == [{"a": "1", "b": "甲", "c": ""}, {"a": "2", "b": "", "c": "乙"}]
 
+    # 空行且未指定表头时不写出 0 字节残文件；显式指定表头时写出带 BOM 表头
     empty_out = tmp_path / "empty.csv"
     write_dict_csv(empty_out, [])
     assert not empty_out.exists()
 
-    header_only = tmp_path / "header_only.csv"
+    header_only = tmp_path / "missing_dir" / "header_only.csv"
     write_dict_csv(header_only, [], fieldnames=["col1", "col2"])
+    assert header_only.read_bytes().startswith(b"\xef\xbb\xbf")
     assert header_only.read_text(encoding="utf-8-sig").strip() == "col1,col2"
+
+    # 默认 extrasaction="raise" 捕获多余/拼错字段；显式 "ignore" 按给定列投影
+    strict_out = tmp_path / "strict.csv"
+    with pytest.raises(ValueError, match="typo"):
+        write_dict_csv(strict_out, [{"a": 1, "typo": 2}], fieldnames=["a"])
+
+    projected_out = tmp_path / "projected.csv"
+    write_dict_csv(projected_out, [{"a": 1, "extra": 2}], fieldnames=["a"], extrasaction="ignore")
+    assert list(csv.DictReader(projected_out.open(encoding="utf-8-sig"))) == [{"a": "1"}]

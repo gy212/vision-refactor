@@ -1,9 +1,8 @@
 # -*- coding: utf-8 -*-
-"""YOLO 离线分析的共用元数据、环境采集、CSV 写出与 Spike 基线导出/汇总模块。
+"""YOLO 离线分析的共用元数据、环境采集与 Spike 基线导出/汇总模块。
 
-集中维护 ``YOLO_ARTIFACT_METADATA``（所有 YOLO 离线分析产物共用）、运行环境探针、
-通用 UTF-8-SIG 字典 CSV 写出，以及 ``spike_yolo_baseline`` 的结果容器 ``BackendRun``、
-逐帧 JSONL 与基线 CSV 导出。
+集中维护 ``YOLO_ARTIFACT_METADATA``（所有 YOLO 离线分析产物共用）、运行环境探针，
+以及 ``spike_yolo_baseline`` 的结果容器 ``BackendRun``、逐帧 JSONL 与基线 CSV 导出。
 """
 
 from __future__ import annotations
@@ -104,19 +103,6 @@ def collect_analysis_env() -> dict[str, Any]:
         env["cuda_available"] = False
         env["torch_device"] = "cpu"
     return env
-
-
-def write_dict_csv(path: Path, rows: list[dict[str, Any]]) -> None:
-    """将字典列表写为 UTF-8-SIG CSV（Excel 可直接打开）；空列表写空文件。"""
-    if not rows:
-        path.write_text("", encoding="utf-8")
-        return
-    keys = list(rows[0].keys())
-    with path.open("w", newline="", encoding="utf-8-sig") as f:
-        w = csv.DictWriter(f, fieldnames=keys)
-        w.writeheader()
-        for r in rows:
-            w.writerow(r)
 
 
 def _stable_video_id(video_path: Path) -> str:
@@ -227,6 +213,7 @@ def write_spike_csv(path: Path, records: list[dict[str, Any]]) -> None:
         "yolo_calibration_status",
         "yolo_display_scope",
     ]
+    path.parent.mkdir(parents=True, exist_ok=True)
     with path.open("w", newline="", encoding="utf-8-sig") as fh:
         w = csv.writer(fh)
         w.writerow(cols)

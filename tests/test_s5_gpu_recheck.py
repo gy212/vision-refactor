@@ -213,7 +213,7 @@ def test_mediapipe_runner_passes_delegate_to_pipeline(tmp_path, monkeypatch):
     captured_cfgs = []
 
     class FakePipeline:
-        def __init__(self, *, models_dir, cfg) -> None:
+        def __init__(self, *, models_dir, cfg, **_kwargs) -> None:
             captured_cfgs.append(cfg)
 
     from core.pose import engine  # P2：构造统一经 create_engine

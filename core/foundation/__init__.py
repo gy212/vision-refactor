@@ -10,6 +10,7 @@ from core.foundation.atomic_io import (
     atomic_write_text,
     replace_file,
 )
+from core.foundation.csv_io import write_dict_csv
 from core.foundation.epoch import Epoch
 from core.foundation.geometry import (
     angle_deg,
@@ -144,4 +145,5 @@ __all__ = [
     "volume_info",
     "UnbufferedReader",
     "system_cpu_times",
+    "write_dict_csv",
 ]

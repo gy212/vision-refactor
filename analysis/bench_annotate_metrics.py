@@ -6,7 +6,6 @@
 
 from __future__ import annotations
 
-import csv
 import platform
 import re
 import subprocess
@@ -17,6 +16,8 @@ from typing import Any
 
 import cv2
 import numpy as np
+
+from core.foundation import write_dict_csv
 
 
 @dataclass(frozen=True)
@@ -207,8 +208,4 @@ def timing_metrics(
 
 
 def write_csv(path: Path, records: list[dict[str, Any]]) -> None:
-    with path.open("w", newline="", encoding="utf-8-sig") as fh:
-        writer = csv.DictWriter(fh, fieldnames=list(CSV_COLUMNS), extrasaction="ignore")
-        writer.writeheader()
-        for rec in records:
-            writer.writerow(rec)
+    write_dict_csv(path, records, CSV_COLUMNS, extrasaction="ignore")

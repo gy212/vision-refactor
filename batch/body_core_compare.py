@@ -17,10 +17,9 @@ from batch.backend_options import (
     csv_meta_fields,
     meta_for_backend,
     run_in_order,
-    write_dict_csv,
 )
 from core.evaluation import COMPARE, load_template
-from core.foundation import to_jsonable
+from core.foundation import to_jsonable, write_dict_csv
 from core.media import iter_videos
 
 

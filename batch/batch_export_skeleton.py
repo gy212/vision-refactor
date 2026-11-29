@@ -18,7 +18,7 @@ if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
 from core.media import iter_videos, probe_video
-from core.foundation import load_npz, npz_meta, outputs_dir
+from core.foundation import load_npz, npz_meta, outputs_dir, write_dict_csv
 from core.pose import FORMAL, GapPolicy, draw_skeleton, extract_pose_sequence, formal_engine
 from batch.backend_options import (
     FEATURE_LAYOUT_BODY_CORE,
@@ -28,7 +28,6 @@ from batch.backend_options import (
     meta_for_backend,
     normalize_backend_layout,
     run_in_order,
-    write_dict_csv,
 )
 
 

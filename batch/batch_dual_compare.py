@@ -22,7 +22,6 @@ from batch.backend_options import (
     is_default_pose33_path,
     normalize_backend_layout,
     run_in_order,
-    write_dict_csv,
 )
 from batch.body_core_compare import run_body_core_batch
 from core.evaluation import (
@@ -32,7 +31,7 @@ from core.evaluation import (
     DUAL_TEMPLATE,
     STANCES,
 )
-from core.foundation import outputs_dir, to_jsonable
+from core.foundation import outputs_dir, to_jsonable, write_dict_csv
 from core.media import iter_videos
 from core.pose import extract_pose_raw
 from core.services import compare_dual, create_template_from_video
