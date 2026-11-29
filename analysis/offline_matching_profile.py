@@ -22,14 +22,14 @@ _REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
-from analysis.offline_matching_report import (  # noqa: E402
+from analysis.offline_matching_report import (
     StageSet,
     decision_table,
     profile_env as _profile_env,
     summarize,
     write_profile,
 )
-from core.evaluation import (  # noqa: E402
+from core.evaluation import (
     BODY_CORE_CALIBRATION_NOTE,
     BODY_CORE_V1_CALIBRATED_BASELINE,
     CALIBRATION_STATUS_UNVALIDATED,
@@ -43,11 +43,11 @@ from core.evaluation import (  # noqa: E402
     select_representative_cycle,
     split_front_side,
 )
-from core.evaluation import compare_dual_templates as compare_video_to_dual_templates  # noqa: E402
-from core.foundation import find_active_range, load_npz, motion_energy, trimmed_mean  # noqa: E402
-from core.pose import BODY_CORE_V1, POSE33_V3  # noqa: E402
-from core.media import DecodeOptions, open_video  # noqa: E402
-from core.pose import (  # noqa: E402
+from core.evaluation import compare_dual_templates as compare_video_to_dual_templates
+from core.foundation import find_active_range, load_npz, motion_energy, trimmed_mean
+from core.pose import BODY_CORE_V1, POSE33_V3
+from core.media import DecodeOptions, open_video
+from core.pose import (
     DEFAULT_VALID_CONF_THR,
     as_landmark_objects,
     derive_valid_mask,
@@ -57,7 +57,7 @@ from core.pose import (  # noqa: E402
     normalize_pose_xy_v3,
     pose_view_score,
 )
-from core.pose import create_engine, formal_engine  # noqa: E402
+from core.pose import create_engine, formal_engine
 
 
 def _score(avg_cost: float | None, baseline: float) -> float:

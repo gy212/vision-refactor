@@ -8,19 +8,30 @@
 | 指标 | Baseline (`a7caf10`) | 当前值 | 目标 |
 |---|---:|---:|---:|
 | `.harness-baseline.json` 登记键 / 违规总数 | 57 键 / 82 条 | **0 键 / 0 条（全仓清零）** | 0 键 / 0 条 |
-| `tests/test_architecture.py` 违规 | 0 | 0 | 0 |
+| `tests/test_architecture.py` 违规 / 扫描模块数 | 0 / 274 | **0 / 289（57,364 行）** | 0 |
 | `module_budget` 预警（> 600 行生产模块） | 8（`core/` 4 + `analysis/scripts` 4） | **0（全仓生产模块清零）** | 0 |
 | `ruff check` 错误（非 `E402` 入口壳） | 32（8 `F821`, 14 `F401`, 9 `E731`, 1 `F841`） | **0** | 0 |
-| `ruff check` `E402`（入口 `sys.path`） | 18 | **0（已纳入 `ruff.toml` 显式管理）** | 纳入 `ruff.toml` 显式管理 |
-| CI 门禁测试（golden + contract + arch + format gate） | 63 passed | **81 passed（含 6 项新增架构守护与 12 项格式门禁单测，0 warnings）** | 全绿零漂移 |
+| `ruff check` `E402`（入口 `sys.path`） | 18 + 28 处行内 `# noqa: E402` | **0（全部 13 个入口脚本归口 `ruff.toml`，0 行内 `noqa`）** | 纳入 `ruff.toml` 显式管理 |
+| CI 门禁测试（golden + contract + arch + format gate） | 63 passed | **81 passed（45 基准/契约 + 23 架构含 8 项新增守护 + 13 格式门禁，0 warnings）** | 全绿零漂移 |
 | CI 静态规范强制执行（`gates.yml`） | 缺失 `check_format.py` 与 `ruff check` | **已闭环（增量格式 + `ruff check` + 格式门禁自测）** | 全绿零漂移 |
 | `apps/tk/controllers/ → views/` 逆向依赖 | 3 处 | **0（机器防回归锁定）** | 0 |
 | `core/` 内 `print()` / 仓库源码与测试 UTF-8 BOM | 2 处 `print()` / 5 处 BOM | **0 / 0（机器防回归锁定）** | 0 |
 | `packaging/pyinstaller/app_ui_onefile.spec` 失效 hiddenimports / `SyntaxWarning` | 1 失效 + 1 警告 | **0 / 0（机器防回归锁定）** | 0 |
-| `square check .` 警告数（含历史文档断言） | 141（含 18 条历史决策/文档断言） | **112（0 条文档字面断言）** | 持续收敛 |
-| 全量可收集非 Tk 回归测试失败数 | 5 failed（`main a7caf10` 既有） | **0 failed（全绿）** | 0 failed |
+| `square check .` 警告数（含历史文档断言） | 141（含 18 条历史决策/文档断言） | **110（0 条文档字面断言，0 条生产模块预警）** | 持续收敛 |
+| 全量可收集非 Tk 回归测试收集/受影响套失败数 | 5 failed（`main a7caf10` 既有） | **0 failed（1647/1652 无头零收集错误）** | 0 failed |
 
 ## 批次执行流水
+
+### Batch 19 — PR #72 第一轮审查闭环修复（P0-1～P0-3、P1-1～P1-8 与 Windows CI 路径断言修复）
+- **内容**：
+  1. **P0-1 模型就位与原子并发下载单源收口**：`core/pose/models.py` 统一就位判据为 `is_file() and st_size > 0`（拒判同名目录与 0 字节文件），新增 `pose_model_spec`（未知变体抛 `ValueError`）、`hand_model_spec`、按规范化路径互斥锁 `_path_lock` 与 `ensure_model_installed`（带超时、`VISION_MODEL_PROXY`、`Content-Length` + `downloaded > 0` 0 字节拒止与 `atomic_target`）；`core/pose/engine.py` 移除私造 `_ensure_file`/`_pose_model_url`，`create_engine(..., download=False)` 同时校验姿态与 `enable_hands=True` 手部模型并严禁联网；`packaging/pyinstaller/app_ui_onefile.spec` 从 `MEDIAPIPE_MODELS` 派生打包清单；`apps/tk/self_check.py::block_network` 补封 `urllib.request.OpenerDirector.open`。
+  2. **P0-2 跨入口 CSV 写出下沉 L0 与 P1-7 并发快败**：新建 `core/foundation/csv_io.py::write_dict_csv`（自动建父目录、UTF-8-SIG、异构键保序合并、空表表头策略、默认 `extrasaction="raise"`）并由 `core/foundation/__init__.py` 导出，迁移全部 `batch/*` 与 `analysis/*` 并删除 `batch/backend_options.py`、`analysis/yolo_report.py`、`analysis/offline_matching_report.py` 分叉实现；`batch/backend_options.py::run_in_order` 异常路径显式调用 `executor.shutdown(wait=True, cancel_futures=True)` 取消排队 Future。
+  3. **P0-3 残留核心常量/跨 L4 预算/有效性判据收口与门禁扩围**：将跨 L4 共用预算 `RECORDING_QUEUE_CAPACITY`、`WRITER_OPEN_TIMEOUT_S`、`PRESENCE_INTERVAL_S` 下沉 L1 `core/media/frames.py` 并删除末端对账测试 `test_production_limits_match_the_recording_worker`；全仓清除残留 `VIEW_LABELS`、`REVIEW_LABELS`、`NS_PER_S`、`IDLE_PHASES`、`video_filetypes()`、`YOLO_REALTIME_TARGET_POLICY`、`BODY_CORE_V1.source_indices` 硬编码与 `analysis/calibrate_body_core.py` 私有可见性比较（`derive_valid_mask(..., strict=...)`）；`tests/test_architecture.py`（800 行）新增 `view_labels_literal` 并将 `raw_visibility_compare` 扩围至全仓非权威模块。
+  4. **P1-1 / P1-2 与 Windows CI 修复**：`core/media/segment_layout.py::iter_videos` 仅对相对扫描根的子目录段匹配 `skip_keywords` 并拒止裸 `str`/`bytes`；`scripts/check_format.py` 归一化 `--root` 至 Git 顶层、加 `--no-renames`、通过 `git diff --raw -z` 仅保留 `100644`/`100755` 普通文件跳过符号链接与 gitlink；修复 `tests/test_check_format.py` Windows `\` 路径分隔符断言失败并补齐暂存区 `git mv`、`.py` 软链与子目录 `--root` 单测。
+  5. **P1-3 / P1-4 双摄 `unable` 伴随图与单趟升序批量取帧**：`core/evaluation/rules/evidence.py` 仅排除已产出 `reference` 的视角，使 `paired=True` 规则因遮挡或帧率微差判 `unable` 时保留另一视角同刻 `observation` 画面（同步 `evidence_selection.py` 优先 `reference` 配对及 `tests/test_rule_evidence_entries.py` 契约断言）；在 `core/media/video_source.py` 新增 `VideoSource.iter_at`/`iter_frames_at` 与 `core/reporting/evidence.py::annotate_evidence_frame`/`iter_evidence_raw_frames`，`_EvidenceEmbedder.prepare` 按视频唯一帧号升序单趟读取并按需 `.copy()` 绘制，8 秒 1080p@30fps 单 GOP H.264 双摄 78 图实测 `0.945s` 且零 `read_frame_at` 调用。
+  6. **P1-5 / P1-6 异常边界、Tk 弹窗与无头测试守卫**：加固 `format_local_datetime`、`timing_diagnostics`/`sanitize.safe_float`、`diag._write`/`event` 与 `ExamScorebook`/`ScorebookRegistry.close_all()`（`ILLEGAL_CHARACTERS_RE` 清洗、非 `OSError` 记录与 `finally` 无条件 `close()`）；修复 `CompareDialog`/`TemplateBuilderDialog` 模态返回后窗口销毁竞态，为 `ExamWindow`/`HistoryWindow` 接入 `focus_window` 并修复 `ExamHostAdapter.open` 已关闭面板重开；统一全仓 8 个 Tk 套件 `pytest.importorskip("tkinter")` 实现无头收集零错误。
+  7. **P1-8 配置与治理文档同步**：`ruff.toml` 统一管理全部 13 个 `sys.path` 入口脚本并清除 28 处行内 `# noqa: E402`；同步修正 `AGENTS.md`、`ADRS.md`、`ARCHITECTURE_MAP.md`、`PROGRESS.md`、`TASK_POOL.md` 与 `change.md`。
+- **验证**：全部 8 类 PR #72 最小复现反例实跑清零；`square check .`（0 registered violations，0 `module_budget` warnings，总警告 112→110）、`scripts/check_format.py origin/main --head HEAD`、`ruff check core apps batch analysis scripts packaging`（0 错，0 行内 `noqa: E402`）、`git -c core.whitespace=cr-at-eol diff --check origin/main HEAD`（0 错）、CI 门禁全套 pytest（**81 passed**）、82 套受影响非 Tk 套件全绿、全仓 `pytest --collect-only -k "not real_tk"`（**1647/1652 零收集错误**）与 `scripts/sim_exam_flow.py`（37/37 `SIMULATION_OK`）；Windows 真实 Tk 相机切换、Windows CI `gates` 复跑与 PyInstaller `vision_ui.exe --offline-self-check` 待 Windows 环境复核。
 
 ### Batch 18 — 清理历史文档断言测试、修复 P-5 五项基线失败并落地双摄全量正侧报告截图
 - **内容**：

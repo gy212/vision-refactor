@@ -1,51 +1,56 @@
-# 架构地图与熵源盘点（Baseline @ `a7caf10`）
+# 架构地图与熵源盘点（Baseline @ `a7caf10` → 当前收口态）
 
-> 审计范围：`core/`、`apps/`、`batch/`、`analysis/`、`scripts/`（共 274 个生产模块、54,660 行代码）与 `tests/`。
+> 审计范围：`core/`、`apps/`、`batch/`、`analysis/`、`scripts/` 与 `tests/`。
+> - **历史基线快照（`a7caf10`）**：274 个生产模块（含 `core/__init__.py`）、54,660 行代码、`.harness-baseline.json` 57 键 / 82 条债务、8 个超 600 行模块、尚未落地 `ruff.toml`。
+> - **当前收口态（`refactor/arch-governance`）**：**289 个生产模块**（含 `core/__init__.py`，**57,364 行**）、`.harness-baseline.json` **0 键 / 0 条**、0 个超 600 行生产模块、`ruff.toml`（13 个入口脚本显式 `E402`、0 处行内 `# noqa: E402`）+ `scripts/check_format.py` + `.github/workflows/gates.yml` 全绿运行。
 
-## 1. 分层架构与实际依赖图
+## 1. 分层架构与实际依赖图（当前收口态 vs 基线）
 
-系统严格遵循单向分层 DAG（`tests/test_architecture.py` 0 违规、0 循环依赖）：
+系统严格遵循单向分层 DAG（`tests/test_architecture.py` 0 违规、0 循环依赖；下表含 `core/__init__.py` 共 289 个生产模块）：
 
-| 层级 | 包 | 文件数 | 代码行数 | 直接下游依赖（跨包导入计数） |
+| 层级 | 包 | 文件数（基线 → 当前） | 当前代码行数 | 直接下游依赖方向 |
 |---|---|---:|---:|---|
-| L0 | `core.foundation` | 17 | 1,902 | 无（仅标准库） |
-| L1 | `core.media` | 22 | 4,380 | `foundation(10)` |
-| L2 | `core.pose` | 24 | 5,942 | `foundation(12)`, `media(5)` |
-| L3 | `core.evaluation` | 76 | 14,496 | `foundation(27)`, `media(2)`, `pose(47)` |
-| L4 | `core.live` | 9 | 1,766 | `foundation(8)`, `media(7)`, `pose(3)`, `evaluation(1)` |
-| L4 | `core.recording` | 8 | 2,567 | `foundation(11)`, `media(7)`, `pose(5)`, `evaluation(3)` |
-| L4 | `core.reporting` | 14 | 2,171 | `media(2)`, `evaluation(4)` |
-| L4 | `core.services` | 11 | 2,671 | `foundation(15)`, `media(5)`, `pose(15)`, `evaluation(10)` |
-| L5 | `core.workflows` | 15 | 3,444 | `foundation(4)`, `media(3)`, `pose(1)`, `evaluation(2)`, `recording(3)` |
-| L6 | `apps` (`tk` + `cli` + 入口壳) | 61 | 9,921 | `L0..L5` 公共 `__init__` |
-| L6 | `batch` | 5 | 1,291 | `foundation(5)`, `media(1)`, `pose(9)`, `evaluation(3)`, `services(2)` |
-| L6 | `analysis` | 8 | 3,153 | `foundation(3)`, `media(3)`, `pose(14)`, `evaluation(3)` |
-| L6 | `scripts` | 3 | 955 | `media(1)`, `pose(1)`, `evaluation(1)`, `workflows(1)` |
+| L0 | `core.foundation` | 17 → 18 | 1,987 | 无（仅标准库） |
+| L1 | `core.media` | 22 → 23 | 4,579 | `foundation` |
+| L2 | `core.pose` | 24 → 26 | 6,367 | `foundation`, `media` |
+| L3 | `core.evaluation` | 76 → 76 | 14,619 | `foundation`, `media`, `pose` |
+| L4 | `core.live` | 9 → 9 | 1,853 | `foundation`, `media`, `pose`, `evaluation` |
+| L4 | `core.recording` | 8 → 9 | 2,753 | `foundation`, `media`, `pose`, `evaluation` |
+| L4 | `core.reporting` | 14 → 15 | 2,411 | `foundation`, `media`, `evaluation` |
+| L4 | `core.services` | 11 → 12 | 2,839 | `foundation`, `media`, `pose`, `evaluation` |
+| L5 | `core.workflows` | 15 → 15 | 3,485 | `foundation`, `media`, `pose`, `evaluation`, `recording` |
+| L6 | `apps` (`tk` + `cli` + 入口壳) | 61 → 63 | 10,400 | `L0..L5` 公共 `__init__`（`controllers ↛ views` 单向） |
+| L6 | `batch` | 5 → 6 | 1,493 | `foundation`, `media`, `pose`, `evaluation`, `services` |
+| L6 | `analysis` | 8 → 11 | 3,230 | `foundation`, `media`, `pose`, `evaluation` |
+| L6 | `scripts` | 3 → 5 | 1,347 | `media`, `pose`, `evaluation`, `reporting`, `workflows` |
+
+> 注：以上 13 行合计 288 个模块，加上顶层 `core/__init__.py`（1 行）共 289 个生产模块（与 `tests/test_architecture.py::modules()` 扫描口径一致）。
 
 ## 2. 状态所有权地图
 
 | 状态域 | 唯一权威所有者 | 线程/并发模型 | 备注 |
 |---|---|---|---|
 | 用户偏好 (`user_prefs.json`) | `core/foundation/prefs.py` (`PreferenceStore`) | 原子替换写盘 | 测试由 `conftest.py` 钉死 `_prefs_path()` |
-| 结构化诊断事件流 | `core/foundation/diag.py` (`_lock`) | 全局 `threading.Lock` | 旁路记录，不抛异常阻塞主链路 |
+| 结构化诊断事件流 | `core/foundation/diag.py` (`_lock`) | 全局 `threading.Lock` | 旁路记录，关闭流回退 `desktop.log`，不抛异常阻塞主链路 |
+| 模型注册表、就位判据与原子下载 | `core/pose/models.py` (`_path_lock` + `ensure_model_installed`) | 按规范化路径进程内互斥锁 + 双检就位 | 唯一就位判据 `is_file() and st_size > 0`；`download=False` 严禁联网 |
 | 作用域姿态推理缓存 | `core/pose/extract.py` (`_CACHE: ContextVar`) | 线程/上下文局部，双摄并行结束后由父线程写回 | 离开 `with pose_cache():` 自动释放 |
-| 物理摄像头句柄与租约 | `core/media/camera/pool.py` (`CameraPool`) | `Condition(RLock)` + 每槽独立后台线程 / 子进程 | `CameraLease.release()`/`restore()` 归还 |
+| 物理摄像头句柄与租约 | `core/media/camera/pool.py` + `lease.py` (`CameraPool`) | `Condition(RLock)` + 每槽独立后台线程 / 子进程 | `CameraLease.release()`/`restore()` 归还 |
 | 实时会话帧流与预览缓存 | `core/live/runner.py` + `core/live/preview.py` (`PreviewStore`) | 采集/推理线程写、UI 线程轮询只读副本 | `fit_preview_rgb` 返回 `owndata=True` |
-| 双摄录像与后处理流水线 | `core/recording/recorder.py` + `finalizer.py` + `worker.py` | 每视角写盘线程 + 异步后处理队列 | 步骤由 L5 计划构建方注入 |
-| 考场状态机与成绩台账 | `core/workflows/exam/{session,roster,scorebook}.py` | 主线程驱动状态机 + `Scorebook` 异步回调刷新 | `IDLE_PHASES` 此前在 Tk 控制器侧重复一份 |
-| 学生练习会话与历史 | `core/workflows/practice/session.py` + `core/services/practice_history.py` | 异步分析完成后按 `schemaVersion=1` 原子落盘 | `_TERMINAL` 此前与 `core/recording/steps.py` 重复 |
-| 桌面 UI 控件与窗口生命周期 | `apps/tk/app.py` + `apps/tk/controllers/*` | 单一 Tk 主线程 + `ui.post` 跨线程投递 | `shutdown.py` 统一收口 |
+| 双摄录像与后处理流水线 | `core/recording/recorder.py` + `finalizer.py` + `worker.py` | 每视角写盘线程 + 异步后处理队列 | 队列/超时预算下沉 L1 `core/media/frames.py`，步骤由 L5 注入 |
+| 考场状态机与成绩台账 | `core/workflows/exam/{session,roster,scorebook}.py` | 主线程驱动状态机 + `Scorebook` 异步回调刷新 | `IDLE_PHASES` 已全仓收口；`ScorebookRegistry.close_all()` 无条件关闭台账 |
+| 学生练习会话与历史 | `core/workflows/practice/session.py` + `core/services/practice_history.py` | 异步分析完成后按 `schemaVersion=1` 原子落盘 | `TERMINAL_STATUSES` 已统一复用 `core.recording` |
+| 桌面 UI 控件与窗口生命周期 | `apps/tk/app.py` + `apps/tk/controllers/*` | 单一 Tk 主线程 + `ui.post` 跨线程投递 | `shutdown.py` 统一收口；弹窗统一复用 `focus_window` / `guarded_post` |
 
-## 3. 技术方案清单
+## 3. 技术方案清单（当前收口态）
 
 - **姿态推理**：MediaPipe Tasks（正式主链路，CPU/VIDEO，pose33_v3）；YOLO11/26（实验性可选后端，`core/pose/backends/yolo/`，仅限 `batch`/`analysis` 显式调用，未进默认交付）。
-- **视频解码与封装**：OpenCV `VideoCapture`/`VideoWriter` + 随包/系统 `ffmpeg`（`core/media/ffmpeg.py` + `writer.py` + `mjpeg_writer.py`），最终交付 H.264 MP4。
-- **动作评分与规则**：DTW 模板比对（`core/evaluation/matching/`）+ 声明式策略注册与蓝图规则引擎（`core/evaluation/rules/`，12 类动作 149 项检查）。
-- **报告导出**：统一结构化模型（`core/reporting/practice_model.py`）→ 纯文本（`text.py`）+ 自包含离线 HTML（`html/`）。
-- **桌面 GUI / CLI / 打包**：Tkinter + ttk，PyInstaller 单文件 EXE（`packaging/pyinstaller/app_ui_onefile.spec`）。
-- **架构守护**：`tests/test_architecture.py`（纯 stdlib AST，棘轮 0 条）+ Square `square check .`（`.harness.json` / `.harness-baseline.json`，基线 57 键 / 82 条）+ `ruff`（100 列格式，尚未落地 `ruff.toml`）。
+- **视频解码与封装**：OpenCV `VideoCapture`/`VideoWriter`（含 `VideoSource.iter_at`/`iter_frames_at` 单趟升序批量取帧）+ 随包/系统 `ffmpeg`（`core/media/ffmpeg.py` + `writer.py` + `mjpeg_writer.py`），最终交付 H.264 MP4。
+- **动作评分与规则**：DTW 模板比对（`core/evaluation/matching/`）+ 声明式策略注册与蓝图规则引擎（`core/evaluation/rules/`，12 类动作 149 项检查，双摄单视角及 `paired` `unable` 均保留另一视角伴随观测画面）。
+- **报告导出**：统一结构化模型（`core/reporting/practice_model.py` + `practice_types.py`）→ 纯文本（`text.py`）+ 自包含离线 HTML（`html/`，默认全量正侧图单趟批量取帧）。
+- **桌面 GUI / CLI / 打包**：Tkinter + ttk，PyInstaller 单文件 EXE（`packaging/pyinstaller/app_ui_onefile.spec`，模型清单源自 `MEDIAPIPE_MODELS`）。
+- **架构守护**：`tests/test_architecture.py`（纯 stdlib AST，棘轮 0 条，新增 8 项架构防回归守护）+ Square `square check .`（`.harness.json` `ratchet_ceiling: 0` / `.harness-baseline.json` **0 键 / 0 条**）+ `ruff.toml`（`==0.14.3`、100 列、13 个入口脚本 `E402` 显式管理、0 处行内 `# noqa: E402`）+ `scripts/check_format.py` + `.github/workflows/gates.yml` 全绿门禁。
 
-## 4. 重复实现与规范偏离清单（基线）
+## 4. 历史基线熵源盘点与收口记录（Baseline @ `a7caf10` → 已全量清零）
 
 ### 4.1 单一事实来源（SSOT）偏离
 1. **PyInstaller 冻结包目录解析重复**：`core/foundation/paths.py::_bundled_root` 与 `core/media/ffmpeg.py::_bundled` 各自 `getattr(sys, "_MEIPASS", ...)`（贡献 2 条 `fail_fast_defensive_getattr` 基线债务）。
@@ -74,7 +79,7 @@
 - `test_private_import`：2 键 / 2 处（`test_exam_roster.py`、`test_shared_action_records.py`）
 - `test_vacuous_assertion`：6 键 / 6 处
 
-### 4.4 自动化防回归缺口
-- `AGENTS.md` 引用了 `ruff.toml` 与 `scripts/check_format.py`，仓库基线实际缺失二者，且 `.github/workflows/gates.yml` 尚未接入增量格式检查与 `ruff check`（分别于 Batch 8 与 Batch 17 闭环）；
-- `.harness.json` 中 `atomic_io_allowed_paths` 为空且 `ratchet_ceiling` 为 `null`，尚未在债务清零后锁死上限（已于 Batch 8 / Batch 13 锁定）；
-- `_MEIPASS` 未纳入 `tests/test_architecture.py` 原语单一入口守护（已于 Batch 8 落地）。
+### 4.4 自动化防回归缺口（基线快照 → 已全部闭环）
+- `AGENTS.md` 引用了 `ruff.toml` 与 `scripts/check_format.py`，仓库基线实际缺失二者，且 `.github/workflows/gates.yml` 尚未接入增量格式检查与 `ruff check`（分别于 Batch 8、Batch 17 与 Batch 19 闭环：全部 13 个入口脚本 `E402` 归口 `ruff.toml`，`check_format.py` 支持 `--no-renames`/普通文件 mode 过滤/`--root` 顶层归一）；
+- `.harness.json` 中 `atomic_io_allowed_paths` 为空且 `ratchet_ceiling` 为 `null`，尚未在债务清零后锁死上限（已于 Batch 8 / Batch 13 / Batch 17 锁定 `ratchet_ceiling: 0`、原子写与 8 处子进程白名单）；
+- `_MEIPASS`、`"feedback_config.json"`、`VIEW_LABELS` 字典字面量与全仓私有可见性比较等原语及 Tk MVC/`core/` 禁 `print()`/无 BOM/打包 spec 校验未纳入 `tests/test_architecture.py`（已于 Batch 8 / 13 / 16 / 19 落地 8 项防回归守护）。

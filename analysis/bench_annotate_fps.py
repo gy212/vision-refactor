@@ -30,7 +30,7 @@ _REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
-from analysis.bench_annotate_cases import (  # noqa: E402
+from analysis.bench_annotate_cases import (
     BenchCase,
     Sample,
     case_record,
@@ -40,12 +40,12 @@ from analysis.bench_annotate_cases import (  # noqa: E402
     infer_yolo_delegate,
     load_samples,
 )
-from analysis.bench_annotate_metrics import FrameLoopStats, collect_env, timing_metrics, write_csv  # noqa: E402
-from analysis.bench_annotate_yolo import YoloPreviewAnnotator, empty_yolo_metrics  # noqa: E402
-from core.foundation import models_dir as repo_models_dir  # noqa: E402
-from core.media import VideoOpenError, open_video  # noqa: E402
-from core.pose import EngineSpec, create_engine  # noqa: E402
-from core.pose.backends.yolo import DEFAULT_YOLO26L_MODEL_NAME, DEFAULT_YOLO_VALID_CONF_THR  # noqa: E402
+from analysis.bench_annotate_metrics import FrameLoopStats, collect_env, timing_metrics, write_csv
+from analysis.bench_annotate_yolo import YoloPreviewAnnotator, empty_yolo_metrics
+from core.foundation import models_dir as repo_models_dir
+from core.media import VideoOpenError, open_video
+from core.pose import EngineSpec, create_engine
+from core.pose.backends.yolo import DEFAULT_YOLO26L_MODEL_NAME, DEFAULT_YOLO_VALID_CONF_THR
 
 
 def _process_rss_bytes() -> int | None:

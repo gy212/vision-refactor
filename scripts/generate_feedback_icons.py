@@ -10,7 +10,7 @@ _REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
-from core.reporting import STATUS_STYLE  # noqa: E402
+from core.reporting import STATUS_STYLE
 
 
 def _hex_to_rgba(hex_color: str) -> tuple[int, int, int, int]:

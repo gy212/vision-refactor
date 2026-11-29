@@ -42,7 +42,7 @@ _REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
-from analysis.calibration_stats import (  # noqa: E402
+from analysis.calibration_stats import (
     PASS_SCORE_THR,
     SampleFeatures,
     calibrate_bodycore_baseline,
@@ -54,13 +54,13 @@ from analysis.calibration_stats import (  # noqa: E402
     summarize_pairwise_metrics,
     write_calibration_outputs,
 )
-from analysis.yolo_report import (  # noqa: E402
+from analysis.yolo_report import (
     YOLO_ARTIFACT_METADATA,
     collect_analysis_env,
 )
-from core.evaluation import POSE33_BASELINE  # noqa: E402
-from core.foundation import load_npz, npz_meta  # noqa: E402
-from core.pose import (  # noqa: E402
+from core.evaluation import POSE33_BASELINE
+from core.foundation import load_npz, npz_meta
+from core.pose import (
     BODY_CORE_V1,
     POSE33_V3,
     as_landmark_objects,
@@ -68,7 +68,7 @@ from core.pose import (  # noqa: E402
     normalize_pose_body_core_v1,
     normalize_pose_xy_v3,
 )
-from core.pose.backends.yolo import evaluate_multi_person_gate  # noqa: E402
+from core.pose.backends.yolo import evaluate_multi_person_gate
 
 # YOLO valid_conf_thr 扫描网格（标定用）。
 YOLO_CONF_THR_GRID: tuple[float, ...] = (0.2, 0.3, 0.4, 0.5, 0.6, 0.7)

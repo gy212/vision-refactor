@@ -43,13 +43,13 @@ import numpy as np
 os.environ.setdefault("TF_CPP_MIN_LOG_LEVEL", "3")
 os.environ.setdefault("GLOG_minloglevel", "3")
 
-import cv2  # noqa: E402
+import cv2
 
 _REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(_REPO_ROOT) not in sys.path:  # 直接运行脚本时也能导入 core
     sys.path.insert(0, str(_REPO_ROOT))
 
-from analysis.yolo_report import (  # noqa: E402
+from analysis.yolo_report import (
     YOLO_ARTIFACT_METADATA,
     BackendRun,
     append_keypoints_jsonl,
@@ -57,8 +57,8 @@ from analysis.yolo_report import (  # noqa: E402
     summarize_spike,
     write_spike_csv,
 )
-from core.media import open_video  # noqa: E402
-from core.pose.backends.yolo import (  # noqa: E402
+from core.media import open_video
+from core.pose.backends.yolo import (
     BLAZE33_MISSING_IN_COCO17,
     BODY_CORE_V1_VALID_INDICES as BODY_CORE_V1_INDICES,
     COCO17_TO_BLAZE33,

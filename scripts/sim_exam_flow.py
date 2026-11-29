@@ -20,7 +20,7 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from core.workflows import (  # noqa: E402
+from core.workflows import (
     ExamCandidate,
     ExamResultRow,
     ExamScorebook,
@@ -34,7 +34,7 @@ from core.workflows import (  # noqa: E402
     write_import_template,
     write_scorebook_xlsx,
 )
-from scripts.exam_sim_harness import (  # noqa: E402
+from scripts.exam_sim_harness import (
     SimApp,
     SimReporter,
     drive_commands,
