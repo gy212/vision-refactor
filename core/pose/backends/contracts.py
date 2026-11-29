@@ -42,6 +42,7 @@ DEFAULT_YOLO_VALID_CONF_THR = 0.6
 YOLO_CALIBRATION_STATUS = "unvalidated"
 YOLO_CONFIDENCE_KIND = "yolo_conf"
 YOLO_VALIDITY_POLICY = "confidence_thr"
+YOLO_REALTIME_TARGET_POLICY = "select_main_person_largest_box_highest_score"
 
 
 class TaskType(str, Enum):

@@ -13,7 +13,6 @@ from tkinter import StringVar, filedialog, messagebox, ttk
 from typing import Any
 
 from core.evaluation import ACTIONS, DEFAULT_STANCE, STANCES
-from core.media import VIDEO_SUFFIXES
 from core.services import HistoryStore, validate_identity
 
 from apps.tk.controllers.practice_analysis import (
@@ -27,9 +26,9 @@ from apps.tk.controllers.practice_checks import (
 )
 from apps.tk.views.practice_checks_dialog import PracticeChecksDialog
 from apps.tk.views.practice_history import HistoryWindow
+from apps.tk.views.widgets import video_filetypes
 
 _logger = logging.getLogger(__name__)
-_VIDEO_TYPES = [("视频", " ".join(f"*{suffix}" for suffix in sorted(VIDEO_SUFFIXES)))]
 
 
 class PracticeControls:
@@ -300,12 +299,12 @@ class PracticeControls:
         front = filedialog.askopenfilename(
             parent=self.root,
             title="选择正面原视频（没有可取消，下一步选择侧面）",
-            filetypes=_VIDEO_TYPES,
+            filetypes=video_filetypes(),
         )
         side = filedialog.askopenfilename(
             parent=self.root,
             title="选择对应侧面视频（取消表示缺少侧面）",
-            filetypes=_VIDEO_TYPES,
+            filetypes=video_filetypes(),
         )
         if front or side:
             self.analyze_recording(

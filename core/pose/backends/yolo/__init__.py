@@ -1,6 +1,9 @@
 """YOLO 后端（离线工具专用，不进桌面包）：COCO17 映射契约（mapping）与懒加载 ultralytics 的适配器、序列提取（adapter）。"""
 
-from core.pose.backends.contracts import DEFAULT_YOLO_MODEL_NAME
+from core.pose.backends.contracts import (
+    DEFAULT_YOLO_MODEL_NAME,
+    YOLO_REALTIME_TARGET_POLICY,
+)
 from core.pose.backends.yolo.adapter import (
     DEFAULT_YOLO26L_MODEL_NAME,
     YoloPoseAdapter,
@@ -16,7 +19,6 @@ from core.pose.backends.yolo.mapping import (
     YOLO_CAPABILITY,
     YOLO_DISPLAY_SCOPE_LIMITED,
     YOLO_DISPLAY_SCOPE_INTERNAL,
-    YOLO_REALTIME_TARGET_POLICY,
     TRACK_RESET_NOTE,
     GATE_STATUS_OK,
     GATE_STATUS_MULTI_PERSON,

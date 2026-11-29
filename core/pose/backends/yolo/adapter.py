@@ -63,14 +63,16 @@ import numpy as np
 
 from core.foundation.geometry import angle_deg
 from core.foundation.paths import models_dir
-from core.pose.backends.contracts import DEFAULT_YOLO_MODEL_NAME
+from core.pose.backends.contracts import (
+    DEFAULT_YOLO_MODEL_NAME,
+    YOLO_REALTIME_TARGET_POLICY,
+)
 from core.pose.landmarks import landmark_px
 from core.pose.backends.yolo.mapping import (
     DEFAULT_YOLO_VALID_CONF_THR,
     YOLO_CONFIDENCE_KIND,
     YOLO_VALIDITY_POLICY,
     YOLO_DISPLAY_SCOPE_INTERNAL,
-    YOLO_REALTIME_TARGET_POLICY,
     TRACK_RESET_NOTE,
     CALIBRATION_NOTE,
     NUM_BLAZE33,

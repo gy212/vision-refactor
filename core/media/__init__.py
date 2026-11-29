@@ -45,6 +45,9 @@ from core.media.camera import (
 )
 from core.media.frames import (
     NS_PER_S,
+    PRESENCE_INTERVAL_S,
+    RECORDING_QUEUE_CAPACITY,
+    WRITER_OPEN_TIMEOUT_S,
     CapturedFrame,
     FrameSet,
     capture_clock_ns,
@@ -122,6 +125,9 @@ __all__ = [
     "monotonic_of_capture",
     "NO_END",
     "NS_PER_S",
+    "PRESENCE_INTERVAL_S",
+    "RECORDING_QUEUE_CAPACITY",
+    "WRITER_OPEN_TIMEOUT_S",
     "open_video",
     "open_recording_writer",
     "open_video_writer",

@@ -11,7 +11,7 @@ from typing import Any
 import cv2
 from PIL import Image, ImageTk
 
-from core.media import VIDEO_SUFFIXES
+from core.media import VIDEO_SUFFIXES, VIEW_LABELS
 
 from apps.tk.controllers.template_builder import (
     format_range_summary,
@@ -196,7 +196,7 @@ class DualPreviewPanel:
             return
         active = next(iter(metas))
         hide_key, show_key = ("front", "side") if active == "side" else ("side", "front")
-        title = {"side": "侧面画面", "front": "正面画面"}.get(active, "视频画面")
+        title = f"{VIEW_LABELS[active]}画面" if active in VIEW_LABELS else "视频画面"
         self.slots[hide_key].frame.grid_remove()
         self.slots[show_key].frame.configure(text=title)
         self.slots[show_key].frame.grid()

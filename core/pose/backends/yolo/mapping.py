@@ -23,8 +23,7 @@ from core.pose.backends.contracts import (
     YOLO_CONFIDENCE_KIND,
     YOLO_VALIDITY_POLICY,
 )
-
-YOLO_REALTIME_TARGET_POLICY: str = "select_main_person_largest_box_highest_score"
+from core.pose.layouts import BODY_CORE_V1
 
 # 段边界 track 重置说明（写入 meta，供下游与 #9 多人扩展参考）。
 TRACK_RESET_NOTE: str = (
@@ -111,12 +110,8 @@ BLAZE33_MISSING_IN_COCO17: tuple[int, ...] = (
 NUM_BLAZE33: int = 33
 NUM_COCO17: int = 17
 
-# body_core_v1（12,2）布局在 BlazePose33 中的源索引（肩/肘/腕 11..16 + 髋/膝/踝 23..28）。
-# 这 12 个点**全部落在 COCO17 可映射点**（见 COCO17_TO_BLAZE33），因此 YOLO 路径下
-# body_core_v1 是真实点（非合成缺失点）。供 body_core 闭环按 valid_mask 统计有效帧。
-# 与 core.pose.layouts.BODY_CORE_V1.source_indices 保持一致（此处冗余定义仅为避免
-# yolo_adapter 反向依赖 feature_layout / 触发循环 import；定义不一致由测试守卫）。
-BODY_CORE_V1_VALID_INDICES: tuple[int, ...] = (11, 12, 13, 14, 15, 16, 23, 24, 25, 26, 27, 28)
+# body_core_v1（12,2）布局在 BlazePose33 中的源索引直接派生自唯一布局定义 BODY_CORE_V1。
+BODY_CORE_V1_VALID_INDICES: tuple[int, ...] = BODY_CORE_V1.source_indices
 
 
 # --------------------------------------------------------------------------- #

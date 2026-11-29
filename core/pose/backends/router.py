@@ -38,6 +38,7 @@ from core.pose.backends.contracts import (
     RAW_LAYOUT_YOLO_COCO17,
     YOLO_CALIBRATION_STATUS,
     YOLO_CONFIDENCE_KIND,
+    YOLO_REALTIME_TARGET_POLICY,
     YOLO_VALIDITY_POLICY,
     BackendRouteDecision,
     BackendRouteRequest,
@@ -425,7 +426,7 @@ def _yolo_body_only(
         multi_person_detected=bool(multi_person_detected),
         person_count=int(person_count or 0),
         review_required=review_required,
-        target_policy="select_main_person_largest_box_highest_score",
+        target_policy=YOLO_REALTIME_TARGET_POLICY,
     )
 
 

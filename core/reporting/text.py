@@ -5,6 +5,8 @@ from __future__ import annotations
 
 from core.evaluation.action_catalog import SEGMENT_LABELS
 from core.evaluation.rules.sanda_v5 import ACTIONS, PHASES, STANCES, STATE_LABELS
+from core.media import VIEW_LABELS
+from core.reporting.practice_types import REVIEW_LABELS
 from core.reporting.timing_diagnostics import format_timing_diagnostics
 from core.reporting.saved_results import (
     MISSING_CHECKS_NOTE,
@@ -17,20 +19,21 @@ def format_fusion(check: dict) -> str:
     fusion = check.get("fusion")
     if not fusion:
         return ""
-    labels = {"front": "正面", "side": "侧面"}
-    base = " / ".join(f"{labels[v]}{w:.0%}" for v, w in fusion["baseWeights"].items())
+    base = " / ".join(f"{VIEW_LABELS[v]}{w:.0%}" for v, w in fusion["baseWeights"].items())
     lines = [f"视角基础权重：{base}（工程初值，待标定）"]
     for m in check.get("measurements", []):
         ratio = "不可用" if m["violationRatio"] is None else f"{m['violationRatio']:.0%}"
         lines.append(
-            f"{labels[m['view']]}：有效帧{m['validFrames']}/{m['totalFrames']}，问题帧占比{ratio}"
+            f"{VIEW_LABELS[m['view']]}：有效帧{m['validFrames']}/{m['totalFrames']}，问题帧占比{ratio}"
         )
         for value in m.get("values", []):
             lines.append(
                 f"  {value['name']}：中位{value['median']:.2f}，范围{value['min']:.2f}～{value['max']:.2f} {value['unit']}"
             )
     if fusion["effectiveWeights"]:
-        actual = " / ".join(f"{labels[v]}{w:.0%}" for v, w in fusion["effectiveWeights"].items())
+        actual = " / ".join(
+            f"{VIEW_LABELS[v]}{w:.0%}" for v, w in fusion["effectiveWeights"].items()
+        )
         lines.append(f"实际权重：{actual}；问题支持度{fusion['support']:.0%}（非成绩、非准确率）")
     if fusion["method"] == "primary_view":
         lines.append("本项只使用指定画面的检查结果，不要求另一面也单独判一次；不能称为双视角一致。")
@@ -65,7 +68,7 @@ def _diagnostic_lines(result: dict) -> list[str]:
         31: "左脚尖",
         32: "右脚尖",
     }
-    for view, label in (("front", "正面"), ("side", "侧面")):
+    for view, label in VIEW_LABELS.items():
         diagnostic = result["diagnostics"].get(view)
         if not diagnostic:
             lines.append(label + "：缺少录像")
@@ -161,7 +164,7 @@ def format_report(record: dict) -> str:
         c for c in checks if _effective_status(c) == "candidate" and c.get("review") != "revoked"
     ]
     for i, c in enumerate(issues, 1):
-        state = "教师已确认" if c.get("review") == "confirmed" else "待教师确认"
+        state = REVIEW_LABELS["confirmed"] if c.get("review") == "confirmed" else "待教师确认"
         seg_label, phase_label, body_part = _check_labels(c)
         lines.append(f"{i}. {seg_label} / {phase_label} / {body_part}：{_check_name(c)}（{state}）")
         if c.get("fusion"):

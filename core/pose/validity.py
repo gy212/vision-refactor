@@ -4,6 +4,7 @@
 能力分组描述"后端结构上能否提供这个点"，是有效性的另一面：COCO17 缺嘴角、脚跟脚尖、手指，
 这些点在 YOLO 路径下不得伪造成有效点。
 """
+
 from __future__ import annotations
 
 import numpy as np
@@ -20,8 +21,13 @@ DEFAULT_VALID_CONF_THR: float = 0.5
 MEDIAPIPE_VALIDITY_POLICY: str = "visibility_thr"
 
 
-def derive_valid_mask(landmarks: np.ndarray, thr: float = DEFAULT_VALID_CONF_THR) -> np.ndarray:
-    """集中式有效性判据：``landmarks[..., 3] >= thr``。
+def derive_valid_mask(
+    landmarks: np.ndarray,
+    thr: float = DEFAULT_VALID_CONF_THR,
+    *,
+    strict: bool = False,
+) -> np.ndarray:
+    """集中式有效性判据：``landmarks[..., 3] >= thr``（``strict=True`` 时为 ``> thr``）。
 
     这是把散落在 ``analysis/tech_eval.py`` 与 ``core/rule_scoring.py`` 的
     ``lm[idx, 3] >= thr`` 风格判据统一收口的唯一入口（YOLO 迁移 Issue #5）。
@@ -34,6 +40,8 @@ def derive_valid_mask(landmarks: np.ndarray, thr: float = DEFAULT_VALID_CONF_THR
         语义存储（MediaPipe 为 visibility）。
     thr:
         有效阈值。MediaPipe 侧默认 ``0.5``（已标定）。
+    strict:
+        为 True 时执行严格大于 ``> thr``（例如检测任意置信度大于 0 的非空帧）。
 
     返回
     ----
@@ -46,7 +54,7 @@ def derive_valid_mask(landmarks: np.ndarray, thr: float = DEFAULT_VALID_CONF_THR
         raise ValueError(
             f"derive_valid_mask 期望 (33,4) 或 (T,33,4) 的关键点数组，实际 shape={arr.shape}"
         )
-    return arr[..., 3] >= float(thr)
+    return arr[..., 3] > float(thr) if strict else arr[..., 3] >= float(thr)
 
 
 # ---------------------------------------------------------------------------
@@ -62,51 +70,51 @@ def derive_valid_mask(landmarks: np.ndarray, thr: float = DEFAULT_VALID_CONF_THR
 # 结构性不可用（缺点指标）。本期 #10 标定结论为「仅预览」，YOLO partial eval
 # 未启用，这些声明先服务 MediaPipe 侧的结构化状态，并为后续 YOLO 路径预留判据。
 BLAZE33_LANDMARK_NAMES: tuple[str, ...] = (
-    "nose",            # 0
+    "nose",  # 0
     "left_eye_inner",  # 1
-    "left_eye",        # 2
+    "left_eye",  # 2
     "left_eye_outer",  # 3
     "right_eye_inner",  # 4
-    "right_eye",       # 5
+    "right_eye",  # 5
     "right_eye_outer",  # 6
-    "left_ear",        # 7
-    "right_ear",       # 8
-    "mouth_left",      # 9
-    "mouth_right",     # 10
-    "left_shoulder",   # 11
+    "left_ear",  # 7
+    "right_ear",  # 8
+    "mouth_left",  # 9
+    "mouth_right",  # 10
+    "left_shoulder",  # 11
     "right_shoulder",  # 12
-    "left_elbow",      # 13
-    "right_elbow",     # 14
-    "left_wrist",      # 15
-    "right_wrist",     # 16
-    "left_pinky",      # 17
-    "right_pinky",     # 18
-    "left_index",      # 19
-    "right_index",     # 20
-    "left_thumb",      # 21
-    "right_thumb",     # 22
-    "left_hip",        # 23
-    "right_hip",       # 24
-    "left_knee",       # 25
-    "right_knee",      # 26
-    "left_ankle",      # 27
-    "right_ankle",     # 28
-    "left_heel",       # 29
-    "right_heel",      # 30
+    "left_elbow",  # 13
+    "right_elbow",  # 14
+    "left_wrist",  # 15
+    "right_wrist",  # 16
+    "left_pinky",  # 17
+    "right_pinky",  # 18
+    "left_index",  # 19
+    "right_index",  # 20
+    "left_thumb",  # 21
+    "right_thumb",  # 22
+    "left_hip",  # 23
+    "right_hip",  # 24
+    "left_knee",  # 25
+    "right_knee",  # 26
+    "left_ankle",  # 27
+    "right_ankle",  # 28
+    "left_heel",  # 29
+    "right_heel",  # 30
     "left_foot_index",  # 31
     "right_foot_index",  # 32
 )
 
 # 能力分组标签。
 CAP_FACE_CENTER = "face_center"  # 鼻 0（COCO17 有）
-CAP_EYES = "eyes"                # 左/右眼中心 2,5（COCO17 有近似映射）
+CAP_EYES = "eyes"  # 左/右眼中心 2,5（COCO17 有近似映射）
 CAP_EYE_DETAILS = "eye_details"  # 眼细分 1,3,4,6（COCO17 无）
-CAP_EARS = "ears"                # 耳 7,8（COCO17 有）
-CAP_MOUTH = "mouth"              # 嘴角 9,10（COCO17 无）
-CAP_ARMS = "arms"                # 肩/肘/腕 11-16（COCO17 有）
-CAP_HANDS = "hands"              # 手指 17-22（COCO17 无）
-CAP_LEGS = "legs"                # 髋/膝/踝 23-28（COCO17 有）
-CAP_FEET = "feet"                # 脚跟/脚尖 29-32（COCO17 无）
+CAP_EARS = "ears"  # 耳 7,8（COCO17 有）
+CAP_MOUTH = "mouth"  # 嘴角 9,10（COCO17 无）
+CAP_ARMS = "arms"  # 肩/肘/腕 11-16（COCO17 有）
+CAP_HANDS = "hands"  # 手指 17-22（COCO17 无）
+CAP_LEGS = "legs"  # 髋/膝/踝 23-28（COCO17 有）
+CAP_FEET = "feet"  # 脚跟/脚尖 29-32（COCO17 无）
 
 # COCO17（YOLO）结构性支持的能力集合；缺 eye_details/mouth/hands/feet。
 # 仅作声明用途，本期不接 YOLO partial eval。
@@ -116,14 +124,38 @@ COCO17_SUPPORTED_CAPABILITIES: frozenset[str] = frozenset(
 
 _LANDMARK_CAPABILITY: dict[int, str] = {
     0: CAP_FACE_CENTER,
-    1: CAP_EYE_DETAILS, 2: CAP_EYES, 3: CAP_EYE_DETAILS,
-    4: CAP_EYE_DETAILS, 5: CAP_EYES, 6: CAP_EYE_DETAILS,
-    7: CAP_EARS, 8: CAP_EARS,
-    9: CAP_MOUTH, 10: CAP_MOUTH,
-    11: CAP_ARMS, 12: CAP_ARMS, 13: CAP_ARMS, 14: CAP_ARMS, 15: CAP_ARMS, 16: CAP_ARMS,
-    17: CAP_HANDS, 18: CAP_HANDS, 19: CAP_HANDS, 20: CAP_HANDS, 21: CAP_HANDS, 22: CAP_HANDS,
-    23: CAP_LEGS, 24: CAP_LEGS, 25: CAP_LEGS, 26: CAP_LEGS, 27: CAP_LEGS, 28: CAP_LEGS,
-    29: CAP_FEET, 30: CAP_FEET, 31: CAP_FEET, 32: CAP_FEET,
+    1: CAP_EYE_DETAILS,
+    2: CAP_EYES,
+    3: CAP_EYE_DETAILS,
+    4: CAP_EYE_DETAILS,
+    5: CAP_EYES,
+    6: CAP_EYE_DETAILS,
+    7: CAP_EARS,
+    8: CAP_EARS,
+    9: CAP_MOUTH,
+    10: CAP_MOUTH,
+    11: CAP_ARMS,
+    12: CAP_ARMS,
+    13: CAP_ARMS,
+    14: CAP_ARMS,
+    15: CAP_ARMS,
+    16: CAP_ARMS,
+    17: CAP_HANDS,
+    18: CAP_HANDS,
+    19: CAP_HANDS,
+    20: CAP_HANDS,
+    21: CAP_HANDS,
+    22: CAP_HANDS,
+    23: CAP_LEGS,
+    24: CAP_LEGS,
+    25: CAP_LEGS,
+    26: CAP_LEGS,
+    27: CAP_LEGS,
+    28: CAP_LEGS,
+    29: CAP_FEET,
+    30: CAP_FEET,
+    31: CAP_FEET,
+    32: CAP_FEET,
 }
 
 

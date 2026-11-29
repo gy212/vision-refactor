@@ -42,6 +42,7 @@ from core.foundation import (
     system_cpu_times,
 )
 from core.media import (
+    NS_PER_S,
     PRIMARY,
     CameraStream,
     FrameQueue,
@@ -152,12 +153,12 @@ def _capture_stats(
     start, end = window
     inside = [t for t in stamps if start < t <= end]
     gaps = [(b - a) / 1e6 for a, b in zip(inside, inside[1:])]
-    seconds = (end - start) / 1e9
+    seconds = (end - start) / NS_PER_S
     return {
         "frames": len(inside),
         "fps": _rate(len(inside), seconds),
         "interval_ms": ms_summary(gaps),
-        "covered_s": round(((inside[-1] if inside else start) - start) / 1e9, 2),
+        "covered_s": round(((inside[-1] if inside else start) - start) / NS_PER_S, 2),
         "error": None if failure is None else str(failure),
     }
 
@@ -231,7 +232,7 @@ def _wait_phase(
 def _write_entry(writer: Mapping[str, Any], queue: FrameQueue) -> dict[str, Any]:
     written = len(writer.get("write_ms", []))
     stamps = writer.get("stamps", [])
-    seconds = (stamps[-1] - stamps[0]) / 1e9 if len(stamps) > 1 else 0.0
+    seconds = (stamps[-1] - stamps[0]) / NS_PER_S if len(stamps) > 1 else 0.0
     return {
         "error": writer.get("error"),
         "codec": writer.get("codec"),

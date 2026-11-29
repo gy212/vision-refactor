@@ -370,14 +370,6 @@ def test_default_writer_factory_is_the_production_recording_writer(tmp_path, mon
     assert calls == [(tmp_path / "front.mp4", 30.0, (1080, 1920), 90)]
 
 
-def test_production_limits_match_the_recording_worker():
-    """benchmark 不能导入 ``core.recording``（L4 互不导入），镜像的生产常量由这里核对。"""
-    from core.recording import QUEUE_CAPACITY, WRITER_OPEN_TIMEOUT_S
-
-    assert bench.PRODUCTION_QUEUE == QUEUE_CAPACITY
-    assert bench.PRODUCTION_OPEN_BUDGET_S == WRITER_OPEN_TIMEOUT_S
-
-
 def test_slow_writer_is_reported_as_not_keeping_up(service, tmp_path):
     """写一帧 60 ms（30 fps 需要 ≤33 ms）时，队列会排到 8 帧以上，判为不达标。"""
     phases = (BenchmarkPhase("record", "采集 + 写盘", 1.5, write=True),)

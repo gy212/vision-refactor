@@ -13,6 +13,7 @@ from functools import lru_cache
 from pathlib import Path
 from string import Template
 
+from core.media import VIEW_LABELS
 from core.reporting.evidence import (
     extract_evidence_frame,
     frame_to_data_uri,
@@ -31,6 +32,7 @@ from core.reporting.issue_groups import group_action_issues
 from core.reporting.timing_diagnostics import format_timing_diagnostics
 from core.reporting.practice_model import build_report_model
 from core.reporting.practice_types import (
+    REVIEW_LABELS,
     NormalizedCheck,
     NormalizedReportModel,
     format_local_datetime,
@@ -145,7 +147,7 @@ def _count_pills(model: NormalizedReportModel) -> str:
         _fill(
             "count_pill",
             css_class="count-pill pill-revoked",
-            content=f"{status_icon('revoked', 16)} 教师已撤销：<strong>{counts.revoked_count}</strong>项",
+            content=f"{status_icon('revoked', 16)} {REVIEW_LABELS['revoked']}：<strong>{counts.revoked_count}</strong>项",
         )
         if counts.revoked_count > 0
         else ""
@@ -199,7 +201,7 @@ def _issue_card(idx: int, check: NormalizedCheck, embedder: _EvidenceEmbedder) -
     if check.measurements_summary or check.audit_logs or check.members:
         extras.append(_issue_details(check))
     review_badge = (
-        '<span class="issue-tag tag-confirmed">教师已确认</span>'
+        f'<span class="issue-tag tag-confirmed">{REVIEW_LABELS["confirmed"]}</span>'
         if check.review == "confirmed"
         else '<span class="issue-tag tag-pending">待教师复核</span>'
     )
@@ -303,7 +305,8 @@ def _status_sections(model: NormalizedReportModel, embedder: _EvidenceEmbedder) 
 
 def _diagnostics_section(model: NormalizedReportModel) -> str:
     lines = []
-    for view, label in [("front", "正面录像"), ("side", "侧面录像")]:
+    for view, name in VIEW_LABELS.items():
+        label = f"{name}录像"
         diag = model.diagnostics.get(view)
         cap = model.capture.get(view, {})
         if not diag and not cap:

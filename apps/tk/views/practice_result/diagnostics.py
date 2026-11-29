@@ -6,6 +6,7 @@ from __future__ import annotations
 import tkinter as tk
 from tkinter import Text
 
+from core.media import VIEW_LABELS
 from core.reporting import NormalizedReportModel, format_timing_diagnostics
 
 from apps.tk.views.practice_result.style import FONT, STYLE_A, card
@@ -20,7 +21,7 @@ def diagnostics_lines(model: NormalizedReportModel) -> list[str]:
     lines = [
         f"【算法与后端】模型后端: {model.header.backend_description} | 规则版本: {model.header.rule_version}",
     ]
-    for view, label in (("front", "正面"), ("side", "侧面")):
+    for view, label in VIEW_LABELS.items():
         capture, observation = cap.get(view, {}), diag.get(view, {})
         width, height, fps = (
             capture.get(key, "未记录") for key in ("width", "height", "sourceFps")

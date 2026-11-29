@@ -8,25 +8,27 @@
 缺少测试要用的模型时（``report["missing_models"]``，如考试与练习都离不开的 Lite 模型），结论判"测试不完整"，
 缺模型的提示放在结论最前面，已测部分的结论接在后面。
 """
+
 from __future__ import annotations
 
 import math
 from collections.abc import Mapping
 from typing import Any
 
+from core.media import (
+    RECORDING_QUEUE_CAPACITY as PRODUCTION_QUEUE,
+    VIEW_LABELS,
+    WRITER_OPEN_TIMEOUT_S as PRODUCTION_OPEN_BUDGET_S,
+)
 from core.services.benchmark_causes import detail_lines, likely_causes, power_hint
 
 TARGET_FPS = 30.0
 FRAME_BUDGET_MS = 1000.0 / TARGET_FPS
-PRODUCTION_QUEUE = 8            # 第 6 层录像队列的容量（D-27）
-PRODUCTION_OPEN_BUDGET_S = 1.5  # 第 6 层后台打开 writer 的上限（``WRITER_OPEN_TIMEOUT_S``），超过即开录失败
 BACKLOG_LIMIT = math.ceil(PRODUCTION_OPEN_BUDGET_S * TARGET_FPS)  # 生产允许的开录积压帧数
-MIN_CAPTURE_FPS = 28.5          # 判定"采集达到 30 fps"的下限
-STOP_TOLERANCE_S = 0.5          # 最后一帧离段末超过它即判该路中途停止（甲方实测最大帧间隔 85 ms）
-TIGHT_RATIO = 0.6               # 每帧写盘 p95 超过帧间隔的这个比例时算"余量小"
+MIN_CAPTURE_FPS = 28.5  # 判定"采集达到 30 fps"的下限
+STOP_TOLERANCE_S = 0.5  # 最后一帧离段末超过它即判该路中途停止（甲方实测最大帧间隔 85 ms）
+TIGHT_RATIO = 0.6  # 每帧写盘 p95 超过帧间隔的这个比例时算"余量小"
 HEADLINE_PHASE = "production"
-
-_VIEW_NAMES = {"front": "正面", "side": "侧面"}
 
 
 def phase_verdict(result: Mapping[str, Any]) -> dict[str, Any]:
@@ -35,11 +37,13 @@ def phase_verdict(result: Mapping[str, Any]) -> dict[str, Any]:
     各负载线程没有出错。"""
     problems: list[str] = []
     for key, entry in result["roles"].items():
-        view = _VIEW_NAMES.get(key, key)
+        view = VIEW_LABELS.get(key, key)
         capture = entry["capture"]
         fps = capture["fps"]
         if capture.get("error"):
-            problems.append(f"{view} 摄像头在第 {capture['covered_s']} 秒后停止出帧：{capture['error']}")
+            problems.append(
+                f"{view} 摄像头在第 {capture['covered_s']} 秒后停止出帧：{capture['error']}"
+            )
         elif capture["covered_s"] < result["seconds"] - STOP_TOLERANCE_S:
             problems.append(f"{view} 摄像头在第 {capture['covered_s']} 秒后不再出帧")
         if fps is None or fps < MIN_CAPTURE_FPS:
@@ -48,7 +52,9 @@ def phase_verdict(result: Mapping[str, Any]) -> dict[str, Any]:
         if write is not None and write.get("error"):
             problems.append(f"{view} {write['error']}")
         elif write is not None and (write["over_production_queue"] or write["dropped"]):
-            problems.append(f"{view} 写盘跟不上：{write['over_production_queue']} 帧遇到 {PRODUCTION_QUEUE} 帧排队")
+            problems.append(
+                f"{view} 写盘跟不上：{write['over_production_queue']} 帧遇到 {PRODUCTION_QUEUE} 帧排队"
+            )
         if write is not None:
             problems.extend(_open_problems(view, write))
     for key in ("lite", "skeleton", "session"):
@@ -62,10 +68,14 @@ def _open_problems(view: str, write: Mapping[str, Any]) -> list[str]:
     problems = []
     open_ms = write.get("open_ms")
     if open_ms is not None and open_ms > PRODUCTION_OPEN_BUDGET_S * 1000.0:
-        problems.append(f"{view} 打开录像文件用了 {open_ms:g} ms（{write.get('codec')}），"
-                        f"超过生产上限 {PRODUCTION_OPEN_BUDGET_S * 1000.0:g} ms，录制开始时会失败")
+        problems.append(
+            f"{view} 打开录像文件用了 {open_ms:g} ms（{write.get('codec')}），"
+            f"超过生产上限 {PRODUCTION_OPEN_BUDGET_S * 1000.0:g} ms，录制开始时会失败"
+        )
     if write.get("backlog_dropped"):
-        problems.append(f"{view} 开录积压超过 {BACKLOG_LIMIT} 帧（{write['backlog_dropped']} 帧放不下）")
+        problems.append(
+            f"{view} 开录积压超过 {BACKLOG_LIMIT} 帧（{write['backlog_dropped']} 帧放不下）"
+        )
     return problems
 
 
@@ -78,8 +88,11 @@ def _headline(phases: list[Mapping[str, Any]]) -> tuple[Mapping[str, Any] | None
 
 
 def _worst_write_p95(phase: Mapping[str, Any]) -> float | None:
-    values = [entry["write"]["write_ms"]["p95"] for entry in phase["roles"].values()
-              if entry.get("write") and entry["write"]["write_ms"]["p95"] is not None]
+    values = [
+        entry["write"]["write_ms"]["p95"]
+        for entry in phase["roles"].values()
+        if entry.get("write") and entry["write"]["write_ms"]["p95"] is not None
+    ]
     return max(values) if values else None
 
 
@@ -89,8 +102,12 @@ def conclusion(report: Mapping[str, Any]) -> dict[str, Any]:
     result = _measured_conclusion(report)
     missing = [hint for hint in (report.get("missing_models") or {}).values() if hint]
     if missing:
-        result = {"level": "incomplete", "ok": False, "measured_level": result["level"],
-                  "text": "".join(missing) + f"已测的部分：{result['text']}"}
+        result = {
+            "level": "incomplete",
+            "ok": False,
+            "measured_level": result["level"],
+            "text": "".join(missing) + f"已测的部分：{result['text']}",
+        }
     causes = likely_causes(report)
     if causes:
         label = "需要注意" if result["level"] == "ok" else "可能的原因"
@@ -104,26 +121,39 @@ def _measured_conclusion(report: Mapping[str, Any]) -> dict[str, Any]:
     headline, same_load = _headline(phases)
     if report.get("error") or headline is None:
         reason = report.get("error") or "没有测完任何一段"
-        return {"level": "incomplete", "ok": False, "text": f"测试没有做完（{reason}），不能判断能否稳定录像。"}
+        return {
+            "level": "incomplete",
+            "ok": False,
+            "text": f"测试没有做完（{reason}），不能判断能否稳定录像。",
+        }
     basis = "" if same_load else f"（没有测与正式录制相同的负载，按「{headline['label']}」判断）"
     verdict = headline["verdict"]
     if not verdict["ok"]:
-        return {"level": "fail", "ok": False,
-                "text": f"按当前设置不能稳定录像{basis}：{'；'.join(verdict['problems'])}。"}
+        return {
+            "level": "fail",
+            "ok": False,
+            "text": f"按当前设置不能稳定录像{basis}：{'；'.join(verdict['problems'])}。",
+        }
     worst = _worst_write_p95(headline)
     if worst is not None and worst > TIGHT_RATIO * FRAME_BUDGET_MS:
-        return {"level": "tight", "ok": True,
-                "text": f"按当前设置能录像，但余量小{basis}：写一帧最慢要 {worst:g} ms（每帧只有 "
-                        f"{FRAME_BUDGET_MS:.0f} ms），电脑再忙一点就可能失败。"}
+        return {
+            "level": "tight",
+            "ok": True,
+            "text": f"按当前设置能录像，但余量小{basis}：写一帧最慢要 {worst:g} ms（每帧只有 "
+            f"{FRAME_BUDGET_MS:.0f} ms），电脑再忙一点就可能失败。",
+        }
     timing = "" if worst is None else f"写一帧最慢 {worst:g} ms，每帧有 {FRAME_BUDGET_MS:.0f} ms"
-    return {"level": "ok", "ok": True,
-            "text": f"按当前设置可以稳定录像{basis}{f'（{timing}）' if timing else ''}。"}
+    return {
+        "level": "ok",
+        "ok": True,
+        "text": f"按当前设置可以稳定录像{basis}{f'（{timing}）' if timing else ''}。",
+    }
 
 
 def _phase_line(phase: Mapping[str, Any]) -> str:
     parts = []
     for view, entry in phase["roles"].items():
-        text = f"{_VIEW_NAMES.get(view, view)} {entry['capture']['fps']} fps"
+        text = f"{VIEW_LABELS.get(view, view)} {entry['capture']['fps']} fps"
         write = entry.get("write")
         if write:
             ms = write["write_ms"]
@@ -135,8 +165,15 @@ def _phase_line(phase: Mapping[str, Any]) -> str:
     memory = phase.get("memory") or {}
     if memory.get("min_available_gb") is not None:
         paging = memory.get("pages_per_s")
-        parts.append(f"可用内存最低 {memory['min_available_gb']} GB" + ("" if paging is None else f"，换页 {paging} 页/秒"))
-    state = "本段正常" if phase["verdict"]["ok"] else "本段有问题：" + "；".join(phase["verdict"]["problems"])
+        parts.append(
+            f"可用内存最低 {memory['min_available_gb']} GB"
+            + ("" if paging is None else f"，换页 {paging} 页/秒")
+        )
+    state = (
+        "本段正常"
+        if phase["verdict"]["ok"]
+        else "本段有问题：" + "；".join(phase["verdict"]["problems"])
+    )
     return f"· {phase['label']}：{'；'.join(parts)}（{state}）"
 
 

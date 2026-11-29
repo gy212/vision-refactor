@@ -36,6 +36,9 @@ from typing import Any, Callable, Protocol
 from core.foundation.tasks import CancelToken, TaskGroup
 from core.foundation.timing import ms_summary
 from core.media import (
+    NS_PER_S,
+    RECORDING_QUEUE_CAPACITY as QUEUE_CAPACITY,
+    WRITER_OPEN_TIMEOUT_S,
     BoundaryShift,
     CapturedFrame,
     FrameClock,
@@ -51,17 +54,12 @@ from core.recording.controller import RecordingController, RecordingSnapshot, Vi
 
 _logger = logging.getLogger(__name__)
 
-QUEUE_CAPACITY = 8  # 每路录像队列容量（D-27；甲方实测峰值 2 帧）
 COMMAND_GRACE_S = 0.6  # 边界之后这么久还没有新帧，就按已到的帧执行边界
 STOP_WAIT_S = 3.0  # 结束一段时等录像线程确认的上限
-WRITER_OPEN_TIMEOUT_S = (
-    1.5  # 开录时后台打开 writer 的上限（本机 1080p avc1 两路同时打开 0.2～0.6 s）；
-)
-# 加上去抖前瞻仍小于 START_CONFIRM_S，失败时报的是打开的原因而不是"没有写出首帧"
+# WRITER_OPEN_TIMEOUT_S 加上去抖前瞻仍小于 START_CONFIRM_S，失败时报的是打开的原因而不是"没有写出首帧"
 PRIME_WAIT_S = 1.0  # 会话开始时等每路录像线程拿到首帧的上限（开录要用边界之前的帧）
 IDLE_POLL_S = 0.05
 WRITE_SAMPLES = 9000  # 每帧写出耗时最多留这么多个样本（30 fps 下 5 分钟）
-_NS = 1_000_000_000
 
 StartCallback = Callable[[str | None], None]  # 写出首帧时 None，首帧之前失败时为原因
 # 录像 writer 工厂：(目标路径, 帧率, 转正后的 (宽, 高), 旋转度数) → (writer, 实际落盘路径, codec 标签)；
@@ -282,13 +280,13 @@ class ViewWorker:
 
     def _apply_overdue(self) -> None:
         command = self._head()
-        if command is None or capture_clock_ns() - command.at_ns < COMMAND_GRACE_S * _NS:
+        if command is None or capture_clock_ns() - command.at_ns < COMMAND_GRACE_S * NS_PER_S:
             return
         for released in self._clock.flush():
             self._route(released)
         while (
             command := self._head()
-        ) is not None and capture_clock_ns() - command.at_ns >= COMMAND_GRACE_S * _NS:
+        ) is not None and capture_clock_ns() - command.at_ns >= COMMAND_GRACE_S * NS_PER_S:
             self._apply(command)
 
     def _drain_closed(self) -> None:

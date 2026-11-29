@@ -470,7 +470,7 @@ class ExamSession:
         ]
 
     def _on_pause(self, **_: Any) -> list[ExamCommand]:
-        if self.phase in {"idle", "ready", "completed", "aborted", "paused", "finishing"}:
+        if self.phase in IDLE_PHASES or self.phase in {"paused", "finishing"}:
             return []
         self.paused_from = self.phase
         self.phase = "paused"

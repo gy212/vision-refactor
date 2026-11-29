@@ -17,11 +17,16 @@ from typing import Callable, Protocol
 from core.foundation.paths import models_dir
 from core.foundation.tasks import CancelToken
 from core.live.config import LiveControls, PresenceProbe
-from core.media import PRIMARY, CapturedFrame, apply_rotation, monotonic_of_capture
+from core.media import (
+    PRESENCE_INTERVAL_S,
+    PRIMARY,
+    CapturedFrame,
+    apply_rotation,
+    monotonic_of_capture,
+)
 from core.pose import EngineSpec, create_engine
 
 _logger = logging.getLogger(__name__)
-PRESENCE_INTERVAL_S = 0.1  # 约 10 次/秒（D-30）
 IDLE_POLL_S = 0.05  # 未启用或没有新帧时再看一次的间隔
 
 

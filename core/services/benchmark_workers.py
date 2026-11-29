@@ -12,6 +12,7 @@ from typing import Any
 
 from core.foundation import CancelToken, TaskGroup
 from core.media import (
+    PRESENCE_INTERVAL_S,
     CameraStream,
     CapturedFrame,
     FrameQueue,
@@ -21,7 +22,6 @@ from core.media import (
 )
 from core.services.benchmark_verdict import BACKLOG_LIMIT, TARGET_FPS
 
-LITE_INTERVAL_S = 0.1
 SESSION_START_S = 60.0  # 处理循环加载模型、开始逐帧处理的上限
 
 WriterFactory = Callable[[Path, float, tuple[int, int], int], tuple[Any, Path, str]]
@@ -147,7 +147,7 @@ def run_lite(
                     timestamp_ms=engine.next_timestamp_ms(is_file=False, fps_for_ts=TARGET_FPS),
                 )
                 result["infer_ms"].append((time.perf_counter() - started) * 1000.0)
-            next_at += LITE_INTERVAL_S
+            next_at += PRESENCE_INTERVAL_S
             token.wait(max(0.0, next_at - time.perf_counter()))
     except Exception as exc:
         result["error"] = f"Lite 推理失败：{exc}"

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from dataclasses import replace
 
-from core.reporting.practice_types import NormalizedCheck
+from core.reporting.practice_types import REVIEW_LABELS, NormalizedCheck
 
 _ATTACK_SEGMENTS = frozenset(
     {
@@ -68,7 +68,7 @@ def group_action_issues(checks: list[NormalizedCheck], action: str) -> list[Norm
                 evidence_details=[entry for c in group for entry in c.evidence_details],
                 members=tuple(group),
                 review="confirmed" if confirmed else "pending",
-                review_display="教师已确认" if confirmed else "",
+                review_display=REVIEW_LABELS["confirmed"] if confirmed else "",
             )
         )
     return result

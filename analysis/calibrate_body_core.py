@@ -64,6 +64,7 @@ from core.pose import (  # noqa: E402
     BODY_CORE_V1,
     POSE33_V3,
     as_landmark_objects,
+    derive_valid_mask,
     normalize_pose_body_core_v1,
     normalize_pose_xy_v3,
 )
@@ -185,13 +186,6 @@ def extract_or_load_cache(
     return cache
 
 
-def _derive_valid_mask_from_conf(landmarks: np.ndarray, thr: float) -> np.ndarray:
-    arr = np.asarray(landmarks, dtype=np.float32)
-    if arr.shape[0] == 0:
-        return np.zeros((0, 33), dtype=bool)
-    return arr[..., 3] >= float(thr)
-
-
 def derive_pose33_features(landmarks: np.ndarray) -> np.ndarray:
     feats: list[np.ndarray] = []
     zero = np.zeros(tuple(int(x) for x in POSE33_V3.shape), dtype=np.float32)
@@ -229,7 +223,7 @@ def derive_body_core_features(
 def build_features(cache: RawCache, *, yolo_conf_thr: float) -> SampleFeatures:
     pose33 = derive_pose33_features(cache.mp_landmarks)
     mp_bc, mp_bc_valid = derive_body_core_features(cache.mp_landmarks, cache.mp_valid_mask)
-    yolo_valid = _derive_valid_mask_from_conf(cache.yolo_landmarks, yolo_conf_thr)
+    yolo_valid = derive_valid_mask(cache.yolo_landmarks, yolo_conf_thr)
     yolo_bc, yolo_bc_valid = derive_body_core_features(cache.yolo_landmarks, yolo_valid)
 
     n_mp = max(1, cache.mp_frames)
@@ -239,11 +233,7 @@ def build_features(cache: RawCache, *, yolo_conf_thr: float) -> SampleFeatures:
         if cache.mp_valid_mask.shape[0]
         else 0.0
     )
-    yolo_any = (
-        np.any(cache.yolo_landmarks[..., 3] > 0.0, axis=1)
-        if cache.yolo_landmarks.shape[0]
-        else np.zeros((0,), bool)
-    )
+    yolo_any = np.any(derive_valid_mask(cache.yolo_landmarks, 0.0, strict=True), axis=1)
     yolo_fail = float(np.mean(~yolo_any)) if yolo_any.shape[0] else 0.0
 
     return SampleFeatures(

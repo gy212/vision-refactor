@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Sequence
 from dataclasses import dataclass, replace
 
+from core.media import VIEW_LABELS
 from core.reporting.practice_types import NormalizedCheck
 
 
@@ -218,7 +219,7 @@ def prioritize_evidence(selections: Sequence[EvidenceSelection]) -> list[Evidenc
 
 def evidence_caption(selection: EvidenceSelection, evidence: dict) -> str:
     """解释画面对应的原始阶段和用途，不把参照面描述成独立发现问题。"""
-    view = {"front": "正面", "side": "侧面"}.get(selection.view, selection.view)
+    view = VIEW_LABELS.get(selection.view, selection.view)
     purpose = {
         "violation": "问题依据",
         "diagnostic": "未能判定的取帧",

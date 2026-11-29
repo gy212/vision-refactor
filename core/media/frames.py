@@ -16,6 +16,10 @@ import numpy as np
 
 FrameSet = dict[str, np.ndarray]
 NS_PER_S = 1_000_000_000
+# 跨 L4（recording / live / services 基准压测）共用的实时采集与录制运行预算（D-27、D-30）。
+RECORDING_QUEUE_CAPACITY = 8  # 每路录像队列容量（甲方实测峰值 2 帧）
+WRITER_OPEN_TIMEOUT_S = 1.5  # 开录后台打开 writer 超时上限（超限即判开录失败）
+PRESENCE_INTERVAL_S = 0.1  # 站位采样间隔（约 10 次/秒）
 
 
 def capture_clock_ns() -> int:
@@ -56,6 +60,9 @@ __all__ = [
     "CapturedFrame",
     "FrameSet",
     "NS_PER_S",
+    "PRESENCE_INTERVAL_S",
+    "RECORDING_QUEUE_CAPACITY",
+    "WRITER_OPEN_TIMEOUT_S",
     "capture_clock_ns",
     "is_valid_bgr",
     "monotonic_of_capture",
