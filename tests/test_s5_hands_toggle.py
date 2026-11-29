@@ -241,9 +241,16 @@ def test_engine_loads_and_runs_hand_landmarker_only_when_opted_in(tmp_path, monk
         ),
     )
 
+    import urllib.request
+
     monkeypatch.setattr(pose_engine_mod, "mediapipe", lambda: fake_mp)
     monkeypatch.setattr(
-        pose_engine_mod.urllib.request,
+        urllib.request,
+        "build_opener",
+        lambda *_args, **_kwargs: (_ for _ in ()).throw(AssertionError("unexpected download")),
+    )
+    monkeypatch.setattr(
+        urllib.request,
         "urlretrieve",
         lambda *_args, **_kwargs: (_ for _ in ()).throw(AssertionError("unexpected download")),
     )

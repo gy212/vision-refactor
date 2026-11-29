@@ -75,7 +75,7 @@ def test_pipeline_falls_back_to_cpu_when_explicit_gpu_fails(tmp_path, monkeypatc
                 raise RuntimeError("gpu unavailable")
             return FakeLandmarker()
 
-    monkeypatch.setattr(vision_pipeline, "_ensure_file", lambda url, path: None)
+    (tmp_path / "pose_landmarker_full.task").write_bytes(b"pose-model")
 
     class FakeBaseOptions:
         Delegate = SimpleNamespace(GPU="GPU")
@@ -125,7 +125,8 @@ def test_pipeline_closes_pose_landmarker_when_hand_creation_fails(tmp_path, monk
         def create_from_options(options):
             raise RuntimeError("hand init failed")
 
-    monkeypatch.setattr(vision_pipeline, "_ensure_file", lambda url, path: None)
+    (tmp_path / "pose_landmarker_full.task").write_bytes(b"pose-model")
+    (tmp_path / "hand_landmarker.task").write_bytes(b"hand-model")
     monkeypatch.setattr(
         _mp().tasks,
         "BaseOptions",

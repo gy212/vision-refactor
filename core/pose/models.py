@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""模型清单与下载管理（供 UI「设置 → 模型管理」使用）。
+"""模型清单、唯一就位判定与原子下载管理（供推理引擎与 UI「设置 → 模型管理」共用）。
 
 为什么需要它
 ------------
@@ -9,27 +9,33 @@
 
 - 每个自动下载模型的官方下载地址（MediaPipe 使用 Google 官方资产）。
 - YOLO 档位的能力展示与手动安装边界。
-- 模型在本地的目标路径与「是否已安装」状态查询。
-- 带进度回调、可中断的下载实现（下载到 ``.part`` 临时文件后原子改名，避免半成品被
-  误判为已安装）。
+- 模型在本地的目标路径与唯一「是否已安装」判据（非目录、非空文件）。
+- 带超时、代理、进程内按目标路径互斥锁、0 字节与长度校验、进度回调、可中断的原子下载实现
+  （通过 ``atomic_target`` 写唯一临时文件后原子替换，避免并发写冲突与损坏已有模型）。
 
 约束
 ----
-- 仅依赖标准库 + ``core.foundation.paths``，不导入 mediapipe / cv2 等重依赖，便于 UI 早期加载与单测。
+- 仅依赖标准库 + ``core.foundation``，不导入 mediapipe / cv2 等重依赖，便于 UI 早期加载与单测。
 - 下载源固定使用官方直链；开发侧默认走本机代理 ``http://127.0.0.1:7890``，可通过
   ``VISION_MODEL_PROXY`` 覆盖或置空。
 """
 
 from __future__ import annotations
 
+import logging
 import os
+import threading
 import urllib.request
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable
 
-from core.foundation.atomic_io import replace_file
+from core.foundation.atomic_io import atomic_target
 from core.foundation.paths import models_dir
+
+_logger = logging.getLogger(__name__)
+_LOCKS_GUARD = threading.Lock()
+_PATH_LOCKS: dict[str, threading.Lock] = {}
 
 # MediaPipe 官方模型资产基址。
 _MP_BASE = "https://storage.googleapis.com/mediapipe-models"
@@ -159,15 +165,50 @@ def find_model_spec(
     return next((spec for spec in specs if spec.key == key), None)
 
 
-def model_path(spec: ModelSpec) -> Path:
-    """返回模型在本地 ``models/`` 目录下的目标路径。"""
-    return models_dir() / spec.filename
+def pose_model_spec(variant: str) -> ModelSpec:
+    """按姿态档位名（lite/full/heavy）解析唯一 ``ModelSpec``，未知档位立即报错。"""
+    norm = (variant or "").strip().lower()
+    spec = find_model_spec(f"pose_{norm}")
+    if spec is None:
+        raise ValueError(f"未知的 MediaPipe 姿态模型档位：{variant!r}（仅支持 lite/full/heavy）")
+    return spec
 
 
-def is_installed(spec: ModelSpec) -> bool:
-    """模型是否已安装（文件存在且非空）。"""
-    p = model_path(spec)
-    return p.exists() and p.stat().st_size > 0
+def hand_model_spec() -> ModelSpec:
+    """返回手部关键点模型声明。"""
+    spec = find_model_spec("hand")
+    if spec is None:
+        raise RuntimeError("MEDIAPIPE_MODELS 缺少 hand 模型声明")
+    return spec
+
+
+def model_path(spec: ModelSpec, *, directory: Path | None = None) -> Path:
+    """返回模型在本地 ``models/``（或指定目录）下的目标路径。"""
+    base = models_dir() if directory is None else Path(directory)
+    return base / spec.filename
+
+
+def _is_nonempty_file(path: Path) -> bool:
+    """模型就位的唯一判据：必须是普通文件且字节数大于 0（拒绝同名目录与空文件）。"""
+    try:
+        return path.is_file() and path.stat().st_size > 0
+    except OSError:
+        return False
+
+
+def _path_lock(dest: Path) -> threading.Lock:
+    key = os.path.normcase(str(dest.resolve(strict=False)))
+    with _LOCKS_GUARD:
+        lock = _PATH_LOCKS.get(key)
+        if lock is None:
+            lock = threading.Lock()
+            _PATH_LOCKS[key] = lock
+        return lock
+
+
+def is_installed(spec: ModelSpec, *, directory: Path | None = None) -> bool:
+    """模型是否已安装（普通文件存在且非空）。"""
+    return _is_nonempty_file(model_path(spec, directory=directory))
 
 
 def is_model_installed(key: str, *, directory: Path | None = None) -> bool:
@@ -175,57 +216,44 @@ def is_model_installed(key: str, *, directory: Path | None = None) -> bool:
     spec = find_model_spec(key)
     if spec is None:
         return False
-    if directory is None:
-        return is_installed(spec)
-    path = Path(directory) / spec.filename
-    return path.exists() and path.stat().st_size > 0
+    return is_installed(spec, directory=directory)
 
 
-def installed_size_mb(spec: ModelSpec) -> float | None:
+def installed_size_mb(spec: ModelSpec, *, directory: Path | None = None) -> float | None:
     """返回已安装模型的大小（MB）；未安装返回 None。"""
-    p = model_path(spec)
-    if p.exists() and p.stat().st_size > 0:
+    p = model_path(spec, directory=directory)
+    if _is_nonempty_file(p):
         return round(p.stat().st_size / (1024 * 1024), 1)
     return None
 
 
-def download_model(
+def _download_locked(
     spec: ModelSpec,
+    dest: Path,
     *,
-    progress_cb: ProgressCb | None = None,
-    should_stop: Callable[[], bool] | None = None,
-    chunk_size: int = 64 * 1024,
-    timeout: float = 30.0,
-    proxy: str | None = None,
+    progress_cb: ProgressCb | None,
+    should_stop: Callable[[], bool] | None,
+    chunk_size: int,
+    timeout: float,
+    proxy: str | None,
 ) -> Path:
-    """下载单个模型到 ``models/``。
-
-    - 先写入同目录下的 ``<filename>.part`` 临时文件，完成后原子改名为正式文件名，
-      避免中断产生的半成品被 ``is_installed`` 误判为已安装。
-    - ``progress_cb(downloaded, total)``：total 可能为 None（服务器未返回 Content-Length）。
-    - ``should_stop()`` 返回 True 时中断下载并删除 ``.part``，抛出 ``InterruptedError``。
-
-    返回正式文件路径。任何网络异常向上抛出，由调用方（UI）展示并提示用户自行处理网络问题。
-    """
-    dest = model_path(spec)
-    part = dest.with_suffix(dest.suffix + ".part")
+    if not bool(spec.downloadable) or not spec.url:
+        raise RuntimeError(f"{spec.key} 暂不支持自动下载；{spec.note or '请按文档手动安装模型。'}")
+    if dest.is_dir():
+        raise IsADirectoryError(f"模型目标路径是目录：{dest}")
     dest.parent.mkdir(parents=True, exist_ok=True)
-
-    if not bool(getattr(spec, "downloadable", True)):
-        raise RuntimeError(
-            f"{spec.key} 暂不支持自动下载；{getattr(spec, 'note', '') or '请按文档手动安装模型。'}"
-        )
     req = urllib.request.Request(spec.url, headers={"User-Agent": "vision-ui/1.0"})
     opener = _url_opener(proxy=proxy)
-    try:
+    with atomic_target(dest) as temporary:
         with opener.open(req, timeout=timeout) as resp:  # nosec - official model asset
-            total: int | None
             cl = resp.headers.get("Content-Length")
             total = int(cl) if cl and cl.isdigit() else None
+            if total == 0:
+                raise OSError(f"下载的模型文件为空：{dest}")
             downloaded = 0
             if progress_cb:
                 progress_cb(0, total)
-            with open(part, "wb") as fh:
+            with open(temporary, "wb") as fh:
                 while True:
                     if should_stop is not None and should_stop():
                         raise InterruptedError("下载已取消")
@@ -238,18 +266,68 @@ def download_model(
                         progress_cb(downloaded, total)
             if total is not None and downloaded != total:
                 raise OSError(f"下载不完整：期望 {total} 字节，实际 {downloaded} 字节")
-    except BaseException:
-        # 清理半成品。
-        try:
-            if part.exists():
-                part.unlink()
-        except OSError:
-            pass
-        raise
-
-    # 原子替换为正式文件。
-    replace_file(part, dest)
+            if downloaded <= 0:
+                raise OSError(f"下载的模型文件为空：{dest}")
     return dest
+
+
+def download_model(
+    spec: ModelSpec,
+    *,
+    directory: Path | None = None,
+    progress_cb: ProgressCb | None = None,
+    should_stop: Callable[[], bool] | None = None,
+    chunk_size: int = 64 * 1024,
+    timeout: float = 30.0,
+    proxy: str | None = None,
+) -> Path:
+    """下载单个模型到 ``models/``（或指定目录）。
+
+    - 在按目标路径隔离的互斥锁内经 ``atomic_target`` 写唯一临时文件后原子替换，
+      避免并发冲突与异常/0 字节空响应覆盖已有合法模型。
+    - ``progress_cb(downloaded, total)``：total 可能为 None（服务器未返回 Content-Length）。
+    - ``should_stop()`` 返回 True 时中断下载并清理临时文件，抛出 ``InterruptedError``。
+    """
+    dest = model_path(spec, directory=directory)
+    with _path_lock(dest):
+        return _download_locked(
+            spec,
+            dest,
+            progress_cb=progress_cb,
+            should_stop=should_stop,
+            chunk_size=chunk_size,
+            timeout=timeout,
+            proxy=proxy,
+        )
+
+
+def ensure_model_installed(
+    spec: ModelSpec,
+    *,
+    directory: Path | None = None,
+    progress_cb: ProgressCb | None = None,
+    should_stop: Callable[[], bool] | None = None,
+    chunk_size: int = 64 * 1024,
+    timeout: float = 30.0,
+    proxy: str | None = None,
+) -> Path:
+    """确保模型已就位：若已有非空文件直接返回，否则加路径互斥锁二次校验后单次原子下载。"""
+    dest = model_path(spec, directory=directory)
+    if _is_nonempty_file(dest):
+        return dest
+    with _path_lock(dest):
+        if _is_nonempty_file(dest):
+            return dest
+        _logger.info("正在下载模型至：%s", dest)
+        return _download_locked(
+            spec,
+            dest,
+            progress_cb=progress_cb,
+            should_stop=should_stop,
+            chunk_size=chunk_size,
+            timeout=timeout,
+            proxy=proxy,
+        )
 
 
 def model_download_proxy() -> str:

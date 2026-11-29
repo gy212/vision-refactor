@@ -8,23 +8,24 @@
 
 from __future__ import annotations
 
-import logging
 import os
 import time
-import urllib.request
 from dataclasses import dataclass
 from pathlib import Path
 
 import cv2
 import numpy as np
 
-from core.foundation.atomic_io import atomic_target
 from core.foundation.paths import models_dir as default_models_dir
 from core.pose.mediapipe_runtime import mediapipe
-from core.pose.models import find_model_spec
+from core.pose.models import (
+    ModelSpec,
+    ensure_model_installed,
+    hand_model_spec,
+    is_model_installed,
+    pose_model_spec,
+)
 from core.pose.render import UNSET_ACTION_POSE, render_pose
-
-_logger = logging.getLogger(__name__)
 
 # 缺模型时给用户看的提示；各入口按场景取对应条目，不在别处另写文案。
 MISSING_MODEL_HINTS = {
@@ -34,6 +35,7 @@ MISSING_MODEL_HINTS = {
     "exam_occupancy_lite": "缺少 pose_landmarker_lite.task（占用检测需要）。",
     "postprocess_heavy": "缺少 pose_landmarker_heavy.task，请先在模型管理中安装 heavy 模型",
     "pose_path": "缺少 MediaPipe pose 模型：{path}",
+    "hand_path": "缺少 MediaPipe hand 模型：{path}",
     "benchmark_lite": "缺少 Lite 模型（pose_landmarker_lite.task）：考试和学生练习都开不了，站位检测这部分负载也没有测。"
     "请先在设置→模型管理中安装 Lite 模型，再测一次。",
     "benchmark_skeleton": "缺少骨架识别模型（{models}）：骨架识别这部分负载没有测。请先在设置→模型管理中安装，再测一次。",
@@ -87,35 +89,23 @@ PipelineConfig = EngineSpec
 
 
 def pose_model_path(variant: str, directory: Path) -> Path:
-    spec = find_model_spec(f"pose_{(variant or '').strip().lower()}")
-    filename = spec.filename if spec is not None else f"pose_landmarker_{variant}.task"
-    return Path(directory) / filename
+    return Path(directory) / pose_model_spec(variant).filename
 
 
-def _pose_model_url(variant: str) -> str:
-    key = {"lite": "pose_lite", "full": "pose_full", "heavy": "pose_heavy"}.get(
-        (variant or "").strip().lower(), "pose_lite"
-    )
-    spec = find_model_spec(key)
-    return spec.url if spec is not None else ""
-
-
-def _hand_model_spec() -> tuple[str, str]:
-    spec = find_model_spec("hand")
-    if spec is None:
-        raise RuntimeError("MEDIAPIPE_MODELS 缺少 hand 模型声明")
-    return spec.filename, spec.url
-
-
-def _ensure_file(url: str, path: Path) -> None:
-    if path.exists() and path.stat().st_size > 0:
-        return
-    path.parent.mkdir(parents=True, exist_ok=True)
-    _logger.info("正在下载模型至：%s", path)
-    with atomic_target(path) as temporary:
-        urllib.request.urlretrieve(url, temporary)  # nosec - official model asset
-        if not temporary.is_file() or temporary.stat().st_size == 0:
-            raise OSError(f"下载的模型文件为空：{path}")
+def _require_model_installed(
+    spec: ModelSpec,
+    *,
+    directory: Path,
+    missing_hint: str,
+    variant: str = "",
+) -> Path:
+    path = directory / spec.filename
+    if not is_model_installed(spec.key, directory=directory):
+        raise ModelMissing(
+            spec.key,
+            missing_model_message(missing_hint, variant=variant, path=path),
+        )
+    return path
 
 
 def _normalize_delegate(delegate: str) -> str:
@@ -150,20 +140,41 @@ def _base_options(model_path: Path, *, delegate: str):
 class PoseEngine:
     """MediaPipe Pose（可选 Hands）landmarker 的封装；只通过 ``create_engine`` 构造。"""
 
-    def __init__(self, *, models_dir: Path, cfg: EngineSpec = EngineSpec()) -> None:
+    def __init__(
+        self,
+        *,
+        models_dir: Path,
+        cfg: EngineSpec = EngineSpec(),
+        download: bool = True,
+        missing_hint: str = "practice_variant",
+    ) -> None:
         self.cfg = cfg
-        self.models_dir = models_dir
+        self.models_dir = Path(models_dir)
         self.requested_delegate = _normalize_delegate(cfg.delegate)
         self.active_delegate = self.requested_delegate
         self.delegate_fallback_reason: str | None = None
 
-        pose_path = pose_model_path(cfg.pose_variant, self.models_dir)
-        _ensure_file(_pose_model_url(cfg.pose_variant), pose_path)
+        pose_spec = pose_model_spec(cfg.pose_variant)
+        if download:
+            pose_path = ensure_model_installed(pose_spec, directory=self.models_dir)
+        else:
+            pose_path = _require_model_installed(
+                pose_spec,
+                directory=self.models_dir,
+                missing_hint=missing_hint,
+                variant=cfg.pose_variant,
+            )
         hand_path: Path | None = None
         if cfg.enable_hands:
-            hand_filename, hand_url = _hand_model_spec()
-            hand_path = self.models_dir / hand_filename
-            _ensure_file(hand_url, hand_path)
+            hand_spec = hand_model_spec()
+            if download:
+                hand_path = ensure_model_installed(hand_spec, directory=self.models_dir)
+            else:
+                hand_path = _require_model_installed(
+                    hand_spec,
+                    directory=self.models_dir,
+                    missing_hint="hand_path",
+                )
 
         mode = (cfg.running_mode or "video").lower()
         if mode not in ("video", "image"):
@@ -308,8 +319,9 @@ MediaPipePipeline = PoseEngine
 
 
 def model_available(variant: str, directory: Path | None = None) -> bool:
-    """姿态模型文件是否已就位（不下载）。"""
-    return pose_model_path(variant, directory or default_models_dir()).is_file()
+    """姿态模型文件是否已就位（不下载）；委托 ``core.pose.models.is_model_installed`` 唯一判据。"""
+    norm = (variant or "").strip().lower()
+    return is_model_installed(f"pose_{norm}", directory=directory or default_models_dir())
 
 
 def create_engine(
@@ -319,16 +331,12 @@ def create_engine(
     download: bool = True,
     missing_hint: str = "practice_variant",
 ) -> PoseEngine:
-    """构造推理引擎。``download=False`` 时模型不在就抛 ``ModelMissing``（提示取 ``missing_hint`` 条目）；
-    默认缺模型时自动下载（与旧 ``MediaPipePipeline`` 一致）。"""
+    """构造推理引擎。``download=False`` 时姿态或手部模型不在即抛 ``ModelMissing`` 且零联网；
+    默认缺模型时经 ``core.pose.models.ensure_model_installed`` 原子下载。"""
     directory = Path(models_dir) if models_dir is not None else default_models_dir()
-    if not download and not model_available(spec.pose_variant, directory):
-        raise ModelMissing(
-            f"pose_{spec.pose_variant}",
-            missing_model_message(
-                missing_hint,
-                variant=spec.pose_variant,
-                path=pose_model_path(spec.pose_variant, directory),
-            ),
-        )
-    return PoseEngine(models_dir=directory, cfg=spec)
+    return PoseEngine(
+        models_dir=directory,
+        cfg=spec,
+        download=download,
+        missing_hint=missing_hint,
+    )

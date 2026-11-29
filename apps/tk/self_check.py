@@ -115,6 +115,7 @@ def block_network() -> None:
     socket.create_connection = blocked
     urllib.request.urlopen = blocked
     urllib.request.urlretrieve = blocked
+    urllib.request.OpenerDirector.open = blocked
 
 
 def check_build_info(report: dict) -> None:

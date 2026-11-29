@@ -28,6 +28,7 @@ MediaPipe，完全不碰 YOLO。因此：
 """
 
 import importlib.util
+import sys
 from pathlib import Path
 
 import imageio_ffmpeg
@@ -36,6 +37,10 @@ from PyInstaller.utils.hooks import collect_all
 
 
 ROOT = Path(SPECPATH).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from core.pose import MEDIAPIPE_MODELS, is_model_installed
 
 
 def _load(name):
@@ -51,11 +56,10 @@ build_info = _load("build_info")
 delivery = _load("delivery")
 build_info.require_clean(ROOT)
 
-model_names = ["pose_landmarker_lite.task", "pose_landmarker_full.task",
-               "pose_landmarker_heavy.task", "hand_landmarker.task"]
-for name in model_names:
-    if not (ROOT / "models" / name).is_file():
-        raise SystemExit(f"离线打包缺少模型：models/{name}")
+model_names = [spec.filename for spec in MEDIAPIPE_MODELS]
+for spec in MEDIAPIPE_MODELS:
+    if not is_model_installed(spec.key, directory=ROOT / "models"):
+        raise SystemExit(f"离线打包缺少模型：models/{spec.filename}")
 info = build_info.collect(ROOT, [ROOT / "models" / name for name in model_names],
                           pyinstaller_version=PyInstaller.__version__)
 info_path = build_info.write(info, ROOT / "build" / build_info.BUILD_INFO_NAME)
