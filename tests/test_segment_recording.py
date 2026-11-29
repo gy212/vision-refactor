@@ -109,28 +109,41 @@ def test_segment_layout_directory_keys_are_stable_for_same_directory(tmp_path):
 def test_iter_videos_supports_flat_recursive_and_skip_keywords(tmp_path):
     from core.media import iter_videos
 
-    (tmp_path / "b.MP4").write_bytes(b"x")
-    (tmp_path / "a.avi").write_bytes(b"x")
-    (tmp_path / "notes.txt").write_bytes(b"x")
-    sub = tmp_path / "nested"
+    # 扫描根目录的祖先目录包含 skip_keywords，绝不能误杀扫描根内的正常视频
+    base = tmp_path / "2026散打素材汇总" / "标准样本"
+    base.mkdir(parents=True)
+    (base / "b.MP4").write_bytes(b"x")
+    (base / "a.avi").write_bytes(b"x")
+    (base / "动作汇总演示.mp4").write_bytes(b"x")  # 文件名含关键词不得误伤
+    (base / "notes.txt").write_bytes(b"x")
+    sub = base / "直拳"
     sub.mkdir()
     (sub / "c.mov").write_bytes(b"x")
-    skipped = tmp_path / "skip_me"
+    skipped = base / "汇总归档"
     skipped.mkdir()
     (skipped / "d.mp4").write_bytes(b"x")
 
-    assert [p.name for p in iter_videos(tmp_path)] == ["a.avi", "b.MP4"]
-    assert [p.name for p in iter_videos(tmp_path, recursive=True)] == [
+    assert [p.name for p in iter_videos(base)] == ["a.avi", "b.MP4", "动作汇总演示.mp4"]
+    assert [p.name for p in iter_videos(base, recursive=True)] == [
         "a.avi",
         "b.MP4",
-        "c.mov",
+        "动作汇总演示.mp4",
         "d.mp4",
-    ]
-    assert [p.name for p in iter_videos(tmp_path, recursive=True, skip_keywords=("skip_me",))] == [
-        "a.avi",
-        "b.MP4",
         "c.mov",
     ]
+    assert [p.name for p in iter_videos(base, recursive=True, skip_keywords=("汇总",))] == [
+        "a.avi",
+        "b.MP4",
+        "动作汇总演示.mp4",
+        "c.mov",
+    ]
+    assert [p.name for p in iter_videos(base, recursive=False, skip_keywords=("汇总",))] == [
+        "a.avi",
+        "b.MP4",
+        "动作汇总演示.mp4",
+    ]
+    with pytest.raises(TypeError, match="skip_keywords"):
+        iter_videos(base, recursive=True, skip_keywords="汇总")  # type: ignore[arg-type]
 
 
 # ---------------------------------------------------------------- SegmentRecorder

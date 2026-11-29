@@ -182,7 +182,8 @@ def test_head_mode_checks_committed_blobs_independent_of_worktree(tmp_path: Path
 
     proc_worktree = _run_cli(base, "--root", str(repo))
     assert proc_worktree.returncode == 1
-    assert "pkg/keep.py" in proc_worktree.stdout + proc_worktree.stderr
+    output_worktree = (proc_worktree.stdout + proc_worktree.stderr).replace("\\", "/")
+    assert "pkg/keep.py" in output_worktree
 
     # 反向隔离：HEAD 中提交了未格式化代码，但工作区已手工修复未提交，--head HEAD 不得漏报
     _git(repo, "checkout", "--", "pkg/keep.py")
@@ -197,6 +198,47 @@ def test_head_mode_checks_committed_blobs_independent_of_worktree(tmp_path: Path
     _git(repo, "rm", "-f", "pkg/broken_in_head.py")
     _git(repo, "commit", "-m", "remove broken file")
     assert check_format(base, head=bad_rev, root=repo) == 1
+
+
+def test_head_mode_handles_staged_rename_symlinks_and_subdirectory_root(tmp_path: Path) -> None:
+    repo, base = _init_repo(tmp_path)
+    _write(repo, "pkg/a.py", 'TITLE = "clean"\n')
+    _git(repo, "add", "pkg/a.py")
+    _git(repo, "commit", "-m", "add pkg/a.py")
+
+    # 1) 暂存区 git mv 重命名后，--head HEAD 必须从提交 blob 校验旧路径 pkg/a.py，不得因旧路径离盘崩溃
+    _git(repo, "mv", "pkg/a.py", "pkg/b.py")
+    assert changed_python_files(base, head="HEAD", root=repo) == ["pkg/a.py"]
+    assert check_format(base, head="HEAD", root=repo) == 0
+
+    # 2) --root 传入仓库子目录（如 repo/pkg）时归一化至 Git 顶层，不出现 pkg/pkg/... 读盘失败
+    assert check_format(base, head="HEAD", root=repo / "pkg") == 0
+    assert check_format(base, root=repo / "pkg") == 0
+
+    # 3) 仓库内含 .py 符号链接（mode 120000）时跳过，不把链接目标路径喂给 ruff 导致语法错误
+    _git(repo, "commit", "-m", "commit rename")
+    # 直接通过 git update-index 写入 120000 符号链接对象，兼容无符号链接权限的 Windows 环境
+    link_target_proc = subprocess.run(
+        ["git", "hash-object", "-w", "--stdin"],
+        cwd=repo,
+        input="../pkg/b.py",
+        text=True,
+        encoding="utf-8",
+        capture_output=True,
+        check=True,
+    )
+    _git(
+        repo,
+        "update-index",
+        "--add",
+        "--cacheinfo",
+        f"120000,{link_target_proc.stdout.strip()},sub/link.py",
+    )
+    _git(repo, "commit", "-m", "add python symlink")
+    # 工作区修改后触发 --head HEAD 脏路径检查，仍须跳过 120000 符号链接返回 0
+    _write(repo, "sub/link.py", "invalid = (:\n")
+    assert "sub/link.py" not in changed_python_files(base, head="HEAD", root=repo)
+    assert check_format(base, head="HEAD", root=repo) == 0
 
 
 def test_diverged_upstream_base_uses_merge_base(tmp_path: Path) -> None:

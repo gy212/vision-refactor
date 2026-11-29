@@ -61,15 +61,20 @@ def iter_videos(
     recursive: bool = False,
     skip_keywords: tuple[str, ...] = (),
 ) -> list[Path]:
-    """列出目录下所有受支持视频后缀的文件（按路径排序）；可选递归遍历并按路径段关键词跳过。"""
+    """列出目录下所有受支持视频后缀的文件（按路径排序）；可选递归遍历并按相对子目录段关键词跳过。"""
+    if isinstance(skip_keywords, (str, bytes)):
+        raise TypeError("skip_keywords 必须为关键词序列（如 tuple[str, ...]），不能直接传字符串")
+    keywords = tuple(kw for kw in skip_keywords if kw)
     base = Path(root)
     entries = base.rglob("*") if recursive else base.iterdir()
     videos: list[Path] = []
     for path in entries:
         if not path.is_file() or path.suffix.lower() not in VIDEO_SUFFIXES:
             continue
-        if skip_keywords and any(kw and kw in part for part in path.parts for kw in skip_keywords):
-            continue
+        if keywords:
+            rel_dir_parts = path.relative_to(base).parts[:-1]
+            if any(kw in part for part in rel_dir_parts for kw in keywords):
+                continue
         videos.append(path)
     return sorted(videos)
 

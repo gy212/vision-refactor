@@ -15,6 +15,7 @@ PYTHON_PATHSPECS: tuple[str, ...] = ("*.py", "*.pyi")
 MAX_BATCH_FILES = 100
 MAX_BATCH_CHARS = 8000
 _NULL_OID_LENGTHS: frozenset[int] = frozenset({40, 64})
+_REGULAR_FILE_MODES: frozenset[str] = frozenset({"100644", "100755"})
 
 
 class CommandError(RuntimeError):
@@ -32,7 +33,17 @@ def _is_positive_int(value: int) -> bool:
 def _validate_root(root: Path) -> Path:
     if not root.is_dir():
         raise ValueError(f"Git 仓库根目录不存在或不是目录：{root}")
-    return root
+    result = _run_git(["rev-parse", "--show-toplevel"], root=root)
+    if result.returncode != 0:
+        err = result.stderr.decode("utf-8", errors="replace").strip()
+        raise CommandError(
+            f"目录不是有效的 Git 仓库：{root}（退出码 {result.returncode}）：{err}",
+            returncode=result.returncode,
+        )
+    toplevel = result.stdout.decode("utf-8").strip()
+    if not toplevel:
+        raise ValueError(f"无法解析 Git 仓库顶层目录：{root}")
+    return Path(toplevel)
 
 
 def _validate_ref_token(ref: str, *, label: str) -> str:
@@ -84,10 +95,10 @@ def _resolve_treeish(ref: str, *, label: str, root: Path) -> str:
 
 def resolve_base(base: str, *, root: Path = ROOT) -> str:
     """解析并校验 Git 比较基线；全 0 SHA（40/64 位首次推送）自动改用 Git 空树对象。"""
-    _validate_root(root)
+    repo_root = _validate_root(root)
     clean = _validate_ref_token(base, label="Git 比较基线")
     if len(clean) in _NULL_OID_LENGTHS and set(clean) == {"0"}:
-        result = _run_git(["hash-object", "-t", "tree", "--stdin"], root=root, input_bytes=b"")
+        result = _run_git(["hash-object", "-t", "tree", "--stdin"], root=repo_root, input_bytes=b"")
         if result.returncode != 0:
             err = result.stderr.decode("utf-8", errors="replace").strip()
             raise CommandError(
@@ -95,7 +106,7 @@ def resolve_base(base: str, *, root: Path = ROOT) -> str:
                 returncode=result.returncode,
             )
         return result.stdout.decode("utf-8").strip()
-    return _resolve_treeish(clean, label="Git 比较基线", root=root)
+    return _resolve_treeish(clean, label="Git 比较基线", root=repo_root)
 
 
 def _effective_diff_base(
@@ -129,31 +140,50 @@ def _effective_diff_base(
     )
 
 
+def _parse_regular_raw_diff(stdout: bytes) -> list[str]:
+    """解析 ``git diff --raw -z --no-renames`` 输出，仅保留普通文件（100644/100755）。"""
+    tokens = stdout.split(b"\0")
+    paths: list[str] = []
+    idx = 0
+    while idx + 1 < len(tokens):
+        header_raw = tokens[idx]
+        path_raw = tokens[idx + 1]
+        idx += 2
+        if not header_raw or not path_raw:
+            continue
+        fields = header_raw.decode("utf-8", errors="replace").lstrip(":").split()
+        if len(fields) >= 2 and fields[1] in _REGULAR_FILE_MODES:
+            paths.append(path_raw.decode("utf-8"))
+    return paths
+
+
 def changed_python_files(
     base: str,
     *,
     head: str | None = None,
     root: Path = ROOT,
 ) -> list[str]:
-    """返回相对 ``base`` 新增、复制、修改或重命名的 ``.py`` / ``.pyi`` 路径（排除删除）。"""
-    _validate_root(root)
-    resolved_base = resolve_base(base, root=root)
+    """返回相对 ``base`` 新增、复制、修改或类型变为普通文件的 ``.py`` / ``.pyi`` 路径（排除删除、符号链接与 gitlink）。"""
+    repo_root = _validate_root(root)
+    resolved_base = resolve_base(base, root=repo_root)
     resolved_head = (
-        _resolve_treeish(head, label="比较终点 --head", root=root) if head is not None else None
+        _resolve_treeish(head, label="比较终点 --head", root=repo_root)
+        if head is not None
+        else None
     )
-    diff_base = _effective_diff_base(resolved_base, resolved_head=resolved_head, root=root)
-    args = ["diff", "--name-only", "-z", "--diff-filter=ACMR", diff_base]
+    diff_base = _effective_diff_base(resolved_base, resolved_head=resolved_head, root=repo_root)
+    args = ["diff", "--raw", "-z", "--no-renames", "--diff-filter=ACMRT", diff_base]
     if resolved_head is not None:
         args.append(resolved_head)
     args.extend(["--", *PYTHON_PATHSPECS])
-    result = _run_git(args, root=root)
+    result = _run_git(args, root=repo_root)
     if result.returncode != 0:
         err = result.stderr.decode("utf-8", errors="replace").strip()
         raise CommandError(
             f"git diff 执行失败（退出码 {result.returncode}）：{err}",
             returncode=result.returncode,
         )
-    return [raw.decode("utf-8") for raw in result.stdout.split(b"\0") if raw]
+    return _parse_regular_raw_diff(result.stdout)
 
 
 def iter_path_batches(
@@ -191,7 +221,7 @@ def _merge_exit_code(current: int, new: int) -> int:
 
 def _dirty_python_paths(resolved_head: str, *, root: Path) -> set[str]:
     result = _run_git(
-        ["diff", "--name-only", "-z", resolved_head, "--", *PYTHON_PATHSPECS],
+        ["diff", "--name-only", "-z", "--no-renames", resolved_head, "--", *PYTHON_PATHSPECS],
         root=root,
     )
     if result.returncode != 0:
@@ -249,19 +279,22 @@ def check_format(
         raise ValueError(f"max_files 必须为正整数，收到：{max_files!r}")
     if not _is_positive_int(max_chars):
         raise ValueError(f"max_chars 必须为正整数，收到：{max_chars!r}")
-    paths = changed_python_files(base, head=head, root=root)
+    repo_root = _validate_root(root)
+    paths = changed_python_files(base, head=head, root=repo_root)
     if not paths:
         print("No changed Python files to format-check.")
         return 0
 
     resolved_head = (
-        _resolve_treeish(head, label="比较终点 --head", root=root) if head is not None else None
+        _resolve_treeish(head, label="比较终点 --head", root=repo_root)
+        if head is not None
+        else None
     )
     if resolved_head is None:
         disk_paths = paths
         blob_paths: list[str] = []
     else:
-        dirty = _dirty_python_paths(resolved_head, root=root)
+        dirty = _dirty_python_paths(resolved_head, root=repo_root)
         disk_paths = [path for path in paths if path not in dirty]
         blob_paths = [path for path in paths if path in dirty]
 
@@ -269,7 +302,7 @@ def check_format(
     for batch in iter_path_batches(disk_paths, max_files=max_files, max_chars=max_chars):
         result = subprocess.run(
             [python_executable, "-m", "ruff", "format", "--check", "--diff", "--", *batch],
-            cwd=root,
+            cwd=repo_root,
             check=False,
         )
         exit_code = _merge_exit_code(exit_code, result.returncode)
@@ -279,7 +312,7 @@ def check_format(
             rc = _check_committed_blob(
                 resolved_head,
                 rel_path,
-                root=root,
+                root=repo_root,
                 python_executable=python_executable,
             )
             exit_code = _merge_exit_code(exit_code, rc)
