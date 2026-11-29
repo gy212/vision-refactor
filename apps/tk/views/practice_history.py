@@ -13,6 +13,8 @@ from typing import Any
 from core.evaluation import ACTIONS, STATE_LABELS
 from core.reporting import REVIEW_LABELS, format_fusion, format_report
 
+from apps.tk.views.widgets import focus_window
+
 _RETENTION_NOTE = (
     "已存副本与结果从首次导入/分析起保留14天；重分析不延长。外部原视频不由此模块删除。"
 )
@@ -131,7 +133,7 @@ class HistoryWindow:
             return False
 
     def lift(self) -> None:
-        self.window.lift()
+        focus_window(self.window)
 
     def destroy(self) -> None:
         self.window.destroy()

@@ -398,3 +398,56 @@ def test_scorebook_flush_does_not_overwrite_with_stale_snapshot(tmp_path: Path) 
     # 两行综合分都应在文件中
     percents = {int(r[4]) for r in data_rows if r[4] not in (None, "")}
     assert percents == {80, 90}
+
+
+def test_scorebook_sanitizes_control_chars_and_close_all_always_closes(tmp_path: Path) -> None:
+    from openpyxl import load_workbook
+    from core.workflows import ScorebookRegistry
+
+    # 1) error_message 含 ANSI/控制字符时自动清洗，不触发 openpyxl IllegalCharacterError 且台账正常关闭
+    path = tmp_path / "ctrl_scores.xlsx"
+    book = ExamScorebook(path=path, throttle_s=0.0)
+    book.load_candidates([ExamCandidate(1, "S1", "甲")])
+    book.update_row(
+        book.rows[0],
+        status="failed",
+        error_code="ffmpeg_failed",
+        error_message="err:\x1b[31mboom\x00\x07",
+    )
+    registry = ScorebookRegistry()
+    registry.register("run-ctrl", book)
+    registry.close_all()
+    assert book.write_error is None
+    wb = load_workbook(path)
+    ws = wb.active
+    rows = list(ws.iter_rows(min_row=2, values_only=True))
+    wb.close()
+    assert len(rows) == 1
+    assert "\x1b" not in str(rows[0][8]) and "boom" in str(rows[0][8])
+
+    # 2) flush 抛非 OSError 异常时，ScorebookRegistry.close_all 仍在 finally 中无条件关闭台账
+    closed_calls: list[bool] = []
+
+    class _FlakyBook:
+        rows: list = []
+
+        def flush(self) -> None:
+            raise RuntimeError("flush exploded")
+
+        def close(self) -> None:
+            closed_calls.append(True)
+
+    reg2 = ScorebookRegistry()
+    reg2.register("run-flaky", _FlakyBook())  # type: ignore[arg-type]
+    reg2.close_all()
+    assert closed_calls == [True]
+
+    # 3) 自定义 write_fn 抛非 OSError 异常时记录 write_error 且后台写盘线程不猝死失管
+    def broken_write(_p: Path, _rows: list) -> None:
+        raise ValueError("serialization error")
+
+    bad_book = ExamScorebook(path=tmp_path / "bad.xlsx", write_fn=broken_write, throttle_s=0.0)
+    bad_book.load_candidates([ExamCandidate(1, "S2", "乙")])
+    bad_book.flush()
+    assert bad_book.write_error and "serialization error" in bad_book.write_error
+    bad_book.close()

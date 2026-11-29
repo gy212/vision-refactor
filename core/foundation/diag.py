@@ -51,7 +51,7 @@ def format_line(name: str, fields: dict[str, Any], ts: datetime | None = None) -
 
 
 def _write(line: str, stream: TextIO | None) -> None:
-    if stream is not None:
+    if stream is not None and not stream.closed:
         stream.write(line + "\n")
         stream.flush()
         return
@@ -66,4 +66,7 @@ def event(name: str, **fields: Any) -> None:
         with _lock:
             _write(line, sys.stderr)
     except Exception:
-        _logger.debug("诊断事件写入失败：%s", name, exc_info=True)
+        try:
+            _logger.debug("诊断事件写入失败：%s", name, exc_info=True)
+        except (OSError, ValueError):
+            return

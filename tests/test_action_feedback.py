@@ -76,9 +76,7 @@ def pose_series(n=32):
 
 
 def result(action="front_straight", stance="left"):
-    return evaluate_series(
-        action, stance, {"front": pose_series(), "side": pose_series()}
-    )
+    return evaluate_series(action, stance, {"front": pose_series(), "side": pose_series()})
 
 
 def fake_analyzer(action, stance, front, side, **kwargs):
@@ -102,17 +100,11 @@ def test_catalog_covers_phases_sides_sources_and_no_scores(action):
     assert all(c["source"] and c["standard"] and c["bodyPart"] for c in checks)
     assert all("score" not in c and "penalty" not in c for c in checks)
     right = build_checks(action, "right")
-    assert next(c for c in checks if c["code"] == "stance_elbow")["bodyPart"].endswith(
-        "（左）"
-    )
-    assert next(c for c in right if c["code"] == "stance_elbow")["bodyPart"].endswith(
-        "（右）"
-    )
+    assert next(c for c in checks if c["code"] == "stance_elbow")["bodyPart"].endswith("（左）")
+    assert next(c for c in right if c["code"] == "stance_elbow")["bodyPart"].endswith("（右）")
     if action.endswith("combo"):
         segments = list(
-            dict.fromkeys(
-                c["segment"] for c in checks if c["phase"] in {"motion", "finish"}
-            )
+            dict.fromkeys(c["segment"] for c in checks if c["phase"] in {"motion", "finish"})
         )
         assert segments[0].startswith("front_") and segments[1].startswith("rear_")
 
@@ -126,9 +118,7 @@ def test_rules_use_selected_front_arm_and_run_all_stance_checks():
     assert get(left, "stance_elbow")["status"] == "candidate"
     assert get(right, "stance_elbow")["status"] == "not_observed"
     # D-3：拳峰高度、站距按原正式规则的相对量判定，不再待定。
-    assert (
-        get(left, "stance_height")["status"] == "candidate"
-    )  # 前手腕低于鼻尖 1 倍躯干长
+    assert get(left, "stance_height")["status"] == "candidate"  # 前手腕低于鼻尖 1 倍躯干长
     assert get(left, "stance_width")["status"] == "candidate"  # 踝距/肩宽 = 1.5
     assert get(left, "stance_width")["fusion"]["method"] == "primary_view"
     assert left["backend"] == "mediapipe" and left["delegate"] == "cpu"
@@ -156,9 +146,7 @@ def test_missing_landmarks_or_view_or_motion_are_not_a_pass():
     assert data["needsRerecord"]
     assert all(c["status"] == "unable" for c in data["checks"])
     data = result()
-    assert all(
-        c["status"] == "unable" for c in data["checks"] if c["phase"] == "motion"
-    )
+    assert all(c["status"] == "unable" for c in data["checks"] if c["phase"] == "motion")
 
 
 def _check(data, code="stance_elbow", phase="start"):
@@ -197,9 +185,7 @@ def test_primary_view_is_not_overridden_by_old_fusion_weights():
     weights = _default_front_weights()
     weights["stance"]["stance_elbow"] = 0.99
     cfg = FeedbackConfig(front_weights=weights)
-    check = _check(
-        evaluate_series("stance", "left", {"front": front, "side": side}, cfg)
-    )
+    check = _check(evaluate_series("stance", "left", {"front": front, "side": side}, cfg))
     assert check["status"] == "candidate"
     assert check["fusion"]["effectiveWeights"] == {"side": 1.0}
 
@@ -278,9 +264,7 @@ def test_movement_windows_require_return_and_keep_observed_segments():
     assert "不完整" in diagnostics["reason"]
     assert ("front_straight", "finish") in reversed_windows
     assert ("rear_straight", "finish") in reversed_windows
-    series["valid_mask"][10, 15] = (
-        False  # 短暂漏点保留原无效标记，可以识别前后已观测到的运动。
-    )
+    series["valid_mask"][10, 15] = False  # 短暂漏点保留原无效标记，可以识别前后已观测到的运动。
     assert ("front_straight", "motion") in phase_windows(
         series, "straight_combo", "left", FeedbackConfig()
     )
@@ -303,9 +287,7 @@ def test_actual_video_sampling_uses_pipeline_and_does_not_repeat_lost_pose(tmp_p
             calls.append(timestamp_ms)
             if len(calls) == 2:
                 return None, []
-            return [
-                SimpleNamespace(x=0.5, y=0.5, z=0, visibility=1) for _ in range(33)
-            ], []
+            return [SimpleNamespace(x=0.5, y=0.5, z=0, visibility=1) for _ in range(33)], []
 
         def close(self):
             closed.append(True)
@@ -326,9 +308,7 @@ def test_actual_video_sampling_uses_pipeline_and_does_not_repeat_lost_pose(tmp_p
 
 
 @pytest.mark.parametrize("variant", ["lite", "full", "heavy"])
-def test_feedback_pipeline_uses_selected_cpu_model_without_hands(
-    monkeypatch, tmp_path, variant
-):
+def test_feedback_pipeline_uses_selected_cpu_model_without_hands(monkeypatch, tmp_path, variant):
     (tmp_path / f"pose_landmarker_{variant}.task").write_bytes(b"fixture")
     monkeypatch.setattr(practice_mod, "models_dir", lambda: tmp_path)
     captured = []
@@ -337,27 +317,19 @@ def test_feedback_pipeline_uses_selected_cpu_model_without_hands(
     monkeypatch.setattr(engine, "PoseEngine", lambda **kw: captured.append(kw))
     _pipeline(FeedbackConfig(pose_variant=variant))
     config = captured[0]["cfg"]
-    assert (
-        config.pose_variant == variant
-        and config.delegate == "cpu"
-        and not config.enable_hands
-    )
+    assert config.pose_variant == variant and config.delegate == "cpu" and not config.enable_hands
     assert FeedbackConfig().pose_variant == "full"
 
 
 def test_feedback_pipeline_missing_model_keeps_message(monkeypatch, tmp_path):
     monkeypatch.setattr(practice_mod, "models_dir", lambda: tmp_path)
-    with pytest.raises(
-        FileNotFoundError, match="缺少 MediaPipe heavy，请在设置的模型管理中安装。"
-    ):
+    with pytest.raises(FileNotFoundError, match="缺少 MediaPipe heavy，请在设置的模型管理中安装。"):
         _pipeline(FeedbackConfig(pose_variant="heavy"))
 
 
 def test_completed_hip_turn_and_arm_swing_are_not_missing_actions():
     series = pose_series(32)
-    series["landmarks"][8:16, 27, 1] -= np.array(
-        [0.10, 0.18, 0.24, 0.24, 0.22, 0.18, 0.12, 0.08]
-    )
+    series["landmarks"][8:16, 27, 1] -= np.array([0.10, 0.18, 0.24, 0.24, 0.22, 0.18, 0.12, 0.08])
     series["landmarks"][8:16, 25, 1] -= 0.12
     series["landmarks"][8:16, 31, 1] -= 0.20
     series["landmarks"][8:16, 15, :2] = (0.40, 0.60)  # 同侧臂下伸甩臂（180°）
@@ -367,12 +339,8 @@ def test_completed_hip_turn_and_arm_swing_are_not_missing_actions():
     for c in data["checks"]:
         if c["code"] in {"hip_turn", "arm_swing"}:
             by_code.setdefault(c["code"], []).append(c)
-    assert by_code["arm_swing"] and all(
-        c["status"] == "not_observed" for c in by_code["arm_swing"]
-    )
-    assert by_code["hip_turn"] and all(
-        c["status"] == "not_observed" for c in by_code["hip_turn"]
-    )
+    assert by_code["arm_swing"] and all(c["status"] == "not_observed" for c in by_code["arm_swing"])
+    assert by_code["hip_turn"] and all(c["status"] == "not_observed" for c in by_code["hip_turn"])
 
 
 def test_personal_history_review_export_reanalysis_and_retention(tmp_path):
@@ -425,7 +393,7 @@ def test_cancel_failure_and_invalid_path_never_publish_history(tmp_path):
 
 
 def test_real_tk_panel_background_analysis_history_and_identity_switch(tmp_path):
-    import tkinter as tk
+    tk = pytest.importorskip("tkinter")
     from apps.tk.views import PracticeControls
 
     root = tk.Tk()
@@ -450,9 +418,7 @@ def test_real_tk_panel_background_analysis_history_and_identity_switch(tmp_path)
     identity = controls.identity()
     try:
         controls.analysis.start(
-            lambda: controls.history().add(
-                identity, source, None, analyzer=fake_analyzer
-            )
+            lambda: controls.history().add(identity, source, None, analyzer=fake_analyzer)
         )
         deadline = time.monotonic() + 5
         while controls.busy and time.monotonic() < deadline:
@@ -467,10 +433,7 @@ def test_real_tk_panel_background_analysis_history_and_identity_switch(tmp_path)
         root.update()
         assert controls.history_window.check_tree.get_children()
         controls.student_id.set("002")
-        assert (
-            controls.current is None
-            and str(controls.export_button.cget("state")) == "disabled"
-        )
+        assert controls.current is None and str(controls.export_button.cget("state")) == "disabled"
     finally:
         controls.close()
         root.destroy()
@@ -488,16 +451,12 @@ def test_late_cancel_does_not_write_or_replace_result(tmp_path):
         return fake_analyzer(*args, **kwargs)
 
     with pytest.raises(InterruptedError):
-        store.add(
-            identity, source, None, analyzer=cancel_after_inference, stopped=stop.is_set
-        )
+        store.add(identity, source, None, analyzer=cancel_after_inference, stopped=stop.is_set)
     assert store.list("001") == []
     stop.clear()
     saved = store.add(identity, source, None, analyzer=fake_analyzer)
     with pytest.raises(InterruptedError):
-        store.reanalyze(
-            saved["id"], analyzer=cancel_after_inference, stopped=stop.is_set
-        )
+        store.reanalyze(saved["id"], analyzer=cancel_after_inference, stopped=stop.is_set)
     assert store.get(saved["id"])["revision"] == 1
 
 
@@ -511,17 +470,13 @@ def test_practice_judges_identity_bound_at_recording_start(waiting, tmp_path):
     current = {"identity": identity}
     practice = PracticeSession(lambda: current["identity"])
     practice.handle("start", now=0.0, session_ready=True)
-    assert [c.kind for c in practice.handle("enter_stable", now=1.0)] == [
-        "BEGIN_SEGMENT"
-    ]
+    assert [c.kind for c in practice.handle("enter_stable", now=1.0)] == ["BEGIN_SEGMENT"]
     practice.handle(
         "record_started",
         now=1.0,
         segment=SimpleNamespace(segment_id="seg", directory=tmp_path),
     )
-    current["identity"] = validate_identity(
-        "someone_else", "", "rear_low_kick", "right"
-    )
+    current["identity"] = validate_identity("someone_else", "", "rear_low_kick", "right")
     practice.handle("end")
     front, side = tmp_path / "front.mp4", tmp_path / "side.mp4"
     front.write_bytes(b"x")
@@ -603,9 +558,7 @@ def test_fast_combo_shared_timing_keeps_independent_measurements_and_masks():
         for c in data["checks"]
         if c["code"] == "shoulder_level" and c["segment"] == "front_straight"
     )
-    assert (
-        check["status"] == "unable"
-    )  # 时间段可共享，主判画面缺少髋点，不能从另一面借。
+    assert check["status"] == "unable"  # 时间段可共享，主判画面缺少髋点，不能从另一面借。
     assert "侧面" in check["reason"] and "有效帧不足" in check["reason"]
 
 
@@ -642,9 +595,9 @@ def test_small_front_motion_gets_side_timing_in_practice_exam_and_paired_batch(
     raws = {"front": raw(front, "front"), "side": raw(side, "side")}
     practice = next(
         c
-        for c in evaluate_series(
-            "straight_combo", "left", {"front": front, "side": side}, cfg
-        )["checks"]
+        for c in evaluate_series("straight_combo", "left", {"front": front, "side": side}, cfg)[
+            "checks"
+        ]
         if c["id"] == check_id
     )
     practice_side = next(m for m in practice["measurements"] if m["view"] == "side")
@@ -655,10 +608,7 @@ def test_small_front_motion_gets_side_timing_in_practice_exam_and_paired_batch(
         tpls = {v: [tmp_path / v / f"{n}.npz"] for v, n in names.items()}
 
         def compare(templates, video, **_kwargs):
-            return [
-                SimpleNamespace(score=0.8, start_frame=0, end_frame=79)
-                for _ in templates
-            ]
+            return [SimpleNamespace(score=0.8, start_frame=0, end_frame=79) for _ in templates]
 
         res = exam_pool.score_exam_pools(
             tpls["front"],
@@ -760,9 +710,7 @@ def test_shared_timestamps_are_not_guessed_from_separate_peak_detections():
     revised = evaluate_series("straight_combo", "left", {"front": front, "side": side})
     for view in ("front", "side"):
         observed = lambda result: [
-            stage
-            for stage in result["phaseWindows"][view]
-            if stage["segment"] != "stance"
+            stage for stage in result["phaseWindows"][view] if stage["segment"] != "stance"
         ]
         assert observed(revised) == observed(data)
     assert revised["diagnostics"]["front"]["eventDetails"] == []
@@ -782,9 +730,7 @@ def test_target_view_motion_does_not_replace_shared_source_result():
 
 def test_1080p_30fps_analysis_keeps_every_frame(tmp_path):
     path = tmp_path / "full-resolution.avi"
-    writer = cv2.VideoWriter(
-        str(path), cv2.VideoWriter_fourcc(*"MJPG"), 30, (1920, 1080)
-    )
+    writer = cv2.VideoWriter(str(path), cv2.VideoWriter_fourcc(*"MJPG"), 30, (1920, 1080))
     assert writer.isOpened()
     try:
         for _ in range(12):
@@ -810,7 +756,7 @@ def test_1080p_30fps_analysis_keeps_every_frame(tmp_path):
 
 def test_real_tk_invalid_config_reports_analysis_not_started(tmp_path, monkeypatch):
     """feedback_config.json 损坏：analyze_recording 报错并返回 False，修好后重试能真正启动。"""
-    import tkinter as tk
+    tk = pytest.importorskip("tkinter")
     import apps.tk.controllers.practice_analysis as panel
     from apps.tk.views import PracticeControls
 
@@ -839,11 +785,7 @@ def test_real_tk_invalid_config_reports_analysis_not_started(tmp_path, monkeypat
     try:
         monkeypatch.setattr(panel, "load_feedback_config", broken_config)
         assert controls.analyze_recording(controls.identity(), source, None) is False
-        assert (
-            messages == ["feedback_config.json 格式错误"]
-            and busy == []
-            and not controls.busy
-        )
+        assert messages == ["feedback_config.json 格式错误"] and busy == [] and not controls.busy
         monkeypatch.undo()
         monkeypatch.setattr(panel, "analyze_feedback", fake_analyzer)
         assert controls.analyze_recording(controls.identity(), source, None) is True
@@ -859,7 +801,7 @@ def test_real_tk_invalid_config_reports_analysis_not_started(tmp_path, monkeypat
 
 
 def test_real_tk_evidence_frames_and_model_choice(tmp_path, monkeypatch):
-    import tkinter as tk
+    tk = pytest.importorskip("tkinter")
     import apps.tk.controllers.practice_analysis as panel
     from apps.tk.views import PracticeControls
 
@@ -882,9 +824,7 @@ def test_real_tk_evidence_frames_and_model_choice(tmp_path, monkeypatch):
     try:
         source = video(tmp_path / "source.avi", frames=32)
         side = video(tmp_path / "side.avi", frames=32)
-        saved = controls.history().add(
-            controls.identity(), source, side, analyzer=fake_analyzer
-        )
+        saved = controls.history().add(controls.identity(), source, side, analyzer=fake_analyzer)
         controls.set_current(saved)
         controls.open_history()
         root.update()
@@ -911,9 +851,7 @@ def test_real_tk_evidence_frames_and_model_choice(tmp_path, monkeypatch):
         analyze = controls.analysis.analyzer(controls.analysis_model.get())
         controls.analysis_model.set("Full（精细分析）")
         analyze()
-        assert (
-            captured[0].pose_variant == "lite"
-        )  # 主线程选择快照，不在工作线程读取Tk变量。
+        assert captured[0].pose_variant == "lite"  # 主线程选择快照，不在工作线程读取Tk变量。
     finally:
         controls.close()
         root.destroy()
@@ -973,7 +911,4 @@ def test_front_only_check_does_not_require_the_other_view(other_state, low):
     assert {m["view"] for m in check["measurements"]} == {"front"}
     assert all(ref.startswith("front:") for ref in check["evidence"])
     front["valid_mask"][:] = False
-    assert (
-        _check(evaluate_series("stance", "left", views), "stance_height")["status"]
-        == "unable"
-    )
+    assert _check(evaluate_series("stance", "left", views), "stance_height")["status"] == "unable"

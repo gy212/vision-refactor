@@ -150,9 +150,7 @@ def test_settings_state_texts(monkeypatch):
     assert model_state(spec, True) == ("● 使用中  已安装 (9.4 MB)", "重新下载")
     assert model_state(hand, False) == ("未安装", "下载")
     summary = current_summary("full", True, {"pose_full", "hand"}, [spec, hand])
-    assert summary.startswith(
-        "姿态模型：full　手部检测：开启\nPose Full（已就绪）\nHand（缺失）"
-    )
+    assert summary.startswith("姿态模型：full　手部检测：开启\nPose Full（已就绪）\nHand（缺失）")
     assert summary.endswith("请在下方下载后再使用。")
 
 
@@ -174,9 +172,10 @@ def test_settings_download_reports_failures_and_reenables_buttons():
     names = [c[0] for c in view.calls]
     assert ("set_status", "完成 1 个，1 个失败。") in view.calls
     assert ("show_download_errors", "- B: 网络不通") in view.calls
-    assert names[-2:] == ["refresh_states", "set_buttons_enabled"] and view.calls[
-        -1
-    ] == ("set_buttons_enabled", True)
+    assert names[-2:] == ["refresh_states", "set_buttons_enabled"] and view.calls[-1] == (
+        "set_buttons_enabled",
+        True,
+    )
 
 
 def test_dialogs_build_and_close_on_real_tk(monkeypatch):
@@ -219,11 +218,33 @@ def test_dialogs_build_and_close_on_real_tk(monkeypatch):
         )
         compare.reset_scores()
         assert compare.last_score is None
-        settings = SettingsDialog(
-            root, dispatcher.post, current_pose="lite", hands_enabled=False
+
+        # 模态文件框挂起期间关闭比对窗，返回后检查 is_open() 不抛 TclError 且不改控件
+        def close_and_return_video(**_kwargs):
+            compare.close()
+            return "late.mp4"
+
+        def close_and_return_templates(**_kwargs):
+            compare.close()
+            return ("late.npz",)
+
+        monkeypatch.setattr(
+            "apps.tk.views.compare_dialog.filedialog.askopenfilename",
+            close_and_return_video,
         )
+        compare.browse_target_btn.invoke()
+        assert not compare.is_open()
+
+        compare_tpl = CompareDialog(root, dispatcher.post, open_builder=lambda cb: cb([]))
+        monkeypatch.setattr(
+            "apps.tk.views.compare_dialog.filedialog.askopenfilenames",
+            close_and_return_templates,
+        )
+        compare_tpl.add_tpl_btn.invoke()
+        assert not compare_tpl.is_open()
+
+        settings = SettingsDialog(root, dispatcher.post, current_pose="lite", hands_enabled=False)
         assert "姿态模型：lite　手部检测：关闭" in settings.current_model_var.get()
-        compare._on_close()
         settings._on_close()
         # 窗口关后投递的回调被丢弃，不碰已销毁的控件
         compare.controller._post(lambda: compare.set_status("late"))

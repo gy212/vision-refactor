@@ -13,11 +13,12 @@ from __future__ import annotations
 
 from queue import Queue
 from threading import Event, Lock
-import tkinter as tk
-from tkinter import ttk
 from types import SimpleNamespace
 from unittest.mock import Mock, call
 import pytest
+
+tk = pytest.importorskip("tkinter")
+from tkinter import ttk  # noqa: E402
 
 from apps.tk.controllers import practice as practice_mod
 from apps.tk.views import practice_controls as controls_mod

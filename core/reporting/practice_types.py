@@ -219,5 +219,5 @@ def format_local_datetime(iso_str: str) -> str:
         hours = int(offset.total_seconds() // 3600) if offset else 0
         tz_str = f"UTC{hours:+d}" if hours != 0 else "UTC"
         return local_dt.strftime("%Y-%m-%d %H:%M:%S") + f" ({tz_str})"
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError, OSError):
         return str(iso_str)

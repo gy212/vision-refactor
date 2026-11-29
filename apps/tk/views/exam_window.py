@@ -16,6 +16,7 @@ from core.workflows import ExamResultRow, write_import_template
 
 from apps.tk.controllers.exam import ExamController, ExamHost
 from apps.tk.controllers.exam_rules import row_values
+from apps.tk.views.widgets import focus_window
 
 _logger = logging.getLogger(__name__)
 
@@ -152,7 +153,7 @@ class ExamWindow:
             self.controller.export(path)
 
     def lift(self) -> None:
-        self.win.lift()
+        focus_window(self.win)
 
     # ------------------------------------------------------------------ ExamView
     def info(self, title: str, text: str) -> None:

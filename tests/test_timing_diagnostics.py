@@ -98,8 +98,17 @@ def test_legacy_missing_event_data_is_not_fabricated():
     assert lines == ["时间对应：录像时间。"]
     lines = format_timing_diagnostics({"front": {"eventDetails": []}}, {})
     assert lines == ["正面独立检测：0次。"]
-    # 非法/布尔/非有限数值偏移与事件时刻不得伪造或输出 nan/inf/1.000秒。
-    for bad in ("invalid", True, np.bool_(True), float("nan"), float("inf"), np.float32("nan")):
+    # 非法/布尔/非有限/超大整数偏移与事件时刻不得伪造或抛 OverflowError。
+    for bad in (
+        "invalid",
+        True,
+        np.bool_(True),
+        float("nan"),
+        float("inf"),
+        np.float32("nan"),
+        10**400,
+        -(10**400),
+    ):
         lines = format_timing_diagnostics(
             {
                 "front": {

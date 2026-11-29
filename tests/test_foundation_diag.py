@@ -98,3 +98,33 @@ def test_event_never_raises(monkeypatch):
     assert diag.event("finalize.state", stage="write") is None
     assert len(attempts) == 1
     assert "event=finalize.state" in attempts[0] and "stage=write" in attempts[0]
+
+
+def test_event_handles_closed_stderr_and_debug_closed_stream_handler(monkeypatch, tmp_path):
+    import logging
+
+    closed = io.StringIO()
+    closed.close()
+    monkeypatch.setattr(sys, "stderr", closed)
+    monkeypatch.setattr(paths, "repo_root", lambda: tmp_path)
+
+    # 1) stderr 已关闭时自动改写 desktop.log
+    assert diag.event("probe.fallback", ok=True) is None
+    lines = (tmp_path / "desktop.log").read_text(encoding="utf-8").splitlines()
+    assert len(lines) == 1 and _parse(lines[0])["event"] == "probe.fallback"
+
+    # 2) 连 desktop.log 也写入失败且根 Logger 挂有已关闭的 DEBUG StreamHandler 时，ValueError 不得逃逸
+    bad_root = tmp_path / "blocked"
+    (bad_root / "desktop.log").mkdir(parents=True)
+    monkeypatch.setattr(paths, "repo_root", lambda: bad_root)
+    handler = logging.StreamHandler(closed)
+    handler.setLevel(logging.DEBUG)
+    root_logger = logging.getLogger()
+    old_level = root_logger.level
+    root_logger.addHandler(handler)
+    root_logger.setLevel(logging.DEBUG)
+    try:
+        assert diag.event("probe.double_fail") is None
+    finally:
+        root_logger.removeHandler(handler)
+        root_logger.setLevel(old_level)

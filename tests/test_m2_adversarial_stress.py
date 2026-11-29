@@ -18,13 +18,14 @@ from queue import Empty, Queue
 import random
 import threading
 import time
-import tkinter as tk
-from tkinter import ttk
 from types import SimpleNamespace
 from unittest.mock import MagicMock, Mock, call
 import numpy as np
-from PIL import Image, ImageTk
 import pytest
+
+tk = pytest.importorskip("tkinter")
+from tkinter import ttk  # noqa: E402
+from PIL import Image, ImageTk  # noqa: E402
 
 from apps.tk.controllers import practice as practice_mod
 from apps.tk.controllers import recording as recording_mod
@@ -145,9 +146,7 @@ def make_test_app(root, student_id="001"):
         identity=lambda: {"studentId": app.window.practice.controls.student_id.get()},
     )
     app.recording.service = SimpleNamespace(state="idle")
-    app.practice.practice.segment = PracticeSegment(
-        "record_0", None, ready=True, terminal=True
-    )
+    app.practice.practice.segment = PracticeSegment("record_0", None, ready=True, terminal=True)
     app.window.left_container = MagicMock()
     app.window.preview.frame = MagicMock()
     app.window.result_panel = MagicMock()
@@ -432,9 +431,7 @@ def test_50_rapid_sequential_dispatches_out_of_order(root):
         for token in completion_order:
             rec = records[token]
             before_call_count = app.window.result_panel.set_record.call_count
-            app.practice.analysis_saved(
-                token=token, student_id="student_001", record=rec
-            )
+            app.practice.analysis_saved(token=token, student_id="student_001", record=rec)
             after_call_count = app.window.result_panel.set_record.call_count
 
             if after_call_count > before_call_count:
@@ -509,14 +506,10 @@ def test_camera_loop_150_ticks_in_result_view(root):
     store = PreviewStore(1, lambda _role: (1, 1))
     app = build_app(
         root,
-        live=FakeLive(
-            "running", preview=store, config=SimpleNamespace(dual=True, is_file=False)
-        ),
+        live=FakeLive("running", preview=store, config=SimpleNamespace(dual=True, is_file=False)),
     )
     window = app.window
-    window.show_result_page(
-        make_stress_record("student_001")
-    )  # 进入结果视图：控制区与预览隐藏
+    window.show_result_page(make_stress_record("student_001"))  # 进入结果视图：控制区与预览隐藏
     actions = window.status.actions_var
     TICKS_COUNT = 150
     gc.collect()

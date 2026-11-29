@@ -576,7 +576,9 @@ class TestMalformedRecordRobustness:
         out = render_html_report(record)
         assert "0.0fps" in out
 
-    @pytest.mark.parametrize("bad_offset", ["invalid_offset", True, float("nan"), float("inf")])
+    @pytest.mark.parametrize(
+        "bad_offset", ["invalid_offset", True, float("nan"), float("inf"), 10**400]
+    )
     def test_string_side_offset_seconds_graceful(self, bad_offset):
         record = make_html_test_record()
         record["result"]["alignment"] = {
@@ -599,3 +601,25 @@ class TestMalformedRecordRobustness:
         record["revision"] = "not_an_int"
         out = render_html_report(record)
         assert out is not None
+
+    def test_extreme_iso_datetime_and_huge_float_graceful(self):
+        from core.reporting.html.sanitize import safe_float
+        from core.reporting.practice_types import format_local_datetime
+
+        # 跨 [0001, 9999] 年界或 Windows 负纪元时间戳不得抛 OverflowError/OSError
+        for raw in (
+            "9999-12-31T23:59:59-05:00",
+            "0001-01-01T00:00:00+14:00",
+            "1900-01-01T00:00:00Z",
+        ):
+            formatted = format_local_datetime(raw)
+            assert isinstance(formatted, str) and formatted
+        record = make_html_test_record()
+        record["createdAt"] = "9999-12-31T23:59:59-05:00"
+        record["result"]["capture"]["front"]["sourceFps"] = 10**400
+        out = render_html_report(record)
+        assert "9999-12-31T23:59:59-05:00" in out
+        assert "0.0fps" in out
+        assert safe_float(10**400, 1.5) == 1.5
+        assert safe_float(float("nan"), 1.5) == 1.5
+        assert safe_float(True, 1.5) == 1.5

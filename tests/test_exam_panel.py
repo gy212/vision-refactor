@@ -391,10 +391,58 @@ def test_retest_and_start_refusal_texts() -> None:
     assert exam_mod.start_refusal(ExamSession()) == "请先导入名单"
 
 
-def test_exam_window_builds_on_real_tk() -> None:
-    import tkinter as tk
+def test_exam_host_open_focuses_open_window_and_reopens_closed_window() -> None:
+    from apps.tk.controllers.exam_host import ExamHostAdapter
+    from core.live import LiveControls
+    from core.workflows import ModeManager, ScorebookRegistry, WorkflowHost
 
+    opened: list[int] = []
+    lifted: list[int] = []
+    state = {"open": True}
+
+    class _FakeView:
+        def __init__(self, idx: int) -> None:
+            self._idx = idx
+
+        def is_open(self) -> bool:
+            return state["open"]
+
+        def lift(self) -> None:
+            lifted.append(self._idx)
+
+    def fake_open_window(_root, _host):
+        idx = len(opened) + 1
+        opened.append(idx)
+        return SimpleNamespace(controller=SimpleNamespace(view=_FakeView(idx)))
+
+    scorebooks = ScorebookRegistry()
+    adapter = ExamHostAdapter(
+        root=None,
+        workflows=WorkflowHost(scorebooks),
+        scorebooks=scorebooks,
+        modes=ModeManager(),
+        controls=LiveControls(),
+        flags=SimpleNamespace(auto_compare=False),
+        post=lambda cb: cb(),
+        session_active=lambda: False,
+        open_window=fake_open_window,
+    )
+    # 1) 首次打开创建窗口
+    adapter.open()
+    assert opened == [1] and lifted == []
+    # 2) 窗口仍在（含最小化）时直接调用 lift() 恢复聚焦，不重复建窗
+    adapter.open()
+    assert opened == [1] and lifted == [1]
+    # 3) 窗口已销毁（is_open() 为 False）时清掉旧引用并重新创建窗口
+    state["open"] = False
+    adapter.open()
+    assert opened == [1, 2] and lifted == [1]
+
+
+def test_exam_window_builds_on_real_tk() -> None:
     import pytest
+
+    tk = pytest.importorskip("tkinter")
 
     from apps.tk.views import ExamWindow
 

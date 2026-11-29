@@ -284,6 +284,8 @@ class TemplateBuilderDialog:
         if self.controller.busy:
             return
         path = picker()
+        if not self.is_open():
+            return
         self.focus()
         if not path:
             return

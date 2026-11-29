@@ -140,9 +140,14 @@ def row_to_export_values(row: ExamResultRow, action_names: list[str] | None = No
     return values
 
 
+def _sanitize_xlsx_row(values: Iterable[Any], illegal_re: Any) -> list[Any]:
+    return [illegal_re.sub("", v) if isinstance(v, str) else v for v in values]
+
+
 def write_scorebook_xlsx(path: Path | str, rows: Iterable[ExamResultRow]) -> None:
-    """同步写出成绩表（原子 replace）。调用方应处理 PermissionError。"""
+    """同步写出成绩表（原子 replace，自动过滤 Excel 非法控制字符）。调用方应处理 PermissionError。"""
     from openpyxl import Workbook
+    from openpyxl.cell.cell import ILLEGAL_CHARACTERS_RE
 
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -151,9 +156,12 @@ def write_scorebook_xlsx(path: Path | str, rows: Iterable[ExamResultRow]) -> Non
     wb = Workbook()
     ws = wb.active
     ws.title = "成绩"
-    ws.append(list(EXPORT_HEADERS) + [f"{n}分" for n in action_names])
+    headers = list(EXPORT_HEADERS) + [f"{n}分" for n in action_names]
+    ws.append(_sanitize_xlsx_row(headers, ILLEGAL_CHARACTERS_RE))
     for row in rows:
-        ws.append(row_to_export_values(row, action_names))
+        ws.append(
+            _sanitize_xlsx_row(row_to_export_values(row, action_names), ILLEGAL_CHARACTERS_RE)
+        )
 
     # 临时文件用 ASCII 名，避免部分环境下中文文件名 + 前导点的怪异行为
     with atomic_target(path) as tmp:
@@ -420,6 +428,11 @@ class ExamScorebook:
                 with self._lock:
                     self._write_error = f"scorebook_write_failed: {exc}"
                     self._dirty = not closed
+            except Exception as exc:
+                _logger.warning("成绩台账落盘异常：%s", path, exc_info=True)
+                with self._lock:
+                    self._write_error = f"scorebook_write_failed: {exc}"
+                    self._dirty = not closed
 
     def _writer_loop(self, _token: CancelToken) -> None:
         while True:
@@ -557,9 +570,13 @@ class ScorebookRegistry:
         for book in books:
             try:
                 book.flush()
-                book.close()
             except Exception:
-                _logger.warning("关闭全部台账时落盘/关闭失败", exc_info=True)
+                _logger.warning("关闭全部台账时落盘失败", exc_info=True)
+            finally:
+                try:
+                    book.close()
+                except Exception:
+                    _logger.warning("关闭全部台账时关闭线程失败", exc_info=True)
 
     def _flush_if_detached(self, scorebook: ExamScorebook) -> None:
         with self._lock:

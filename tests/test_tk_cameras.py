@@ -1,5 +1,6 @@
 # -*- coding: utf-8 -*-
 """摄像头控制器：预热规格声明、枚举结果回到 Tk 线程、偏好设备的恢复与持久化（取代 test_app_ui_lifecycle 的同名用例）。"""
+
 from __future__ import annotations
 
 import threading
@@ -7,8 +8,10 @@ from types import SimpleNamespace
 
 import pytest
 
-from apps.tk.controllers import cameras as cameras_mod
-from apps.tk.views.capture_panel import NO_SECOND_CAMERA
+pytest.importorskip("tkinter")
+
+from apps.tk.controllers import cameras as cameras_mod  # noqa: E402
+from apps.tk.views.capture_panel import NO_SECOND_CAMERA  # noqa: E402
 from core.media import CameraDevice as CameraEntry
 from core.media import CameraWarmupError, CatalogSnapshot, CaptureSpec
 from core.workflows import EXAM, PRACTICE
@@ -24,7 +27,10 @@ def _warm_app(root, *, second_label: str = "摄像头 1", entries=None):
     pool = SyncPool()
     app = build_app(root, pool=pool, live=FakeLive())
     cams = app.cameras
-    cams.entries = entries or [CameraEntry(label="摄像头 0", index=0), CameraEntry(label="摄像头 1", index=1)]
+    cams.entries = entries or [
+        CameraEntry(label="摄像头 0", index=0),
+        CameraEntry(label="摄像头 1", index=1),
+    ]
     cams.source.select_camera(0)
     app.window.capture.camera_choice_2.set(second_label)
     return app, pool
@@ -62,15 +68,17 @@ def test_every_mode_declares_1080p_require_specs(root, mode):
 
 
 def test_enumerated_device_names_are_frozen_into_specs_for_open_check(root):
-    app, pool = _warm_app(root, second_label="摄像头 1: Side", entries=[
-        CameraEntry(label="摄像头 0: Front", index=0, name="Front"),
-        CameraEntry(label="摄像头 1: Side", index=1, name="Side"),
-    ])
+    app, pool = _warm_app(
+        root,
+        second_label="摄像头 1: Side",
+        entries=[
+            CameraEntry(label="摄像头 0: Front", index=0, name="Front"),
+            CameraEntry(label="摄像头 1: Side", index=1, name="Side"),
+        ],
+    )
     app.cameras.sync_warmup()
     # V-3：打开时在采集进程内复核设备名。
-    assert pool.sync_calls == [
-        (_spec(0, expected_name="Front"), _spec(1, expected_name="Side"))
-    ]
+    assert pool.sync_calls == [(_spec(0, expected_name="Front"), _spec(1, expected_name="Side"))]
 
 
 def test_running_session_blocks_warmup_changes_unless_allowed(root):
@@ -96,22 +104,35 @@ def test_warmup_rejection_releases_and_reports_status(root):
 
 def test_process_factory_forwards_frozen_spec(monkeypatch):
     calls = []
-    monkeypatch.setattr(cameras_mod, "ProcessCamera", lambda index, **kwargs: calls.append((index, kwargs)))
+    monkeypatch.setattr(
+        cameras_mod, "ProcessCamera", lambda index, **kwargs: calls.append((index, kwargs))
+    )
     stop = threading.Event()
     cameras_mod.open_camera_process(0, width=1280, height=720, stop_event=stop)
-    assert calls == [(0, {"width": 1280, "height": 720, "stop_event": stop, "expected_name": None,
-                          "policy": "prefer"})]
+    assert calls == [
+        (
+            0,
+            {
+                "width": 1280,
+                "height": 720,
+                "stop_event": stop,
+                "expected_name": None,
+                "policy": "prefer",
+            },
+        )
+    ]
 
 
 def test_camera_enumeration_result_is_applied_only_on_tk_thread(root):
     app, _pool = _warm_app(root)
     pending: list[object] = []
-    app.cameras.service = SimpleNamespace(refresh=lambda on_done: pending.append(on_done),
-                                          prepare=lambda _specs: None)
+    app.cameras.service = SimpleNamespace(
+        refresh=lambda on_done: pending.append(on_done), prepare=lambda _specs: None
+    )
     entries = [CameraEntry(label="摄像头 9", index=9)]
     app.cameras.start_enumeration()
     assert app.cameras.enumerating.is_set()
-    pending[0](CatalogSnapshot(tuple(entries), ok=True))   # 后台线程只投递
+    pending[0](CatalogSnapshot(tuple(entries), ok=True))  # 后台线程只投递
     assert app.cameras.entries != entries
     app.ui.pump()
     assert app.cameras.entries == entries
@@ -123,7 +144,7 @@ def test_camera_enumeration_return_after_close_does_not_touch_tk(root):
     pending: list[object] = []
     app.cameras.service = SimpleNamespace(refresh=lambda on_done: pending.append(on_done))
     app.cameras.start_enumeration()
-    app.ui.close()   # 关窗：dispatcher 进入关闭态
+    app.ui.close()  # 关窗：dispatcher 进入关闭态
     pending[0](CatalogSnapshot((CameraEntry(label="摄像头 9", index=9),), ok=True))
     app.ui.pump()
     assert [entry.index for entry in app.cameras.entries] == [0, 1]
@@ -138,11 +159,14 @@ def _selection_app(root, *, preferred_primary, preferred_secondary):
 
 def test_camera_enumeration_restores_persisted_primary_and_secondary(root):
     app = _selection_app(root, preferred_primary=2, preferred_secondary=1)
-    app.cameras.apply_entries([
-        CameraEntry(label="摄像头 0", index=0),
-        CameraEntry(label="摄像头 1: Side", index=1),
-        CameraEntry(label="摄像头 2: Front", index=2),
-    ], True)
+    app.cameras.apply_entries(
+        [
+            CameraEntry(label="摄像头 0", index=0),
+            CameraEntry(label="摄像头 1: Side", index=1),
+            CameraEntry(label="摄像头 2: Front", index=2),
+        ],
+        True,
+    )
     capture = app.window.capture
     assert capture.camera_choice.get() == "摄像头 2: Front"
     assert capture.camera_choice_2.get() == "摄像头 1: Side"
@@ -164,7 +188,10 @@ def test_missing_preferred_cameras_fallback_without_forgetting_then_restore(root
 
 def test_explicit_camera_selections_are_persisted(root, monkeypatch):
     app = _selection_app(root, preferred_primary=0, preferred_secondary=None)
-    app.cameras.entries = [CameraEntry(label="摄像头 0", index=0), CameraEntry(label="摄像头 1", index=1)]
+    app.cameras.entries = [
+        CameraEntry(label="摄像头 0", index=0),
+        CameraEntry(label="摄像头 1", index=1),
+    ]
     saved: list[tuple[int | None, int | None]] = []
     monkeypatch.setattr(cameras_mod, "save_camera_selection", lambda p, s: saved.append((p, s)))
     capture = app.window.capture
@@ -183,7 +210,7 @@ def test_failed_enumeration_keeps_previous_list(root):
     app.cameras.apply_entries([], False)
     assert len(app.cameras.entries) == 2
     assert app.window.status.status_var.get() == "刷新摄像头失败，已保留原有列表。"
-    assert len(pool.sync_calls) == 1   # 仍按原选择声明预热
+    assert len(pool.sync_calls) == 1  # 仍按原选择声明预热
 
 
 def test_empty_enumeration_clears_camera_source(root):
@@ -198,10 +225,12 @@ def test_refresh_keeps_camera_warmups_while_enumerating(root):
     # V-6：刷新不再先放弃预热、等设备释放；兜底探测由 DeviceCatalog 跳过占用的设备。
     app, pool = _warm_app(root)
     refreshed: list[object] = []
-    app.cameras.service = SimpleNamespace(refresh=lambda on_done: refreshed.append(on_done), prepare=lambda _s: _never_release())
+    app.cameras.service = SimpleNamespace(
+        refresh=lambda on_done: refreshed.append(on_done), prepare=lambda _s: _never_release()
+    )
     app.cameras.refresh()
     assert len(refreshed) == 1 and pool.release_all_calls == 0
-    app.cameras.refresh()   # 枚举中忽略
+    app.cameras.refresh()  # 枚举中忽略
     assert len(refreshed) == 1
 
 

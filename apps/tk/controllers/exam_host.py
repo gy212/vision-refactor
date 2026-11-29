@@ -9,7 +9,6 @@ from __future__ import annotations
 import logging
 from collections.abc import Callable
 from pathlib import Path
-from tkinter import messagebox
 from typing import Any
 
 from core.live import LiveControls
@@ -50,14 +49,18 @@ class ExamHostAdapter:
 
     def open(self) -> None:
         if self.modes.is_active("practice"):
+            from tkinter import messagebox
+
             messagebox.showinfo("学生练习", "请先退出学生练习模式，再打开考试模式。")
             return
         if self.exam_panel is not None:
-            try:
-                self.exam_panel.view.lift()
-                return
-            except Exception:
-                _logger.debug("置顶已有考试面板失败，重新创建窗口", exc_info=True)
+            if self.exam_panel.view.is_open():
+                try:
+                    self.exam_panel.view.lift()
+                    return
+                except Exception:
+                    _logger.debug("置顶已有考试面板失败，重新创建窗口", exc_info=True)
+            self.exam_panel = None
         self.exam_panel = self._open_window(self.root, self).controller
 
     def prepare_for_app_close(self) -> None:

@@ -10,8 +10,14 @@ from core.evaluation.action_catalog import PHASES, SEGMENT_LABELS
 from core.media import VIEW_LABELS
 
 
-def _is_finite_number(value: object) -> bool:
-    return not isinstance(value, bool) and isinstance(value, Real) and math.isfinite(value)
+def _finite_float(value: object) -> float | None:
+    if isinstance(value, bool) or not isinstance(value, Real):
+        return None
+    try:
+        numeric = float(value)
+    except (OverflowError, TypeError, ValueError):
+        return None
+    return numeric if math.isfinite(numeric) else None
 
 
 def _count_text(counts: dict) -> str:
@@ -24,8 +30,8 @@ def _event_text(event: dict) -> str:
     name = SEGMENT_LABELS.get(event.get("segment", ""), event.get("segment", "动作未记录"))
     times = []
     for key, label in (("start", "开始"), ("peak", "峰值"), ("end", "结束")):
-        value = event.get(key)
-        times.append(f"{label}{value:.3f}秒" if _is_finite_number(value) else f"{label}时刻未记录")
+        numeric = _finite_float(event.get(key))
+        times.append(f"{label}{numeric:.3f}秒" if numeric is not None else f"{label}时刻未记录")
     ending = "；未观察到收回" if event.get("ending") == "held" else ""
     return f"{name}；{'，'.join(times)}{ending}"
 
@@ -118,8 +124,8 @@ def format_timing_diagnostics(diagnostics: dict, alignment: dict) -> list[str]:
             "action_peaks": "出拳峰值",
         }.get(alignment.get("method"), "对应方法未记录")
         parts = [f"时间对应：{method}"]
-        offset = alignment.get("sideOffsetSeconds")
-        if _is_finite_number(offset):
+        offset = _finite_float(alignment.get("sideOffsetSeconds"))
+        if offset is not None:
             parts.append(f"侧面时间偏移{offset:.3f}秒")
         if "reliable" in alignment:
             parts.append("可对应" if alignment["reliable"] else "存在对应限制")

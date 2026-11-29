@@ -76,14 +76,17 @@ class CompareDialog:
         self._win.protocol("WM_DELETE_WINDOW", self._on_close)
 
     def is_open(self) -> bool:
-        return bool(self._win.winfo_exists())
+        try:
+            return bool(self._win.winfo_exists())
+        except TclError:
+            return False
 
     def focus(self) -> None:
         focus_window(self._win)
 
     def close(self) -> None:
         self.controller.close()
-        if self._win.winfo_exists():
+        if self.is_open():
             self._win.destroy()
 
     # ------------------------------------------------------------------ 布局
@@ -199,8 +202,9 @@ class CompareDialog:
         path = filedialog.askopenfilename(
             title=title, filetypes=video_filetypes(), parent=self._win
         )
-        self._win.lift()
-        self._win.focus_force()
+        if not self.is_open():
+            return
+        self.focus()
         if path:
             var.set(path)
 
@@ -228,8 +232,9 @@ class CompareDialog:
             filetypes=[("模板文件", "*.npz"), ("所有文件", "*.*")],
             parent=self._win,
         )
-        self._win.lift()
-        self._win.focus_force()
+        if not self.is_open():
+            return
+        self.focus()
         for p in paths:
             self.add_template(p)
 

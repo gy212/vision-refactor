@@ -14,12 +14,15 @@
 
 _Requirements: 4.3, 5.2, 5.4, 5.6, 6.4, 6.5_
 """
+
 from __future__ import annotations
 
 import sys
 from pathlib import Path
 
 import pytest
+
+pytest.importorskip("tkinter")
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
@@ -30,6 +33,7 @@ from core.recording import RecordingController  # noqa: E402
 # ---------------------------------------------------------------------------
 # 1. RECORD_BTN_TEXT 三态文本映射（纯数据断言）
 # ---------------------------------------------------------------------------
+
 
 def test_record_btn_text_mapping():
     """RECORD_BTN_TEXT 精确映射三态到中文按钮文本（需求 5.2、5.4、5.6）。"""
@@ -47,11 +51,13 @@ def test_record_btn_text_covers_toggle_states_and_stopping():
 # 2. 三态按钮文本随 toggle 循环演进（驱动真实 RecordingController，无 Tk）
 # ---------------------------------------------------------------------------
 
+
 def _toggle_only_factory():
     """构造一个仅用于状态切换、不会真正写盘的 RecordingController。
 
     write_frame 不会在本测试中被调用，故 writer_factory 仅需占位。
     """
+
     def _never_called_factory(path, fps, size):  # pragma: no cover - 不应被调用
         raise AssertionError("writer_factory 不应在 toggle 测试中被调用")
 
@@ -105,6 +111,7 @@ def test_toggle_noop_before_session():
 # ---------------------------------------------------------------------------
 # 3. SessionController.set_running_controls 运行态 enable/disable 联动（需真实 Tk）
 # ---------------------------------------------------------------------------
+
 
 def _make_app_or_skip():
     """在隐藏的真实 Tk 根窗口上组装应用（摄像头池替身、不枚举）；无显示环境时 skip。
