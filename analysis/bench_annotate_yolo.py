@@ -14,7 +14,7 @@ import cv2
 import numpy as np
 
 from analysis.bench_annotate_metrics import round_or_none
-from core.pose import BODY_CONNECTIONS, draw_hands, find_model_spec
+from core.pose import BODY_CONNECTIONS, draw_hands, hand_model_spec, is_model_installed
 from core.pose.backends.yolo import (
     BODY_CORE_V1_VALID_INDICES,
     FrameResult,
@@ -52,11 +52,9 @@ class YoloPreviewAnnotator:
         if self.enable_hands:
             import mediapipe as mp
 
-            hand_spec = find_model_spec("hand")
-            if hand_spec is None:
-                raise RuntimeError("MEDIAPIPE_MODELS 缺少 hand 模型声明")
+            hand_spec = hand_model_spec()
             hand_path = models_dir / hand_spec.filename
-            if not hand_path.exists():
+            if not is_model_installed(hand_spec.key, directory=models_dir):
                 raise FileNotFoundError(f"Missing hand landmarker model: {hand_path}")
             self._mp = mp
             self.hand_landmarker = mp.tasks.vision.HandLandmarker.create_from_options(

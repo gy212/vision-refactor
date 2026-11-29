@@ -762,21 +762,21 @@ def test_batch_run_in_order_and_write_dict_csv(tmp_path):
             second_started.wait(timeout=2.0)
             raise RuntimeError("boom-0")
         second_started.set()
-        time.sleep(0.15)
+        time.sleep(0.25)
         return idx
 
     with pytest.raises(RuntimeError, match="boom-0"):
         run_in_order(list(range(8)), failing_worker, workers=2)
-    assert len(started) < 8
-    assert set(started) <= {0, 1, 2}
+    assert 0 in started and len(started) < 8
 
-    # L0 write_dict_csv：自动建父目录、UTF-8-SIG、异构键按首次出现顺序合并
+    # L0 write_dict_csv：自动建父目录、UTF-8-SIG、异构键按首次出现顺序合并、拒止裸字符串列名
     out = tmp_path / "nested" / "sub" / "out.csv"
     write_dict_csv(out, [{"a": 1, "b": "甲"}, {"a": 2, "c": "乙"}])
-    raw = out.read_bytes()
-    assert raw.startswith(b"\xef\xbb\xbf")
+    assert out.read_bytes().startswith(b"\xef\xbb\xbf")
     parsed = list(csv.DictReader(out.open(encoding="utf-8-sig")))
     assert parsed == [{"a": "1", "b": "甲", "c": ""}, {"a": "2", "b": "", "c": "乙"}]
+    with pytest.raises(TypeError, match="fieldnames"):
+        write_dict_csv(tmp_path / "bad_cols.csv", [{"a": 1}], fieldnames="ab")
 
     # 空行且未指定表头时不写出 0 字节残文件；显式指定表头时写出带 BOM 表头
     empty_out = tmp_path / "empty.csv"

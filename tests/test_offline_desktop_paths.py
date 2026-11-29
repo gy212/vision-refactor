@@ -64,12 +64,21 @@ def test_windows_unicode_model_uses_bytes(tmp_path, monkeypatch):
 
 
 def test_find_model_spec_and_is_model_installed(tmp_path):
-    from core.pose import find_model_spec, is_installed, is_model_installed, model_available
+    from core.pose import (
+        find_model_spec,
+        hand_model_spec,
+        is_installed,
+        is_model_installed,
+        model_available,
+        pose_model_spec,
+    )
 
     heavy = find_model_spec("pose_heavy")
     hand = find_model_spec("hand")
-    assert heavy is not None and heavy.filename == "pose_landmarker_heavy.task"
-    assert hand is not None and hand.filename == "hand_landmarker.task"
+    assert heavy is not None and heavy == pose_model_spec("heavy")
+    assert hand is not None and hand == hand_model_spec()
+    assert heavy.filename == "pose_landmarker_heavy.task"
+    assert hand.filename == "hand_landmarker.task"
     assert find_model_spec("nonexistent_model") is None
 
     assert is_model_installed("pose_heavy", directory=tmp_path) is False
@@ -95,6 +104,26 @@ def test_find_model_spec_and_is_model_installed(tmp_path):
     assert is_model_installed("pose_heavy", directory=tmp_path) is True
     assert is_installed(heavy, directory=tmp_path) is True
     assert model_available("heavy", tmp_path) is True
+
+
+def test_bench_annotate_yolo_rejects_zero_byte_hand_model(tmp_path, monkeypatch):
+    import pytest
+    from analysis import bench_annotate_yolo
+
+    monkeypatch.setattr(bench_annotate_yolo, "YoloPoseAdapter", lambda **_kw: object())
+    (tmp_path / "hand_landmarker.task").write_bytes(b"")
+    with pytest.raises(FileNotFoundError, match="hand_landmarker.task"):
+        bench_annotate_yolo.YoloPreviewAnnotator(
+            model_path=tmp_path / "yolo.pt",
+            models_dir=tmp_path,
+            device="cpu",
+            enable_hands=True,
+            imgsz=640,
+            half=False,
+            adapter_warmup=False,
+            warmup_shape=None,
+            valid_conf_thr=0.5,
+        )
 
 
 def _fake_mediapipe():
@@ -197,18 +226,23 @@ def test_create_engine_atomic_model_download_and_cleanup(tmp_path, monkeypatch):
     assert hand_zero_exc.value.model_key == "hand"
     (tmp_path / "hand_landmarker.task").unlink()
 
-    # 2) download_model 收到 Content-Length: 0 或无头空响应：抛 OSError 且不覆盖已有合法模型
+    # 2) download_model 收到 Content-Length: 0 / 带空白截断头 / 无头空响应：抛 OSError 且不覆盖已有合法模型
     lite_spec = find_model_spec("pose_lite")
     assert lite_spec is not None
-    for empty_headers in ({"Content-Length": "0"}, {}):
+    for empty_headers, body, pattern in (
+        ({"Content-Length": "0"}, b"", "为空"),
+        ({"Content-Length": " 0 "}, b"", "为空"),
+        ({}, b"", "为空"),
+        ({"Content-Length": " 100 "}, b"partial", "不完整"),
+    ):
 
-        class _EmptyOpener:
+        class _BadRespOpener:
             def open(self, req, timeout=None):
                 assert timeout == 30.0
-                return _FakeResponse(b"", headers=empty_headers)
+                return _FakeResponse(body, headers=empty_headers)
 
-        monkeypatch.setattr(urllib.request, "build_opener", lambda *_a: _EmptyOpener())
-        with pytest.raises(OSError, match="为空"):
+        monkeypatch.setattr(urllib.request, "build_opener", lambda *_a: _BadRespOpener())
+        with pytest.raises(OSError, match=pattern):
             download_model(lite_spec, directory=tmp_path)
         assert target.read_bytes() == b"valid-pose"
         assert list(tmp_path.glob("*.tmp")) == []

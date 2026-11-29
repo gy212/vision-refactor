@@ -75,9 +75,11 @@ from core.pose.models import (
     download_model,
     ensure_model_installed,
     find_model_spec,
+    hand_model_spec,
     installed_size_mb,
     is_installed,
     is_model_installed,
+    pose_model_spec,
 )
 from core.pose.normalize import (
     mirror_pose_features,
@@ -120,9 +122,11 @@ __all__ = [
     "download_model",
     "ensure_model_installed",
     "find_model_spec",
+    "hand_model_spec",
     "installed_size_mb",
     "is_installed",
     "is_model_installed",
+    "pose_model_spec",
     "ACTION_LABELS_ZH",
     "BODY_CONNECTIONS",
     "BODY_CORE_V1",

@@ -23,6 +23,8 @@ def write_dict_csv(
     - 显式传入 ``fieldnames`` 时即使 ``rows`` 为空也会写出带 UTF-8-SIG BOM 的表头。
     - 默认 ``extrasaction="raise"`` 严格暴露字段名拼写错误；需要投影子集列时显式传 ``"ignore"``。
     """
+    if isinstance(fieldnames, (str, bytes)):
+        raise TypeError("fieldnames 必须为列名序列（如 Sequence[str]），不能直接传字符串")
     row_list = list(rows)
     if fieldnames is None:
         if not row_list:

@@ -222,8 +222,13 @@ def is_model_installed(key: str, *, directory: Path | None = None) -> bool:
 def installed_size_mb(spec: ModelSpec, *, directory: Path | None = None) -> float | None:
     """返回已安装模型的大小（MB）；未安装返回 None。"""
     p = model_path(spec, directory=directory)
-    if _is_nonempty_file(p):
-        return round(p.stat().st_size / (1024 * 1024), 1)
+    try:
+        if p.is_file():
+            size = p.stat().st_size
+            if size > 0:
+                return round(size / (1024 * 1024), 1)
+    except OSError:
+        return None
     return None
 
 
@@ -247,7 +252,8 @@ def _download_locked(
     with atomic_target(dest) as temporary:
         with opener.open(req, timeout=timeout) as resp:  # nosec - official model asset
             cl = resp.headers.get("Content-Length")
-            total = int(cl) if cl and cl.isdigit() else None
+            cl_text = cl.strip() if isinstance(cl, str) else ""
+            total = int(cl_text) if cl_text.isdigit() else None
             if total == 0:
                 raise OSError(f"下载的模型文件为空：{dest}")
             downloaded = 0

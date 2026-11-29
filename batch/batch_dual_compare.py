@@ -466,7 +466,7 @@ def _run_pose33_batch(
 
     rows = [r[1] for r in results]
     csv_path = out_dir / "compare_results.csv"
-    write_dict_csv(csv_path, rows, list(rows[0].keys()))
+    write_dict_csv(csv_path, rows)
     if enable_error_analysis and bool(args.rules):
         write_dict_csv(
             out_dir / "error_rules.csv", [x for r in results for x in r[2]], _ERROR_RULE_FIELDS
