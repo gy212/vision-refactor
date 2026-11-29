@@ -357,6 +357,120 @@ class TestLargeEvidenceSimulation:
         assert re.findall(r"data:image/jpeg;base64,[A-Za-z0-9+/=]+", zero_capped) == []
         assert "图片数量已达上限，本阶段此机位图片已省略" in zero_capped
 
+    def test_shared_frame_decodes_once_per_video_in_single_ascending_pass(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ):
+        """同一 (view, frame_idx) 叠加不同高亮关节不重复解码，每路视频仅单次打开并按升序取帧。"""
+        from core.media import video_source as vs_mod
+        from core.reporting import evidence as ev_mod
+
+        history_root = tmp_path / "history_batch"
+        rec_id = "e" * 32
+        rec_dir = history_root / rec_id
+        rec_dir.mkdir(parents=True)
+        for view in ("front", "side"):
+            vpath = rec_dir / f"{view}.mp4"
+            writer = cv2.VideoWriter(str(vpath), cv2.VideoWriter_fourcc(*"mp4v"), 30.0, (160, 120))
+            for idx in range(25):
+                frame = np.full((120, 160, 3), (idx * 8, 60, 120), dtype=np.uint8)
+                writer.write(frame)
+            writer.release()
+
+        record = make_html_test_record()
+        record["id"] = rec_id
+        record["videos"] = {"front": "front.mp4", "side": "side.mp4"}
+        lms = [[0.2 + 0.01 * j, 0.3 + 0.01 * j, 0.0, 1.0] for j in range(33)]
+        record["result"]["evidence"] = [
+            {
+                "id": f"{view}:{f}",
+                "view": view,
+                "frame": f,
+                "timeSeconds": f / 30.0,
+                "landmarks": lms,
+                "validMask": [True] * 33,
+            }
+            for view in ("front", "side")
+            for f in (2, 5, 15)
+        ]
+        # 故意乱序且同一帧叠加不同 highlightJoints，验证单趟升序解帧 + .copy() 隔离
+        specs = [
+            ("c1", "front", 15, [11, 13, 15], "side", 15, []),
+            ("c2", "front", 5, [11, 13, 15], "side", 5, []),
+            ("c3", "front", 15, [23, 25, 27], "side", 15, [12, 14]),
+            ("c4", "front", 2, [11, 12], "side", 2, []),
+            ("c5", "front", 5, [23, 25, 27], "side", 5, [24, 26]),
+        ]
+        record["result"]["checks"] = [
+            {
+                "id": cid,
+                "code": f"code_{cid}",
+                "name": f"检查_{cid}",
+                "bodyPart": "上肢",
+                "segment": "front_straight",
+                "segmentLabel": "前手直拳",
+                "phase": "motion",
+                "phaseLabel": "动作过程",
+                "standard": "标准",
+                "status": "candidate",
+                "review": "pending",
+                "reason": "原因",
+                "evidence": [f"{v1}:{f1}", f"{v2}:{f2}"],
+                "evidenceDetails": [
+                    {
+                        "ref": f"{v1}:{f1}",
+                        "checkId": cid,
+                        "phaseLabel": "动作过程",
+                        "view": v1,
+                        "highlightJoints": j1,
+                        "purpose": "violation",
+                        "weight": 1.0,
+                    },
+                    {
+                        "ref": f"{v2}:{f2}",
+                        "checkId": cid,
+                        "phaseLabel": "动作过程",
+                        "view": v2,
+                        "highlightJoints": j2,
+                        "purpose": "observation",
+                        "referenceFor": f"{v1}:{f1}",
+                        "weight": 0.0,
+                    },
+                ],
+            }
+            for cid, v1, f1, j1, v2, f2, j2 in specs
+        ]
+
+        opened: list[str] = []
+        yielded: dict[str, list[int]] = {}
+        orig_open = vs_mod.open_video
+        orig_iter = ev_mod.iter_frames_at
+
+        def spy_open(path, *args, **kwargs):
+            opened.append(Path(path).name)
+            return orig_open(path, *args, **kwargs)
+
+        def spy_iter(path, indices):
+            name = Path(path).name
+            for idx, frame in orig_iter(path, indices):
+                yielded.setdefault(name, []).append(idx)
+                yield idx, frame
+
+        monkeypatch.setattr(vs_mod, "open_video", spy_open)
+        monkeypatch.setattr(
+            ev_mod,
+            "read_frame_at",
+            lambda *_a, **_k: (_ for _ in ()).throw(AssertionError("批量报告不应退回单帧重开")),
+        )
+        monkeypatch.setattr(ev_mod, "iter_frames_at", spy_iter)
+
+        html = render_html_report(record, history_root=history_root)
+        uris = re.findall(r"data:image/jpeg;base64,[A-Za-z0-9+/=]+", html)
+        assert len(uris) == 10
+        assert sorted(opened) == ["front.mp4", "side.mp4"]
+        assert yielded == {"front.mp4": [2, 5, 15], "side.mp4": [2, 5, 15]}
+        # 同一帧叠加不同关节须产出不同 JPEG（原帧经 .copy() 隔离绘制）
+        assert uris[0] != uris[4]
+
 
 # ===========================================================================
 # 5. Missing / Corrupt Video & Malformed Record Robustness

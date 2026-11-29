@@ -5,10 +5,11 @@
 ``floor`` 时间戳、读取失败即视为结束。练习分析 v4 的长边缩放、``round_monotonic`` 时间戳、
 抽帧与严格解码都是同一函数的参数。``cv2.VideoCapture(`` 只允许出现在 ``core/media/``。
 """
+
 from __future__ import annotations
 
 import math
-from collections.abc import Iterator
+from collections.abc import Iterable, Iterator, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
@@ -50,11 +51,11 @@ class UndecodableFrame(VideoError):
 @dataclass(frozen=True)
 class DecodeOptions:
     start: int = 0
-    end: int | None = None              # 含端点；None 表示读到结尾
-    sample_fps: float | None = None     # None/0：逐帧；否则步长 ceil(fps/sample_fps)，末帧总会保留
-    max_edge: int | None = None         # 长边超过时按比例缩小（练习分析 v4：1920）
+    end: int | None = None  # 含端点；None 表示读到结尾
+    sample_fps: float | None = None  # None/0：逐帧；否则步长 ceil(fps/sample_fps)，末帧总会保留
+    max_edge: int | None = None  # 长边超过时按比例缩小（练习分析 v4：1920）
     timestamps: Literal["floor", "round_monotonic"] = "floor"
-    strict: bool = False                # True：帧率无效或帧不可解码时报错；False：读取失败即结束
+    strict: bool = False  # True：帧率无效或帧不可解码时报错；False：读取失败即结束
     seek: bool | Literal["verified"] = False
     # True：先定位到 start（分段并行）；"verified"：定位后核对位置，不准就重开并顺序跳过（考试裁剪）；
     # False：从 0 读并跳过 start 之前的帧
@@ -63,9 +64,9 @@ class DecodeOptions:
 @dataclass(frozen=True)
 class VideoMeta:
     path: Path
-    fps: float                # 正式路径的帧率：容器值为 0 时取 30
-    fps_reported: float       # 容器报告的原值（可能为 0 或 NaN）
-    frame_count: int          # 容器报告的帧数，未知为 0
+    fps: float  # 正式路径的帧率：容器值为 0 时取 30
+    fps_reported: float  # 容器报告的原值（可能为 0 或 NaN）
+    frame_count: int  # 容器报告的帧数，未知为 0
     width: int
     height: int
 
@@ -75,7 +76,7 @@ class Frame:
     index: int
     t_ms: int
     bgr: np.ndarray
-    source_size: tuple[int, int]   # 缩放前的 (width, height)
+    source_size: tuple[int, int]  # 缩放前的 (width, height)
 
 
 def _probe(capture, path: Path) -> VideoMeta:
@@ -115,13 +116,15 @@ class VideoSource:
             raise VideoOpenError(self.path)
         try:
             self.meta = _probe(self._capture, self.path)
-            if options.strict and (not math.isfinite(self.meta.fps_reported) or self.meta.fps_reported <= 0):
+            if options.strict and (
+                not math.isfinite(self.meta.fps_reported) or self.meta.fps_reported <= 0
+            ):
                 raise VideoFpsUnavailable("视频帧率不可用")
         except BaseException:
             self._capture.release()
             raise
-        self.frames_scanned = 0   # 实际 grab/read 到的帧数（含抽帧跳过的）
-        self.exhausted = False    # 是否因读不到帧（而非到达 end）结束，供缓存判断"读到结尾"
+        self.frames_scanned = 0  # 实际 grab/read 到的帧数（含抽帧跳过的）
+        self.exhausted = False  # 是否因读不到帧（而非到达 end）结束，供缓存判断"读到结尾"
 
     def __enter__(self) -> "VideoSource":
         return self
@@ -200,9 +203,26 @@ class VideoSource:
         ok, frame = self._capture.read()
         return frame if ok and frame is not None else None
 
+    def iter_at(self, sorted_indices: Sequence[int]) -> Iterator[tuple[int, np.ndarray]]:
+        """按升序非负帧号单趟顺序解码目标帧：非目标帧仅 ``grab()``，命中帧号再 ``retrieve()``。"""
+        if not sorted_indices:
+            return
+        max_index = sorted_indices[-1]
+        wanted = set(sorted_indices)
+        index = 0
+        while index <= max_index:
+            if not self._capture.grab():
+                return
+            if index in wanted:
+                ok, frame = self._capture.retrieve()
+                if ok and frame is not None:
+                    yield index, frame
+            index += 1
 
-def open_video(path: Path | str, options: DecodeOptions = DecodeOptions(),
-               cancel: CancelToken | None = None) -> VideoSource:
+
+def open_video(
+    path: Path | str, options: DecodeOptions = DecodeOptions(), cancel: CancelToken | None = None
+) -> VideoSource:
     """打开离线视频；打不开抛 ``VideoOpenError``。"""
     return VideoSource(Path(str(path)), options, cancel)
 
@@ -221,6 +241,19 @@ def read_frame_at(path: Path | str, index: int) -> np.ndarray | None:
         return None
     with source:
         return source.read_at(index)
+
+
+def iter_frames_at(path: Path | str, indices: Iterable[int]) -> Iterator[tuple[int, np.ndarray]]:
+    """单次打开视频并按升序单趟产出目标帧号对应的 BGR 原帧，避免单 GOP 视频反复重开寻帧。"""
+    targets = sorted({max(0, int(i)) for i in indices})
+    if not targets:
+        return
+    try:
+        source = open_video(path)
+    except VideoOpenError:
+        return
+    with source:
+        yield from source.iter_at(targets)
 
 
 def first_frame_ok(path: Path | str) -> bool:

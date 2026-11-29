@@ -1,12 +1,13 @@
 # -*- coding: utf-8 -*-
 """练习证据帧：从历史录像取出指定帧并叠加相关关节，供结果页与图文报告共用（原 ``feedback_report`` 的截帧部分）。
 
-解码只经 ``media.video_source.read_frame_at``；录像路径只经 ``SegmentLayout.resolve_contained`` 定位。
+解码只经 ``media.video_source``（单帧 ``read_frame_at`` / 批量单趟 ``iter_frames_at``）；录像路径只经 ``SegmentLayout.resolve_contained`` 定位。
 """
 
 from __future__ import annotations
 
 import base64
+from collections.abc import Iterable, Iterator
 import io
 import logging
 import math
@@ -19,7 +20,7 @@ import numpy as np
 from PIL import Image
 
 from core.media.segment_layout import SegmentLayout
-from core.media.video_source import read_frame_at
+from core.media.video_source import iter_frames_at, read_frame_at
 
 _logger = logging.getLogger(__name__)
 
@@ -122,6 +123,37 @@ def _draw_joints(
             cv2.circle(frame, (px, py), rad, (0, 220, 100), -1)
 
 
+def annotate_evidence_frame(
+    frame: np.ndarray,
+    *,
+    landmarks: list | None = None,
+    valid_mask: list | None = None,
+    highlight_joints: set[int] | None = None,
+) -> np.ndarray:
+    """在原始 BGR 帧副本上绘制高度归一化关键点与高亮骨架，不修改调用方持有的原帧。"""
+    canvas = frame.copy()
+    if landmarks is not None and len(landmarks) > 0:
+        pts = np.asarray(landmarks)
+        vmask = valid_mask if valid_mask is not None else [True] * len(pts)
+        if highlight_joints:
+            _draw_bones(canvas, pts, vmask, highlight_joints)
+        _draw_joints(canvas, pts, vmask, highlight_joints)
+    return canvas
+
+
+def iter_evidence_raw_frames(
+    video_path: Path, frame_indices: Iterable[int]
+) -> Iterator[tuple[int, np.ndarray]]:
+    """校验受管视频路径（非目录、非符号链接）后，按升序单趟流式产出唯一原始 BGR 帧。"""
+    path = video_path if isinstance(video_path, Path) else Path(video_path)
+    if not path.is_file() or path.is_symlink():
+        return
+    try:
+        yield from iter_frames_at(path, frame_indices)
+    except Exception:
+        _logger.debug("批量读取证据帧失败：%s", path, exc_info=True)
+
+
 def extract_evidence_frame(
     video_path: Path,
     frame_idx: int,
@@ -146,13 +178,12 @@ def extract_evidence_frame(
         return None
     if frame is None:
         return None
-    if landmarks is not None and len(landmarks) > 0:
-        pts = np.asarray(landmarks)
-        vmask = valid_mask if valid_mask is not None else [True] * len(pts)
-        if highlight_joints:
-            _draw_bones(frame, pts, vmask, highlight_joints)
-        _draw_joints(frame, pts, vmask, highlight_joints)
-    return frame
+    return annotate_evidence_frame(
+        frame,
+        landmarks=landmarks,
+        valid_mask=valid_mask,
+        highlight_joints=highlight_joints,
+    )
 
 
 def frame_to_data_uri(frame: np.ndarray, max_edge: int = 480, quality: int = 80) -> str:

@@ -104,17 +104,18 @@ def _companion_observations(
     outcome: RuleOutcome,
     views: Mapping[str, dict],
     diagnostics: Mapping[str, dict],
+    *,
+    excluded_views: set[str],
 ) -> list[tuple[dict, dict]]:
-    """双摄场景下为单视角检查补充同采集时刻的另一视角观测画面，不影响主判定。"""
+    """双摄场景下为非 any 规则补充同采集时刻的另一视角观测画面（已有测量参照的视角跳过），不影响主判定。"""
     if outcome.spec.view == "any":
         return []
     target_time = float(detail["timeSeconds"])
     if not math.isfinite(target_time):
         return []
     result = []
-    excluded = {detail["view"], *outcome.spec.required_views}
     for view in ("front", "side"):
-        if view in excluded or view not in views:
+        if view in excluded_views or view not in views:
             continue
         series = views[view]
         times = np.asarray(series["times"], dtype=float)
@@ -179,11 +180,17 @@ def build_rule_evidence(
         )
         details.append(detail)
         frames[frame["id"]] = frame
-        for reference, paired_frame in _paired_references(detail, outcome, views, diagnostics):
+        paired = _paired_references(detail, outcome, views, diagnostics)
+        for reference, paired_frame in paired:
             details.append(reference)
             frames[paired_frame["id"]] = paired_frame
+        excluded_views = {detail["view"], *(reference["view"] for reference, _ in paired)}
         for observation, companion_frame in _companion_observations(
-            detail, outcome, views, diagnostics
+            detail,
+            outcome,
+            views,
+            diagnostics,
+            excluded_views=excluded_views,
         ):
             details.append(observation)
             frames[companion_frame["id"]] = companion_frame

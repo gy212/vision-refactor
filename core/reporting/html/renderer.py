@@ -15,8 +15,10 @@ from string import Template
 
 from core.media import VIEW_LABELS
 from core.reporting.evidence import (
+    annotate_evidence_frame,
     extract_evidence_frame,
     frame_to_data_uri,
+    iter_evidence_raw_frames,
     resolve_record_video_path,
 )
 from core.reporting.evidence_selection import (
@@ -40,6 +42,7 @@ from core.reporting.practice_types import (
 
 _logger = logging.getLogger(__name__)
 _TEMPLATE_DIR = Path(__file__).resolve().parent / "templates"
+_DEFAULT_EXTRACT_EVIDENCE_FRAME = extract_evidence_frame
 
 
 @lru_cache(maxsize=None)
@@ -54,7 +57,7 @@ def _fill(template: str, /, **values: object) -> str:
 
 
 class _EvidenceEmbedder:
-    """按报告尺寸上限（及可选数量上限）截取证据帧；同一视角、帧号、高亮关节只截一次。"""
+    """按报告尺寸上限（及可选数量上限）截取证据帧；按每路视频唯一帧号升序单趟流式解码并复用原帧。"""
 
     def __init__(
         self,
@@ -70,13 +73,103 @@ class _EvidenceEmbedder:
         self._max_edge = max_image_edge
         self._max_images = max_images
         self._embedded = 0
+        self._video_paths: dict[str, Path | None] = {}
         self._cache: dict[tuple[str, int, tuple[int, ...]], str] = {}
+        self._failed_frames: set[tuple[str, int]] = set()
+        self._failed_keys: set[tuple[str, int, tuple[int, ...]]] = set()
         self._prepared: dict[EvidenceSelection, tuple[str | None, str]] = {}
 
     @property
     def catalog(self) -> dict[str, dict]:
         """保存的共享画面目录。"""
         return self._model.evidence_catalog
+
+    def _video_path(self, view: str) -> Path | None:
+        if self._root is None:
+            return None
+        if view not in self._video_paths:
+            self._video_paths[view] = resolve_record_video_path(
+                self._root, self._model.header.record_id, view, self._videos
+            )
+        return self._video_paths[view]
+
+    def _collect_prefetch_batch(
+        self, selections: list[EvidenceSelection]
+    ) -> list[tuple[EvidenceSelection, dict, str, int, Path]]:
+        batch: list[tuple[EvidenceSelection, dict, str, int, Path]] = []
+        pending_keys: set[tuple[str, int, tuple[int, ...]]] = set()
+        limit = None if self._max_images is None else self._max_images - self._embedded
+        if limit is not None and limit <= 0:
+            return batch
+        for selected in selections:
+            ev_data = self._model.evidence_catalog.get(selected.ref)
+            if not ev_data:
+                continue
+            view = str(ev_data.get("view", "front"))
+            try:
+                frame_idx = int(ev_data.get("frame", 0))
+            except (TypeError, ValueError):
+                continue
+            cache_key = (view, frame_idx, selected.highlight_joints)
+            if (
+                cache_key in self._cache
+                or cache_key in self._failed_keys
+                or (view, frame_idx) in self._failed_frames
+            ):
+                continue
+            video_path = self._video_path(view)
+            if not video_path or not video_path.is_file() or video_path.is_symlink():
+                continue
+            if limit is not None and cache_key not in pending_keys and len(pending_keys) >= limit:
+                break
+            pending_keys.add(cache_key)
+            batch.append((selected, ev_data, view, frame_idx, video_path))
+        return batch
+
+    def _prefetch_batch(self, batch: list[tuple[EvidenceSelection, dict, str, int, Path]]) -> None:
+        grouped: dict[Path, dict[int, list[tuple[EvidenceSelection, dict, str, int]]]] = {}
+        for selected, ev_data, view, frame_idx, video_path in batch:
+            pos = max(0, frame_idx)
+            grouped.setdefault(video_path, {}).setdefault(pos, []).append(
+                (selected, ev_data, view, frame_idx)
+            )
+        for video_path, by_pos in grouped.items():
+            decoded_positions: set[int] = set()
+            for pos, raw_bgr in iter_evidence_raw_frames(video_path, sorted(by_pos)):
+                decoded_positions.add(pos)
+                for selected, ev_data, view, frame_idx in by_pos[pos]:
+                    cache_key = (view, frame_idx, selected.highlight_joints)
+                    if cache_key in self._cache:
+                        continue
+                    if self._max_images is not None and self._embedded >= self._max_images:
+                        continue
+                    try:
+                        annotated = annotate_evidence_frame(
+                            raw_bgr,
+                            landmarks=ev_data.get("landmarks"),
+                            valid_mask=ev_data.get("validMask"),
+                            highlight_joints=(
+                                set(selected.highlight_joints)
+                                if selected.highlight_joints
+                                else None
+                            ),
+                        )
+                        self._cache[cache_key] = frame_to_data_uri(
+                            annotated, max_edge=self._max_edge
+                        )
+                        self._embedded += 1
+                    except Exception:
+                        _logger.debug(
+                            "绘制或编码证据帧失败：%s frame=%s",
+                            video_path,
+                            frame_idx,
+                            exc_info=True,
+                        )
+                        self._failed_keys.add(cache_key)
+            for pos, entries in by_pos.items():
+                if pos not in decoded_positions:
+                    for _, _, view, frame_idx in entries:
+                        self._failed_frames.add((view, frame_idx))
 
     def data_uri(self, selected: EvidenceSelection) -> tuple[str | None, str]:
         """证据帧的 data URI 与图注；截不到时 URI 为 None，图注说明原因。"""
@@ -88,17 +181,20 @@ class _EvidenceEmbedder:
         caption = evidence_caption(selected, ev_data)
         if self._root is None:
             return None, f"{caption}（未指定历史目录，跳过截帧）"
-        view = ev_data.get("view", "front")
-        frame_idx = ev_data.get("frame", 0)
+        view = str(ev_data.get("view", "front"))
+        try:
+            frame_idx = int(ev_data.get("frame", 0))
+        except (TypeError, ValueError):
+            return None, f"{caption}（截帧解码失败）"
         highlight_joints = selected.highlight_joints
         cache_key = (view, frame_idx, highlight_joints)
         if cache_key in self._cache:
             return self._cache[cache_key], caption
         if self._max_images is not None and self._embedded >= self._max_images:
             return None, f"{caption}（图片数量已达上限，本阶段此机位图片已省略）"
-        video_path = resolve_record_video_path(
-            self._root, self._model.header.record_id, view, self._videos
-        )
+        if (view, frame_idx) in self._failed_frames or cache_key in self._failed_keys:
+            return None, f"{caption}（截帧解码失败）"
+        video_path = self._video_path(view)
         if not video_path:
             return None, f"{caption}（原录像文件不可用）"
         try:
@@ -120,7 +216,15 @@ class _EvidenceEmbedder:
         return data_uri, caption
 
     def prepare(self, selections: list[EvidenceSelection]) -> None:
-        """按公共选图顺序分配整份报告的名额，卡片排版不再决定图片优先级。"""
+        """按公共选图顺序分配整份报告的名额，并按视频单趟升序批量取帧复用原帧。"""
+        if self._root is not None and extract_evidence_frame is _DEFAULT_EXTRACT_EVIDENCE_FRAME:
+            while True:
+                batch = self._collect_prefetch_batch(selections)
+                if not batch:
+                    break
+                self._prefetch_batch(batch)
+                if self._max_images is None or self._embedded >= self._max_images:
+                    break
         for selected in selections:
             self._prepared[selected] = self.data_uri(selected)
 

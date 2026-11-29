@@ -102,12 +102,15 @@ def _reference_matches(
 def _instance_representatives(
     group: list[EvidenceSelection], catalog: dict[str, dict]
 ) -> list[EvidenceSelection]:
-    """每个机位取一张；同级主图优先选能正侧成对的采样，参照或伴随观测只配已选主图。"""
+    """每个机位取一张；同级主图优先选有测量参照配对的采样，其次选伴随观测配对，参照或伴随只配已选主图。"""
     primary = [candidate for candidate in group if candidate.purpose != "reference"]
+    ref_views_by_source: dict[str, set[str]] = {}
     paired_by_source: dict[str, set[str]] = {}
     for candidate in group:
         if candidate.reference_for:
             paired_by_source.setdefault(candidate.reference_for, set()).add(candidate.view)
+            if candidate.purpose == "reference":
+                ref_views_by_source.setdefault(candidate.reference_for, set()).add(candidate.view)
     views = dict.fromkeys(candidate.view for candidate in primary)
     selected: list[EvidenceSelection] = []
     for name in views:
@@ -133,16 +136,19 @@ def _instance_representatives(
                 selected.append(independent)
             continue
         top = view_candidates[0]
+        same_tier = [
+            candidate
+            for candidate in view_candidates
+            if candidate.purpose == top.purpose
+            and candidate.weight == top.weight
+            and bool(candidate.reference_for) == bool(top.reference_for)
+        ]
         chosen = next(
-            (
-                candidate
-                for candidate in view_candidates
-                if candidate.purpose == top.purpose
-                and candidate.weight == top.weight
-                and bool(candidate.reference_for) == bool(top.reference_for)
-                and bool(paired_by_source.get(candidate.ref, set()) - {candidate.view})
+            (c for c in same_tier if ref_views_by_source.get(c.ref, set()) - {c.view}),
+            next(
+                (c for c in same_tier if paired_by_source.get(c.ref, set()) - {c.view}),
+                top,
             ),
-            top,
         )
         selected.append(chosen)
     selected_views = {item.view for item in selected}

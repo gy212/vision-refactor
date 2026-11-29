@@ -517,6 +517,16 @@ def test_dual_view_html_embeds_both_views_for_every_issue_without_capping(monkey
         t_front = model.evidence_catalog[front_pick.ref]["timeSeconds"]
         t_side = model.evidence_catalog[side_pick.ref]["timeSeconds"]
         assert abs(t_front - t_side) <= 0.04
+    # 29.97fps vs 30fps 下进入 unable 的双摄配对规则同样保留正侧同刻双图（含伴随观测）
+    paired_unable = [
+        c
+        for c in model.unable_checks
+        if c.code in {"stance_width", "stance_torso", "step_feet_together"}
+    ]
+    assert paired_unable
+    for chk in paired_unable:
+        picked = select_evidence(chk, model.evidence_catalog)
+        assert {item.view for item in picked} == {"front", "side"}
 
     requested, rendered = _render_requests(monkeypatch, record)
     assert len(requested) >= len(issues) * 2
@@ -735,3 +745,49 @@ def test_companion_observation_handles_dropped_frame_and_rejects_disjoint_seam()
         )
         assert hook_check.evidence_details
         assert {d["view"] for d in hook_check.evidence_details} == {view}
+
+
+def test_paired_rule_unable_keeps_companion_observation_and_prefers_reference():
+    # 1) 侧面单肩遮挡致双摄 paired 规则判 unable 时，须保留侧面同刻观测画面
+    front, side = _series(1), _series(1)
+    side["valid_mask"][:, 11] = False
+    res = evaluate_series("step_straight_combo", "left", {"front": front, "side": side})
+    model = build_report_model(
+        {"id": "a" * 32, "action": "step_straight_combo", "stance": "left", "result": res}
+    )
+    chk = next(c for c in model.all_checks if c.id == "stance:start::stance_width")
+    assert chk.status == "unable"
+    picked = select_evidence(chk, model.evidence_catalog)
+    assert {item.view for item in picked} == {"front", "side"}
+    side_picks = select_evidence(chk, model.evidence_catalog, view="side")
+    assert len(side_picks) == 1 and side_picks[0].purpose == "observation"
+
+    # 2) 同级主图择优时，带测量参照（reference）的采样优先于仅带伴随观测（observation）的采样
+    rec = _record_with_evidence()
+    c0 = rec["result"]["checks"][0]
+    c0["evidence"] = ["front:10", "side:10", "front:11", "side:11"]
+    entries = (
+        ("front:10", "front", [11], "violation", "", 1.0),
+        ("side:10", "side", [], "observation", "front:10", 0.0),
+        ("front:11", "front", [11], "violation", "", 1.0),
+        ("side:11", "side", [11], "reference", "front:11", 1.0),
+    )
+    c0["evidenceDetails"] = [
+        {
+            "ref": ref,
+            "checkId": c0["id"],
+            "phaseLabel": c0["phaseLabel"],
+            "view": view,
+            "highlightJoints": joints,
+            "purpose": purpose,
+            "referenceFor": ref_for,
+            "weight": weight,
+        }
+        for ref, view, joints, purpose, ref_for, weight in entries
+    ]
+    pref_model = build_report_model(rec)
+    pref_picks = select_evidence(pref_model.all_checks[0], pref_model.evidence_catalog)
+    assert [(p.ref, p.purpose) for p in pref_picks] == [
+        ("front:11", "violation"),
+        ("side:11", "reference"),
+    ]
