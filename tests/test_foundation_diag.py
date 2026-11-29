@@ -128,3 +128,18 @@ def test_event_handles_closed_stderr_and_debug_closed_stream_handler(monkeypatch
     finally:
         root_logger.removeHandler(handler)
         root_logger.setLevel(old_level)
+
+    # 3) 不含 .closed 属性的极简自定义流对象也能正常写出，不因 AttributeError 丢事件
+    written: list[str] = []
+
+    class MinimalStream:
+        def write(self, text: str) -> int:
+            written.append(text)
+            return len(text)
+
+        def flush(self) -> None:
+            pass
+
+    monkeypatch.setattr(sys, "stderr", MinimalStream())
+    diag.event("probe.minimal", ok=True)
+    assert len(written) == 1 and "event=probe.minimal" in written[0]

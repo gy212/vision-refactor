@@ -51,7 +51,7 @@ def format_line(name: str, fields: dict[str, Any], ts: datetime | None = None) -
 
 
 def _write(line: str, stream: TextIO | None) -> None:
-    if stream is not None and not stream.closed:
+    if stream is not None and not getattr(stream, "closed", False):
         stream.write(line + "\n")
         stream.flush()
         return

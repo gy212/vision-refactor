@@ -28,6 +28,7 @@ from core.reporting.practice_types import (
     PhaseTimelineItem,
     ReportHeader,
     StatusCounts,
+    finite_float,
     format_local_datetime,
 )
 from core.reporting.saved_results import (
@@ -338,8 +339,11 @@ def _phase_times(phase_windows: dict) -> dict[tuple[str, str], list[float]]:
             for pw in view_phases:
                 key = (pw.get("segment", ""), pw.get("phase", ""))
                 for r in pw.get("ranges", []):
-                    if len(r) >= 2:
-                        phase_times.setdefault(key, []).extend([float(r[0]), float(r[1])])
+                    if isinstance(r, (list, tuple)) and len(r) >= 2:
+                        lo = finite_float(r[0], allow_str=True)
+                        hi = finite_float(r[1], allow_str=True)
+                        if lo is not None and hi is not None:
+                            phase_times.setdefault(key, []).extend([lo, hi])
     return phase_times
 
 

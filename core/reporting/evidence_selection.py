@@ -6,7 +6,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass, replace
 
 from core.media import VIEW_LABELS
-from core.reporting.practice_types import NormalizedCheck
+from core.reporting.practice_types import NormalizedCheck, finite_float
 
 
 @dataclass(frozen=True)
@@ -28,6 +28,7 @@ class EvidenceSelection:
 
 def _saved_selection(check: NormalizedCheck, detail: dict, catalog: dict) -> EvidenceSelection:
     ref = detail["ref"]
+    weight = finite_float(detail.get("weight", 0.0), allow_str=True)
     return EvidenceSelection(
         ref=ref,
         check_id=str(detail.get("checkId", check.id)),
@@ -35,7 +36,7 @@ def _saved_selection(check: NormalizedCheck, detail: dict, catalog: dict) -> Evi
         view=str(catalog.get(ref, {}).get("view", detail.get("view", ""))),
         highlight_joints=tuple(detail.get("highlightJoints", [])),
         purpose=str(detail.get("purpose", "unknown")),
-        weight=float(detail.get("weight", 0.0)),
+        weight=0.0 if weight is None else weight,
         metadata_recorded="highlightJoints" in detail,
         repetition=detail.get("repetition"),
         timing_source=str(detail.get("timingSource", "")),
@@ -56,6 +57,7 @@ def _legacy_selection(check: NormalizedCheck, ref: str, catalog: dict) -> Eviden
         purpose = "unknown"
     fusion = check.fusion or {}
     weights = fusion.get("effectiveWeights") or fusion.get("baseWeights") or {}
+    raw_weight = finite_float(weights.get(view, measurement.get("baseWeight", 0.0)), allow_str=True)
     return EvidenceSelection(
         ref,
         check.id,
@@ -63,7 +65,7 @@ def _legacy_selection(check: NormalizedCheck, ref: str, catalog: dict) -> Eviden
         view,
         (),
         purpose,
-        float(weights.get(view, measurement.get("baseWeight", 0.0))),
+        0.0 if raw_weight is None else raw_weight,
         False,
     )
 
@@ -236,9 +238,10 @@ def evidence_caption(selection: EvidenceSelection, evidence: dict) -> str:
     phase = selection.phase_label
     if selection.repetition is not None:
         phase = f"第{selection.repetition}次 · {phase}"
+    ts = finite_float(evidence.get("timeSeconds", 0.0), allow_str=True)
     caption = (
         f"{phase} · {view}{purpose} · "
-        f"{evidence.get('timeSeconds', 0.0):.3f}s · 第{evidence.get('frame', 0)}帧"
+        f"{0.0 if ts is None else ts:.3f}s · 第{evidence.get('frame', 0)}帧"
     )
     if not selection.metadata_recorded:
         caption += "（旧记录未保存测量部位，未加问题标记）"

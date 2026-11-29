@@ -9,7 +9,7 @@
 from __future__ import annotations
 
 import math
-from collections.abc import Iterable, Iterator, Sequence
+from collections.abc import Iterable, Iterator
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
@@ -203,12 +203,13 @@ class VideoSource:
         ok, frame = self._capture.read()
         return frame if ok and frame is not None else None
 
-    def iter_at(self, sorted_indices: Sequence[int]) -> Iterator[tuple[int, np.ndarray]]:
+    def iter_at(self, indices: Iterable[int]) -> Iterator[tuple[int, np.ndarray]]:
         """按升序非负帧号单趟顺序解码目标帧：非目标帧仅 ``grab()``，命中帧号再 ``retrieve()``。"""
-        if not sorted_indices:
+        targets = sorted({max(0, int(i)) for i in indices})
+        if not targets:
             return
-        max_index = sorted_indices[-1]
-        wanted = set(sorted_indices)
+        max_index = targets[-1]
+        wanted = set(targets)
         index = 0
         while index <= max_index:
             if not self._capture.grab():

@@ -16,7 +16,7 @@ from core.workflows import ExamResultRow, write_import_template
 
 from apps.tk.controllers.exam import ExamController, ExamHost
 from apps.tk.controllers.exam_rules import row_values
-from apps.tk.views.widgets import focus_window
+from apps.tk.views.widgets import focus_window, window_exists
 
 _logger = logging.getLogger(__name__)
 
@@ -218,10 +218,7 @@ class ExamWindow:
         return str(sel[0]), (str(values[1]) if len(values) > 1 else "")
 
     def is_open(self) -> bool:
-        try:
-            return bool(self.win.winfo_exists())
-        except TclError:
-            return False
+        return window_exists(self.win)
 
     def destroy(self) -> None:
         self.win.destroy()

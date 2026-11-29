@@ -7,13 +7,13 @@
 from __future__ import annotations
 
 from pathlib import Path
-from tkinter import StringVar, TclError, Text, Toplevel, messagebox, ttk
+from tkinter import StringVar, Text, Toplevel, messagebox, ttk
 from typing import Any
 
 from core.evaluation import ACTIONS, STATE_LABELS
 from core.reporting import REVIEW_LABELS, format_fusion, format_report
 
-from apps.tk.views.widgets import focus_window
+from apps.tk.views.widgets import focus_window, window_exists
 
 _RETENTION_NOTE = (
     "已存副本与结果从首次导入/分析起保留14天；重分析不延长。外部原视频不由此模块删除。"
@@ -127,10 +127,7 @@ class HistoryWindow:
         )
 
     def exists(self) -> bool:
-        try:
-            return bool(self.window.winfo_exists())
-        except TclError:
-            return False
+        return window_exists(self.window)
 
     def lift(self) -> None:
         focus_window(self.window)

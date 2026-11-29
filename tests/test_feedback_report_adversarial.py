@@ -623,3 +623,69 @@ class TestMalformedRecordRobustness:
         assert safe_float(10**400, 1.5) == 1.5
         assert safe_float(float("nan"), 1.5) == 1.5
         assert safe_float(True, 1.5) == 1.5
+
+    def test_malformed_evidence_and_phase_ranges_overflow_graceful(self, tmp_path: Path):
+        from core.media.video_source import open_video
+        from core.reporting.evidence import is_valid_point
+        from core.reporting.evidence_selection import EvidenceSelection, evidence_caption
+
+        assert is_valid_point([10**400, 0.5]) is False
+        assert is_valid_point([True, 0.5]) is False
+        assert is_valid_point([0.25, 0.75]) is True
+
+        sel = EvidenceSelection("front:0", "c1", "动作", "front", (), "violation", 1.0, True)
+        for bad_ts in (10**400, "bad", None, True, float("nan")):
+            caption = evidence_caption(sel, {"timeSeconds": bad_ts, "frame": 0})
+            assert "0.000s" in caption
+
+        rec_id = "f" * 32
+        rec_dir = tmp_path / rec_id
+        rec_dir.mkdir()
+        vpath = rec_dir / "front.mp4"
+        writer = cv2.VideoWriter(str(vpath), cv2.VideoWriter_fourcc(*"mp4v"), 30.0, (64, 48))
+        for i in range(8):
+            writer.write(np.full((48, 64, 3), i * 20, dtype=np.uint8))
+        writer.release()
+
+        # VideoSource.iter_at 直接接收乱序/负数/重复索引时仍按升序去重产出，不静默丢帧
+        with open_video(vpath) as src:
+            got = [idx for idx, _frame in src.iter_at([5, 2, -3, 5])]
+        assert got == [0, 2, 5]
+
+        record = make_html_test_record()
+        record["id"] = rec_id
+        record["videos"] = {"front": "front.mp4"}
+        record["result"]["phaseWindows"] = {
+            "front": [
+                {
+                    "segment": "stance",
+                    "phase": "start",
+                    "ranges": [[10**400, 1.0], ["bad", 1.0], [float("nan"), 1.0]],
+                }
+            ]
+        }
+        record["result"]["evidence"] = [
+            {
+                "id": "front:inf",
+                "view": "front",
+                "frame": float("inf"),
+                "timeSeconds": 10**400,
+                "landmarks": [[10**400, 0.5]],
+                "validMask": [True],
+            }
+        ]
+        record["result"]["checks"][0]["evidence"] = ["front:inf"]
+        record["result"]["checks"][0]["evidenceDetails"] = [
+            {
+                "ref": "front:inf",
+                "checkId": record["result"]["checks"][0]["id"],
+                "phaseLabel": "开始实战式",
+                "view": "front",
+                "highlightJoints": [],
+                "purpose": "violation",
+                "weight": 10**400,
+            }
+        ]
+        html = render_html_report(record, history_root=tmp_path)
+        assert "<!DOCTYPE html>" in html
+        assert "截帧解码失败" in html

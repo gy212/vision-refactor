@@ -56,6 +56,15 @@ def _fill(template: str, /, **values: object) -> str:
     return _template(template).substitute(**values)
 
 
+def _parse_frame_index(value: object) -> int | None:
+    if isinstance(value, bool):
+        return None
+    try:
+        return int(value)  # type: ignore[arg-type]
+    except (TypeError, ValueError, OverflowError):
+        return None
+
+
 class _EvidenceEmbedder:
     """按报告尺寸上限（及可选数量上限）截取证据帧；按每路视频唯一帧号升序单趟流式解码并复用原帧。"""
 
@@ -106,9 +115,8 @@ class _EvidenceEmbedder:
             if not ev_data:
                 continue
             view = str(ev_data.get("view", "front"))
-            try:
-                frame_idx = int(ev_data.get("frame", 0))
-            except (TypeError, ValueError):
+            frame_idx = _parse_frame_index(ev_data.get("frame", 0))
+            if frame_idx is None:
                 continue
             cache_key = (view, frame_idx, selected.highlight_joints)
             if (
@@ -182,9 +190,8 @@ class _EvidenceEmbedder:
         if self._root is None:
             return None, f"{caption}（未指定历史目录，跳过截帧）"
         view = str(ev_data.get("view", "front"))
-        try:
-            frame_idx = int(ev_data.get("frame", 0))
-        except (TypeError, ValueError):
+        frame_idx = _parse_frame_index(ev_data.get("frame", 0))
+        if frame_idx is None:
             return None, f"{caption}（截帧解码失败）"
         highlight_joints = selected.highlight_joints
         cache_key = (view, frame_idx, highlight_joints)

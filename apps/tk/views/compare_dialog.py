@@ -30,6 +30,7 @@ from apps.tk.views.widgets import (
     focus_window,
     guarded_post,
     video_filetypes,
+    window_exists,
 )
 
 
@@ -76,10 +77,7 @@ class CompareDialog:
         self._win.protocol("WM_DELETE_WINDOW", self._on_close)
 
     def is_open(self) -> bool:
-        try:
-            return bool(self._win.winfo_exists())
-        except TclError:
-            return False
+        return window_exists(self._win)
 
     def focus(self) -> None:
         focus_window(self._win)

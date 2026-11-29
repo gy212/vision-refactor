@@ -27,13 +27,21 @@ def video_filetypes() -> list[tuple[str, str]]:
     return [("视频文件", patterns), ("所有文件", "*.*")]
 
 
+def window_exists(win: Any) -> bool:
+    """检查 Tk 窗口是否仍存活；窗口或解释器已销毁抛 TclError 时返回 False。"""
+    try:
+        return bool(win.winfo_exists())
+    except TclError:
+        return False
+
+
 def guarded_post(
     win: Any, post: Callable[[Callable[[], Any]], Any]
 ) -> Callable[[Callable[[], Any]], Any]:
     """包装 UI 投递函数：窗口已关闭时丢弃来自后台线程的回调。"""
 
     def _dispatch(cb: Callable[[], Any]) -> Any:
-        return post(lambda: win.winfo_exists() and cb())
+        return post(lambda: window_exists(win) and cb())
 
     return _dispatch
 

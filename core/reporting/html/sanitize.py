@@ -4,9 +4,10 @@
 from __future__ import annotations
 
 import html
-import math
 import re
 from typing import Any
+
+from core.reporting.practice_types import finite_float
 
 WIN_UNC_PATH_RE = re.compile(
     r"(?:[A-Za-z]:[\\/]|\\\\)(?:[^\\/\r\n\"\'<>,;，。]+[\\/])*(?:[^\\/\r\n\"\'<>,;，。]*\.[a-zA-Z0-9_]+|[^ \t\\/\r\n\"\'<>,;，。]+)"
@@ -35,10 +36,5 @@ def safe_clean(val: Any, default: str = "") -> str:
 
 def safe_float(val: Any, default: float = 0.0) -> float:
     """Safely coerce any value to a finite float, falling back to default on error."""
-    if isinstance(val, bool):
-        return default
-    try:
-        numeric = float(val)
-    except (ValueError, TypeError, OverflowError):
-        return default
-    return numeric if math.isfinite(numeric) else default
+    numeric = finite_float(val, allow_str=True)
+    return default if numeric is None else numeric

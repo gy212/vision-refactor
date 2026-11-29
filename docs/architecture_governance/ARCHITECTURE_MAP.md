@@ -2,7 +2,7 @@
 
 > 审计范围：`core/`、`apps/`、`batch/`、`analysis/`、`scripts/` 与 `tests/`。
 > - **历史基线快照（`a7caf10`）**：274 个生产模块（含 `core/__init__.py`）、54,660 行代码、`.harness-baseline.json` 57 键 / 82 条债务、8 个超 600 行模块、尚未落地 `ruff.toml`。
-> - **当前收口态（`refactor/arch-governance`）**：**289 个生产模块**（含 `core/__init__.py`，**57,364 行**）、`.harness-baseline.json` **0 键 / 0 条**、0 个超 600 行生产模块、`ruff.toml`（13 个入口脚本显式 `E402`、0 处行内 `# noqa: E402`）+ `scripts/check_format.py` + `.github/workflows/gates.yml` 全绿运行。
+> - **当前收口态（`refactor/arch-governance`）**：**289 个生产模块**（含 `core/__init__.py`，**57,385 行**）、`.harness-baseline.json` **0 键 / 0 条**、0 个超 600 行生产模块、`ruff.toml`（13 个入口脚本显式 `E402`、0 处行内 `# noqa: E402`）+ `scripts/check_format.py` + `.github/workflows/gates.yml` 全绿运行。
 
 ## 1. 分层架构与实际依赖图（当前收口态 vs 基线）
 
@@ -10,18 +10,18 @@
 
 | 层级 | 包 | 文件数（基线 → 当前） | 当前代码行数 | 直接下游依赖方向 |
 |---|---|---:|---:|---|
-| L0 | `core.foundation` | 17 → 18 | 1,987 | 无（仅标准库） |
-| L1 | `core.media` | 22 → 23 | 4,579 | `foundation` |
-| L2 | `core.pose` | 24 → 26 | 6,367 | `foundation`, `media` |
+| L0 | `core.foundation` | 17 → 18 | 1,989 | 无（仅标准库） |
+| L1 | `core.media` | 22 → 23 | 4,580 | `foundation` |
+| L2 | `core.pose` | 24 → 26 | 6,377 | `foundation`, `media` |
 | L3 | `core.evaluation` | 76 → 76 | 14,619 | `foundation`, `media`, `pose` |
 | L4 | `core.live` | 9 → 9 | 1,853 | `foundation`, `media`, `pose`, `evaluation` |
 | L4 | `core.recording` | 8 → 9 | 2,753 | `foundation`, `media`, `pose`, `evaluation` |
-| L4 | `core.reporting` | 14 → 15 | 2,411 | `foundation`, `media`, `evaluation` |
+| L4 | `core.reporting` | 14 → 15 | 2,423 | `foundation`, `media`, `evaluation` |
 | L4 | `core.services` | 11 → 12 | 2,839 | `foundation`, `media`, `pose`, `evaluation` |
 | L5 | `core.workflows` | 15 → 15 | 3,485 | `foundation`, `media`, `pose`, `evaluation`, `recording` |
-| L6 | `apps` (`tk` + `cli` + 入口壳) | 61 → 63 | 10,400 | `L0..L5` 公共 `__init__`（`controllers ↛ views` 单向） |
+| L6 | `apps` (`tk` + `cli` + 入口壳) | 61 → 63 | 10,398 | `L0..L5` 公共 `__init__`（`controllers ↛ views` 单向） |
 | L6 | `batch` | 5 → 6 | 1,493 | `foundation`, `media`, `pose`, `evaluation`, `services` |
-| L6 | `analysis` | 8 → 11 | 3,230 | `foundation`, `media`, `pose`, `evaluation` |
+| L6 | `analysis` | 8 → 11 | 3,228 | `foundation`, `media`, `pose`, `evaluation` |
 | L6 | `scripts` | 3 → 5 | 1,347 | `media`, `pose`, `evaluation`, `reporting`, `workflows` |
 
 > 注：以上 13 行合计 288 个模块，加上顶层 `core/__init__.py`（1 行）共 289 个生产模块（与 `tests/test_architecture.py::modules()` 扫描口径一致）。

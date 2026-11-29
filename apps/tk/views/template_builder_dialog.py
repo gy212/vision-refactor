@@ -38,6 +38,7 @@ from apps.tk.views.widgets import (
     focus_window,
     guarded_post,
     video_filetypes,
+    window_exists,
 )
 
 logger = logging.getLogger(__name__)
@@ -103,7 +104,7 @@ class TemplateBuilderDialog:
         self._win.protocol("WM_DELETE_WINDOW", self._on_close)
 
     def is_open(self) -> bool:
-        return bool(self._win.winfo_exists())
+        return window_exists(self._win)
 
     def is_busy(self) -> bool:
         return self.controller.busy
@@ -137,7 +138,7 @@ class TemplateBuilderDialog:
         """外部（主窗关闭）或窗口关闭协议触发：停任务、消定时器、关视频句柄并销毁窗体。"""
         self._cancel_preview_debounce()
         self.controller.close()
-        if self._win.winfo_exists():
+        if self.is_open():
             self._win.destroy()
 
     # ------------------------------------------------------------------ 布局

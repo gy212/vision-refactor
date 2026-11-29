@@ -22,7 +22,7 @@ from apps.tk.controllers.benchmark import (
     report_directory,
     total_seconds,
 )
-from apps.tk.views.widgets import focus_window, guarded_post
+from apps.tk.views.widgets import focus_window, guarded_post, window_exists
 
 _logger = logging.getLogger(__name__)
 
@@ -66,7 +66,7 @@ class BenchmarkDialog:
         self._tick()
 
     def is_open(self) -> bool:
-        return bool(self._win.winfo_exists())
+        return window_exists(self._win)
 
     def focus(self) -> None:
         focus_window(self._win)
@@ -180,7 +180,7 @@ class BenchmarkDialog:
         self.start_btn.configure(text="再测一次")
 
     def _tick(self) -> None:
-        if not self._win.winfo_exists():
+        if not self.is_open():
             return
         try:
             self.controller.render_preview()
@@ -232,5 +232,5 @@ class BenchmarkDialog:
     def close(self) -> None:
         """主程序退出时调用：取消测试并关窗，不再询问。"""
         self.controller.close()
-        if self._win.winfo_exists():
+        if self.is_open():
             self._win.destroy()

@@ -4,7 +4,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Iterable
-from tkinter import BooleanVar, Canvas, StringVar, TclError, Toplevel, messagebox, ttk
+from tkinter import BooleanVar, Canvas, StringVar, Toplevel, messagebox, ttk
 from typing import Any
 
 from core.evaluation import DEFAULT_STANCE
@@ -18,7 +18,7 @@ from apps.tk.controllers.practice_checks import (
     validate_and_save_checks,
     zero_enabled_actions,
 )
-from apps.tk.views.widgets import focus_window
+from apps.tk.views.widgets import focus_window, window_exists
 
 
 class PracticeChecksDialog:
@@ -136,10 +136,7 @@ class PracticeChecksDialog:
         self.summary_var.set(checks_summary_text(enabled, len(self._all_ids)))
 
     def is_open(self) -> bool:
-        try:
-            return bool(self._win.winfo_exists())
-        except TclError:
-            return False
+        return window_exists(self._win)
 
     def focus(self) -> None:
         focus_window(self._win)

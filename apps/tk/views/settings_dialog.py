@@ -19,7 +19,7 @@ from apps.tk.controllers.settings import (
     current_summary,
     model_state,
 )
-from apps.tk.views.widgets import focus_window, guarded_post
+from apps.tk.views.widgets import focus_window, guarded_post, window_exists
 
 
 class SettingsDialog:
@@ -57,7 +57,7 @@ class SettingsDialog:
         self._win.protocol("WM_DELETE_WINDOW", self._on_close)
 
     def is_open(self) -> bool:
-        return bool(self._win.winfo_exists())
+        return window_exists(self._win)
 
     def focus(self) -> None:
         focus_window(self._win)

@@ -10,7 +10,6 @@ import base64
 from collections.abc import Iterable, Iterator
 import io
 import logging
-import math
 from pathlib import Path
 import re
 from typing import Any
@@ -21,6 +20,7 @@ from PIL import Image
 
 from core.media.segment_layout import SegmentLayout
 from core.media.video_source import iter_frames_at, read_frame_at
+from core.reporting.practice_types import finite_float
 
 _logger = logging.getLogger(__name__)
 
@@ -55,12 +55,10 @@ def is_valid_point(pt: Any) -> bool:
         return False
     if len(pt) < 2:
         return False
-    try:
-        px = float(pt[0])
-        py = float(pt[1])
-        return math.isfinite(px) and math.isfinite(py)
-    except (ValueError, TypeError, IndexError):
-        return False
+    return (
+        finite_float(pt[0], allow_str=True) is not None
+        and finite_float(pt[1], allow_str=True) is not None
+    )
 
 
 def resolve_record_video_path(

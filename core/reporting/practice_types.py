@@ -6,6 +6,8 @@ from __future__ import annotations
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
+import math
+from numbers import Real
 from types import MappingProxyType
 from typing import Any
 
@@ -204,6 +206,19 @@ class NormalizedReportModel:
     @property
     def unable_items(self) -> list[NormalizedCheck]:
         return self.unable_checks
+
+
+def finite_float(value: object, *, allow_str: bool = False) -> float | None:
+    """将外部数值安全转为有限浮点数；拒绝布尔值，非有限、非法类型或溢出返回 None。"""
+    if isinstance(value, bool):
+        return None
+    if not allow_str and not isinstance(value, Real):
+        return None
+    try:
+        numeric = float(value)  # type: ignore[arg-type]
+    except (OverflowError, TypeError, ValueError):
+        return None
+    return numeric if math.isfinite(numeric) else None
 
 
 def format_local_datetime(iso_str: str) -> str:
