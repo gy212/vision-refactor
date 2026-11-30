@@ -16,8 +16,9 @@
 约束
 ----
 - 仅依赖标准库 + ``core.foundation``，不导入 mediapipe / cv2 等重依赖，便于 UI 早期加载与单测。
-- 下载源固定使用官方直链；开发侧默认走本机代理 ``http://127.0.0.1:7890``，可通过
-  ``VISION_MODEL_PROXY`` 覆盖或置空。
+- 下载源固定使用官方直链；未显式传入 ``proxy`` 且未设置 ``VISION_MODEL_PROXY`` 时交由标准库读取
+  ``HTTP_PROXY`` / ``HTTPS_PROXY`` / 系统代理并在无代理环境下直连，显式设 ``VISION_MODEL_PROXY=""``
+  或传入 ``proxy=""`` 时强制禁用代理直连。
 """
 
 from __future__ import annotations
@@ -39,7 +40,6 @@ _PATH_LOCKS: dict[str, threading.Lock] = {}
 
 # MediaPipe 官方模型资产基址。
 _MP_BASE = "https://storage.googleapis.com/mediapipe-models"
-DEFAULT_MODEL_PROXY = "http://127.0.0.1:7890"
 
 # 进度回调签名：progress_cb(downloaded_bytes, total_bytes_or_None)。
 ProgressCb = Callable[[int, int | None], None]
@@ -336,17 +336,18 @@ def ensure_model_installed(
         )
 
 
-def model_download_proxy() -> str:
+def model_download_proxy() -> str | None:
+    """返回 ``VISION_MODEL_PROXY`` 环境变量（未设置返回 ``None``，设为空串或空白返回 ``""``）。"""
     value = os.environ.get("VISION_MODEL_PROXY")
-    if value is not None:
-        return value.strip()
-    return DEFAULT_MODEL_PROXY
+    return None if value is None else value.strip()
 
 
 def _url_opener(*, proxy: str | None) -> urllib.request.OpenerDirector:
-    proxy_value = model_download_proxy() if proxy is None else proxy
+    proxy_value = model_download_proxy() if proxy is None else proxy.strip()
+    if proxy_value is None:
+        return urllib.request.build_opener()
     if proxy_value:
         return urllib.request.build_opener(
             urllib.request.ProxyHandler({"http": proxy_value, "https": proxy_value})
         )
-    return urllib.request.build_opener()
+    return urllib.request.build_opener(urllib.request.ProxyHandler({}))

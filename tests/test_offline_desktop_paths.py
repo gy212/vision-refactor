@@ -306,3 +306,170 @@ def test_create_engine_atomic_model_download_and_cleanup(tmp_path, monkeypatch):
     eng2 = create_engine(EngineSpec(pose_variant="lite"), models_dir=tmp_path, download=True)
     eng2.close()
     assert len(calls) == 1
+
+
+def test_model_download_proxy_contract(tmp_path, monkeypatch):
+    import contextlib
+    import http.server
+    import threading
+    import urllib.request
+    from core.pose import (
+        EngineSpec,
+        ModelSpec,
+        create_engine,
+        download_model,
+        engine as engine_mod,
+    )
+    from core.pose.models import model_download_proxy
+
+    @contextlib.contextmanager
+    def local_http_and_proxy():
+        direct_hits: list[str] = []
+        proxy_hits: list[str] = []
+
+        class TargetHandler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self) -> None:
+                direct_hits.append(self.path)
+                body = b"direct-model-payload"
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *_args) -> None:
+                return
+
+        class ProxyHandler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self) -> None:
+                proxy_hits.append(self.path)
+                body = b"proxied-model-payload"
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *_args) -> None:
+                return
+
+        target = http.server.ThreadingHTTPServer(("127.0.0.1", 0), TargetHandler)
+        proxy = http.server.ThreadingHTTPServer(("127.0.0.1", 0), ProxyHandler)
+        threads = [
+            threading.Thread(target=target.serve_forever, daemon=True),
+            threading.Thread(target=proxy.serve_forever, daemon=True),
+        ]
+        for t in threads:
+            t.start()
+        try:
+            yield (
+                f"http://127.0.0.1:{target.server_address[1]}/pose.task",
+                f"http://127.0.0.1:{proxy.server_address[1]}",
+                direct_hits,
+                proxy_hits,
+            )
+        finally:
+            target.shutdown()
+            proxy.shutdown()
+            target.server_close()
+            proxy.server_close()
+            for t in threads:
+                t.join(timeout=2.0)
+
+    for key in (
+        "VISION_MODEL_PROXY",
+        "HTTP_PROXY",
+        "HTTPS_PROXY",
+        "http_proxy",
+        "https_proxy",
+        "ALL_PROXY",
+        "all_proxy",
+        "NO_PROXY",
+        "no_proxy",
+    ):
+        monkeypatch.delenv(key, raising=False)
+    monkeypatch.setattr(urllib.request, "getproxies_registry", dict, raising=False)
+    monkeypatch.setattr(urllib.request, "proxy_bypass_registry", lambda _h: False, raising=False)
+    monkeypatch.setattr(engine_mod, "mediapipe", _fake_mediapipe)
+
+    orig_build_opener = urllib.request.build_opener
+    seen_handler_proxies: list[list[dict]] = []
+    seen_opener_proxies: list[list[dict]] = []
+
+    def spy_build_opener(*handlers):
+        seen_handler_proxies.append([dict(h.proxies) for h in handlers if hasattr(h, "proxies")])
+        opener = orig_build_opener(*handlers)
+        seen_opener_proxies.append(
+            [dict(h.proxies) for h in opener.handlers if hasattr(h, "proxies")]
+        )
+        return opener
+
+    monkeypatch.setattr(urllib.request, "build_opener", spy_build_opener)
+
+    with local_http_and_proxy() as (target_url, proxy_url, direct_hits, proxy_hits):
+        spec = ModelSpec(
+            key="pose_lite",
+            filename="pose_landmarker_lite.task",
+            url=target_url,
+            label="test-lite",
+        )
+        monkeypatch.setattr(engine_mod, "pose_model_spec", lambda _v: spec)
+
+        # 1) 未设 VISION_MODEL_PROXY 且无环境代理：经 create_engine(..., download=True) 直连下载成功
+        assert model_download_proxy() is None
+        eng_dir = tmp_path / "unset_direct"
+        eng = create_engine(EngineSpec(pose_variant="lite"), models_dir=eng_dir, download=True)
+        eng.close()
+        assert (eng_dir / spec.filename).read_bytes() == b"direct-model-payload"
+        assert direct_hits == ["/pose.task"] and proxy_hits == []
+        assert seen_handler_proxies[-1] == []
+        assert seen_opener_proxies[-1] == []
+
+        # 2) 未设 VISION_MODEL_PROXY 但设 HTTP_PROXY/HTTPS_PROXY：沿用标准环境代理
+        direct_hits.clear()
+        proxy_hits.clear()
+        monkeypatch.setenv("HTTP_PROXY", proxy_url)
+        monkeypatch.setenv("HTTPS_PROXY", proxy_url)
+        env_dir = tmp_path / "unset_env_proxy"
+        out = download_model(spec, directory=env_dir)
+        assert out.read_bytes() == b"proxied-model-payload"
+        assert proxy_hits == [target_url] and direct_hits == []
+        assert seen_handler_proxies[-1] == []
+        assert seen_opener_proxies[-1] == [{"http": proxy_url, "https": proxy_url}]
+
+        # 3) 设 VISION_MODEL_PROXY=""（含纯空白）：忽略 HTTP_PROXY/HTTPS_PROXY 强制直连
+        for empty_env in ("", "   "):
+            direct_hits.clear()
+            proxy_hits.clear()
+            monkeypatch.setenv("VISION_MODEL_PROXY", empty_env)
+            assert model_download_proxy() == ""
+            out = download_model(spec, directory=tmp_path / f"empty_env_{len(empty_env)}")
+            assert out.read_bytes() == b"direct-model-payload"
+            assert direct_hits == ["/pose.task"] and proxy_hits == []
+            assert seen_handler_proxies[-1] == [{}]
+            assert seen_opener_proxies[-1] == []
+
+        # 4) 显式传 proxy="" / "   "：覆盖 VISION_MODEL_PROXY 与 HTTP_PROXY/HTTPS_PROXY 强制直连
+        monkeypatch.setenv("VISION_MODEL_PROXY", proxy_url)
+        for empty_arg in ("", "   "):
+            direct_hits.clear()
+            proxy_hits.clear()
+            out = download_model(
+                spec,
+                directory=tmp_path / f"explicit_empty_{len(empty_arg)}",
+                proxy=empty_arg,
+            )
+            assert out.read_bytes() == b"direct-model-payload"
+            assert direct_hits == ["/pose.task"] and proxy_hits == []
+            assert seen_handler_proxies[-1] == [{}]
+            assert seen_opener_proxies[-1] == []
+
+        # 5) 显式传非空 proxy：覆盖死端口环境变量，走显式代理下载成功
+        direct_hits.clear()
+        proxy_hits.clear()
+        monkeypatch.setenv("VISION_MODEL_PROXY", "http://127.0.0.1:1")
+        monkeypatch.setenv("HTTP_PROXY", "http://127.0.0.1:1")
+        monkeypatch.setenv("HTTPS_PROXY", "http://127.0.0.1:1")
+        out = download_model(spec, directory=tmp_path / "explicit_proxy", proxy=f" {proxy_url} ")
+        assert out.read_bytes() == b"proxied-model-payload"
+        assert proxy_hits == [target_url] and direct_hits == []
+        assert seen_handler_proxies[-1] == [{"http": proxy_url, "https": proxy_url}]
+        assert seen_opener_proxies[-1] == [{"http": proxy_url, "https": proxy_url}]

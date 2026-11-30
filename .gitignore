@@ -29,6 +29,7 @@ build/
 dist/
 *.exe
 _pip_*.log
+/desktop.log
 
 # 用户数据与现场样本
 user_prefs.json
