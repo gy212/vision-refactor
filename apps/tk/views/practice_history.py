@@ -133,10 +133,11 @@ class HistoryWindow:
         focus_window(self.window)
 
     def destroy(self) -> None:
-        self.window.destroy()
+        if self.exists():
+            self.window.destroy()
 
     def refresh(self) -> None:
-        if self.analysis.busy:
+        if not self.exists() or self.analysis.busy:
             return
         try:
             student_id = self.controls.identity()["studentId"]
@@ -162,10 +163,11 @@ class HistoryWindow:
             else:
                 self.controls.set_current(None)
         except (OSError, ValueError) as exc:
-            messagebox.showerror("读取历史失败", str(exc), parent=self.window)
+            if self.exists():
+                messagebox.showerror("读取历史失败", str(exc), parent=self.window)
 
     def select_record(self, _event: object = None) -> None:
-        if self.analysis.busy:
+        if not self.exists() or self.analysis.busy:
             return
         selection = self.history_tree.selection()
         if not selection:
@@ -190,7 +192,8 @@ class HistoryWindow:
             self.controls.show_result(format_report(record))
             self.controls.set_current(record)
         except (OSError, ValueError) as exc:
-            messagebox.showerror("读取记录失败", str(exc), parent=self.window)
+            if self.exists():
+                messagebox.showerror("读取记录失败", str(exc), parent=self.window)
 
     def _detail(self, text: str) -> None:
         self.detail.configure(state="normal")
@@ -212,7 +215,12 @@ class HistoryWindow:
 
     def review(self, decision: str) -> None:
         current = self.analysis.current
-        if self.analysis.busy or not current or not self.check_tree.selection():
+        if (
+            not self.exists()
+            or self.analysis.busy
+            or not current
+            or not self.check_tree.selection()
+        ):
             return
         try:
             self.analysis.current = self.analysis.history().review(
@@ -224,7 +232,8 @@ class HistoryWindow:
             )
             self.select_record()
         except (OSError, ValueError) as exc:
-            messagebox.showerror("复核失败", str(exc), parent=self.window)
+            if self.exists():
+                messagebox.showerror("复核失败", str(exc), parent=self.window)
 
     def reanalyze_selected(self) -> None:
         if self.history_tree.selection():

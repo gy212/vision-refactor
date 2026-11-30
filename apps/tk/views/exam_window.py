@@ -111,6 +111,8 @@ class ExamWindow:
 
     # ------------------------------------------------------------------ 按钮
     def _download_template(self) -> None:
+        if not self.is_open():
+            return
         path = filedialog.asksaveasfilename(
             parent=self.win,
             title="保存导入模板",
@@ -118,19 +120,21 @@ class ExamWindow:
             initialfile="考试名单模板.xlsx",
             filetypes=[("Excel", "*.xlsx")],
         )
-        if not path:
+        if not self.is_open() or not path:
             return
         write_import_template(path)
-        messagebox.showinfo("完成", f"已保存：{path}", parent=self.win)
+        if self.is_open():
+            messagebox.showinfo("完成", f"已保存：{path}", parent=self.win)
 
     def _import_roster(self) -> None:
-        if not self.controller.can_import():
+        if not self.is_open() or not self.controller.can_import():
             return
         path = filedialog.askopenfilename(
             parent=self.win, title="导入考试名单", filetypes=[("Excel", "*.xlsx")]
         )
-        if path:
-            self.controller.import_roster(Path(path))
+        if not self.is_open() or not path:
+            return
+        self.controller.import_roster(Path(path))
 
     def _save_roi(self) -> bool:
         return self.controller.save_roi(lambda: [v.get() for v in self.roi_vars])
@@ -139,8 +143,10 @@ class ExamWindow:
         self.controller.start_exam(self._save_roi)
 
     def _export(self) -> None:
+        if not self.is_open():
+            return
         name = self.controller.export_default_name()
-        if name is None:
+        if not self.is_open() or name is None:
             return
         path = filedialog.asksaveasfilename(
             parent=self.win,
@@ -149,20 +155,25 @@ class ExamWindow:
             initialfile=name,
             filetypes=[("Excel", "*.xlsx")],
         )
-        if path:
-            self.controller.export(path)
+        if not self.is_open() or not path:
+            return
+        self.controller.export(path)
 
     def lift(self) -> None:
         focus_window(self.win)
 
     # ------------------------------------------------------------------ ExamView
     def info(self, title: str, text: str) -> None:
-        messagebox.showinfo(title, text, parent=self.win)
+        if self.is_open():
+            messagebox.showinfo(title, text, parent=self.win)
 
     def error(self, title: str, text: str) -> None:
-        messagebox.showerror(title, text, parent=self.win)
+        if self.is_open():
+            messagebox.showerror(title, text, parent=self.win)
 
     def ask(self, title: str, text: str) -> bool:
+        if not self.is_open():
+            return False
         return bool(messagebox.askyesno(title, text, parent=self.win))
 
     def set_phase(self, text: str) -> None:
@@ -221,7 +232,8 @@ class ExamWindow:
         return window_exists(self.win)
 
     def destroy(self) -> None:
-        self.win.destroy()
+        if self.is_open():
+            self.win.destroy()
 
 
 def _set_if_changed(var: StringVar, value: str) -> None:

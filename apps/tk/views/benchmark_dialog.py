@@ -154,6 +154,8 @@ class BenchmarkDialog:
         self.progress_value.set(max(0.0, min(1.0, float(done))) * 100.0)
 
     def show_problem(self, text: str) -> None:
+        if not self.is_open():
+            return
         self.progress_var.set(text)
         messagebox.showwarning("暂时不能测试", text, parent=self._win)
 
@@ -197,7 +199,7 @@ class BenchmarkDialog:
     # ------------------------------------------------------------------ 报告文件
     def open_folder(self) -> None:
         path = self._report_path
-        if path is None:
+        if path is None or not self.is_open():
             return
         try:
             if sys.platform == "win32":
@@ -205,9 +207,10 @@ class BenchmarkDialog:
             else:
                 subprocess.Popen(["xdg-open", str(path.parent)])
         except OSError as exc:
-            messagebox.showerror(
-                "打开失败", f"无法打开文件夹：{exc}\n报告路径：{path}", parent=self._win
-            )
+            if self.is_open():
+                messagebox.showerror(
+                    "打开失败", f"无法打开文件夹：{exc}\n报告路径：{path}", parent=self._win
+                )
 
     def copy_path(self) -> None:
         if self._report_path is None:
@@ -217,20 +220,32 @@ class BenchmarkDialog:
         self.progress_var.set("报告路径已复制，可以粘贴到微信或文件选择框里。")
 
     def _on_close(self) -> None:
+        if not self.is_open():
+            return
         if self.controller.running:
             if not messagebox.askyesno(
                 "测试进行中", "测试还没结束，确定要取消并关闭吗？", parent=self._win
             ):
                 return
+            if not self.is_open():
+                return
             self.controller.close()
+        if not self.is_open():
+            return
         try:
             self._win.grab_release()
         except TclError:
             _logger.debug("释放性能测试模态弹窗焦点失败", exc_info=True)
-        self._win.destroy()
+        if self.is_open():
+            self._win.destroy()
 
     def close(self) -> None:
         """主程序退出时调用：取消测试并关窗，不再询问。"""
         self.controller.close()
         if self.is_open():
-            self._win.destroy()
+            try:
+                self._win.grab_release()
+            except TclError:
+                _logger.debug("释放性能测试模态弹窗焦点失败", exc_info=True)
+            if self.is_open():
+                self._win.destroy()

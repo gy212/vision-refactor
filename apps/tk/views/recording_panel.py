@@ -12,6 +12,7 @@ from tkinter import BooleanVar, DoubleVar, Listbox, StringVar, filedialog, ttk
 from typing import Any
 
 from apps.tk.controllers.recording_status import auto_compare_hint
+from apps.tk.views.widgets import window_exists
 
 RECORD_BTN_TEXT = {
     "idle": "开始录制",
@@ -144,14 +145,32 @@ class RecordingPanel:
         for index in reversed(box.curselection()):
             box.delete(index)
 
+    def is_open(self) -> bool:
+        return window_exists(self.root)
+
     def ask_templates(self, view: str) -> tuple[str, ...]:
-        return filedialog.askopenfilenames(
+        if not self.is_open():
+            return ()
+        paths = filedialog.askopenfilenames(
             title="添加正面模板" if view == "front" else "添加侧面模板",
             filetypes=[("模板文件", "*.npz"), ("所有文件", "*.*")],
+            parent=self.root,
         )
+        if not self.is_open():
+            return ()
+        return tuple(paths) if paths else ()
 
     def ask_record_dir(self, initial: str) -> str:
-        return filedialog.askdirectory(title="选择录制视频保存目录", initialdir=initial)
+        if not self.is_open():
+            return ""
+        chosen = filedialog.askdirectory(
+            title="选择录制视频保存目录",
+            initialdir=initial,
+            parent=self.root,
+        )
+        if not self.is_open():
+            return ""
+        return chosen or ""
 
     # ------------------------------------------------------------------ 状态联动
     def set_record_text(self, state: str) -> None:

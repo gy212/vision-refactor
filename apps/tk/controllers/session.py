@@ -150,6 +150,8 @@ class SessionController:
         )
 
     def start(self) -> None:
+        if self.flags.closing:
+            return
         if self.active():
             self.status("上一会话仍在收尾，请稍候再点「开始」")
             return

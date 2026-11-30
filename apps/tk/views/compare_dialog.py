@@ -197,6 +197,8 @@ class CompareDialog:
 
     # ------------------------------------------------------------------ 按钮
     def _ask_video(self, title: str, var: StringVar) -> None:
+        if not self.is_open():
+            return
         path = filedialog.askopenfilename(
             title=title, filetypes=video_filetypes(), parent=self._win
         )
@@ -210,14 +212,14 @@ class CompareDialog:
         self._ask_video("选择目标视频", self.target_video_var)
 
     def _open_template_builder(self) -> None:
-        if self.controller.busy or self._open_builder is None:
+        if not self.is_open() or self.controller.busy or self._open_builder is None:
             return
         self._open_builder(self._on_templates_built)
 
     def _on_templates_built(self, results: list[Any]) -> None:
-        if not self.is_open():
-            return
         for res in results:
+            if not self.is_open():
+                break
             self.add_template(str(res.path))
 
     def pool_paths(self) -> list[str]:
@@ -225,6 +227,8 @@ class CompareDialog:
         return [s for s in self.template_listbox.get(0, "end") if str(s).strip()]
 
     def _add_templates(self) -> None:
+        if not self.is_open():
+            return
         paths = filedialog.askopenfilenames(
             title="添加模板（可多选）",
             filetypes=[("模板文件", "*.npz"), ("所有文件", "*.*")],
@@ -234,6 +238,8 @@ class CompareDialog:
             return
         self.focus()
         for p in paths:
+            if not self.is_open():
+                break
             self.add_template(p)
 
     def _remove_selected_templates(self) -> None:
@@ -244,7 +250,7 @@ class CompareDialog:
         self.template_listbox.delete(0, "end")
 
     def start_compare(self) -> None:
-        if self.controller.busy:
+        if not self.is_open() or self.controller.busy:
             return
         templates = self.pool_paths()
         video = self.target_video_var.get().strip()
@@ -266,13 +272,16 @@ class CompareDialog:
         self.controller.compare(templates, video, workers)
 
     def _copy_raw(self) -> None:
+        if not self.is_open():
+            return
         try:
             s = self.raw_text.get("1.0", "end").strip()
             self._win.clipboard_clear()
             self._win.clipboard_append(s)
             self.status_var.set("已复制原始数据到剪贴板")
         except Exception as e:
-            messagebox.showerror("复制失败", str(e), parent=self._win)
+            if self.is_open():
+                messagebox.showerror("复制失败", str(e), parent=self._win)
 
     def _on_close(self) -> None:
         self.close()
@@ -280,6 +289,8 @@ class CompareDialog:
     # ------------------------------------------------------------------ CompareView
     def add_template(self, path: str) -> None:
         """校验后加入池（heavy + pose33_v3），去重；无效模板弹窗提示后跳过。"""
+        if not self.is_open():
+            return
         usable, invalid = usable_template(path, self.pool_paths())
         if invalid:
             messagebox.showerror(
@@ -288,7 +299,7 @@ class CompareDialog:
                 "请用 make_template.py --pose heavy 生成后再添加。",
                 parent=self._win,
             )
-        elif usable is not None:
+        elif usable is not None and self.is_open():
             self.template_listbox.insert("end", usable)
 
     def show_progress(self, stage: str, done: int, total: int) -> None:

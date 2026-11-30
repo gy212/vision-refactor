@@ -72,7 +72,7 @@ class RecordingController:
         self._error_shown = False  # 同一录制错误只提示一次
         self._shown_state: SegmentState = "idle"  # 上次 tick 显示的录制状态（结束完成时复位按钮）
         self._attempt = 0  # 开录尝试编号：开录、结束、会话更替时加一，排队中的旧确认据此作废
-        self.pools = TemplatePools(view.recording)
+        self.pools = TemplatePools(view.recording, closing=lambda: self.flags.closing)
 
     def build_service(self) -> RecordingService:
         """结束片段并提交处理计划在 ``RecordingService`` 的同一把锁内完成；计划由 ``plan`` 构建。"""
@@ -190,7 +190,7 @@ class RecordingController:
             return
         if error is not None:
             self.sync_record_state(self.service.state)
-            if on_confirm is None:
+            if on_confirm is None and self.view.recording.is_open():
                 messagebox.showerror(
                     "开录失败", f"录制没有开始：\n{error}", parent=self.view.recording.root
                 )
@@ -293,11 +293,14 @@ class RecordingController:
 
     # ------------------------------------------------------------------ 保存目录
     def choose_record_dir(self) -> None:
+        if self.flags.closing or not self.view.recording.is_open():
+            return
         current = self.view.recording.record_dir_var.get().strip()
         chosen = self.view.recording.ask_record_dir(current or str(outputs_dir()))
-        if chosen:
-            self.view.recording.record_dir_var.set(chosen)
-            save_record_dir(chosen)
+        if not chosen or self.flags.closing or not self.view.recording.is_open():
+            return
+        self.view.recording.record_dir_var.set(chosen)
+        save_record_dir(chosen)
 
     def record_dir(self) -> Path:
         """考试场次目录的父目录：录制保存目录，未填时回落 outputs。"""
@@ -340,7 +343,7 @@ class RecordingController:
         if update.segment_id == self.latest_segment_id and not closing:
             label, scores, detail = compare_display(update)
             self.view.status.show_compare(update.segment_id, label, scores, detail)
-        self.workflows.segment_update(update, route=not closing)
+        self.workflows.segment_update(update, route=not self.flags.closing)
 
     def refresh_status(self) -> None:
         """每 tick：显示录制状态与保存路径；写错误时结束各路当前片段并提交，单摄弹框提示（只提示一次）。

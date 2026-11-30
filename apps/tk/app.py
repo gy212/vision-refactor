@@ -159,6 +159,8 @@ class DesktopApp:
 
     # ------------------------------------------------------------------ 对话框
     def _open_dialog(self, name: str, title: str, factory: Any) -> None:
+        if self.flags.closing:
+            return
         existing = self._dialogs.get(name)
         if existing is not None and existing.is_open():
             existing.focus()
@@ -182,6 +184,8 @@ class DesktopApp:
         )
 
     def open_template_builder(self, *, on_created: Any = None, pool_mode: str = "dual") -> None:
+        if self.flags.closing:
+            return
         cb = self.recording.pools.add_created if on_created is None else on_created
         dlg = self._dialogs.get("template_builder")
         if dlg is not None and dlg.is_open():

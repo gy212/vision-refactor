@@ -282,7 +282,7 @@ class TemplateBuilderDialog:
         return _SINGLE_VIEW_MAP.get(self.single_view_label_var.get(), "front")
 
     def _load_with(self, picker: Callable[[], str], loader: Callable[[str], Any]) -> None:
-        if self.controller.busy:
+        if not self.is_open() or self.controller.busy:
             return
         path = picker()
         if not self.is_open():
@@ -293,9 +293,11 @@ class TemplateBuilderDialog:
         try:
             loader(path)
         except Exception as exc:
-            messagebox.showerror("加载失败", str(exc), parent=self._win)
+            if self.is_open():
+                messagebox.showerror("加载失败", str(exc), parent=self._win)
             return
-        self._on_sources_loaded()
+        if self.is_open():
+            self._on_sources_loaded()
 
     def _choose_dir(self) -> None:
         self._load_with(
@@ -353,6 +355,8 @@ class TemplateBuilderDialog:
 
     def _render_preview(self) -> None:
         self._preview_after_id = None
+        if not self.is_open():
+            return
         metas = self.controller.metas
         if not metas:
             return
@@ -415,7 +419,7 @@ class TemplateBuilderDialog:
             self.compare_backfill_frame.pack_forget()
 
     def start_generate(self) -> None:
-        if self.controller.busy:
+        if not self.is_open() or self.controller.busy:
             return
         if not self.controller.metas:
             messagebox.showerror(
@@ -434,6 +438,8 @@ class TemplateBuilderDialog:
             if not messagebox.askyesno(
                 "覆盖确认", f"以下同名模板已存在，是否覆盖？\n{names}", parent=self._win
             ):
+                return
+            if not self.is_open():
                 return
         self._set_result("")
         self._active_run = (
@@ -481,6 +487,8 @@ class TemplateBuilderDialog:
         self._progress.show(stage, done, total)
 
     def on_generated(self, results: list[TemplateCreateResult], summary: str) -> None:
+        if not self.is_open():
+            return
         self.status_var.set("模板生成完成")
         self._set_result(summary)
         self._refresh_output_hint()
@@ -499,11 +507,15 @@ class TemplateBuilderDialog:
 
     def on_cancelled(self) -> None:
         self._active_run = None
+        if not self.is_open():
+            return
         self.status_var.set("已取消")
         self._set_result("已取消模板生成。")
 
     def on_failed(self, message: str) -> None:
         self._active_run = None
+        if not self.is_open():
+            return
         self.status_var.set("生成失败")
         self._set_result(message)
         messagebox.showerror("模板生成失败", message, parent=self._win)

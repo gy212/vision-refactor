@@ -48,10 +48,14 @@ class ExamHostAdapter:
         self.exam_panel: Any = None  # 打开中的 ExamController
 
     def open(self) -> None:
+        if getattr(self.flags, "closing", False):
+            return
         if self.modes.is_active("practice"):
             from tkinter import messagebox
 
-            messagebox.showinfo("学生练习", "请先退出学生练习模式，再打开考试模式。")
+            messagebox.showinfo(
+                "学生练习", "请先退出学生练习模式，再打开考试模式。", parent=self.root
+            )
             return
         if self.exam_panel is not None:
             if self.exam_panel.view.is_open():

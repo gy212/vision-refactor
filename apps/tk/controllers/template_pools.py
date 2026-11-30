@@ -7,7 +7,7 @@
 from __future__ import annotations
 
 import logging
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from pathlib import Path
 from tkinter import messagebox
 from typing import Any
@@ -31,12 +31,16 @@ def template_status_text(front: int, side: int) -> str:
 class TemplatePools:
     """``panel`` 是录制面板（模板列表、提示文字与文件选择）。"""
 
-    def __init__(self, panel: Any) -> None:
+    def __init__(self, panel: Any, *, closing: Callable[[], bool] = lambda: False) -> None:
         self.panel = panel
+        self._closing = closing
         self._templates = (
             tuple(panel.pool_paths("front")),
             tuple(panel.pool_paths("side")),
         )
+
+    def _alive(self) -> bool:
+        return not self._closing() and self.panel.is_open()
 
     def lists(self) -> tuple[list[Path], list[Path]]:
         front, side = self._templates
@@ -67,8 +71,10 @@ class TemplatePools:
         return total
 
     def add(self, view: str) -> None:
+        if not self._alive():
+            return
         paths = self.panel.ask_templates(view)
-        if not paths:
+        if not paths or not self._alive():
             return
         existing = {str(p) for p in self.panel.pool_paths(view)}
         rejected: list[str] = []
@@ -80,7 +86,7 @@ class TemplatePools:
                 self.panel.add_pool_path(view, usable)
                 existing.add(str(usable))
         self.changed()
-        if rejected:
+        if rejected and self._alive():
             messagebox.showerror(
                 "部分模板无效",
                 "以下文件不是可用的 heavy + pose33_v3 模板，已跳过：\n"

@@ -26,12 +26,14 @@ from apps.tk.controllers.practice_checks import (
 )
 from apps.tk.views.practice_checks_dialog import PracticeChecksDialog
 from apps.tk.views.practice_history import HistoryWindow
-from apps.tk.views.widgets import video_filetypes
+from apps.tk.views.widgets import video_filetypes, window_exists
 
 _logger = logging.getLogger(__name__)
 
 
 class PracticeControls:
+    _closing = False
+
     def __init__(
         self,
         parent: Any,
@@ -46,6 +48,7 @@ class PracticeControls:
         on_cancelled: Callable[[], None] | None = None,
     ) -> None:
         self.root = root
+        self._closing = False
         self.set_busy, self.show_result, self.set_status = (
             set_busy,
             show_result,
@@ -196,6 +199,8 @@ class PracticeControls:
         )
 
     def reanalyze(self, record_id: str) -> None:
+        if not self.is_open():
+            return
         parent = (
             self.history_window.window
             if self.history_window is not None and self.history_window.exists()
@@ -205,7 +210,8 @@ class PracticeControls:
             record = self.history().get(record_id)
             validate_action_checks(record["action"], record["stance"])
         except (OSError, ValueError) as exc:
-            messagebox.showerror("补充分析", str(exc), parent=parent)
+            if self.is_open():
+                messagebox.showerror("补充分析", str(exc), parent=parent)
             return
         analyzer = self._analyzer(
             action=record["action"],
@@ -228,6 +234,8 @@ class PracticeControls:
             return None
 
     def _ready(self) -> bool:
+        if not self.is_open():
+            return False
         if self.busy or not self.can_analyze():
             messagebox.showinfo(
                 "动作问题说明", "请先结束录制并等待当前任务完成。", parent=self.root
@@ -266,7 +274,11 @@ class PracticeControls:
         self._close_checks_dialog()
         self._close_history()
 
+    def is_open(self) -> bool:
+        return not self._closing and window_exists(self.root)
+
     def close(self) -> None:
+        self._closing = True
         self.analysis.close()
         self.close_dialogs()
 
@@ -278,7 +290,7 @@ class PracticeControls:
         self.checks_button.configure(text=checks_button_text())
 
     def open_checks_dialog(self) -> None:
-        if self.busy or str(self.checks_button.cget("state")) == "disabled":
+        if not self.is_open() or self.busy or str(self.checks_button.cget("state")) == "disabled":
             return
         if self.checks_dialog is not None and self.checks_dialog.is_open():
             self.checks_dialog.focus()
@@ -290,6 +302,8 @@ class PracticeControls:
         )
 
     def import_video(self) -> None:
+        if not self.is_open():
+            return
         try:
             identity = self.identity()
             validate_action_checks(identity["action"], identity["stance"])
@@ -301,11 +315,15 @@ class PracticeControls:
             title="选择正面原视频（没有可取消，下一步选择侧面）",
             filetypes=video_filetypes(),
         )
+        if not self.is_open():
+            return
         side = filedialog.askopenfilename(
             parent=self.root,
             title="选择对应侧面视频（取消表示缺少侧面）",
             filetypes=video_filetypes(),
         )
+        if not self.is_open():
+            return
         if front or side:
             self.analyze_recording(
                 identity, Path(front) if front else None, Path(side) if side else None
@@ -313,6 +331,8 @@ class PracticeControls:
 
     def export(self, record: dict | None = None) -> None:
         """工具栏、历史窗口与结果页共用 HTML 导出及历史库的安全写入。"""
+        if not self.is_open():
+            return
         current = record if record is not None else self.current
         if not current:
             return
@@ -326,11 +346,13 @@ class PracticeControls:
             initialfile=f"{current['studentId']}_{action_name}_练习分析报告",
             filetypes=[("HTML 图文报告", "*.html")],
         )
-        if not destination:
+        if not self.is_open() or not destination:
             return
 
         try:
             path = self.history().export(current["id"], Path(destination))
+            if not self.is_open():
+                return
             self.set_status(f"报告已成功导出至：{path.name}")
             messagebox.showinfo(
                 "导出成功",
@@ -339,13 +361,17 @@ class PracticeControls:
                 parent=self.root,
             )
         except Exception as exc:
-            messagebox.showerror("导出失败", str(exc), parent=self.root)
+            if self.is_open():
+                messagebox.showerror("导出失败", str(exc), parent=self.root)
 
     def open_history(self) -> None:
+        if not self.is_open():
+            return
         try:
             self.identity()
         except ValueError as exc:
-            messagebox.showerror("个人历史", str(exc), parent=self.root)
+            if self.is_open():
+                messagebox.showerror("个人历史", str(exc), parent=self.root)
             return
         if self.history_window is not None and self.history_window.exists():
             self.history_window.lift()

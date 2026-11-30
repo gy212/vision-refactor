@@ -80,13 +80,17 @@ class PracticeController:
     # ------------------------------------------------------------------ 进入与退出
     def enter(self) -> None:
         """切换到练习界面；骨架、手部、自动比对、在线识别由模式要求在会话配置里锁定为关，不改写用户勾选（V-5）。"""
-        if self.modes.is_active("practice"):
+        if self.flags.closing or self.modes.is_active("practice"):
             return
         if self.modes.is_active("exam") or self.flags.exam_locked:
-            messagebox.showinfo("学生练习", "考试进行中，无法进入学生练习。")
+            messagebox.showinfo(
+                "学生练习", "考试进行中，无法进入学生练习。", parent=self.window.root
+            )
             return
         if self.session.active():
-            messagebox.showinfo("学生练习", "请先停止当前识别会话，再进入学生练习。")
+            messagebox.showinfo(
+                "学生练习", "请先停止当前识别会话，再进入学生练习。", parent=self.window.root
+            )
             return
         self.modes.enter(PRACTICE)
         self.practice = PracticeSession(self.analysis_controls.identity)
@@ -114,7 +118,10 @@ class PracticeController:
         if practice is None:
             return
         if practice.busy:
-            messagebox.showinfo("学生练习", "动作评判进行中，请稍候再退出。")
+            if not self.flags.closing:
+                messagebox.showinfo(
+                    "学生练习", "动作评判进行中，请稍候再退出。", parent=self.window.root
+                )
             return
         self.analysis_controls.close_dialogs()
         self.workflows.dispatch("exit")  # 若仍在录制则先结束片段，再停会话
@@ -169,7 +176,13 @@ class PracticeController:
     def start(self) -> None:
         """「开始」：预检通过后开启双摄（未开时），进入站位区域站稳后由练习流程开录。"""
         practice = self.practice
-        if practice is None or practice.busy or practice.waiting or practice.recording:
+        if (
+            self.flags.closing
+            or practice is None
+            or practice.busy
+            or practice.waiting
+            or practice.recording
+        ):
             return
         try:
             identity = self.analysis_controls.identity()
@@ -185,7 +198,7 @@ class PracticeController:
             )
         )
         if problems:
-            messagebox.showwarning("学生练习", problems[0])
+            messagebox.showwarning("学生练习", problems[0], parent=self.window.root)
             return
         self.controls.set_roi(PreferenceStore().get(EXAM_ROI))
         if self.session.active():
@@ -201,7 +214,10 @@ class PracticeController:
             self.session.start()
         except Exception as exc:
             self.dispatch("session_failed")
-            messagebox.showerror("学生练习", f"启动失败：{exc}")
+            if not self.flags.closing:
+                messagebox.showerror("学生练习", f"启动失败：{exc}", parent=self.window.root)
+            return
+        if self.flags.closing:
             return
         if not self.session.active():
             self.dispatch("session_failed", message="双摄未启动，请检查摄像头后重试")
@@ -250,7 +266,11 @@ class PracticeController:
         self.block.status_var.set(text)
 
     def alert(self, title: str, text: str, *, error: bool = False) -> None:
-        (messagebox.showerror if error else messagebox.showinfo)(title, text)
+        if self.flags.closing:
+            return
+        (messagebox.showerror if error else messagebox.showinfo)(
+            title, text, parent=self.window.root
+        )
 
     def lock_manual_record(self, locked: bool) -> None:
         pass
@@ -276,13 +296,16 @@ class PracticeController:
         )
 
     def start_practice_analysis(self, request: dict) -> bool:
+        if self.flags.closing:
+            return False
         identity = request["identity"]
         try:
             validate_action_checks(identity["action"], identity.get("stance", DEFAULT_STANCE))
         except ValueError as exc:
             self.status(str(exc))
             self.block.set_result_text(str(exc))
-            messagebox.showwarning("动作评判", str(exc), parent=self.window.root)
+            if not self.flags.closing:
+                messagebox.showwarning("动作评判", str(exc), parent=self.window.root)
             return False
         token, student_id = request["token"], request["student_id"]
 
@@ -319,12 +342,17 @@ class PracticeController:
         self, record_id: str, check_id: str, decision: str, teacher: str, reason: str
     ) -> None:
         """教师在结果页切换复核状态并即时刷新结果页。"""
+        if self.flags.closing:
+            return
         try:
             updated = self.analysis_controls.history().review(
                 record_id, check_id, decision, teacher, reason
             )
+            if self.flags.closing:
+                return
             if self.practice is not None:
                 self.practice.current_record = updated
             self.window.result_panel.set_record(updated)
         except Exception as exc:
-            messagebox.showerror("复核失败", str(exc), parent=self.window.root)
+            if not self.flags.closing:
+                messagebox.showerror("复核失败", str(exc), parent=self.window.root)

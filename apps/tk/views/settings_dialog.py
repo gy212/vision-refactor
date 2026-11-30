@@ -118,6 +118,8 @@ class SettingsDialog:
         ).pack(anchor="w", pady=(10, 0))
 
     def download_missing(self) -> None:
+        if not self.is_open():
+            return
         missing: list[ModelSpec] = [
             info["spec"] for info in self._rows.values() if not is_installed(info["spec"])
         ]
@@ -128,7 +130,8 @@ class SettingsDialog:
 
     def _on_close(self) -> None:
         self.controller.close()
-        self._win.destroy()
+        if self.is_open():
+            self._win.destroy()
 
     # ------------------------------------------------------------------ SettingsView
     def refresh_states(self) -> None:
@@ -165,6 +168,8 @@ class SettingsDialog:
             self.progress_text_var.set(f"{downloaded / 1024 / 1024:.1f} MB…")
 
     def show_download_errors(self, detail: str) -> None:
+        if not self.is_open():
+            return
         messagebox.showerror(
             "下载失败",
             "以下模型下载失败（多为网络无法访问 Google 源，请配置代理后重试）：\n\n" + detail,
