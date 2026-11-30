@@ -7,7 +7,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 import math
-from numbers import Real
+from numbers import Integral, Real
 from types import MappingProxyType
 from typing import Any
 
@@ -209,16 +209,36 @@ class NormalizedReportModel:
 
 
 def finite_float(value: object, *, allow_str: bool = False) -> float | None:
-    """将外部数值安全转为有限浮点数；拒绝布尔值，非有限、非法类型或溢出返回 None。"""
-    if isinstance(value, bool):
-        return None
-    if not allow_str and not isinstance(value, Real):
+    """将外部数值安全转为有限浮点数；拒绝布尔值与字节串，非有限、非法类型或溢出返回 None。"""
+    allowed = (Real, str) if allow_str else Real
+    if isinstance(value, bool) or not isinstance(value, allowed):
         return None
     try:
         numeric = float(value)  # type: ignore[arg-type]
     except (OverflowError, TypeError, ValueError):
         return None
     return numeric if math.isfinite(numeric) else None
+
+
+def parse_nonneg_int(value: object) -> int | None:
+    """将外部数值安全转为非负整数；拒绝布尔、字节串、非有限值、负数及非整数小数。"""
+    if isinstance(value, bool):
+        return None
+    try:
+        if isinstance(value, Integral):
+            parsed = int(value)
+            return parsed if parsed >= 0 else None
+        if isinstance(value, Real):
+            numeric = float(value)
+            if not math.isfinite(numeric) or numeric < 0 or not numeric.is_integer():
+                return None
+            return int(numeric)
+        if isinstance(value, str):
+            text = value.strip()
+            return int(text) if text.isascii() and text.isdigit() else None
+    except (OverflowError, TypeError, ValueError):
+        return None
+    return None
 
 
 def format_local_datetime(iso_str: str) -> str:

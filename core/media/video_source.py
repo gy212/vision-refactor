@@ -11,6 +11,7 @@ from __future__ import annotations
 import math
 from collections.abc import Iterable, Iterator
 from dataclasses import dataclass
+from numbers import Integral
 from pathlib import Path
 from typing import Literal
 
@@ -103,6 +104,26 @@ def _resize(frame: np.ndarray, max_edge: int | None) -> np.ndarray:
     return cv2.resize(frame, (max(1, round(w * scale)), max(1, round(h * scale))))
 
 
+def _parse_optional_frame_index(index: object) -> int | None:
+    """校验帧号为非布尔整型：非整型抛 ``TypeError``，负数返回 ``None``。"""
+    if isinstance(index, bool) or not isinstance(index, Integral):
+        raise TypeError(f"帧号必须为非布尔整数，收到：{type(index).__name__}")
+    value = int(index)
+    return value if value >= 0 else None
+
+
+def _validate_frame_index(index: object) -> int:
+    """校验帧号为非布尔非负整型并返回标准 ``int``；非整型抛 ``TypeError``，负数抛 ``ValueError``。"""
+    value = _parse_optional_frame_index(index)
+    if value is None:
+        raise ValueError(f"帧号不能为负数：{index}")
+    return value
+
+
+def _parse_frame_indices(indices: Iterable[int]) -> list[int]:
+    return sorted({_validate_frame_index(i) for i in indices})
+
+
 class VideoSource:
     """一次打开的离线视频。迭代产出 ``Frame``；用完 ``close()``，或用 ``with``。"""
 
@@ -125,6 +146,7 @@ class VideoSource:
             raise
         self.frames_scanned = 0  # 实际 grab/read 到的帧数（含抽帧跳过的）
         self.exhausted = False  # 是否因读不到帧（而非到达 end）结束，供缓存判断"读到结尾"
+        self._cursor_dirty = False
 
     def __enter__(self) -> "VideoSource":
         return self
@@ -145,19 +167,41 @@ class VideoSource:
             return max(previous + 1, round(index * 1000 / fps))
         return int(index * 1000.0 / fps)
 
+    def _capture_pos(self) -> float | None:
+        raw = self._capture.get(cv2.CAP_PROP_POS_FRAMES)
+        if raw is None:
+            return None
+        try:
+            pos = float(raw)
+        except (TypeError, ValueError):
+            return None
+        return pos if math.isfinite(pos) else None
+
+    def _reopen_capture(self) -> None:
+        self._capture.release()
+        self._capture = cv2.VideoCapture(str(self.path))
+        if not self._capture.isOpened():
+            self._capture.release()
+            raise VideoOpenError(self.path)
+
+    def _rewind_to_start(self) -> None:
+        if not self._cursor_dirty and self.frames_scanned == 0 and self._capture_pos() == 0.0:
+            return
+        if not self._capture.set(cv2.CAP_PROP_POS_FRAMES, 0.0) or self._capture_pos() != 0.0:
+            self._reopen_capture()
+        self._cursor_dirty = False
+
     def __iter__(self) -> Iterator[Frame]:
         opts = self.options
         index = 0
+        self._cursor_dirty = True
         if opts.seek == "verified":
             if opts.start > 0:
                 self._capture.set(cv2.CAP_PROP_POS_FRAMES, float(opts.start))
                 if int(self._capture.get(cv2.CAP_PROP_POS_FRAMES) or 0) == opts.start:
                     index = opts.start
                 else:  # 定位不可靠：重开后从 0 顺序跳过
-                    self._capture.release()
-                    self._capture = cv2.VideoCapture(str(self.path))
-                    if not self._capture.isOpened():
-                        raise VideoOpenError(self.path)
+                    self._reopen_capture()
         elif opts.seek:
             # 定位失败时 OpenCV 通常从 0 继续读；帧序号仍按 start 计（与旧分段实现一致）。
             self._capture.set(cv2.CAP_PROP_POS_FRAMES, float(opts.start))
@@ -198,22 +242,40 @@ class VideoSource:
             index += 1
 
     def read_at(self, index: int) -> np.ndarray | None:
-        """定位到第 ``index`` 帧读一帧；失败返回 None（报告证据帧、结果页取帧）。"""
-        self._capture.set(cv2.CAP_PROP_POS_FRAMES, float(max(0, int(index))))
+        """定位到第 ``index`` 帧读一帧；越界、负数或解码失败返回 None，非整型抛 TypeError。"""
+        target = _parse_optional_frame_index(index)
+        if target is None:
+            return None
+        self._cursor_dirty = True
+        self._capture.set(cv2.CAP_PROP_POS_FRAMES, float(target))
         ok, frame = self._capture.read()
+        if ok:
+            self.frames_scanned += 1
         return frame if ok and frame is not None else None
 
     def iter_at(self, indices: Iterable[int]) -> Iterator[tuple[int, np.ndarray]]:
         """按升序非负帧号单趟顺序解码目标帧：非目标帧仅 ``grab()``，命中帧号再 ``retrieve()``。"""
-        targets = sorted({max(0, int(i)) for i in indices})
+        targets = _parse_frame_indices(indices)
+        return self._iter_targets(targets)
+
+    def _iter_targets(self, targets: list[int]) -> Iterator[tuple[int, np.ndarray]]:
         if not targets:
             return
+        if self._cancel is not None:
+            self._cancel.raise_if_cancelled()
+        self._rewind_to_start()
+        self._cursor_dirty = True
         max_index = targets[-1]
         wanted = set(targets)
         index = 0
         while index <= max_index:
+            if self._cancel is not None:
+                self._cancel.raise_if_cancelled()
             if not self._capture.grab():
                 return
+            self.frames_scanned += 1
+            if self._cancel is not None:
+                self._cancel.raise_if_cancelled()
             if index in wanted:
                 ok, frame = self._capture.retrieve()
                 if ok and frame is not None:
@@ -235,18 +297,21 @@ def probe_video(path: Path | str) -> VideoMeta:
 
 
 def read_frame_at(path: Path | str, index: int) -> np.ndarray | None:
-    """读取指定帧；视频打不开或该帧读不到时返回 None。"""
+    """读取指定帧；视频打不开、帧号为负或读不到时返回 None，非整型帧号抛 TypeError。"""
+    target = _parse_optional_frame_index(index)
+    if target is None:
+        return None
     try:
         source = open_video(path)
     except VideoOpenError:
         return None
     with source:
-        return source.read_at(index)
+        return source.read_at(target)
 
 
-def iter_frames_at(path: Path | str, indices: Iterable[int]) -> Iterator[tuple[int, np.ndarray]]:
-    """单次打开视频并按升序单趟产出目标帧号对应的 BGR 原帧，避免单 GOP 视频反复重开寻帧。"""
-    targets = sorted({max(0, int(i)) for i in indices})
+def _iter_frames_from_path(
+    path: Path | str, targets: list[int]
+) -> Iterator[tuple[int, np.ndarray]]:
     if not targets:
         return
     try:
@@ -255,6 +320,12 @@ def iter_frames_at(path: Path | str, indices: Iterable[int]) -> Iterator[tuple[i
         return
     with source:
         yield from source.iter_at(targets)
+
+
+def iter_frames_at(path: Path | str, indices: Iterable[int]) -> Iterator[tuple[int, np.ndarray]]:
+    """单次打开视频并按升序单趟产出目标帧号对应的 BGR 原帧，避免单 GOP 视频反复重开寻帧。"""
+    targets = _parse_frame_indices(indices)
+    return _iter_frames_from_path(path, targets)
 
 
 def first_frame_ok(path: Path | str) -> bool:

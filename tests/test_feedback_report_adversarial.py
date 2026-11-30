@@ -14,6 +14,7 @@ from __future__ import annotations
 import base64
 from html.parser import HTMLParser
 import io
+import json
 from pathlib import Path
 import re
 
@@ -596,11 +597,28 @@ class TestMalformedRecordRobustness:
         valid_out = render_html_report(record)
         assert "侧面时间偏移0.125秒" in valid_out
 
-    def test_string_revision_graceful(self):
-        record = make_html_test_record()
-        record["revision"] = "not_an_int"
-        out = render_html_report(record)
-        assert out is not None
+    def test_malformed_revision_values_graceful(self):
+        for bad_rev in (
+            "not_an_int",
+            json.loads('{"revision": Infinity}')["revision"],
+            json.loads('{"revision": true}')["revision"],
+            -1,
+            0,
+            1.5,
+            "3.9",
+            None,
+        ):
+            record = make_html_test_record()
+            record["revision"] = bad_rev
+            model = build_report_model(record)
+            assert model.header.revision == 1
+            out = render_html_report(record)
+            assert "Rev 1" in out
+
+        for good_rev, expected in ((2, 2), (3.0, 3), ("4", 4)):
+            record = make_html_test_record()
+            record["revision"] = good_rev
+            assert build_report_model(record).header.revision == expected
 
     def test_extreme_iso_datetime_and_huge_float_graceful(self):
         from core.reporting.html.sanitize import safe_float
@@ -625,12 +643,24 @@ class TestMalformedRecordRobustness:
         assert safe_float(True, 1.5) == 1.5
 
     def test_malformed_evidence_and_phase_ranges_overflow_graceful(self, tmp_path: Path):
-        from core.media.video_source import open_video
-        from core.reporting.evidence import is_valid_point
+        from core.media.video_source import iter_frames_at, open_video, read_frame_at
+        from core.reporting.evidence import annotate_evidence_frame, is_valid_point
         from core.reporting.evidence_selection import EvidenceSelection, evidence_caption
+        from core.reporting.practice_types import finite_float, parse_nonneg_int
 
         assert is_valid_point([10**400, 0.5]) is False
         assert is_valid_point([True, 0.5]) is False
+        bool_pts = np.asarray(json.loads("[[true, false]]"))
+        assert is_valid_point(bool_pts[0]) is False
+        assert finite_float(np.bool_(True), allow_str=True) is None
+        assert finite_float(b"0.5", allow_str=True) is None
+        assert parse_nonneg_int(0) == 0
+        assert parse_nonneg_int(3.0) == 3
+        assert parse_nonneg_int("3") == 3
+        for bad_int in (True, np.bool_(True), -1, 3.9, "3.9", float("inf"), b"3"):
+            assert parse_nonneg_int(bad_int) is None
+        blank = np.zeros((32, 32, 3), dtype=np.uint8)
+        assert np.array_equal(annotate_evidence_frame(blank, landmarks=bool_pts), blank)
         assert is_valid_point([0.25, 0.75]) is True
 
         sel = EvidenceSelection("front:0", "c1", "动作", "front", (), "violation", 1.0, True)
@@ -647,45 +677,57 @@ class TestMalformedRecordRobustness:
             writer.write(np.full((48, 64, 3), i * 20, dtype=np.uint8))
         writer.release()
 
-        # VideoSource.iter_at 直接接收乱序/负数/重复索引时仍按升序去重产出，不静默丢帧
+        # VideoSource.iter_at 仅接受非负非布尔整型（乱序去重升序产出），严禁将负数/布尔/小数伪造为第 0 帧
         with open_video(vpath) as src:
-            got = [idx for idx, _frame in src.iter_at([5, 2, -3, 5])]
-        assert got == [0, 2, 5]
+            assert [idx for idx, _frame in src.iter_at([5, 2, 5])] == [2, 5]
+            with pytest.raises(ValueError):
+                src.iter_at([5, 2, -3, 5])
+            with pytest.raises(TypeError):
+                src.iter_at([True, 2])
+            with pytest.raises(TypeError):
+                src.iter_at([2.9])
+        with pytest.raises(ValueError):
+            iter_frames_at(vpath, [-5])
+        assert read_frame_at(vpath, -5) is None
+        with pytest.raises(TypeError):
+            read_frame_at(vpath, True)
 
-        record = make_html_test_record()
-        record["id"] = rec_id
-        record["videos"] = {"front": "front.mp4"}
-        record["result"]["phaseWindows"] = {
-            "front": [
+        for bad_frame in (float("inf"), -5, 3.9, "3.9", True):
+            record = make_html_test_record()
+            record["id"] = rec_id
+            record["videos"] = {"front": "front.mp4"}
+            record["result"]["phaseWindows"] = {
+                "front": [
+                    {
+                        "segment": "stance",
+                        "phase": "start",
+                        "ranges": [[10**400, 1.0], ["bad", 1.0], [float("nan"), 1.0]],
+                    }
+                ]
+            }
+            record["result"]["evidence"] = [
                 {
-                    "segment": "stance",
-                    "phase": "start",
-                    "ranges": [[10**400, 1.0], ["bad", 1.0], [float("nan"), 1.0]],
+                    "id": "front:bad",
+                    "view": "front",
+                    "frame": bad_frame,
+                    "timeSeconds": 10**400,
+                    "landmarks": [[10**400, 0.5]],
+                    "validMask": [True],
                 }
             ]
-        }
-        record["result"]["evidence"] = [
-            {
-                "id": "front:inf",
-                "view": "front",
-                "frame": float("inf"),
-                "timeSeconds": 10**400,
-                "landmarks": [[10**400, 0.5]],
-                "validMask": [True],
-            }
-        ]
-        record["result"]["checks"][0]["evidence"] = ["front:inf"]
-        record["result"]["checks"][0]["evidenceDetails"] = [
-            {
-                "ref": "front:inf",
-                "checkId": record["result"]["checks"][0]["id"],
-                "phaseLabel": "开始实战式",
-                "view": "front",
-                "highlightJoints": [],
-                "purpose": "violation",
-                "weight": 10**400,
-            }
-        ]
-        html = render_html_report(record, history_root=tmp_path)
-        assert "<!DOCTYPE html>" in html
-        assert "截帧解码失败" in html
+            record["result"]["checks"][0]["evidence"] = ["front:bad"]
+            record["result"]["checks"][0]["evidenceDetails"] = [
+                {
+                    "ref": "front:bad",
+                    "checkId": record["result"]["checks"][0]["id"],
+                    "phaseLabel": "开始实战式",
+                    "view": "front",
+                    "highlightJoints": [],
+                    "purpose": "violation",
+                    "weight": 10**400,
+                }
+            ]
+            html = render_html_report(record, history_root=tmp_path)
+            assert "<!DOCTYPE html>" in html
+            assert "data:image/jpeg;base64," not in html
+            assert "截帧解码失败" in html

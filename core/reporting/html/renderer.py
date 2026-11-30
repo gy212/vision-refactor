@@ -38,6 +38,7 @@ from core.reporting.practice_types import (
     NormalizedCheck,
     NormalizedReportModel,
     format_local_datetime,
+    parse_nonneg_int,
 )
 
 _logger = logging.getLogger(__name__)
@@ -54,15 +55,6 @@ def _template(name: str) -> Template:
 
 def _fill(template: str, /, **values: object) -> str:
     return _template(template).substitute(**values)
-
-
-def _parse_frame_index(value: object) -> int | None:
-    if isinstance(value, bool):
-        return None
-    try:
-        return int(value)  # type: ignore[arg-type]
-    except (TypeError, ValueError, OverflowError):
-        return None
 
 
 class _EvidenceEmbedder:
@@ -111,12 +103,16 @@ class _EvidenceEmbedder:
         if limit is not None and limit <= 0:
             return batch
         for selected in selections:
+            if selected in self._prepared:
+                continue
             ev_data = self._model.evidence_catalog.get(selected.ref)
             if not ev_data:
                 continue
             view = str(ev_data.get("view", "front"))
-            frame_idx = _parse_frame_index(ev_data.get("frame", 0))
+            frame_idx = parse_nonneg_int(ev_data.get("frame", 0))
             if frame_idx is None:
+                caption = evidence_caption(selected, ev_data)
+                self._prepared[selected] = (None, f"{caption}（截帧解码失败）")
                 continue
             cache_key = (view, frame_idx, selected.highlight_joints)
             if (
@@ -125,11 +121,16 @@ class _EvidenceEmbedder:
                 or (view, frame_idx) in self._failed_frames
             ):
                 continue
-            video_path = self._video_path(view)
-            if not video_path or not video_path.is_file() or video_path.is_symlink():
-                continue
             if limit is not None and cache_key not in pending_keys and len(pending_keys) >= limit:
                 break
+            video_path = self._video_path(view)
+            if not video_path:
+                caption = evidence_caption(selected, ev_data)
+                self._prepared[selected] = (None, f"{caption}（原录像文件不可用）")
+                continue
+            if not video_path.is_file() or video_path.is_symlink():
+                self._failed_frames.add((view, frame_idx))
+                continue
             pending_keys.add(cache_key)
             batch.append((selected, ev_data, view, frame_idx, video_path))
         return batch
@@ -137,8 +138,7 @@ class _EvidenceEmbedder:
     def _prefetch_batch(self, batch: list[tuple[EvidenceSelection, dict, str, int, Path]]) -> None:
         grouped: dict[Path, dict[int, list[tuple[EvidenceSelection, dict, str, int]]]] = {}
         for selected, ev_data, view, frame_idx, video_path in batch:
-            pos = max(0, frame_idx)
-            grouped.setdefault(video_path, {}).setdefault(pos, []).append(
+            grouped.setdefault(video_path, {}).setdefault(frame_idx, []).append(
                 (selected, ev_data, view, frame_idx)
             )
         for video_path, by_pos in grouped.items():
@@ -190,20 +190,20 @@ class _EvidenceEmbedder:
         if self._root is None:
             return None, f"{caption}（未指定历史目录，跳过截帧）"
         view = str(ev_data.get("view", "front"))
-        frame_idx = _parse_frame_index(ev_data.get("frame", 0))
+        frame_idx = parse_nonneg_int(ev_data.get("frame", 0))
         if frame_idx is None:
             return None, f"{caption}（截帧解码失败）"
         highlight_joints = selected.highlight_joints
         cache_key = (view, frame_idx, highlight_joints)
         if cache_key in self._cache:
             return self._cache[cache_key], caption
-        if self._max_images is not None and self._embedded >= self._max_images:
-            return None, f"{caption}（图片数量已达上限，本阶段此机位图片已省略）"
         if (view, frame_idx) in self._failed_frames or cache_key in self._failed_keys:
             return None, f"{caption}（截帧解码失败）"
         video_path = self._video_path(view)
         if not video_path:
             return None, f"{caption}（原录像文件不可用）"
+        if self._max_images is not None and self._embedded >= self._max_images:
+            return None, f"{caption}（图片数量已达上限，本阶段此机位图片已省略）"
         try:
             frame = extract_evidence_frame(
                 video_path,
@@ -213,10 +213,12 @@ class _EvidenceEmbedder:
                 highlight_joints=set(highlight_joints) if highlight_joints else None,
             )
             if frame is None:
+                self._failed_frames.add((view, frame_idx))
                 return None, f"{caption}（截帧解码失败）"
             data_uri = frame_to_data_uri(frame, max_edge=self._max_edge)
         except Exception:
             _logger.debug("提取或编码证据帧失败：%s frame=%s", video_path, frame_idx, exc_info=True)
+            self._failed_keys.add(cache_key)
             return None, f"{caption}（截帧解码失败）"
         self._cache[cache_key] = data_uri
         self._embedded += 1

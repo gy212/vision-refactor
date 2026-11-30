@@ -78,9 +78,7 @@ def _pixel(pt: Any, h: int) -> tuple[int, int]:
     return int(round(float(pt[0]) * h)), int(round(float(pt[1]) * h))
 
 
-def _draw_bones(
-    frame: np.ndarray, pts: np.ndarray, vmask: list, highlight_joints: set[int]
-) -> None:
+def _draw_bones(frame: np.ndarray, pts: Any, vmask: list, highlight_joints: set[int]) -> None:
     h, w = frame.shape[:2]
     for j1, j2 in SKELETON_BONES:
         if (
@@ -103,7 +101,7 @@ def _draw_bones(
 
 
 def _draw_joints(
-    frame: np.ndarray, pts: np.ndarray, vmask: list, highlight_joints: set[int] | None
+    frame: np.ndarray, pts: Any, vmask: list, highlight_joints: set[int] | None
 ) -> None:
     h, w = frame.shape[:2]
     for idx in range(min(len(pts), len(vmask))):
@@ -124,14 +122,16 @@ def _draw_joints(
 def annotate_evidence_frame(
     frame: np.ndarray,
     *,
-    landmarks: list | None = None,
+    landmarks: Any = None,
     valid_mask: list | None = None,
     highlight_joints: set[int] | None = None,
 ) -> np.ndarray:
     """在原始 BGR 帧副本上绘制高度归一化关键点与高亮骨架，不修改调用方持有的原帧。"""
     canvas = frame.copy()
     if landmarks is not None and len(landmarks) > 0:
-        pts = np.asarray(landmarks)
+        pts = (
+            landmarks if isinstance(landmarks, (list, tuple, np.ndarray)) else np.asarray(landmarks)
+        )
         vmask = valid_mask if valid_mask is not None else [True] * len(pts)
         if highlight_joints:
             _draw_bones(canvas, pts, vmask, highlight_joints)
@@ -170,7 +170,7 @@ def extract_evidence_frame(
     if not video_path.is_file() or video_path.is_symlink():
         return None
     try:
-        frame = read_frame_at(video_path, int(frame_idx))
+        frame = read_frame_at(video_path, frame_idx)
     except Exception:
         _logger.debug("读取证据帧失败：%s#%s", video_path, frame_idx, exc_info=True)
         return None

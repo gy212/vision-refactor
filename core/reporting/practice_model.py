@@ -30,6 +30,7 @@ from core.reporting.practice_types import (
     StatusCounts,
     finite_float,
     format_local_datetime,
+    parse_nonneg_int,
 )
 from core.reporting.saved_results import (
     MISSING_CHECKS_NOTE,
@@ -212,10 +213,8 @@ def _build_header(record: dict, result: dict) -> ReportHeader:
     action = str(record.get("action") or "stance")
     stance = str(record.get("stance") or "left")
     created_at_utc = str(record.get("createdAt") or "")
-    try:
-        revision = int(record.get("revision", 1))
-    except (ValueError, TypeError):
-        revision = 1
+    parsed_revision = parse_nonneg_int(record.get("revision", 1))
+    revision = parsed_revision if parsed_revision is not None and parsed_revision >= 1 else 1
     backend = result.get("backend", "mediapipe")
     backend_desc = (
         "MediaPipe关键点规则检查；二维投影与工程阈值待标定，不作为正式成绩。"
