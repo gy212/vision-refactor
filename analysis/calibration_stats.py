@@ -8,9 +8,11 @@ JSON/CSV 落盘，不涉及视频推理或磁盘原始缓存。
 from __future__ import annotations
 
 import json
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from itertools import product
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 
@@ -20,6 +22,69 @@ from core.foundation import find_active_range, motion_energy, write_dict_csv
 
 # pass/fail 参照阈值（预注册口径，见报告头部）：pose33 分数 >= 该值视为 "pass(相似)"。
 PASS_SCORE_THR: float = 0.55
+
+_YOLO_METADATA_COLUMNS: tuple[str, ...] = tuple(f"yolo_{key}" for key in YOLO_ARTIFACT_METADATA)
+
+PAIRWISE_CSV_COLUMNS: tuple[str, ...] = (
+    "template",
+    "video",
+    "self",
+    "view",
+    "pose33_avg_cost",
+    "pose33_score",
+    "mp_bodycore_avg_cost",
+    "mp_bodycore_score",
+    "yolo_bodycore_avg_cost",
+    "yolo_bodycore_score",
+    *_YOLO_METADATA_COLUMNS,
+)
+
+CONF_SWEEP_CSV_COLUMNS: tuple[str, ...] = (
+    "yolo_conf_thr",
+    "corr_yolo_vs_mp_bodycore",
+    "mae_yolo_vs_mp_bodycore",
+    "passfail_consistency_yolo_vs_pose33",
+    "passfail_consistency_yolo_vs_mp_bodycore",
+    "n_cross_pairs",
+    "yolo_bodycore_valid_ratio_mean",
+    "yolo_bodycore_valid_ratio_min",
+    "yolo_bodycore_skip_ratio_max",
+    *_YOLO_METADATA_COLUMNS,
+)
+
+PER_SAMPLE_CSV_COLUMNS: tuple[str, ...] = (
+    "sample_id",
+    "view",
+    "frames_mp",
+    "frames_yolo",
+    "extract_fps_mp",
+    "extract_fps_yolo",
+    "mp_infer_sec",
+    "yolo_infer_sec",
+    "mp_fail_ratio",
+    "yolo_fail_ratio",
+    "mp_bodycore_valid_ratio",
+    "yolo_bodycore_valid_ratio",
+    *_YOLO_METADATA_COLUMNS,
+)
+
+MULTI_PERSON_GATE_CSV_COLUMNS: tuple[str, ...] = (
+    "sample_id",
+    "declared_multi_person",
+    "max_persons",
+    "multi_person_frames",
+    "review_required",
+    "gate_status",
+    "in_calibration_set",
+    *_YOLO_METADATA_COLUMNS,
+)
+
+_CALIBRATION_CSV_SPECS: tuple[tuple[str, str, tuple[str, ...]], ...] = (
+    ("calibration_pairwise.csv", "pairwise_rows", PAIRWISE_CSV_COLUMNS),
+    ("calibration_conf_sweep.csv", "yolo_conf_thr_sweep", CONF_SWEEP_CSV_COLUMNS),
+    ("calibration_per_sample.csv", "per_sample", PER_SAMPLE_CSV_COLUMNS),
+    ("calibration_multi_person_gate.csv", "multi_person_gate", MULTI_PERSON_GATE_CSV_COLUMNS),
+)
 
 
 @dataclass
@@ -174,15 +239,34 @@ def calibrate_bodycore_baseline(rows_with_pose33: list[dict]) -> dict:
     }
 
 
+def _csv_fieldnames(
+    base_columns: tuple[str, ...], rows: Sequence[Mapping[str, Any]]
+) -> tuple[str, ...]:
+    """保留固定表头列序，并将非空行偶发扩展键按首次出现顺序追加在末尾。"""
+    cols = list(base_columns)
+    seen = set(base_columns)
+    for row in rows:
+        for key in row:
+            if key not in seen:
+                seen.add(key)
+                cols.append(key)
+    return tuple(cols)
+
+
 def write_calibration_outputs(out_dir: Path, summary: dict) -> None:
     """写出标定 JSON 汇总与 4 张明细 CSV。"""
-    (out_dir / "calibration_summary.json").write_text(
+    target_dir = Path(out_dir)
+    target_dir.mkdir(parents=True, exist_ok=True)
+    (target_dir / "calibration_summary.json").write_text(
         json.dumps(summary, ensure_ascii=False, indent=2), encoding="utf-8"
     )
-    write_dict_csv(out_dir / "calibration_pairwise.csv", summary["pairwise_rows"])
-    write_dict_csv(out_dir / "calibration_conf_sweep.csv", summary["yolo_conf_thr_sweep"])
-    write_dict_csv(out_dir / "calibration_per_sample.csv", summary["per_sample"])
-    write_dict_csv(out_dir / "calibration_multi_person_gate.csv", summary["multi_person_gate"])
+    for filename, summary_key, base_columns in _CALIBRATION_CSV_SPECS:
+        rows = list(summary[summary_key])
+        write_dict_csv(
+            target_dir / filename,
+            rows,
+            fieldnames=_csv_fieldnames(base_columns, rows),
+        )
 
 
 def print_calibration_summary(out_dir: Path, summary: dict) -> None:
