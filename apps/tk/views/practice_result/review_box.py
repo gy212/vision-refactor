@@ -7,11 +7,9 @@ from collections.abc import Callable
 import tkinter as tk
 from tkinter import StringVar, ttk
 
-from core.reporting import NormalizedCheck
+from core.reporting import REVIEW_LABELS, NormalizedCheck
 
 from apps.tk.views.practice_result.style import FONT, STYLE_A, card, label
-
-_REVIEW_TEXT = {"confirmed": "教师已确认", "revoked": "教师已撤销"}
 
 
 class ReviewBox:
@@ -19,9 +17,7 @@ class ReviewBox:
 
     def __init__(self, parent: tk.Misc, on_decide: Callable[[str], None]) -> None:
         bg = STYLE_A["accent_blue_bg"]
-        self.frame = card(
-            parent, bg=bg, border=STYLE_A["accent_blue_border"], padx=8, pady=6
-        )
+        self.frame = card(parent, bg=bg, border=STYLE_A["accent_blue_border"], padx=8, pady=6)
         self.frame.pack(fill="x", pady=(0, 4))
         top_row = tk.Frame(self.frame, bg=bg)
         top_row.pack(fill="x")
@@ -39,8 +35,8 @@ class ReviewBox:
             row,
             text="确认问题",
             font=(FONT, 8),
-            bg="#2563EB",
-            fg="#FFFFFF",
+            bg=STYLE_A["accent_blue"],
+            fg=STYLE_A["bg_card"],
             relief="flat",
             padx=6,
             pady=1,
@@ -52,7 +48,7 @@ class ReviewBox:
             row,
             text="撤销问题",
             font=(FONT, 8),
-            bg="#E5E7EB",
+            bg=STYLE_A["revoked"]["border"],
             fg=STYLE_A["text_primary"],
             relief="flat",
             padx=6,
@@ -63,7 +59,7 @@ class ReviewBox:
         self.revoke_btn.pack(side="left", padx=2)
 
     def show(self, check: NormalizedCheck) -> None:
-        self.status_var.set(f"教师复核：{_REVIEW_TEXT.get(check.review, '未复核')}")
+        self.status_var.set(f"教师复核：{REVIEW_LABELS.get(check.review, '未复核')}")
 
     def clear(self) -> None:
         self.status_var.set("教师复核：未复核")

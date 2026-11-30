@@ -1,1 +1,1 @@
-﻿"Vision pipeline modules"
+"Vision pipeline modules"

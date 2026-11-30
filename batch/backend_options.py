@@ -1,10 +1,12 @@
 # -*- coding: utf-8 -*-
-"""Shared backend/layout CLI helpers for batch entry points."""
+"""批处理入口共用的后端/布局 CLI 参数与保序并发执行。"""
 
 from __future__ import annotations
 
 import argparse
-from typing import Any
+from collections.abc import Callable, Sequence
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from typing import Any, TypeVar
 
 from core.pose.backends import (
     BACKEND_MEDIAPIPE,
@@ -16,6 +18,9 @@ from core.pose.backends import (
     yolo_metadata,
 )
 from core.pose.backends.yolo import DEFAULT_YOLO26L_MODEL_NAME
+
+_T = TypeVar("_T")
+_R = TypeVar("_R")
 
 BATCH_META_FIELDS: tuple[str, ...] = (
     "backend",
@@ -67,11 +72,15 @@ def yolo_batch_meta(source_meta: dict[str, Any] | None = None) -> dict[str, Any]
     return yolo_metadata(source_meta)
 
 
-def mediapipe_body_core_meta(source_meta: dict[str, Any] | None = None, *, pose_variant: str = "full") -> dict[str, Any]:
+def mediapipe_body_core_meta(
+    source_meta: dict[str, Any] | None = None, *, pose_variant: str = "full"
+) -> dict[str, Any]:
     return mediapipe_body_core_metadata(source_meta, pose_variant=pose_variant)
 
 
-def meta_for_backend(backend: str, source_meta: dict[str, Any] | None = None, *, pose_variant: str = "full") -> dict[str, Any]:
+def meta_for_backend(
+    backend: str, source_meta: dict[str, Any] | None = None, *, pose_variant: str = "full"
+) -> dict[str, Any]:
     if backend == BACKEND_YOLO:
         return yolo_batch_meta(source_meta)
     return mediapipe_body_core_meta(source_meta, pose_variant=pose_variant)
@@ -79,3 +88,22 @@ def meta_for_backend(backend: str, source_meta: dict[str, Any] | None = None, *,
 
 def csv_meta_fields(meta: dict[str, Any]) -> dict[str, Any]:
     return {field: meta.get(field, "") for field in BATCH_META_FIELDS}
+
+
+def run_in_order(items: Sequence[_T], process: Callable[[_T], _R], workers: int) -> list[_R]:
+    """逐个或用线程池处理输入项，结果严格按输入顺序返回；遇异常立即取消排队任务快速失败。"""
+    max_workers = max(1, int(workers))
+    if max_workers <= 1:
+        return [process(item) for item in items]
+    results: dict[int, _R] = {}
+    executor = ThreadPoolExecutor(max_workers=max_workers)
+    try:
+        futures = {executor.submit(process, item): i for i, item in enumerate(items)}
+        for fut in as_completed(futures):
+            results[futures[fut]] = fut.result()
+    except BaseException:
+        executor.shutdown(wait=True, cancel_futures=True)
+        raise
+    else:
+        executor.shutdown(wait=True)
+    return [results[i] for i in range(len(items))]

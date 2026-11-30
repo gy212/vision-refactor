@@ -1,0 +1,258 @@
+# -*- coding: utf-8 -*-
+"""学生练习报告的只读数据模型定义与时间格式化（结果页、文本报告、离线 HTML 报告共用）。"""
+
+from __future__ import annotations
+
+from collections.abc import Mapping
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+import math
+from numbers import Integral, Real
+from types import MappingProxyType
+from typing import Any
+
+STATUS_LABELS: Mapping[str, str] = MappingProxyType(
+    {
+        "candidate": "发现疑似问题",
+        "not_observed": "已检查未发现问题",
+        "unable": "暂无法判断",
+    }
+)
+
+REVIEW_LABELS: Mapping[str, str] = MappingProxyType(
+    {
+        "confirmed": "教师已确认",
+        "revoked": "教师已撤销",
+    }
+)
+
+# Style A 状态视觉令牌唯一事实来源（HTML 报告图标/时间线、图标脚本与桌面结果页共用）。
+STATUS_STYLE: Mapping[str, Mapping[str, str]] = MappingProxyType(
+    {
+        "candidate": MappingProxyType(
+            {
+                "fg": "#92400E",
+                "bg": "#FFF7ED",
+                "border": "#FED7AA",
+                "text": STATUS_LABELS["candidate"],
+            }
+        ),
+        "not_observed": MappingProxyType(
+            {
+                "fg": "#166534",
+                "bg": "#F0FDF4",
+                "border": "#BBF7D0",
+                "text": STATUS_LABELS["not_observed"],
+            }
+        ),
+        "unable": MappingProxyType(
+            {
+                "fg": "#475569",
+                "bg": "#F1F5F9",
+                "border": "#E2E8F0",
+                "text": STATUS_LABELS["unable"],
+            }
+        ),
+        "revoked": MappingProxyType(
+            {
+                "fg": "#6B7280",
+                "bg": "#F9FAFB",
+                "border": "#E5E7EB",
+                "text": REVIEW_LABELS["revoked"],
+            }
+        ),
+    }
+)
+
+
+@dataclass(frozen=True)
+class StatusCounts:
+    """Strictly conserved check item counters."""
+
+    total_checks: int  # 原始去重检查项总数
+    candidate_count: int  # 当前未撤销候选数 (unconfirmed + confirmed)
+    confirmed_count: int  # 教师已确认数
+    unconfirmed_count: int  # 待教师确认数
+    revoked_count: int  # 教师已撤销数
+    not_observed_count: int  # 已检查未发现问题数
+    unable_count: int  # 暂无法判断数
+
+    def verify_conservation(self) -> bool:
+        """Verify strict item conservation."""
+        cat_sum = (
+            self.candidate_count + self.not_observed_count + self.unable_count + self.revoked_count
+        )
+        sub_sum = self.unconfirmed_count + self.confirmed_count
+        return cat_sum == self.total_checks and sub_sum == self.candidate_count
+
+
+@dataclass
+class ReportHeader:
+    """Header metadata desensitized for presentation."""
+
+    student_id: str
+    student_name: str
+    action: str
+    action_label: str
+    stance: str
+    stance_label: str
+    created_at_utc: str
+    created_at_local: str
+    record_id: str
+    revision: int
+    rule_version: str
+    backend_description: str
+
+
+@dataclass
+class HeadlineSummary:
+    """Headline and priority status tone."""
+
+    title: str  # 主标题文案
+    subtitle: str  # 辅标题/引导说明
+    needs_rerecord: bool  # 是否需要重新录制
+    status_tone: str  # "warning" | "caution" | "notice" | "info" | "success"
+    level: str  # "error" | "warning" | "info" | "success"
+    reason: str  # 决策原因
+
+
+@dataclass
+class NormalizedCheck:
+    """Clean, normalized check entry with diagnostics and review state."""
+
+    id: str
+    code: str
+    name: str
+    body_part: str
+    segment: str
+    segment_label: str
+    phase: str
+    phase_label: str
+    standard: str
+    source: str
+    status: str  # "candidate" | "not_observed" | "unable"
+    status_display: str  # 判定状态中文标签
+    review: str  # "pending" | "confirmed" | "revoked"
+    review_display: str  # "" | "教师已确认" | "教师已撤销"
+    reason: str
+    evidence_refs: list[str] = field(default_factory=list)
+    measurements_summary: str = ""
+    measurements: list[dict] = field(default_factory=list)
+    fusion: dict | None = None
+    audit_logs: list[dict] = field(default_factory=list)
+    evidence_details: list[dict] = field(default_factory=list)
+    members: tuple[NormalizedCheck, ...] = ()
+
+
+@dataclass
+class PhaseTimelineItem:
+    """Timeline stage representation."""
+
+    segment: str
+    phase: str
+    title: str
+    time_range_text: str
+    start_seconds: float
+    end_seconds: float
+    candidate_count: int
+    unable_count: int
+    not_observed_count: int
+    checks: list[NormalizedCheck] = field(default_factory=list)
+
+
+@dataclass
+class GroupedReason:
+    """Cluster of checks sharing the identical reason."""
+
+    reason: str
+    phase: str
+    view: str
+    count: int
+    checks: list[NormalizedCheck] = field(default_factory=list)
+
+
+@dataclass
+class NormalizedReportModel:
+    """Root model for UI result panel and offline HTML export."""
+
+    header: ReportHeader
+    headline: HeadlineSummary
+    counts: StatusCounts
+    phases: list[PhaseTimelineItem]
+    candidate_groups: list[GroupedReason]
+    candidate_checks: list[NormalizedCheck]  # Active (unconfirmed + confirmed)
+    revoked_checks: list[NormalizedCheck]  # Excluded from candidate list
+    not_observed_checks: list[NormalizedCheck]
+    unable_checks: list[NormalizedCheck]
+    all_checks: list[NormalizedCheck]  # Deduplicated by id
+    evidence_catalog: dict[str, dict]  # Keyed by evidence ID
+    diagnostics: dict[str, Any]
+    capture: dict[str, Any]
+    alignment: dict[str, Any]
+    needs_rerecord: bool
+
+    @property
+    def candidate_items(self) -> list[NormalizedCheck]:
+        return self.candidate_checks
+
+    @property
+    def revoked_items(self) -> list[NormalizedCheck]:
+        return self.revoked_checks
+
+    @property
+    def not_observed_items(self) -> list[NormalizedCheck]:
+        return self.not_observed_checks
+
+    @property
+    def unable_items(self) -> list[NormalizedCheck]:
+        return self.unable_checks
+
+
+def finite_float(value: object, *, allow_str: bool = False) -> float | None:
+    """将外部数值安全转为有限浮点数；拒绝布尔值与字节串，非有限、非法类型或溢出返回 None。"""
+    allowed = (Real, str) if allow_str else Real
+    if isinstance(value, bool) or not isinstance(value, allowed):
+        return None
+    try:
+        numeric = float(value)  # type: ignore[arg-type]
+    except (OverflowError, TypeError, ValueError):
+        return None
+    return numeric if math.isfinite(numeric) else None
+
+
+def parse_nonneg_int(value: object) -> int | None:
+    """将外部数值安全转为非负整数；拒绝布尔、字节串、非有限值、负数及非整数小数。"""
+    if isinstance(value, bool):
+        return None
+    try:
+        if isinstance(value, Integral):
+            parsed = int(value)
+            return parsed if parsed >= 0 else None
+        if isinstance(value, Real):
+            numeric = float(value)
+            if not math.isfinite(numeric) or numeric < 0 or not numeric.is_integer():
+                return None
+            return int(numeric)
+        if isinstance(value, str):
+            text = value.strip()
+            return int(text) if text.isascii() and text.isdigit() else None
+    except (OverflowError, TypeError, ValueError):
+        return None
+    return None
+
+
+def format_local_datetime(iso_str: str) -> str:
+    """Convert UTC ISO 8601 string to local time formatted string."""
+    if not iso_str:
+        return "时间未记录"
+    try:
+        dt = datetime.fromisoformat(iso_str)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        local_dt = dt.astimezone()
+        offset = local_dt.utcoffset()
+        hours = int(offset.total_seconds() // 3600) if offset else 0
+        tz_str = f"UTC{hours:+d}" if hours != 0 else "UTC"
+        return local_dt.strftime("%Y-%m-%d %H:%M:%S") + f" ({tz_str})"
+    except (TypeError, ValueError, OverflowError, OSError):
+        return str(iso_str)

@@ -1,6 +1,7 @@
 # -*- coding: utf-8 -*-
 """CameraService / CameraStream（P5）：取消适配、租约归还池（V-1）、名称复核（V-3）、
 1080p 严格模式（D-6）、刷新跳过占用设备（V-6）、诊断行与 CLI 冒烟（模拟驱动 + 真实 spawn）。"""
+
 from __future__ import annotations
 
 import functools
@@ -22,7 +23,12 @@ from core.media import (
     CaptureSpec,
     DeviceCatalog,
 )
-from core.media.camera import capture_process, devices, pool as pool_module, service as service_module
+from core.media.camera import (
+    capture_process,
+    devices,
+    pool as pool_module,
+    service as service_module,
+)
 
 
 def _eventually(predicate, *, timeout: float = 2.0) -> None:
@@ -56,7 +62,9 @@ class StreamingCapture:
             return False, None
         time.sleep(0.002)
         self.reads += 1
-        return True, np.full((self.size[1] // 80, self.size[0] // 80, 3), self.reads % 255, np.uint8)
+        return True, np.full(
+            (self.size[1] // 80, self.size[0] // 80, 3), self.reads % 255, np.uint8
+        )
 
     def release(self) -> None:
         self.release_calls += 1
@@ -213,9 +221,16 @@ def test_device_name_mismatch_fails_with_refresh_hint(monkeypatch):
 
 
 def test_device_name_is_not_checked_without_media_foundation(monkeypatch):
-    monkeypatch.setattr(devices, "media_foundation_names", lambda: None)
+    calls: list[int] = []
 
-    capture_process._check_device_name(0, "Front")
+    def _unavailable():
+        calls.append(1)
+        return None
+
+    monkeypatch.setattr(devices, "media_foundation_names", _unavailable)
+
+    assert capture_process._check_device_name(0, "Front") is None
+    assert calls == [1]
 
 
 def test_require_policy_rejects_smaller_frames_prefer_accepts():
@@ -250,7 +265,9 @@ def test_native_require_tries_every_format_before_failing(monkeypatch):
             self.released = True
 
     monkeypatch.setattr(cv2, "VideoCapture", SmallCapture)
-    monkeypatch.setattr(capture_process, "backend_candidates", lambda index: [(cv2.CAP_MSMF, index)])
+    monkeypatch.setattr(
+        capture_process, "backend_candidates", lambda index: [(cv2.CAP_MSMF, index)]
+    )
 
     with pytest.raises(RuntimeError, match="设备不支持"):
         capture_process._open_native(0, 1920, 1080, "require")
@@ -276,7 +293,9 @@ class SmallDriver:
 def test_process_camera_require_fails_and_reaps_child():
     before = {p.pid for p in mp.active_children()}
     with pytest.raises(RuntimeError, match="设备不支持 1920×1080"):
-        capture_process.ProcessCamera(0, width=1920, height=1080, policy="require", _factory=SmallDriver)
+        capture_process.ProcessCamera(
+            0, width=1920, height=1080, policy="require", _factory=SmallDriver
+        )
     assert {p.pid for p in mp.active_children()} == before
 
     camera = capture_process.ProcessCamera(0, width=1920, height=1080, _factory=SmallDriver)
@@ -337,7 +356,9 @@ def test_fallback_probe_skips_busy_devices_and_marks_them():
 
 
 def test_named_enumeration_records_identity_without_probing():
-    found = devices.enumerate_cameras(5, lambda _i: pytest.fail("no probe"), lambda: ["USB", "USB", "Side"])
+    found = devices.enumerate_cameras(
+        5, lambda _i: pytest.fail("no probe"), lambda: ["USB", "USB", "Side"]
+    )
 
     assert [(d.index, d.name, d.name_unique) for d in found] == [
         (0, "USB", False),
@@ -350,7 +371,9 @@ def test_service_refresh_uses_pool_occupancy_and_keeps_warm_reader(service):
     service.prepare({PRIMARY: CaptureSpec(0)})
     _eventually(lambda: StreamingCapture.opened and StreamingCapture.opened[0].reads > 0)
     probed = []
-    service._catalog = DeviceCatalog(names=lambda: [], probe=lambda i: probed.append(i) or False, scan_limit=1)
+    service._catalog = DeviceCatalog(
+        names=lambda: [], probe=lambda i: probed.append(i) or False, scan_limit=1
+    )
     delivered = []
 
     handle = service.refresh(on_done=delivered.append)
@@ -383,14 +406,27 @@ def test_catalog_failure_keeps_previous_snapshot():
 
 
 def test_pool_events_are_written_as_diag_lines(capsys):
-    service_module.log_pool_event({
-        "event": "ready", "role": PRIMARY, "index": 0, "requested": "1280x720",
-        "generation": 2, "actual": "1280x720", "open_ms": 812.5,
-    })
-    service_module.log_pool_event({
-        "event": "release_failed", "role": SECONDARY, "index": 1, "requested": "1280x720",
-        "generation": 4, "error": "stuck",
-    })
+    service_module.log_pool_event(
+        {
+            "event": "ready",
+            "role": PRIMARY,
+            "index": 0,
+            "requested": "1280x720",
+            "generation": 2,
+            "actual": "1280x720",
+            "open_ms": 812.5,
+        }
+    )
+    service_module.log_pool_event(
+        {
+            "event": "release_failed",
+            "role": SECONDARY,
+            "index": 1,
+            "requested": "1280x720",
+            "generation": 4,
+            "error": "stuck",
+        }
+    )
 
     lines = capsys.readouterr().err.splitlines()
     assert "event=camera.ready role=primary device=0 generation=2" in lines[0]
@@ -425,7 +461,9 @@ def test_cli_camera_source_opens_through_camera_service(monkeypatch):
     from core.live import CameraInput
 
     monkeypatch.setattr(
-        pool_module, "ProcessCamera", functools.partial(capture_process.ProcessCamera, _factory=CliDriver)
+        pool_module,
+        "ProcessCamera",
+        functools.partial(capture_process.ProcessCamera, _factory=CliDriver),
     )
     before = {p.pid for p in mp.active_children()}
 
@@ -451,7 +489,8 @@ def test_cli_camera_open_failure_is_reported_and_service_closed(monkeypatch):
     from apps.cli import main as cli
 
     monkeypatch.setattr(
-        pool_module, "ProcessCamera",
+        pool_module,
+        "ProcessCamera",
         functools.partial(capture_process.ProcessCamera, policy="require", _factory=SmallDriver),
     )
     before = {p.pid for p in mp.active_children()}
@@ -476,7 +515,8 @@ def test_cli_run_releases_capture_writer_and_windows_on_disconnect(monkeypatch, 
     import core.live.stages as live_stages
 
     monkeypatch.setattr(
-        pool_module, "ProcessCamera",
+        pool_module,
+        "ProcessCamera",
         functools.partial(capture_process.ProcessCamera, _factory=DisconnectingCliDriver),
     )
     before = {p.pid for p in mp.active_children()}
@@ -503,15 +543,18 @@ def test_cli_run_releases_capture_writer_and_windows_on_disconnect(monkeypatch, 
 
     inputs, writers, destroyed = [], [], []
     cli_open = cli.open_input
-    monkeypatch.setattr(cli, "open_input", lambda source: inputs.append(cli_open(source)) or inputs[-1])
+    monkeypatch.setattr(
+        cli, "open_input", lambda source: inputs.append(cli_open(source)) or inputs[-1]
+    )
     monkeypatch.setattr(live_stages, "create_engine", lambda *_a, **_k: _Pipe())
-    def open_writer(path, *, fps, size, rotation):      # 摄像头导出经录像 writer（D-31）写临时 AVI
+
+    def open_writer(path, *, fps, size, rotation):  # 摄像头导出经录像 writer（D-31）写临时 AVI
         writers.append(_Writer())
         return writers[-1], Path(path), "MJPG"
 
     monkeypatch.setattr(cli, "open_recording_writer", open_writer)
     monkeypatch.setattr(cli.cv2, "destroyAllWindows", lambda: destroyed.append(True))
-    monkeypatch.chdir(tmp_path)                          # 片段的 capture.json 写在输出目录下，不留在仓库根目录
+    monkeypatch.chdir(tmp_path)  # 片段的 capture.json 写在输出目录下，不留在仓库根目录
 
     with pytest.raises(RuntimeError, match="运行失败"):
         cli.run("0", show=False, out_path="unused.mp4")
@@ -526,6 +569,8 @@ def test_no_thread_left_running_after_service_close(service):
     _session(service, {PRIMARY: CaptureSpec(0)}, keep_warm=True)
 
     assert service.close(2.0)
-    _eventually(lambda: not any(
-        t.name.startswith("camera-warmup-") and t.is_alive() for t in threading.enumerate()
-    ))
+    _eventually(
+        lambda: not any(
+            t.name.startswith("camera-warmup-") and t.is_alive() for t in threading.enumerate()
+        )
+    )

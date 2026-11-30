@@ -20,7 +20,7 @@ from core.services.recording_benchmark import (
     run_recording_benchmark,
     save_report as save_benchmark_report,
 )
-from core.services.templates import (
+from core.services.template_quality import (
     MIN_CORE_VALID_RATIO,
     MIN_DETECTED_RATIO,
     MIN_TEMPLATE_FRAMES,
@@ -28,15 +28,17 @@ from core.services.templates import (
     RecordingPair,
     TemplateAutoCropAnalysis,
     TemplateAutoCropReviewRequired,
-    TemplateCreateResult,
     TemplateQualityError,
     TemplateQualityReport,
     analyze_template_auto_crop,
-    create_template_from_video,
-    create_template_pair,
     discover_recording_videos,
     planned_template_paths,
     sanitize_action_name,
+)
+from core.services.templates import (
+    TemplateCreateResult,
+    create_template_from_video,
+    create_template_pair,
 )
 
 __all__ = [

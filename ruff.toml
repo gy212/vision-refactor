@@ -1,0 +1,30 @@
+# 全仓统一格式化与静态 Lint 规范（与 AGENTS.md 保持一致）
+required-version = "==0.14.3"
+line-length = 100
+indent-width = 4
+target-version = "py312"
+
+[format]
+quote-style = "double"
+indent-style = "space"
+line-ending = "auto"
+
+[lint]
+select = ["E4", "E7", "E9", "F"]
+
+[lint.per-file-ignores]
+# 支持直接运行的入口脚本（apps / batch / analysis / scripts），
+# 须在导入项目模块前设置环境变量或将仓库根加入 sys.path。
+"analysis/bench_annotate_fps.py" = ["E402"]
+"analysis/calibrate_body_core.py" = ["E402"]
+"analysis/offline_matching_profile.py" = ["E402"]
+"analysis/spike_yolo_baseline.py" = ["E402"]
+"apps/app_ui.py" = ["E402"]
+"apps/main.py" = ["E402"]
+"apps/make_template.py" = ["E402"]
+"apps/match_template.py" = ["E402"]
+"batch/batch_dual_compare.py" = ["E402"]
+"batch/batch_export_skeleton.py" = ["E402"]
+"batch/batch_tech_eval.py" = ["E402"]
+"scripts/generate_feedback_icons.py" = ["E402"]
+"scripts/sim_exam_flow.py" = ["E402"]

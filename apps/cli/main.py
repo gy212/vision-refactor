@@ -8,6 +8,7 @@
 Run (camera):  .venv\\Scripts\\python.exe apps/main.py
 Run (video):   .venv\\Scripts\\python.exe apps/main.py --source demo.mp4 --out out.mp4
 """
+
 from __future__ import annotations
 
 import argparse
@@ -32,7 +33,15 @@ from core.live import (
     camera_session,
     video_session,
 )
-from core.media import PRIMARY, CameraService, CaptureSpec, capture_clock_ns, first_frame_ok, open_recording_writer
+from core.media import (
+    NS_PER_S,
+    PRIMARY,
+    CameraService,
+    CaptureSpec,
+    capture_clock_ns,
+    first_frame_ok,
+    open_recording_writer,
+)
 from core.pose import EngineSpec, annotate_video
 from core.recording import SegmentMeta, SegmentRecorder, skeleton_engine
 
@@ -74,7 +83,9 @@ def open_input(source: str) -> FrameInput:
     return VideoFileInput(source)
 
 
-def _open_mp4v(path: Path, *, fps: float, size: tuple[int, int]) -> tuple[cv2.VideoWriter, Path, str]:
+def _open_mp4v(
+    path: Path, *, fps: float, size: tuple[int, int]
+) -> tuple[cv2.VideoWriter, Path, str]:
     writer = cv2.VideoWriter(str(path), cv2.VideoWriter_fourcc(*"mp4v"), float(fps), tuple(size))
     if not writer.isOpened():
         writer.release()
@@ -98,16 +109,27 @@ class CliExport:
         self._raw: Path | None = None
         self.error: str | None = None
 
-    def begin_session(self, sizes: Mapping[str, tuple[int, int]], fps: float, *, feed=None,
-                      rotation_of: Callable[[str], int] | None = None) -> None:
+    def begin_session(
+        self,
+        sizes: Mapping[str, tuple[int, int]],
+        fps: float,
+        *,
+        feed=None,
+        rotation_of: Callable[[str], int] | None = None,
+    ) -> None:
         if self._path is None:
             return
         if feed is None:
-            self._writer, _path, _codec = _open_mp4v(self._path, fps=fps, size=tuple(sizes["front"]))
+            self._writer, _path, _codec = _open_mp4v(
+                self._path, fps=fps, size=tuple(sizes["front"])
+            )
             return
         temporary = self._path.with_name(f".{self._path.stem}.raw.avi")
-        self._recorder = SegmentRecorder(lambda _target, rate, size, rotation: open_recording_writer(
-            temporary, fps=rate, size=size, rotation=rotation))
+        self._recorder = SegmentRecorder(
+            lambda _target, rate, size, rotation: open_recording_writer(
+                temporary, fps=rate, size=size, rotation=rotation
+            )
+        )
         self._recorder.begin_session(sizes, fps, feed=feed, rotation_of=rotation_of)
         if not self._recorder.start_segment(SegmentMeta(self._path.parent), self._confirmed):
             raise RuntimeError("无法开始录制摄像头画面")
@@ -149,8 +171,9 @@ class CliExport:
                 print(f"\r骨架成片 {done}/{total}", end="", flush=True)
 
         try:
-            path, _codec, frames = annotate_video(raw, self._path, self._engine, open_writer=_open_mp4v,
-                                                  progress=report)
+            path, _codec, frames = annotate_video(
+                raw, self._path, self._engine, open_writer=_open_mp4v, progress=report
+            )
         except Exception as exc:
             self.error = f"骨架成片失败（原始录像保留在 {raw}）：{exc}"
             return
@@ -187,7 +210,7 @@ def _print_progress(done: int, total: int, t0: float) -> None:
     elapsed = time.monotonic() - t0
     rate = done / max(1e-9, elapsed)
     eta = (total - done) / max(1e-9, rate)
-    msg = f"[{bar}] {done}/{total} ({frac*100:5.1f}%)  {rate:5.1f} fps  ETA {_fmt_seconds(eta)}"
+    msg = f"[{bar}] {done}/{total} ({frac * 100:5.1f}%)  {rate:5.1f} fps  ETA {_fmt_seconds(eta)}"
     print("\r" + msg, end="", flush=True)
     if done >= total:
         print()
@@ -234,7 +257,9 @@ def _window(title: str, show: bool, on_frame=None):
     return display
 
 
-def _run_session(config, source: str, *, out_path: str | None, display, progress: bool) -> tuple[SessionOutcome, SessionRunner]:
+def _run_session(
+    config, source: str, *, out_path: str | None, display, progress: bool
+) -> tuple[SessionOutcome, SessionRunner]:
     """在当前线程跑完一个会话；窗口在结束时关闭。"""
     t0 = time.monotonic()
 
@@ -247,7 +272,15 @@ def _run_session(config, source: str, *, out_path: str | None, display, progress
     pose, stages = build_stages(config)
     export = CliExport(out_path, skeleton_engine(config.pose_variant, config.enable_hands))
     runner = SessionRunner(
-        config, open_input(source), pose, stages, export, None, on_event, 1, CancelToken(),
+        config,
+        open_input(source),
+        pose,
+        stages,
+        export,
+        None,
+        on_event,
+        1,
+        CancelToken(),
         display=display,
     )
     try:
@@ -257,7 +290,9 @@ def _run_session(config, source: str, *, out_path: str | None, display, progress
     if not outcome.failed:
         export.finish()
     if export.error is not None and not outcome.failed:
-        outcome = replace(outcome, outcome="failed", status=export.error, error=RuntimeError(export.error))
+        outcome = replace(
+            outcome, outcome="failed", status=export.error, error=RuntimeError(export.error)
+        )
     return outcome, runner
 
 
@@ -278,15 +313,29 @@ def run(
     """顺序 VIDEO 推理的预览/导出。"""
     if source.isdigit():
         config = camera_session(
-            {PRIMARY: CaptureSpec(int(source))}, pose_variant=pose_variant, enable_hands=enable_hands,
-            skeleton=True, online_match=False, smoothing=False, loading_raw_preview=False,
-            hud="cli", delegate=delegate,
+            {PRIMARY: CaptureSpec(int(source))},
+            pose_variant=pose_variant,
+            enable_hands=enable_hands,
+            skeleton=True,
+            online_match=False,
+            smoothing=False,
+            loading_raw_preview=False,
+            hud="cli",
+            delegate=delegate,
         )
     else:
-        config = video_session(source, pose_variant=pose_variant, enable_hands=enable_hands, hud="cli",
-                               delegate=delegate)
+        config = video_session(
+            source,
+            pose_variant=pose_variant,
+            enable_hands=enable_hands,
+            hud="cli",
+            delegate=delegate,
+        )
     outcome, _ = _run_session(
-        config, source, out_path=out_path, display=_window(WINDOW_TITLE, show),
+        config,
+        source,
+        out_path=out_path,
+        display=_window(WINDOW_TITLE, show),
         progress=bool(out_path) and not source.isdigit(),
     )
     _raise_on_failure(outcome)
@@ -306,20 +355,37 @@ def run_parallel(
     workers = max(1, int(workers))
     if source.isdigit():
         config = camera_session(
-            {PRIMARY: CaptureSpec(int(source))}, pose_variant=pose_variant, enable_hands=enable_hands,
-            workers=max(2, workers), skeleton=True, online_match=False, smoothing=False, hud="cli",
+            {PRIMARY: CaptureSpec(int(source))},
+            pose_variant=pose_variant,
+            enable_hands=enable_hands,
+            workers=max(2, workers),
+            skeleton=True,
+            online_match=False,
+            smoothing=False,
+            hud="cli",
             delegate=delegate,
         )
         title = PARALLEL_TITLE
     else:
-        config = video_session(source, pose_variant=pose_variant, enable_hands=enable_hands,
-                               workers=max(2, workers), hud="cli", delegate=delegate)
+        config = video_session(
+            source,
+            pose_variant=pose_variant,
+            enable_hands=enable_hands,
+            workers=max(2, workers),
+            hud="cli",
+            delegate=delegate,
+        )
         title = WINDOW_TITLE
     outcome, _ = _run_session(
-        config, source, out_path=out_path, display=_window(title, show),
+        config,
+        source,
+        out_path=out_path,
+        display=_window(title, show),
         progress=bool(out_path) and not source.isdigit(),
     )
-    _raise_on_failure(outcome, "Realtime parallel inference worker failed" if source.isdigit() else None)
+    _raise_on_failure(
+        outcome, "Realtime parallel inference worker failed" if source.isdigit() else None
+    )
 
 
 def run_realtime_latest_frame_smoke(
@@ -334,24 +400,44 @@ def run_realtime_latest_frame_smoke(
     """latest-frame 冒烟：采集与推理分线程，推理只取最新帧；返回吞吐与延迟指标。"""
     if source.isdigit():
         config = camera_session(
-            {PRIMARY: CaptureSpec(int(source))}, pose_variant=pose_variant, enable_hands=enable_hands,
-            skeleton=True, online_match=False, smoothing=False, loading_raw_preview=False, hud="cli",
+            {PRIMARY: CaptureSpec(int(source))},
+            pose_variant=pose_variant,
+            enable_hands=enable_hands,
+            skeleton=True,
+            online_match=False,
+            smoothing=False,
+            loading_raw_preview=False,
+            hud="cli",
             delegate=delegate,
         )
     else:
-        config = video_session(source, pose_variant=pose_variant, enable_hands=enable_hands, hud="cli",
-                               delegate=delegate)
-    config = replace(config, latest_frame=True, hud_hint=False, hud_title="Latest-frame smoke FPS",
-                   limit_frames=None if limit_frames is None else max(0, int(limit_frames)))
+        config = video_session(
+            source,
+            pose_variant=pose_variant,
+            enable_hands=enable_hands,
+            hud="cli",
+            delegate=delegate,
+        )
+    config = replace(
+        config,
+        latest_frame=True,
+        hud_hint=False,
+        hud_title="Latest-frame smoke FPS",
+        limit_frames=None if limit_frames is None else max(0, int(limit_frames)),
+    )
     latency: list[float] = []
     rendered: list[float] = []
 
     def on_frame(packet: FramePacket) -> None:
         rendered.append(time.monotonic())
-        latency.append((capture_clock_ns() - packet.captured_at_ns) / 1e9)
+        latency.append((capture_clock_ns() - packet.captured_at_ns) / NS_PER_S)
 
     outcome, runner = _run_session(
-        config, source, out_path=None, display=_window(SMOKE_TITLE, show, on_frame), progress=False,
+        config,
+        source,
+        out_path=None,
+        display=_window(SMOKE_TITLE, show, on_frame),
+        progress=False,
     )
     _raise_on_failure(outcome, "Latest-frame smoke worker failed")
     stats = runner.stats
@@ -371,22 +457,30 @@ def run_realtime_latest_frame_smoke(
 
 def main() -> None:
     p = argparse.ArgumentParser()
-    p.add_argument("--source", default="0", help="Camera index like 0/1, or a video file path like demo.mp4")
-    p.add_argument("--pose", default="full", choices=["lite", "full", "heavy"], help="Pose model variant")
+    p.add_argument(
+        "--source", default="0", help="Camera index like 0/1, or a video file path like demo.mp4"
+    )
+    p.add_argument(
+        "--pose", default="full", choices=["lite", "full", "heavy"], help="Pose model variant"
+    )
     p.add_argument(
         "--hands",
         action=argparse.BooleanOptionalAction,
         default=False,
         help="Enable hand landmarker for V-sign / hand skeleton (default: disabled; --no-hands kept for compatibility)",
     )
-    p.add_argument("--no-show", action="store_true", help="Disable preview window (useful for batch)")
+    p.add_argument(
+        "--no-show", action="store_true", help="Disable preview window (useful for batch)"
+    )
     p.add_argument("--out", default=None, help="Optional output video path, e.g. out.mp4")
     p.add_argument(
         "--realtime-latest-frame",
         action="store_true",
         help="Opt-in smoke mode: capture/infer/render use latest-frame queues and print latency metrics.",
     )
-    p.add_argument("--limit-frames", type=int, default=None, help="Optional frame cap for smoke modes")
+    p.add_argument(
+        "--limit-frames", type=int, default=None, help="Optional frame cap for smoke modes"
+    )
     p.add_argument(
         "--delegate",
         default="cpu",

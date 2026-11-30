@@ -1,8 +1,18 @@
 """正式报告的有限图片名额优先覆盖各阶段和次数的判定依据。"""
 
 from copy import deepcopy
+from pathlib import Path
 
-from core.reporting import build_report_model, group_action_issues, select_evidence
+import cv2
+import numpy as np
+import pytest
+
+from core.reporting import (
+    build_report_model,
+    group_action_issues,
+    render_html_report,
+    select_evidence,
+)
 from tests.test_evidence_contract import _record_with_evidence, _render_requests
 
 
@@ -43,7 +53,15 @@ def test_two_slots_keep_process_and_finish_problem_images(monkeypatch):
 def test_default_remaining_two_slots_keep_both_stages(monkeypatch):
     record = _record_with_evidence(grouped=True)
     _add_prior_issues(record, 10)
-    requested, rendered = _render_requests(monkeypatch, record)
+    # 默认不设总图数上限：全部问题的正侧截图均完整内嵌。
+    default_requested, default_rendered = _render_requests(monkeypatch, record)
+    assert len(default_requested) == 14
+    assert ("front", 10) in _decoded(default_requested)
+    assert ("front", 20) in _decoded(default_requested)
+    assert "图片数量已达上限" not in default_rendered
+
+    # 显式传入 max_images=12 时，剩余两个名额仍优先保留过程与结束两阶段主图。
+    requested, rendered = _render_requests(monkeypatch, record, max_images=12)
 
     assert _decoded(requested) == [("side", 100), ("side", 10), ("side", 20)] + [
         ("side", 100 + i) for i in range(1, 10)
@@ -180,9 +198,106 @@ def test_customer_sized_report_keeps_finish_diagnostic_with_default_budget(monke
     record["result"]["checks"] = checks
     record["result"]["evidence"] = catalog
 
-    requested, rendered = _render_requests(monkeypatch, record)
+    # 默认不截断：17 项检查 × 正侧双视角 = 34 张全部输出。
+    full_requested, full_rendered = _render_requests(monkeypatch, record)
+    assert len(full_requested) == 34
+    assert "图片数量已达上限" not in full_rendered
+    assert "动作结束瞬间 · 侧面未能判定的取帧 · 3.733s · 第112帧" in full_rendered
+    assert "动作结束瞬间 · 正面测量参照 · 3.733s · 第112帧" in full_rendered
+
+    # 显式设置 max_images=12 时，仍按公共优先级保留动作结束瞬间诊断图。
+    requested, rendered = _render_requests(monkeypatch, record, max_images=12)
 
     assert len(requested) == 12
     assert ("side", 112) in _decoded(requested)
     assert "动作结束瞬间 · 侧面未能判定的取帧 · 3.733s · 第112帧（图片数量" not in rendered
     assert "动作结束瞬间 · 侧面未能判定的取帧 · 3.733s · 第112帧" in rendered
+
+
+def _write_solid_video(path: Path, frames: int) -> None:
+    writer = cv2.VideoWriter(str(path), cv2.VideoWriter_fourcc(*"mp4v"), 30.0, (64, 48))
+    for i in range(frames):
+        writer.write(np.full((48, 64, 3), (i * 20) % 255, dtype=np.uint8))
+    writer.release()
+
+
+def _budget_failure_record(
+    rec_id: str,
+    *,
+    videos: dict[str, str],
+    front_frame: int = 5,
+) -> dict:
+    record = _record_with_evidence()
+    record["id"] = rec_id
+    record["videos"] = videos
+    check = record["result"]["checks"][0]
+    check["evidence"] = [f"front:{front_frame}", "side:5", "side:6"]
+    check["evidenceDetails"] = [
+        {
+            "ref": f"front:{front_frame}",
+            "checkId": check["id"],
+            "phaseLabel": "动作过程",
+            "view": "front",
+            "highlightJoints": [11],
+            "purpose": "violation",
+            "repetition": 1,
+            "weight": 1.0,
+        },
+        {
+            "ref": "side:5",
+            "checkId": check["id"],
+            "phaseLabel": "动作过程",
+            "view": "side",
+            "highlightJoints": [12],
+            "purpose": "violation",
+            "repetition": 1,
+            "weight": 0.9,
+        },
+        {
+            "ref": "side:6",
+            "checkId": check["id"],
+            "phaseLabel": "动作过程",
+            "view": "side",
+            "highlightJoints": [12],
+            "purpose": "observation",
+            "repetition": 2,
+            "weight": 0.5,
+        },
+    ]
+    record["result"]["evidence"] = [
+        {"id": f"front:{front_frame}", "view": "front", "frame": front_frame, "timeSeconds": 0.2},
+        {"id": "side:5", "view": "side", "frame": 5, "timeSeconds": 0.2},
+        {"id": "side:6", "view": "side", "frame": 6, "timeSeconds": 0.24},
+    ]
+    return record
+
+
+@pytest.mark.parametrize(
+    ("scenario", "expected_front_reason"),
+    [
+        ("empty_path", "原录像文件不可用"),
+        ("missing_file", "原录像文件不可用"),
+        ("out_of_range", "截帧解码失败"),
+        ("negative_frame", "截帧解码失败"),
+    ],
+)
+def test_max_images_preserves_prior_failure_reasons(
+    tmp_path: Path, scenario: str, expected_front_reason: str
+):
+    rec_id = "c" * 32
+    rec_dir = tmp_path / rec_id
+    rec_dir.mkdir(parents=True)
+    _write_solid_video(rec_dir / "side.mp4", 10)
+    if scenario in {"out_of_range", "negative_frame"}:
+        _write_solid_video(rec_dir / "front.mp4", 5)
+
+    videos = {"front": "" if scenario == "empty_path" else "front.mp4", "side": "side.mp4"}
+    front_frame = 999 if scenario == "out_of_range" else (-5 if scenario == "negative_frame" else 5)
+    record = _budget_failure_record(rec_id, videos=videos, front_frame=front_frame)
+
+    rendered = render_html_report(record, history_root=tmp_path, max_images=1)
+
+    assert rendered.count("data:image/jpeg;base64,") == 1
+    assert f"第{front_frame}帧（{expected_front_reason}）" in rendered
+    assert f"第{front_frame}帧（图片数量已达上限" not in rendered
+    assert "第6帧（图片数量已达上限，本阶段此机位图片已省略）" in rendered

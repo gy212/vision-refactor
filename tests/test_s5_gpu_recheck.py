@@ -14,47 +14,13 @@ _REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
-from analysis import bench_annotate_cases, bench_annotate_fps, bench_annotate_metrics, bench_annotate_yolo  # noqa: E402
+from analysis import (  # noqa: E402
+    bench_annotate_cases,
+    bench_annotate_fps,
+    bench_annotate_metrics,
+    bench_annotate_yolo,
+)
 from core.pose.backends.yolo import BODY_CORE_V1_VALID_INDICES, FrameResult, Landmark  # noqa: E402
-
-
-REPORT = _REPO_ROOT / "docs" / "yolo_gpu_recheck_report.md"
-
-
-def test_gpu_recheck_report_has_cuda_fixed_no_go_decision():
-    assert REPORT.exists(), f"GPU 复测报告缺失：{REPORT}"
-    text = REPORT.read_text(encoding="utf-8")
-
-    for keyword in (
-        "预注册阈值",
-        "CUDA 修正版",
-        "torch=2.11.0+cu128",
-        "torch.cuda.is_available() = True",
-        "6/6 样本真实 GPU 复测",
-        "Hands 关 FPS 比仅 1/6",
-        "Hands 开 FPS 比 0/6",
-        "YOLO raw FPS 0/6",
-        "body_core 抖动 3/6",
-        "真实 GPU 数据 no-go",
-        "no-go",
-        "#25",
-        "#26",
-        "#28",
-        "全部不切默认",
-    ):
-        assert keyword in text, f"GPU 复测报告缺少关键口径：{keyword}"
-
-    assert "analysis/bench_annotate_fps.py" in text
-    assert "yolo_raw_infer_fps" in text
-    assert "旧 CPU torch 前提已纠正" in text
-
-    stale_final_claims = (
-        "0/6 个样本产生有效 GPU",
-        "skip_reason = torch_cuda_unavailable",
-        "GPU runtime 可用性：`False`",
-    )
-    for stale in stale_final_claims:
-        assert stale not in text, f"GPU 复测报告仍保留 CPU torch 无效前提作为最终结论：{stale}"
 
 
 def test_benchmark_env_only_writes_probe_json(tmp_path, monkeypatch):
@@ -247,7 +213,7 @@ def test_mediapipe_runner_passes_delegate_to_pipeline(tmp_path, monkeypatch):
     captured_cfgs = []
 
     class FakePipeline:
-        def __init__(self, *, models_dir, cfg) -> None:
+        def __init__(self, *, models_dir, cfg, **_kwargs) -> None:
             captured_cfgs.append(cfg)
 
     from core.pose import engine  # P2：构造统一经 create_engine
@@ -497,10 +463,7 @@ class _FakeTime:
 
 
 def _frame_with_shift(shift: float) -> FrameResult:
-    landmarks = [
-        Landmark(x=0.0, y=0.0, confidence=None, synthetic=True)
-        for _ in range(33)
-    ]
+    landmarks = [Landmark(x=0.0, y=0.0, confidence=None, synthetic=True) for _ in range(33)]
     for order, idx in enumerate(BODY_CORE_V1_VALID_INDICES):
         landmarks[idx] = Landmark(
             x=0.1 + shift + order * 0.001,

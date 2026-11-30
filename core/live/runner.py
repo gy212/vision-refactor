@@ -7,8 +7,10 @@
 收尾总是停下采样线程、关闭 stages、关闭录制会话（摄像头仍在出帧，录像线程能写完结束边界之前的帧）、关闭输入
 （正常结束时把摄像头交回预热，V-1），最后发出 ``ended``。
 """
+
 from __future__ import annotations
 
+import logging
 import threading
 import time
 import traceback
@@ -42,11 +44,13 @@ from core.media import (
 )
 from core.pose import actions_text
 
+_logger = logging.getLogger(__name__)
+
 RAW_PUMP_INTERVAL_S = 0.05
 FIRST_RENDER_WAIT_S = 0.25
 PARALLEL_GET_TIMEOUT_S = 0.2
-LATEST_POLL_S = 0.05               # latest-frame 模式等新帧时检查取消的间隔
-APP_CLOSE = "app_close"            # 关窗的停止原因：会话结束时不把设备交回预热
+LATEST_POLL_S = 0.05  # latest-frame 模式等新帧时检查取消的间隔
+APP_CLOSE = "app_close"  # 关窗的停止原因：会话结束时不把设备交回预热
 
 _SINGLE_ERRORS = {
     "warmup": "打开输入源失败",
@@ -68,9 +72,14 @@ class FrameSink(Protocol):
     摄像头会话在 ``begin_session`` 交出 ``feed``（各路的帧由录制层自己订阅）与每路旋转的读取函数，
     之后不再 ``write``；视频文件会话没有 ``feed``，由 runner 逐帧 ``write``。"""
 
-    def begin_session(self, sizes: Mapping[str, tuple[int, int]], fps: float, *,
-                      feed: CameraStream | None = None,
-                      rotation_of: Callable[[str], int] | None = None) -> None: ...
+    def begin_session(
+        self,
+        sizes: Mapping[str, tuple[int, int]],
+        fps: float,
+        *,
+        feed: CameraStream | None = None,
+        rotation_of: Callable[[str], int] | None = None,
+    ) -> None: ...
     def write(self, frames: Mapping[str, np.ndarray]) -> None: ...
     def close_session(self) -> None: ...
 
@@ -86,11 +95,13 @@ class SessionEvent:
 
 @dataclass(frozen=True)
 class SessionOutcome:
-    outcome: str                     # stopped（含视频读完）/ failed
+    outcome: str  # stopped（含视频读完）/ failed
     status: str | None
     error_type: str | None = None
     frames: int = 0
-    error: BaseException | None = field(default=None, compare=False)   # 失败的原始异常（CLI 据此重新抛出）
+    error: BaseException | None = field(
+        default=None, compare=False
+    )  # 失败的原始异常（CLI 据此重新抛出）
 
     @property
     def failed(self) -> bool:
@@ -151,7 +162,12 @@ class SessionRunner:
         self._phase = "warmup"
         self._sink_open = False
         self._loop = _Loop()
-        self.stats: dict[str, float] = {"captured": 0, "dropped": 0, "capture_started": 0.0, "capture_ended": 0.0}
+        self.stats: dict[str, float] = {
+            "captured": 0,
+            "dropped": 0,
+            "capture_started": 0.0,
+            "capture_ended": 0.0,
+        }
         self.ctx = StageContext(config, self._controls, self._emit)
 
     # ---- 事件 ----
@@ -182,7 +198,11 @@ class SessionRunner:
             else:
                 traceback.print_exc()
                 outcome = SessionOutcome(
-                    "failed", self._failure_text(exc), type(exc).__name__, self._loop.frames, error=exc,
+                    "failed",
+                    self._failure_text(exc),
+                    type(exc).__name__,
+                    self._loop.frames,
+                    error=exc,
                 )
             self._status(outcome.status or "")
         finally:
@@ -215,12 +235,20 @@ class SessionRunner:
             self._preview.advance("annotated")
         actual = self._source.actual_sizes()
         record_sizes = {
-            view_for_role(role): (size if self.config.is_file else rotated_size(*size, self._controls.rotation_of(role)))
+            view_for_role(role): (
+                size
+                if self.config.is_file
+                else rotated_size(*size, self._controls.rotation_of(role))
+            )
             for role, size in actual.items()
         }
         if self._sink is not None:
-            self._sink.begin_session(record_sizes, self.ctx.fps, feed=self._source.capture_feed(),
-                                     rotation_of=self._controls.rotation_of)
+            self._sink.begin_session(
+                record_sizes,
+                self.ctx.fps,
+                feed=self._source.capture_feed(),
+                rotation_of=self._controls.rotation_of,
+            )
             self._sink_open = True
         self._start_presence()
         if self._metrics is not None:
@@ -236,8 +264,10 @@ class SessionRunner:
             return
         sampler = self._presence
         self._tasks.spawn(
-            "presence", lambda token: sampler.run(token, feed, self._controls, self._emit),
-            owner="runner", close_budget_s=2.0,
+            "presence",
+            lambda token: sampler.run(token, feed, self._controls, self._emit),
+            owner="runner",
+            close_budget_s=2.0,
         )
 
     def _running_text(self, actual: Mapping[str, tuple[int, int]]) -> str:
@@ -275,7 +305,9 @@ class SessionRunner:
     def _start_raw_pump(self):
         if not self.config.loading_raw_preview or self._preview is None:
             return None
-        self._status("模型加载中…（双摄裸帧预览）" if self.config.dual else "模型加载中…（裸帧预览）")
+        self._status(
+            "模型加载中…（双摄裸帧预览）" if self.config.dual else "模型加载中…（裸帧预览）"
+        )
         cursor = self._source.first_cursor()
         if not cursor:
             return None
@@ -304,9 +336,13 @@ class SessionRunner:
         if self._pose is not None and self._pose.parallel is not None:
             self._run_parallel()
             return
-        frames_iter = self._latest_frames() if self.config.latest_frame else self._read_frames(self._cancel)
+        frames_iter = (
+            self._latest_frames() if self.config.latest_frame else self._read_frames(self._cancel)
+        )
         for index, frames, captured_at_ns in frames_iter:
-            packet = self._transform.process(FramePacket(index, frames, captured_at_ns=captured_at_ns), self.ctx)
+            packet = self._transform.process(
+                FramePacket(index, frames, captured_at_ns=captured_at_ns), self.ctx
+            )
             if self._pose is not None:
                 self._pose.process(packet, self.ctx)
             if not self._finish_frame(packet):
@@ -327,7 +363,9 @@ class SessionRunner:
                 if got is None:
                     return
                 stats["captured"] += 1
-                captured_at_ns = got.captured_at_ns if got.captured_at_ns is not None else capture_clock_ns()
+                captured_at_ns = (
+                    got.captured_at_ns if got.captured_at_ns is not None else capture_clock_ns()
+                )
                 yield index, got.frames, captured_at_ns
                 index += 1
         finally:
@@ -402,8 +440,13 @@ class SessionRunner:
                     while res.index not in stamps and time.monotonic() < deadline:
                         stamped.wait(timeout=max(0.0, deadline - time.monotonic()))
                     ts = stamps.pop(res.index, int(res.index * 1000.0 / self.ctx.fps))
-                packet = FramePacket(res.index, {PRIMARY: res.frame}, timestamp_ms=ts,
-                                     pose={PRIMARY: res.pose_landmarks}, hands={PRIMARY: res.hands or []})
+                packet = FramePacket(
+                    res.index,
+                    {PRIMARY: res.frame},
+                    timestamp_ms=ts,
+                    pose={PRIMARY: res.pose_landmarks},
+                    hands={PRIMARY: res.hands or []},
+                )
                 if not self._finish_frame(packet):
                     break
         finally:
@@ -429,7 +472,9 @@ class SessionRunner:
         if self.config.is_file and total > 0 and (loop.frames % 5 == 0 or loop.frames == total):
             self._emit("progress", (loop.frames, total))
         fps = loop.frames / max(1e-6, time.monotonic() - loop.t0)
-        suffix = f" (x{self.config.workers})" if self.config.parallel and not self.config.is_file else ""
+        suffix = (
+            f" (x{self.config.workers})" if self.config.parallel and not self.config.is_file else ""
+        )
         self.ctx.fps_text = f"{self.config.hud_title}: {fps:.1f}{suffix}"
         if self.config.record_hud:
             self._overlay.process(packet, self.ctx)
@@ -438,7 +483,9 @@ class SessionRunner:
             self._write(packet.out)
             self._overlay.process(packet, self.ctx)
         stage = "annotated" if self._pose is not None else "raw"
-        self._publish(stage, packet.out, {role: actions_text(a) for role, a in packet.actions.items()})
+        self._publish(
+            stage, packet.out, {role: actions_text(a) for role, a in packet.actions.items()}
+        )
         if self._display is not None:
             return self._display(packet)
         return True
@@ -469,8 +516,10 @@ class SessionRunner:
             try:
                 stage.close()
             except Exception:
-                pass
-        if self._sink is not None and self._sink_open:   # 先于输入：录像线程要用仍在出帧的摄像头写完结束边界
+                _logger.warning("关闭实时处理阶段 %s 失败", type(stage).__name__, exc_info=True)
+        if (
+            self._sink is not None and self._sink_open
+        ):  # 先于输入：录像线程要用仍在出帧的摄像头写完结束边界
             self._sink_open = False
             try:
                 self._sink.close_session()
@@ -484,8 +533,11 @@ class SessionRunner:
             traceback.print_exc()
             error = f"摄像头释放失败：{exc}"
             outcome = SessionOutcome(
-                "failed", outcome.status if outcome.error_type else error,
-                outcome.error_type or "CameraReleaseError", outcome.frames, error=outcome.error or exc,
+                "failed",
+                outcome.status if outcome.error_type else error,
+                outcome.error_type or "CameraReleaseError",
+                outcome.frames,
+                error=outcome.error or exc,
             )
             self._status(outcome.status or error)
         if self._preview is not None:
@@ -495,4 +547,11 @@ class SessionRunner:
         return outcome
 
 
-__all__ = ["APP_CLOSE", "FrameSink", "RunningInfo", "SessionEvent", "SessionOutcome", "SessionRunner"]
+__all__ = [
+    "APP_CLOSE",
+    "FrameSink",
+    "RunningInfo",
+    "SessionEvent",
+    "SessionOutcome",
+    "SessionRunner",
+]

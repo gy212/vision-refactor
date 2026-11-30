@@ -7,7 +7,6 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
 from typing import Any
 
 from core.evaluation.rules.sanda_v5 import (
@@ -18,6 +17,21 @@ from core.evaluation.rules.sanda_v5 import (
     SEGMENT_LABELS,
     STANCES,
 )
+from core.media.segment_layout import VIEW_LABELS
+from core.reporting.practice_types import (
+    REVIEW_LABELS,
+    STATUS_LABELS,
+    GroupedReason,
+    HeadlineSummary,
+    NormalizedCheck,
+    NormalizedReportModel,
+    PhaseTimelineItem,
+    ReportHeader,
+    StatusCounts,
+    finite_float,
+    format_local_datetime,
+    parse_nonneg_int,
+)
 from core.reporting.saved_results import (
     MISSING_CHECKS_NOTE,
     saved_checks,
@@ -25,173 +39,7 @@ from core.reporting.saved_results import (
 )
 from core.reporting.text import format_fusion
 
-STATUS_LABELS = {
-    "candidate": "发现疑似问题",
-    "not_observed": "已检查未发现问题",
-    "unable": "暂无法判断",
-}
-_REVIEW_LABELS = {"confirmed": "教师已确认", "revoked": "教师已撤销"}
 _RERECORD_HINT = " 请重新录制：全身及拳脚入画、光线充足、减少遮挡，保留开始和结束实战式。"
-
-
-@dataclass(frozen=True)
-class StatusCounts:
-    """Strictly conserved check item counters."""
-
-    total_checks: int  # 原始去重检查项总数
-    candidate_count: int  # 当前未撤销候选数 (unconfirmed + confirmed)
-    confirmed_count: int  # 教师已确认数
-    unconfirmed_count: int  # 待教师确认数
-    revoked_count: int  # 教师已撤销数
-    not_observed_count: int  # 已检查未发现问题数
-    unable_count: int  # 暂无法判断数
-
-    def verify_conservation(self) -> bool:
-        """Verify strict item conservation."""
-        cat_sum = (
-            self.candidate_count + self.not_observed_count + self.unable_count + self.revoked_count
-        )
-        sub_sum = self.unconfirmed_count + self.confirmed_count
-        return cat_sum == self.total_checks and sub_sum == self.candidate_count
-
-
-@dataclass
-class ReportHeader:
-    """Header metadata desensitized for presentation."""
-
-    student_id: str
-    student_name: str
-    action: str
-    action_label: str
-    stance: str
-    stance_label: str
-    created_at_utc: str
-    created_at_local: str
-    record_id: str
-    revision: int
-    rule_version: str
-    backend_description: str
-
-
-@dataclass
-class HeadlineSummary:
-    """Headline and priority status tone."""
-
-    title: str  # 主标题文案
-    subtitle: str  # 辅标题/引导说明
-    needs_rerecord: bool  # 是否需要重新录制
-    status_tone: str  # "warning" | "caution" | "notice" | "info" | "success"
-    level: str  # "error" | "warning" | "info" | "success"
-    reason: str  # 决策原因
-
-
-@dataclass
-class NormalizedCheck:
-    """Clean, normalized check entry with diagnostics and review state."""
-
-    id: str
-    code: str
-    name: str
-    body_part: str
-    segment: str
-    segment_label: str
-    phase: str
-    phase_label: str
-    standard: str
-    source: str
-    status: str  # "candidate" | "not_observed" | "unable"
-    status_display: str  # 判定状态中文标签
-    review: str  # "pending" | "confirmed" | "revoked"
-    review_display: str  # "" | "教师已确认" | "教师已撤销"
-    reason: str
-    evidence_refs: list[str] = field(default_factory=list)
-    measurements_summary: str = ""
-    measurements: list[dict] = field(default_factory=list)
-    fusion: dict | None = None
-    audit_logs: list[dict] = field(default_factory=list)
-    evidence_details: list[dict] = field(default_factory=list)
-    members: tuple[NormalizedCheck, ...] = ()
-
-
-@dataclass
-class PhaseTimelineItem:
-    """Timeline stage representation."""
-
-    segment: str
-    phase: str
-    title: str
-    time_range_text: str
-    start_seconds: float
-    end_seconds: float
-    candidate_count: int
-    unable_count: int
-    not_observed_count: int
-    checks: list[NormalizedCheck] = field(default_factory=list)
-
-
-@dataclass
-class GroupedReason:
-    """Cluster of checks sharing the identical reason."""
-
-    reason: str
-    phase: str
-    view: str
-    count: int
-    checks: list[NormalizedCheck] = field(default_factory=list)
-
-
-@dataclass
-class NormalizedReportModel:
-    """Root model for UI result panel and offline HTML export."""
-
-    header: ReportHeader
-    headline: HeadlineSummary
-    counts: StatusCounts
-    phases: list[PhaseTimelineItem]
-    candidate_groups: list[GroupedReason]
-    candidate_checks: list[NormalizedCheck]  # Active (unconfirmed + confirmed)
-    revoked_checks: list[NormalizedCheck]  # Excluded from candidate list
-    not_observed_checks: list[NormalizedCheck]
-    unable_checks: list[NormalizedCheck]
-    all_checks: list[NormalizedCheck]  # Deduplicated by id
-    evidence_catalog: dict[str, dict]  # Keyed by evidence ID
-    diagnostics: dict[str, Any]
-    capture: dict[str, Any]
-    alignment: dict[str, Any]
-    needs_rerecord: bool
-
-    @property
-    def candidate_items(self) -> list[NormalizedCheck]:
-        return self.candidate_checks
-
-    @property
-    def revoked_items(self) -> list[NormalizedCheck]:
-        return self.revoked_checks
-
-    @property
-    def not_observed_items(self) -> list[NormalizedCheck]:
-        return self.not_observed_checks
-
-    @property
-    def unable_items(self) -> list[NormalizedCheck]:
-        return self.unable_checks
-
-
-def format_local_datetime(iso_str: str) -> str:
-    """Convert UTC ISO 8601 string to local time formatted string."""
-    if not iso_str:
-        return "时间未记录"
-    try:
-        dt = datetime.fromisoformat(iso_str)
-        if dt.tzinfo is None:
-            dt = dt.replace(tzinfo=timezone.utc)
-        local_dt = dt.astimezone()
-        offset = local_dt.utcoffset()
-        hours = int(offset.total_seconds() // 3600) if offset else 0
-        tz_str = f"UTC{hours:+d}" if hours != 0 else "UTC"
-        return local_dt.strftime("%Y-%m-%d %H:%M:%S") + f" ({tz_str})"
-    except Exception:
-        return str(iso_str)
 
 
 def _headline(
@@ -336,15 +184,12 @@ def group_checks_by_reason(checks: list[NormalizedCheck]) -> list[GroupedReason]
             for ref in item.evidence_refs:
                 if ":" in ref:
                     views.add(ref.split(":", 1)[0])
-        view_label = (
-            "正面/侧面"
-            if len(views) > 1
-            else (
-                {"front": "正面", "side": "侧面"}.get(next(iter(views)), "双视角")
-                if views
-                else "全部"
-            )
-        )
+        if len(views) > 1:
+            view_label = "正面/侧面"
+        elif views:
+            view_label = VIEW_LABELS.get(next(iter(views)), "双视角")
+        else:
+            view_label = "全部"
         grouped_list.append(
             GroupedReason(
                 reason=reason_text,
@@ -368,10 +213,8 @@ def _build_header(record: dict, result: dict) -> ReportHeader:
     action = str(record.get("action") or "stance")
     stance = str(record.get("stance") or "left")
     created_at_utc = str(record.get("createdAt") or "")
-    try:
-        revision = int(record.get("revision", 1))
-    except (ValueError, TypeError):
-        revision = 1
+    parsed_revision = parse_nonneg_int(record.get("revision", 1))
+    revision = parsed_revision if parsed_revision is not None and parsed_revision >= 1 else 1
     backend = result.get("backend", "mediapipe")
     backend_desc = (
         "MediaPipe关键点规则检查；二维投影与工程阈值待标定，不作为正式成绩。"
@@ -436,7 +279,7 @@ def _normalize_check(cid: str, c: dict, audit_logs: list[dict]) -> NormalizedChe
         status=status,
         status_display=STATUS_LABELS[status],
         review=review,
-        review_display=_REVIEW_LABELS.get(review, ""),
+        review_display=REVIEW_LABELS.get(review, ""),
         reason=reason,
         evidence_refs=c.get("evidence", []) if isinstance(c.get("evidence"), list) else [],
         evidence_details=(
@@ -495,8 +338,11 @@ def _phase_times(phase_windows: dict) -> dict[tuple[str, str], list[float]]:
             for pw in view_phases:
                 key = (pw.get("segment", ""), pw.get("phase", ""))
                 for r in pw.get("ranges", []):
-                    if len(r) >= 2:
-                        phase_times.setdefault(key, []).extend([float(r[0]), float(r[1])])
+                    if isinstance(r, (list, tuple)) and len(r) >= 2:
+                        lo = finite_float(r[0], allow_str=True)
+                        hi = finite_float(r[1], allow_str=True)
+                        if lo is not None and hi is not None:
+                            phase_times.setdefault(key, []).extend([lo, hi])
     return phase_times
 
 

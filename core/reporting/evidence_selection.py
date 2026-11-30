@@ -4,10 +4,9 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from dataclasses import dataclass, replace
-from typing import TYPE_CHECKING
 
-if TYPE_CHECKING:
-    from core.reporting.practice_model import NormalizedCheck
+from core.media import VIEW_LABELS
+from core.reporting.practice_types import NormalizedCheck, finite_float
 
 
 @dataclass(frozen=True)
@@ -29,6 +28,7 @@ class EvidenceSelection:
 
 def _saved_selection(check: NormalizedCheck, detail: dict, catalog: dict) -> EvidenceSelection:
     ref = detail["ref"]
+    weight = finite_float(detail.get("weight", 0.0), allow_str=True)
     return EvidenceSelection(
         ref=ref,
         check_id=str(detail.get("checkId", check.id)),
@@ -36,7 +36,7 @@ def _saved_selection(check: NormalizedCheck, detail: dict, catalog: dict) -> Evi
         view=str(catalog.get(ref, {}).get("view", detail.get("view", ""))),
         highlight_joints=tuple(detail.get("highlightJoints", [])),
         purpose=str(detail.get("purpose", "unknown")),
-        weight=float(detail.get("weight", 0.0)),
+        weight=0.0 if weight is None else weight,
         metadata_recorded="highlightJoints" in detail,
         repetition=detail.get("repetition"),
         timing_source=str(detail.get("timingSource", "")),
@@ -49,9 +49,15 @@ def _legacy_selection(check: NormalizedCheck, ref: str, catalog: dict) -> Eviden
     view = str(catalog.get(ref, {}).get("view", ref.partition(":")[0]))
     measurement = next((m for m in check.measurements if m.get("view") == view), {})
     observed = measurement.get("issueObserved")
-    purpose = "violation" if observed is True else "observation" if observed is False else "unknown"
+    if observed is True:
+        purpose = "violation"
+    elif observed is False:
+        purpose = "observation"
+    else:
+        purpose = "unknown"
     fusion = check.fusion or {}
     weights = fusion.get("effectiveWeights") or fusion.get("baseWeights") or {}
+    raw_weight = finite_float(weights.get(view, measurement.get("baseWeight", 0.0)), allow_str=True)
     return EvidenceSelection(
         ref,
         check.id,
@@ -59,7 +65,7 @@ def _legacy_selection(check: NormalizedCheck, ref: str, catalog: dict) -> Eviden
         view,
         (),
         purpose,
-        float(weights.get(view, measurement.get("baseWeight", 0.0))),
+        0.0 if raw_weight is None else raw_weight,
         False,
     )
 
@@ -74,9 +80,12 @@ def _member_candidates(check: NormalizedCheck, catalog: dict) -> list[EvidenceSe
         for ref in dict.fromkeys(check.evidence_refs)
         if ref not in saved_refs
     )
-    # 支持结论的画面优先；共同测量的参照面保留；权重只使用记录保存值。
+    # 支持结论的画面优先；共同测量的参照面保留；主观测先于伴随观测；权重只使用记录保存值。
     priority = {"violation": 0, "diagnostic": 0, "reference": 1, "observation": 2, "unknown": 3}
-    return sorted(result, key=lambda item: (priority.get(item.purpose, 3), -item.weight))
+    return sorted(
+        result,
+        key=lambda item: (priority.get(item.purpose, 3), bool(item.reference_for), -item.weight),
+    )
 
 
 def _reference_matches(
@@ -95,12 +104,58 @@ def _reference_matches(
 def _instance_representatives(
     group: list[EvidenceSelection], catalog: dict[str, dict]
 ) -> list[EvidenceSelection]:
-    """每个机位取一张，双面测量参照必须属于所选主图的同一采样。"""
+    """每个机位取一张；同级主图优先选有测量参照配对的采样，其次选伴随观测配对，参照或伴随只配已选主图。"""
     primary = [candidate for candidate in group if candidate.purpose != "reference"]
-    views = dict.fromkeys(candidate.view for candidate in primary)
-    selected = [next(c for c in primary if c.view == name) for name in views]
+    ref_views_by_source: dict[str, set[str]] = {}
+    paired_by_source: dict[str, set[str]] = {}
     for candidate in group:
-        if candidate.purpose != "reference" or candidate.view in views:
+        if candidate.reference_for:
+            paired_by_source.setdefault(candidate.reference_for, set()).add(candidate.view)
+            if candidate.purpose == "reference":
+                ref_views_by_source.setdefault(candidate.reference_for, set()).add(candidate.view)
+    views = dict.fromkeys(candidate.view for candidate in primary)
+    selected: list[EvidenceSelection] = []
+    for name in views:
+        view_candidates = [candidate for candidate in primary if candidate.view == name]
+        if selected:
+            matched = next(
+                (
+                    candidate
+                    for candidate in view_candidates
+                    if candidate.reference_for
+                    and any(candidate.reference_for == item.ref for item in selected)
+                ),
+                None,
+            )
+            if matched is not None:
+                selected.append(matched)
+                continue
+            independent = next(
+                (candidate for candidate in view_candidates if not candidate.reference_for),
+                None,
+            )
+            if independent is not None:
+                selected.append(independent)
+            continue
+        top = view_candidates[0]
+        same_tier = [
+            candidate
+            for candidate in view_candidates
+            if candidate.purpose == top.purpose
+            and candidate.weight == top.weight
+            and bool(candidate.reference_for) == bool(top.reference_for)
+        ]
+        chosen = next(
+            (c for c in same_tier if ref_views_by_source.get(c.ref, set()) - {c.view}),
+            next(
+                (c for c in same_tier if paired_by_source.get(c.ref, set()) - {c.view}),
+                top,
+            ),
+        )
+        selected.append(chosen)
+    selected_views = {item.view for item in selected}
+    for candidate in group:
+        if candidate.purpose != "reference" or candidate.view in selected_views:
             continue
         source = next(
             (
@@ -112,7 +167,7 @@ def _instance_representatives(
         )
         if source is not None:
             selected.append(replace(candidate, reference_for=source.ref))
-            views[candidate.view] = None
+            selected_views.add(candidate.view)
     return selected
 
 
@@ -123,12 +178,12 @@ def select_evidence(
     selected = []
     for member in check.members or (check,):
         candidates = _member_candidates(member, catalog)
-        if view is not None:
-            candidates = [candidate for candidate in candidates if candidate.view == view]
         for repetition in dict.fromkeys(candidate.repetition for candidate in candidates):
             group = [candidate for candidate in candidates if candidate.repetition == repetition]
-            picks = _instance_representatives(group, catalog) if view is None else group[:1]
-            if view is None and len(picks) == 1:
+            picks = _instance_representatives(group, catalog)
+            if view is not None:
+                picks = [candidate for candidate in picks if candidate.view == view]
+            elif len(picks) == 1:
                 extras = [c for c in group if c.view == picks[0].view and c not in picks]
                 picks.extend(extras[:1])
             selected.extend(picks)
@@ -172,7 +227,7 @@ def prioritize_evidence(selections: Sequence[EvidenceSelection]) -> list[Evidenc
 
 def evidence_caption(selection: EvidenceSelection, evidence: dict) -> str:
     """解释画面对应的原始阶段和用途，不把参照面描述成独立发现问题。"""
-    view = {"front": "正面", "side": "侧面"}.get(selection.view, selection.view)
+    view = VIEW_LABELS.get(selection.view, selection.view)
     purpose = {
         "violation": "问题依据",
         "diagnostic": "未能判定的取帧",
@@ -183,9 +238,10 @@ def evidence_caption(selection: EvidenceSelection, evidence: dict) -> str:
     phase = selection.phase_label
     if selection.repetition is not None:
         phase = f"第{selection.repetition}次 · {phase}"
+    ts = finite_float(evidence.get("timeSeconds", 0.0), allow_str=True)
     caption = (
         f"{phase} · {view}{purpose} · "
-        f"{evidence.get('timeSeconds', 0.0):.3f}s · 第{evidence.get('frame', 0)}帧"
+        f"{0.0 if ts is None else ts:.3f}s · 第{evidence.get('frame', 0)}帧"
     )
     if not selection.metadata_recorded:
         caption += "（旧记录未保存测量部位，未加问题标记）"

@@ -4,14 +4,14 @@
 唯一逐帧循环在 ``core.live`` 的会话线程里；会话事件经 dispatcher 回到 Tk 线程，过期会话的事件丢弃。
 每路旋转只存在 ``LiveControls.rotation``：点击预览顺时针 +90°，会话线程每帧读取。
 """
+
 from __future__ import annotations
 
-import os
+import logging
 import threading
 import time
 import traceback
 from collections.abc import Callable
-from dataclasses import dataclass
 from tkinter import messagebox
 from typing import Any
 
@@ -23,100 +23,38 @@ from core.live import (
     LiveSessionManager,
     PresenceSample,
     RunningInfo,
-    SessionConfig,
     SessionEvent,
     SessionOutcome,
-    camera_session,
-    video_session,
 )
-from core.media import PRIMARY, SECONDARY, CaptureSpec
-from core.workflows import NORMAL, ModeManager, WorkflowHost, hip_midpoint_in_roi
+from core.media import PRIMARY, SECONDARY
+from core.workflows import ModeManager, WorkflowHost, hip_midpoint_in_roi
 
 from apps.tk.controllers.flags import LiveFlags
-
-ROTATIONS = (0, 90, 180, 270)
-
-
-def clamp_workers(n: int) -> int:
-    """将离线线程数钳制到闭区间 [1, os.cpu_count()]；无法确定核心数时上界回退为 1。"""
-    cpu = os.cpu_count()
-    upper = cpu if cpu and cpu >= 1 else 1
-    try:
-        value = int(n)
-    except (TypeError, ValueError):
-        value = 1
-    return min(max(value, 1), upper)
-
-
-def default_workers() -> int:
-    """主预览默认并行 worker 数：留 2 个核给 UI/采集/系统，上限 8（6 worker 已达 ~57fps，再多只换来内存占用）。"""
-    cpu = os.cpu_count() or 4
-    return max(2, min(8, cpu - 2))
-
-
-def next_rotation_cw(degrees: int) -> int:
-    """顺时针旋转 90°（0→90→180→270→0）；非法值按 0 处理。"""
-    return ((degrees if degrees in ROTATIONS else 0) + 90) % 360
-
-
-@dataclass(frozen=True)
-class UiState:
-    """开始时冻结的界面设置；模式要求经 ``ModeManager.session_settings`` 叠加在它上面。"""
-
-    source: str
-    pose_variant: str
-    workers: int
-    enable_hands: bool
-    source2: str | None = None
-    online_match_enabled: bool = True
-    rotate: int = 0
-    rotate2: int = 0
-    record_skeleton: bool = False
-    auto_compare: bool = True                # 双摄录制结束后是否自动比对；False 为仅录制
-    capture_size: tuple[int, int] = NORMAL.requirements.fmt.size
-    capture_policy: str = NORMAL.requirements.fmt.policy   # 驱动给不出请求尺寸时的处理（D-6、D-17）
-    camera_names: tuple[tuple[int, str], ...] = ()   # 按编号记下的设备名（V-3）
-
-
-def session_spec(state: UiState, source: str) -> CaptureSpec:
-    width, height = state.capture_size
-    return CaptureSpec(int(source), int(width), int(height), expected_name=dict(state.camera_names).get(int(source)),
-                       policy=state.capture_policy)
-
-
-def session_config(state: UiState) -> SessionConfig:
-    """把冻结的界面状态换成会话配置；四种循环的差异由设计文档 §8.2 的表决定。"""
-    if not state.source.isdigit():
-        return video_session(state.source, pose_variant=state.pose_variant, enable_hands=state.enable_hands,
-                             workers=state.workers)
-    cameras = {PRIMARY: session_spec(state, state.source)}
-    if state.source2:
-        cameras[SECONDARY] = session_spec(state, state.source2)
-    return camera_session(cameras, pose_variant=state.pose_variant, enable_hands=state.enable_hands,
-                          workers=state.workers, skeleton=bool(state.record_skeleton),
-                          online_match=bool(state.online_match_enabled))
-
-
-class OccupancyPort:
-    """工作流的站位检测端口（``OccupancyControl``）：按所有者武装会话内的站位检测。"""
-
-    def __init__(self, controls: LiveControls, owner: str) -> None:
-        self._controls = controls
-        self._owner = owner
-
-    def arm(self, armed: bool) -> None:
-        self._controls.arm_occupancy(self._owner, bool(armed))
-
-    def set_roi(self, roi) -> None:
-        self._controls.set_roi(roi)
+from apps.tk.controllers.session_config import (
+    ROTATIONS,
+    UiState,
+    clamp_workers,
+    next_rotation_cw,
+    session_config,
+)
 
 
 class SessionController:
     """``view`` 提供 ``capture``、``status``、``preview`` 三个面板与 ``compare_btn``；``live`` 由组合根接上。"""
 
-    def __init__(self, view: Any, *, controls: LiveControls, cameras: Any, recording: Any, modes: ModeManager,
-                 workflows: WorkflowHost, flags: LiveFlags, post: Callable[..., Any],
-                 set_exam_mode: Callable[[bool], None]) -> None:
+    def __init__(
+        self,
+        view: Any,
+        *,
+        controls: LiveControls,
+        cameras: Any,
+        recording: Any,
+        modes: ModeManager,
+        workflows: WorkflowHost,
+        flags: LiveFlags,
+        post: Callable[..., Any],
+        set_exam_mode: Callable[[bool], None],
+    ) -> None:
         self.view = view
         self.controls = controls
         self.cameras = cameras
@@ -134,8 +72,12 @@ class SessionController:
     def build_live(self, *, sink: Any) -> LiveSessionManager:
         """组装会话管理器：摄像头经 ``CameraService``，录制经 ``sink``，站位判定用髋中点 ROI。"""
         self.live = LiveSessionManager(
-            make_input=self.cameras.make_input, on_event=self.on_event, controls=self.controls, sink=sink,
-            probe=hip_midpoint_in_roi, preview_target=self.view.preview.size_of,
+            make_input=self.cameras.make_input,
+            on_event=self.on_event,
+            controls=self.controls,
+            sink=sink,
+            probe=hip_midpoint_in_roi,
+            preview_target=self.view.preview.size_of,
         )
         return self.live
 
@@ -208,6 +150,8 @@ class SessionController:
         )
 
     def start(self) -> None:
+        if self.flags.closing:
+            return
         if self.active():
             self.status("上一会话仍在收尾，请稍候再点「开始」")
             return
@@ -220,7 +164,7 @@ class SessionController:
             messagebox.showerror("配置错误", str(exc))
             return
         if config.is_file:
-            self.cameras.release_warmups()   # 视频文件会话先放弃选择阶段持有的摄像头预热
+            self.cameras.release_warmups()  # 视频文件会话先放弃选择阶段持有的摄像头预热
         capture = self.view.capture
         capture.start_btn.configure(state="disabled")
         capture.stop_btn.configure(state="normal")
@@ -237,8 +181,12 @@ class SessionController:
         token = self.live.start(config, start_click=start_click)
         self.workflows.session_started(token)
         foundation.diag.event(
-            "session.start", session=token, primary=state.source, secondary=state.source2,
-            requested="x".join(str(v) for v in state.capture_size), student=self.modes.is_active("practice"),
+            "session.start",
+            session=token,
+            primary=state.source,
+            secondary=state.source2,
+            requested="x".join(str(v) for v in state.capture_size),
+            student=self.modes.is_active("practice"),
         )
         self.set_running_controls(True)
 
@@ -261,8 +209,9 @@ class SessionController:
         """会话线程回调：只投递到 Tk 线程；会话终态同时写诊断行。"""
         if event.kind == "ended":
             outcome = event.payload
-            foundation.diag.event("session.end", session=event.token, status=outcome.status,
-                                  rewarm=not outcome.failed)
+            foundation.diag.event(
+                "session.end", session=event.token, status=outcome.status, rewarm=not outcome.failed
+            )
         with self._pending_lock:
             self._pending += 1
         if not self._post(lambda: self.handle(event)):
@@ -296,7 +245,9 @@ class SessionController:
     def _on_presence(self, sample: PresenceSample) -> None:
         """站位采样：会话未在停止时交给当前激活的工作流（考试或学生练习），时刻是源帧的采集时刻（D-30）。"""
         if self.live_now():
-            self.workflows.presence(self.live.token, bool(sample.present), float(sample.captured_at))
+            self.workflows.presence(
+                self.live.token, bool(sample.present), float(sample.captured_at)
+            )
 
     def _on_running(self, _info: RunningInfo) -> None:
         """会话已接管设备并登记录制：双摄此时才允许录制，学生练习据此启用站位检测。"""
@@ -326,7 +277,7 @@ class SessionController:
             try:
                 self.cameras.sync_warmup(allow_running=True)
             except Exception:
-                pass
+                logging.getLogger(__name__).debug("会话结束后恢复摄像头预热失败", exc_info=True)
 
     # ------------------------------------------------------------------ 逐帧
     def render_preview(self) -> None:
@@ -365,7 +316,9 @@ class SessionController:
         capture.model_combo.configure(state="disabled" if running else "readonly")
         self.recording.session_running(running)
         self.view.compare_btn.configure(state="normal")
-        capture.start_btn.configure(state="disabled" if running else "normal", text="停止" if running else "开始")
+        capture.start_btn.configure(
+            state="disabled" if running else "normal", text="停止" if running else "开始"
+        )
         capture.stop_btn.configure(state="normal" if running else "disabled")
         if not running:
             self.status("就绪")

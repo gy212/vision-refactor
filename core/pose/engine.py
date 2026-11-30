@@ -5,11 +5,11 @@
 ``annotate()`` 是"推理 + ``render.render_pose``"的薄组合，文件模式下内部帧序号自增的语义不变。
 缺模型的提示文案只在本模块定义（``MISSING_MODEL_HINTS``）。
 """
+
 from __future__ import annotations
 
 import os
 import time
-import urllib.request
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -18,13 +18,14 @@ import numpy as np
 
 from core.foundation.paths import models_dir as default_models_dir
 from core.pose.mediapipe_runtime import mediapipe
-from core.pose.models import MEDIAPIPE_MODELS
-from core.pose.render import UNSET_ACTION_POSE, render_pose
-
-HAND_MODEL_URL = (
-    "https://storage.googleapis.com/mediapipe-models/hand_landmarker/"
-    "hand_landmarker/float16/latest/hand_landmarker.task"
+from core.pose.models import (
+    ModelSpec,
+    ensure_model_installed,
+    hand_model_spec,
+    is_model_installed,
+    pose_model_spec,
 )
+from core.pose.render import UNSET_ACTION_POSE, render_pose
 
 # 缺模型时给用户看的提示；各入口按场景取对应条目，不在别处另写文案。
 MISSING_MODEL_HINTS = {
@@ -34,8 +35,9 @@ MISSING_MODEL_HINTS = {
     "exam_occupancy_lite": "缺少 pose_landmarker_lite.task（占用检测需要）。",
     "postprocess_heavy": "缺少 pose_landmarker_heavy.task，请先在模型管理中安装 heavy 模型",
     "pose_path": "缺少 MediaPipe pose 模型：{path}",
+    "hand_path": "缺少 MediaPipe hand 模型：{path}",
     "benchmark_lite": "缺少 Lite 模型（pose_landmarker_lite.task）：考试和学生练习都开不了，站位检测这部分负载也没有测。"
-                      "请先在设置→模型管理中安装 Lite 模型，再测一次。",
+    "请先在设置→模型管理中安装 Lite 模型，再测一次。",
     "benchmark_skeleton": "缺少骨架识别模型（{models}）：骨架识别这部分负载没有测。请先在设置→模型管理中安装，再测一次。",
 }
 
@@ -66,8 +68,12 @@ class EngineSpec:
     num_poses: int = 1
     num_hands: int = 2
     running_mode: str = "video"  # "video" (tracking) or "image" (per-frame, parallel-friendly)
-    draw_pose_face: bool = False  # Disable by default to avoid visual confusion when hands are near the face.
-    draw_joint_angles: bool = False  # Overlay knee/elbow joint angles on the annotated preview (UI opt-in).
+    draw_pose_face: bool = (
+        False  # Disable by default to avoid visual confusion when hands are near the face.
+    )
+    draw_joint_angles: bool = (
+        False  # Overlay knee/elbow joint angles on the annotated preview (UI opt-in).
+    )
     enable_hands: bool = False  # Opt-in: Sanda gloves have no finger features; set True when hands / V-sign are needed.
     delegate: str = "cpu"  # Explicit opt-in only: "cpu" keeps the legacy BaseOptions path, "gpu" probes GPU delegate.
     delegate_fallback_to_cpu: bool = True
@@ -83,25 +89,23 @@ PipelineConfig = EngineSpec
 
 
 def pose_model_path(variant: str, directory: Path) -> Path:
-    return Path(directory) / f"pose_landmarker_{variant}.task"
+    return Path(directory) / pose_model_spec(variant).filename
 
 
-def _pose_model_url(variant: str) -> str:
-    key = {"lite": "pose_lite", "full": "pose_full", "heavy": "pose_heavy"}.get(
-        (variant or "").strip().lower(), "pose_lite"
-    )
-    for spec in MEDIAPIPE_MODELS:
-        if spec.key == key:
-            return spec.url
-    return ""
-
-
-def _ensure_file(url: str, path: Path) -> None:
-    if path.exists() and path.stat().st_size > 0:
-        return
-    path.parent.mkdir(parents=True, exist_ok=True)
-    print(f"Downloading model to: {path}")
-    urllib.request.urlretrieve(url, path)  # nosec - official model asset
+def _require_model_installed(
+    spec: ModelSpec,
+    *,
+    directory: Path,
+    missing_hint: str,
+    variant: str = "",
+) -> Path:
+    path = directory / spec.filename
+    if not is_model_installed(spec.key, directory=directory):
+        raise ModelMissing(
+            spec.key,
+            missing_model_message(missing_hint, variant=variant, path=path),
+        )
+    return path
 
 
 def _normalize_delegate(delegate: str) -> str:
@@ -115,16 +119,20 @@ def _base_options(model_path: Path, *, delegate: str):
     mp = mediapipe()
     delegate_norm = _normalize_delegate(delegate)
     # Windows 原生模型加载器不能可靠打开中文路径；Python 读字节避开其窄字符文件接口。
-    asset = ({"model_asset_buffer": model_path.read_bytes()}
-             if os.name == "nt" and not str(model_path).isascii()
-             else {"model_asset_path": str(model_path)})
+    asset = (
+        {"model_asset_buffer": model_path.read_bytes()}
+        if os.name == "nt" and not str(model_path).isascii()
+        else {"model_asset_path": str(model_path)}
+    )
     if delegate_norm == "cpu":
         return mp.tasks.BaseOptions(**asset)
     if delegate_norm == "gpu":
         delegate_enum = getattr(mp.tasks.BaseOptions, "Delegate", None)
         gpu_delegate = getattr(delegate_enum, "GPU", None) if delegate_enum is not None else None
         if gpu_delegate is None:
-            raise RuntimeError("MediaPipe BaseOptions.Delegate.GPU is not available in this mediapipe build")
+            raise RuntimeError(
+                "MediaPipe BaseOptions.Delegate.GPU is not available in this mediapipe build"
+            )
         return mp.tasks.BaseOptions(**asset, delegate=gpu_delegate)
     raise AssertionError("unreachable delegate branch")
 
@@ -132,32 +140,63 @@ def _base_options(model_path: Path, *, delegate: str):
 class PoseEngine:
     """MediaPipe Pose（可选 Hands）landmarker 的封装；只通过 ``create_engine`` 构造。"""
 
-    def __init__(self, *, models_dir: Path, cfg: EngineSpec = EngineSpec()) -> None:
+    def __init__(
+        self,
+        *,
+        models_dir: Path,
+        cfg: EngineSpec = EngineSpec(),
+        download: bool = True,
+        missing_hint: str = "practice_variant",
+    ) -> None:
         self.cfg = cfg
-        self.models_dir = models_dir
+        self.models_dir = Path(models_dir)
         self.requested_delegate = _normalize_delegate(cfg.delegate)
         self.active_delegate = self.requested_delegate
         self.delegate_fallback_reason: str | None = None
 
-        pose_path = pose_model_path(cfg.pose_variant, self.models_dir)
-        _ensure_file(_pose_model_url(cfg.pose_variant), pose_path)
+        pose_spec = pose_model_spec(cfg.pose_variant)
+        if download:
+            pose_path = ensure_model_installed(pose_spec, directory=self.models_dir)
+        else:
+            pose_path = _require_model_installed(
+                pose_spec,
+                directory=self.models_dir,
+                missing_hint=missing_hint,
+                variant=cfg.pose_variant,
+            )
         hand_path: Path | None = None
         if cfg.enable_hands:
-            hand_path = self.models_dir / "hand_landmarker.task"
-            _ensure_file(HAND_MODEL_URL, hand_path)
+            hand_spec = hand_model_spec()
+            if download:
+                hand_path = ensure_model_installed(hand_spec, directory=self.models_dir)
+            else:
+                hand_path = _require_model_installed(
+                    hand_spec,
+                    directory=self.models_dir,
+                    missing_hint="hand_path",
+                )
 
         mode = (cfg.running_mode or "video").lower()
         if mode not in ("video", "image"):
-            raise ValueError(f"Unsupported running_mode: {cfg.running_mode!r} (use 'video' or 'image')")
+            raise ValueError(
+                f"Unsupported running_mode: {cfg.running_mode!r} (use 'video' or 'image')"
+            )
         self.running_mode = mode
         mp = mediapipe()
-        mp_mode = mp.tasks.vision.RunningMode.VIDEO if mode == "video" else mp.tasks.vision.RunningMode.IMAGE
+        mp_mode = (
+            mp.tasks.vision.RunningMode.VIDEO
+            if mode == "video"
+            else mp.tasks.vision.RunningMode.IMAGE
+        )
 
         self.pose_landmarker = None
         self.hand_landmarker = None
         try:
             self._create_landmarkers(
-                pose_path=pose_path, hand_path=hand_path, mp_mode=mp_mode, delegate=self.requested_delegate,
+                pose_path=pose_path,
+                hand_path=hand_path,
+                mp_mode=mp_mode,
+                delegate=self.requested_delegate,
             )
         except Exception as exc:
             if self.requested_delegate != "gpu" or not bool(cfg.delegate_fallback_to_cpu):
@@ -165,7 +204,9 @@ class PoseEngine:
             self.delegate_fallback_reason = str(exc)
             self.active_delegate = "cpu"
             try:
-                self._create_landmarkers(pose_path=pose_path, hand_path=hand_path, mp_mode=mp_mode, delegate="cpu")
+                self._create_landmarkers(
+                    pose_path=pose_path, hand_path=hand_path, mp_mode=mp_mode, delegate="cpu"
+                )
             except Exception as cpu_exc:
                 raise RuntimeError(
                     "MediaPipe GPU delegate failed and CPU fallback also failed"
@@ -174,8 +215,9 @@ class PoseEngine:
         self._t0 = time.monotonic()
         self._frame_index = 0
 
-    def _create_landmarkers(self, *, pose_path: Path, hand_path: Path | None, mp_mode: object,
-                            delegate: str) -> None:
+    def _create_landmarkers(
+        self, *, pose_path: Path, hand_path: Path | None, mp_mode: object, delegate: str
+    ) -> None:
         cfg = self.cfg
         mp = mediapipe()
         self.pose_landmarker = None
@@ -211,14 +253,22 @@ class PoseEngine:
             return int(self._frame_index * 1000.0 / max(1e-6, fps_for_ts))
         return int((time.monotonic() - self._t0) * 1000)
 
-    def annotate(self, frame_bgr: np.ndarray, *, timestamp_ms: int | None = None) -> tuple[np.ndarray, list[str]]:
+    def annotate(
+        self, frame_bgr: np.ndarray, *, timestamp_ms: int | None = None
+    ) -> tuple[np.ndarray, list[str]]:
         pose_landmarks, hands = self.infer(frame_bgr, timestamp_ms=timestamp_ms)
         out, actions = self.draw(frame_bgr, pose_landmarks, hands)
         self._frame_index += 1
         return out, actions
 
-    def draw(self, frame_bgr: np.ndarray, pose_landmarks, hands, *,
-             action_pose_landmarks=UNSET_ACTION_POSE) -> tuple[np.ndarray, list[str]]:
+    def draw(
+        self,
+        frame_bgr: np.ndarray,
+        pose_landmarks,
+        hands,
+        *,
+        action_pose_landmarks=UNSET_ACTION_POSE,
+    ) -> tuple[np.ndarray, list[str]]:
         """按本引擎的绘制选项调用 ``render.render_pose``（不含 infer、不动内部帧序号）。"""
         return render_pose(
             frame_bgr,
@@ -239,13 +289,23 @@ class PoseEngine:
             if timestamp_ms is None:
                 raise ValueError("timestamp_ms is required in VIDEO mode")
             pose_res = self.pose_landmarker.detect_for_video(mp_image, int(timestamp_ms))
-            hand_res = self.hand_landmarker.detect_for_video(mp_image, int(timestamp_ms)) if self.hand_landmarker else None
+            hand_res = (
+                self.hand_landmarker.detect_for_video(mp_image, int(timestamp_ms))
+                if self.hand_landmarker
+                else None
+            )
         else:
             pose_res = self.pose_landmarker.detect(mp_image)
             hand_res = self.hand_landmarker.detect(mp_image) if self.hand_landmarker else None
 
-        pose_landmarks = pose_res.pose_landmarks[0] if getattr(pose_res, "pose_landmarks", None) else None
-        hands = hand_res.hand_landmarks if (hand_res is not None and getattr(hand_res, "hand_landmarks", None)) else []
+        pose_landmarks = (
+            pose_res.pose_landmarks[0] if getattr(pose_res, "pose_landmarks", None) else None
+        )
+        hands = (
+            hand_res.hand_landmarks
+            if (hand_res is not None and getattr(hand_res, "hand_landmarks", None))
+            else []
+        )
         return pose_landmarks, hands
 
     def close(self) -> None:
@@ -259,19 +319,24 @@ MediaPipePipeline = PoseEngine
 
 
 def model_available(variant: str, directory: Path | None = None) -> bool:
-    """姿态模型文件是否已就位（不下载）。"""
-    return pose_model_path(variant, directory or default_models_dir()).is_file()
+    """姿态模型文件是否已就位（不下载）；委托 ``core.pose.models.is_model_installed`` 唯一判据。"""
+    norm = (variant or "").strip().lower()
+    return is_model_installed(f"pose_{norm}", directory=directory or default_models_dir())
 
 
-def create_engine(spec: EngineSpec, *, models_dir: Path | None = None, download: bool = True,
-                  missing_hint: str = "practice_variant") -> PoseEngine:
-    """构造推理引擎。``download=False`` 时模型不在就抛 ``ModelMissing``（提示取 ``missing_hint`` 条目）；
-    默认缺模型时自动下载（与旧 ``MediaPipePipeline`` 一致）。"""
+def create_engine(
+    spec: EngineSpec,
+    *,
+    models_dir: Path | None = None,
+    download: bool = True,
+    missing_hint: str = "practice_variant",
+) -> PoseEngine:
+    """构造推理引擎。``download=False`` 时姿态或手部模型不在即抛 ``ModelMissing`` 且零联网；
+    默认缺模型时经 ``core.pose.models.ensure_model_installed`` 原子下载。"""
     directory = Path(models_dir) if models_dir is not None else default_models_dir()
-    if not download and not model_available(spec.pose_variant, directory):
-        raise ModelMissing(
-            f"pose_{spec.pose_variant}",
-            missing_model_message(missing_hint, variant=spec.pose_variant,
-                                  path=pose_model_path(spec.pose_variant, directory)),
-        )
-    return PoseEngine(models_dir=directory, cfg=spec)
+    return PoseEngine(
+        models_dir=directory,
+        cfg=spec,
+        download=download,
+        missing_hint=missing_hint,
+    )

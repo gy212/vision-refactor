@@ -12,8 +12,10 @@
 - 模板经 ``evaluation.templates`` 的 ``ONLINE`` 契约读取（pose33_v3 / v3，与现场归一化逐字一致），
   分数经 ``scoring.cost`` 换算（baseline 来自布局注册表）。
 """
+
 from __future__ import annotations
 
+import logging
 import queue
 from collections import deque
 from dataclasses import dataclass
@@ -26,20 +28,22 @@ from core.evaluation.scoring.cost import POSE33_BASELINE, avg_cost_of, score_fro
 from core.evaluation.templates import ONLINE, TemplateError, TemplateStore
 from core.foundation.tasks import CancelToken, TaskGroup
 
+_logger = logging.getLogger(__name__)
+
 
 @dataclass(frozen=True)
 class MatcherConfig:
     """在线匹配阈值。默认值是起点，现场需对着摄像头标定（能量、拒识、迟滞跨机位会失准）。"""
 
-    arm_thr: float = 0.06          # 运动能量越过 idle 基线 + 此增量 → 武装窗口
-    disarm_thr: float = 0.03       # 能量回落到 idle 基线 + 此增量以下 → 计入闭合（< arm 形成迟滞）
-    hold_ms: float = 150.0         # 低能量需持续这么久才闭合窗口（去抖）
-    min_window_ms: float = 200.0   # 窗口太短（误触发）则丢弃，不匹配
+    arm_thr: float = 0.06  # 运动能量越过 idle 基线 + 此增量 → 武装窗口
+    disarm_thr: float = 0.03  # 能量回落到 idle 基线 + 此增量以下 → 计入闭合（< arm 形成迟滞）
+    hold_ms: float = 150.0  # 低能量需持续这么久才闭合窗口（去抖）
+    min_window_ms: float = 200.0  # 窗口太短（误触发）则丢弃，不匹配
     max_window_ms: float = 1800.0  # 窗口上限，超时强制闭合（覆盖最长单动作）
-    pre_roll: int = 5              # 武装前并入的帧数（动作起手常在能量越线前）
-    reject_score_thr: float = 0.40 # 最佳模板分数低于此 → 判「无匹配」
-    baseline_ema: float = 0.05     # idle 基线 EMA 系数（越小越平滑）
-    buffer_frames: int = 90        # 环形缓冲容量（~1.5s @ 60fps，须 >= max_window 对应帧数）
+    pre_roll: int = 5  # 武装前并入的帧数（动作起手常在能量越线前）
+    reject_score_thr: float = 0.40  # 最佳模板分数低于此 → 判「无匹配」
+    baseline_ema: float = 0.05  # idle 基线 EMA 系数（越小越平滑）
+    buffer_frames: int = 90  # 环形缓冲容量（~1.5s @ 60fps，须 >= max_window 对应帧数）
 
 
 @dataclass(frozen=True)
@@ -62,12 +66,17 @@ class MatchResult:
 def load_template_library(template_dir: str | Path) -> list[ActionTemplate]:
     """``template_dir`` 下所有 ``*.npz`` 模板，文件 stem 作动作名；布局或形状不符直接抛 ``ValueError``。"""
     try:
-        return [ActionTemplate(name=t.name, features=t.features) for t in TemplateStore(ONLINE).library(template_dir)]
+        return [
+            ActionTemplate(name=t.name, features=t.features)
+            for t in TemplateStore(ONLINE).library(template_dir)
+        ]
     except TemplateError as exc:
         raise ValueError(str(exc)) from None
 
 
-def match_window(window: np.ndarray, templates: list[ActionTemplate], cfg: MatcherConfig) -> MatchResult:
+def match_window(
+    window: np.ndarray, templates: list[ActionTemplate], cfg: MatcherConfig
+) -> MatchResult:
     """窗口序列 ``(W,22,2)`` 对每个模板做子序列 DTW，取分数最高者；低于拒识阈为无匹配。帧号由调用方填。"""
     best_name: str | None = None
     best_score = 0.0
@@ -88,7 +97,9 @@ class OnlineActionMatcher:
     后台任务跑 DTW 后调 ``on_result``。``close`` 收尾。
     """
 
-    def __init__(self, templates: list[ActionTemplate], on_result, *, cfg: MatcherConfig | None = None) -> None:
+    def __init__(
+        self, templates: list[ActionTemplate], on_result, *, cfg: MatcherConfig | None = None
+    ) -> None:
         self._templates = templates
         self._on_result = on_result
         self._cfg = cfg or MatcherConfig()
@@ -100,7 +111,9 @@ class OnlineActionMatcher:
         self._low_since_ms: float | None = None
         self._jobs: queue.Queue = queue.Queue()
         self._tasks = TaskGroup("online-matcher")
-        self._worker = self._tasks.spawn("dtw", self._run_worker, owner="online_matcher", close_budget_s=1.0)
+        self._worker = self._tasks.spawn(
+            "dtw", self._run_worker, owner="online_matcher", close_budget_s=1.0
+        )
 
     def push(self, feature: np.ndarray, timestamp_ms: float, frame_index: int) -> None:
         """喂入一帧归一化特征 ``(22,2)``；缺失帧由调用方过滤，不入缓冲。"""
@@ -142,7 +155,10 @@ class OnlineActionMatcher:
         else:
             self._low_since_ms = None
 
-        if self._arm_start_ts is not None and timestamp_ms - self._arm_start_ts >= cfg.max_window_ms:
+        if (
+            self._arm_start_ts is not None
+            and timestamp_ms - self._arm_start_ts >= cfg.max_window_ms
+        ):
             self._close_window(timestamp_ms)
 
     def _close_window(self, end_ts: float) -> None:
@@ -174,9 +190,13 @@ class OnlineActionMatcher:
             window, start_idx, end_idx = job
             try:
                 res = match_window(window, self._templates, self._cfg)
-                self._on_result(MatchResult(action=res.action, score=res.score, start_frame=start_idx,
-                                            end_frame=end_idx))
-            except Exception:  # noqa: BLE001 - 识别失败跳过即可，不让后台任务退出
+                self._on_result(
+                    MatchResult(
+                        action=res.action, score=res.score, start_frame=start_idx, end_frame=end_idx
+                    )
+                )
+            except Exception:
+                _logger.debug("在线动作匹配失败，跳过该窗口", exc_info=True)
                 continue
 
     def close(self) -> None:

@@ -6,6 +6,7 @@ P7 从 ``core/exam_announcer.py`` 迁入，后台线程改由 ``foundation.tasks
 
 from __future__ import annotations
 
+import logging
 import queue
 import subprocess
 import sys
@@ -13,6 +14,7 @@ from typing import Callable
 
 from core.foundation.tasks import CancelToken, TaskGroup
 
+_logger = logging.getLogger(__name__)
 # 各播报器的后台朗读线程
 _SPEAKERS = TaskGroup("announcer")
 
@@ -37,7 +39,7 @@ class Announcer:
             try:
                 self._on_text(text)
             except Exception:
-                pass
+                _logger.debug("播报文案回调执行失败", exc_info=True)
         self._q.put(text)
 
     def close(self) -> None:
@@ -56,7 +58,7 @@ class Announcer:
             try:
                 self._speak_fn(item)
             except Exception:
-                pass
+                _logger.debug("语音播报失败，已降级忽略", exc_info=True)
 
 
 def _default_windows_speak(text: str) -> None:

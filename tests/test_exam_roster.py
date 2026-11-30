@@ -250,29 +250,27 @@ def test_student_id_escaped_and_quoted_formats(tmp_path: Path) -> None:
 
 
 def test_student_id_hash_optional_placeholders(tmp_path: Path) -> None:
-    """###000 + 123 → 123（# 不强制补零）；超出宽度保留 ID- 前缀。"""
+    """###000 + 123 → 123（# 不强制补零）；超出宽度保留 ID- 前缀；#0 + 0 → 0。"""
     from openpyxl import Workbook
 
-    from core.workflows.exam.roster import _display_text_from_number_format
-
-    assert _display_text_from_number_format(123, "###000") == "123"
-    assert _display_text_from_number_format(123, "000000") == "000123"
-    assert _display_text_from_number_format(12345, '"ID-"000') == "ID-12345"
-    assert _display_text_from_number_format(5, "#0") == "5"
-    # 纯 # + 0：Excel 显示为空
-    assert _display_text_from_number_format(0, "###") == ""
-    assert _display_text_from_number_format(0, "#0") == "0"
-
+    cases = [
+        (1, 123, "###000", "123"),
+        (2, 123, "000000", "000123"),
+        (3, 12345, '"ID-"000', "ID-12345"),
+        (4, 5, "#0", "5"),
+        (5, 0, "#0", "0"),
+    ]
     path = tmp_path / "hash.xlsx"
     wb = Workbook()
     ws = wb.active
     ws.append(["序号", "学号", "姓名"])
-    ws.append([1, 123, "甲"])
-    ws.cell(row=2, column=2).number_format = "###000"
+    for idx, raw_val, fmt, _expected in cases:
+        ws.append([idx, raw_val, f"考生{idx}"])
+        ws.cell(row=idx + 1, column=2).number_format = fmt
     wb.save(path)
     wb.close()
     cands = import_roster_xlsx(path)
-    assert cands[0].student_id == "123"
+    assert [c.student_id for c in cands] == [expected for _, _, _, expected in cases]
 
 
 def test_student_id_pure_hash_zero_rejected(tmp_path: Path) -> None:
@@ -400,3 +398,56 @@ def test_scorebook_flush_does_not_overwrite_with_stale_snapshot(tmp_path: Path) 
     # 两行综合分都应在文件中
     percents = {int(r[4]) for r in data_rows if r[4] not in (None, "")}
     assert percents == {80, 90}
+
+
+def test_scorebook_sanitizes_control_chars_and_close_all_always_closes(tmp_path: Path) -> None:
+    from openpyxl import load_workbook
+    from core.workflows import ScorebookRegistry
+
+    # 1) error_message 含 ANSI/控制字符时自动清洗，不触发 openpyxl IllegalCharacterError 且台账正常关闭
+    path = tmp_path / "ctrl_scores.xlsx"
+    book = ExamScorebook(path=path, throttle_s=0.0)
+    book.load_candidates([ExamCandidate(1, "S1", "甲")])
+    book.update_row(
+        book.rows[0],
+        status="failed",
+        error_code="ffmpeg_failed",
+        error_message="err:\x1b[31mboom\x00\x07",
+    )
+    registry = ScorebookRegistry()
+    registry.register("run-ctrl", book)
+    registry.close_all()
+    assert book.write_error is None
+    wb = load_workbook(path)
+    ws = wb.active
+    rows = list(ws.iter_rows(min_row=2, values_only=True))
+    wb.close()
+    assert len(rows) == 1
+    assert "\x1b" not in str(rows[0][8]) and "boom" in str(rows[0][8])
+
+    # 2) flush 抛非 OSError 异常时，ScorebookRegistry.close_all 仍在 finally 中无条件关闭台账
+    closed_calls: list[bool] = []
+
+    class _FlakyBook:
+        rows: list = []
+
+        def flush(self) -> None:
+            raise RuntimeError("flush exploded")
+
+        def close(self) -> None:
+            closed_calls.append(True)
+
+    reg2 = ScorebookRegistry()
+    reg2.register("run-flaky", _FlakyBook())  # type: ignore[arg-type]
+    reg2.close_all()
+    assert closed_calls == [True]
+
+    # 3) 自定义 write_fn 抛非 OSError 异常时记录 write_error 且后台写盘线程不猝死失管
+    def broken_write(_p: Path, _rows: list) -> None:
+        raise ValueError("serialization error")
+
+    bad_book = ExamScorebook(path=tmp_path / "bad.xlsx", write_fn=broken_write, throttle_s=0.0)
+    bad_book.load_candidates([ExamCandidate(1, "S2", "乙")])
+    bad_book.flush()
+    assert bad_book.write_error and "serialization error" in bad_book.write_error
+    bad_book.close()

@@ -1,9 +1,12 @@
 # -*- coding: utf-8 -*-
 """考试控制器：名单导入/恢复、换名单时的台账移交、表格刷新、重考与开考、关窗收尾（假视图 + 假主窗口）。"""
+
 from __future__ import annotations
 
 from pathlib import Path
 from types import SimpleNamespace
+
+import pytest
 
 from apps.tk.controllers import exam_rules as exam_mod
 from apps.tk.controllers.exam import ExamController
@@ -16,6 +19,7 @@ from core.workflows import (
     WorkflowPorts,
     write_import_template,
 )
+from tests.tk_headless_doubles import HeadlessTclError, isolated_tk_import_env
 
 
 class _View:
@@ -58,7 +62,7 @@ class _View:
         pass
 
     def show_rows(self, rows) -> None:
-        from apps.tk.views.exam_window import row_values
+        from apps.tk.controllers.exam_rules import row_values
 
         self.order = [r.row_id for r in rows]
         self.rows = {r.row_id: row_values(r) for r in rows}
@@ -79,12 +83,16 @@ class _View:
         self.destroyed = True
 
 
-def _controller(session: ExamSession | None = None, lifecycle: list | None = None, **host_kw) -> ExamController:
+def _controller(
+    session: ExamSession | None = None, lifecycle: list | None = None, **host_kw
+) -> ExamController:
     """命令经真实 CommandExecutor 执行，端口与主窗口回调记录到 ``lifecycle``。"""
     events = lifecycle if lifecycle is not None else []
     registry = ScorebookRegistry()
     host = SimpleNamespace(
-        workflows=SimpleNamespace(activate=lambda *_a: None, deactivate=lambda s: events.append(("deactivated", s))),
+        workflows=SimpleNamespace(
+            activate=lambda *_a: None, deactivate=lambda s: events.append(("deactivated", s))
+        ),
         exam_scorebooks=registry,
         exam_ports=lambda *, ui, announcer: WorkflowPorts(
             recorder=SimpleNamespace(),
@@ -105,8 +113,10 @@ def _controller(session: ExamSession | None = None, lifecycle: list | None = Non
     )
     for key, value in host_kw.items():
         setattr(host, key, value)
-    announcer = SimpleNamespace(announce=lambda text: events.append(("announce", text)),
-                                close=lambda: events.append(("announcer_closed",)))
+    announcer = SimpleNamespace(
+        announce=lambda text: events.append(("announce", text)),
+        close=lambda: events.append(("announcer_closed",)),
+    )
     controller = ExamController(host, _View(), prefs={}, announcer=announcer, restore=False)
     if session is not None:
         controller.session = session
@@ -186,7 +196,9 @@ def test_replacing_roster_hands_processing_scorebook_to_registry() -> None:
     book = _Book("processing")
     registered = []
     lifecycle: list = []
-    controller = _controller(lifecycle=lifecycle, exam_scorebooks=SimpleNamespace(detach=registered.append))
+    controller = _controller(
+        lifecycle=lifecycle, exam_scorebooks=SimpleNamespace(detach=registered.append)
+    )
     controller.scorebook = book
     controller.run_dir = Path("old-run")
 
@@ -241,7 +253,9 @@ def _book_session(candidates, phase: str, *, pointer: int = 0, run_id: str | Non
 
 def test_aborted_retest_becomes_startable_without_skipping_remaining_roster(tmp_path: Path) -> None:
     book, session = _book_session(
-        [ExamCandidate(1, "S1", "甲"), ExamCandidate(2, "S2", "乙")], "aborted", run_id="run-existing",
+        [ExamCandidate(1, "S1", "甲"), ExamCandidate(2, "S2", "乙")],
+        "aborted",
+        run_id="run-existing",
     )
     first = book.rows[0]
     book.update_row(first, status="skipped", error_code="exam_aborted")
@@ -272,14 +286,21 @@ def test_aborted_retest_becomes_startable_without_skipping_remaining_roster(tmp_
     assert controller.run_dir == tmp_path
     # 沿用的台账登记到新场次，录后结果按 run_id 回填到它
     registry = controller.host.exam_scorebooks
-    assert registry.apply(SimpleNamespace(segment_id="none", exam_run_id="run-existing", status="queued")) is None
+    assert (
+        registry.apply(
+            SimpleNamespace(segment_id="none", exam_run_id="run-existing", status="queued")
+        )
+        is None
+    )
     assert registry._by_run["run-existing"] is book
     assert any(command.kind == "ANNOUNCE" for command in commands)
     book.close()
 
 
 def test_completed_retest_can_auto_start_when_confirmed(tmp_path: Path) -> None:
-    book, session = _book_session([ExamCandidate(1, "S1", "甲")], "completed", pointer=1, run_id="run-done")
+    book, session = _book_session(
+        [ExamCandidate(1, "S1", "甲")], "completed", pointer=1, run_id="run-done"
+    )
     first = book.rows[0]
     book.update_row(first, status="completed", combined_percent=88, combined_score=0.88)
     controller = _controller(session)
@@ -327,7 +348,9 @@ def test_retest_rejects_pure_pending_candidate() -> None:
 
 
 def test_retest_falls_back_to_session_current_when_no_selection() -> None:
-    book, session = _book_session([ExamCandidate(1, "S1", "甲"), ExamCandidate(2, "S2", "乙")], "wait_enter")
+    book, session = _book_session(
+        [ExamCandidate(1, "S1", "甲"), ExamCandidate(2, "S2", "乙")], "wait_enter"
+    )
     book.update_row(book.rows[0], status="failed", error_code="begin_failed")
     controller = _controller(session)
     controller.scorebook = book
@@ -360,7 +383,9 @@ def test_nonempty_aborted_session_does_not_claim_roster_is_missing() -> None:
 
 
 def test_retest_and_start_refusal_texts() -> None:
-    row = SimpleNamespace(candidate=SimpleNamespace(name="甲"), status="processing", attempt_index=1)
+    row = SimpleNamespace(
+        candidate=SimpleNamespace(name="甲"), status="processing", attempt_index=1
+    )
     assert "processing" in exam_mod.retest_refusal(row, [row])
     row.status = "completed"
     assert exam_mod.retest_refusal(row, [row]) is None
@@ -369,10 +394,58 @@ def test_retest_and_start_refusal_texts() -> None:
     assert exam_mod.start_refusal(ExamSession()) == "请先导入名单"
 
 
-def test_exam_window_builds_on_real_tk() -> None:
-    import tkinter as tk
+def test_exam_host_open_focuses_open_window_and_reopens_closed_window() -> None:
+    from apps.tk.controllers.exam_host import ExamHostAdapter
+    from core.live import LiveControls
+    from core.workflows import ModeManager, ScorebookRegistry, WorkflowHost
 
+    opened: list[int] = []
+    lifted: list[int] = []
+    state = {"open": True}
+
+    class _FakeView:
+        def __init__(self, idx: int) -> None:
+            self._idx = idx
+
+        def is_open(self) -> bool:
+            return state["open"]
+
+        def lift(self) -> None:
+            lifted.append(self._idx)
+
+    def fake_open_window(_root, _host):
+        idx = len(opened) + 1
+        opened.append(idx)
+        return SimpleNamespace(controller=SimpleNamespace(view=_FakeView(idx)))
+
+    scorebooks = ScorebookRegistry()
+    adapter = ExamHostAdapter(
+        root=None,
+        workflows=WorkflowHost(scorebooks),
+        scorebooks=scorebooks,
+        modes=ModeManager(),
+        controls=LiveControls(),
+        flags=SimpleNamespace(auto_compare=False),
+        post=lambda cb: cb(),
+        session_active=lambda: False,
+        open_window=fake_open_window,
+    )
+    # 1) 首次打开创建窗口
+    adapter.open()
+    assert opened == [1] and lifted == []
+    # 2) 窗口仍在（含最小化）时直接调用 lift() 恢复聚焦，不重复建窗
+    adapter.open()
+    assert opened == [1] and lifted == [1]
+    # 3) 窗口已销毁（is_open() 为 False）时清掉旧引用并重新创建窗口
+    state["open"] = False
+    adapter.open()
+    assert opened == [1, 2] and lifted == [1]
+
+
+def test_exam_window_builds_on_real_tk() -> None:
     import pytest
+
+    tk = pytest.importorskip("tkinter")
 
     from apps.tk.views import ExamWindow
 
@@ -394,3 +467,234 @@ def test_exam_window_builds_on_real_tk() -> None:
         assert not window.is_open()
     finally:
         root.destroy()
+
+
+def test_exam_window_modals_abort_silently_after_prepare_for_app_close(
+    monkeypatch, headless_tk, tmp_path: Path
+) -> None:
+    with headless_tk.modules("apps.tk.views.exam_window") as ((exam_win_mod,), tcl_error):
+        buttons: dict[str, object] = {}
+
+        def make_button(parent=None, *, text: str = "", command=None, **kw):
+            btn = headless_tk.widget(parent, text=text, command=command, tcl_error=tcl_error, **kw)
+            buttons[text] = command
+            return btn
+
+        headless_tk.patch_widgets(
+            exam_win_mod, tcl_error=tcl_error, ttk_overrides={"Button": make_button}
+        )
+
+        alerts: list[tuple] = []
+
+        def fail_modal(title, text, **kw):
+            if kw.get("parent") is not None and not kw["parent"].alive:
+                raise tcl_error("modal called on destroyed win")
+            alerts.append((title, text))
+
+        monkeypatch.setattr(exam_win_mod.messagebox, "showinfo", fail_modal)
+        monkeypatch.setattr(exam_win_mod.messagebox, "showerror", fail_modal)
+
+        # 1) 导出成绩模态阻塞期间主窗关窗：不访问 None.rows，不抛 TclError/AttributeError
+        host1 = _controller().host
+        win1 = exam_win_mod.ExamWindow(headless_tk.widget(tcl_error=tcl_error), host1)
+        book1, sess1 = _book_session([ExamCandidate(1, "S1", "甲")], "completed", run_id="run-1")
+        win1.controller.session = sess1
+        win1.controller.scorebook = book1
+        win1.controller.run_dir = tmp_path
+
+        out_xlsx = tmp_path / "late_export.xlsx"
+        monkeypatch.setattr(
+            exam_win_mod.filedialog,
+            "asksaveasfilename",
+            lambda **_k: win1.controller.prepare_for_app_close() or str(out_xlsx),
+        )
+        buttons["导出成绩…"]()
+        assert not win1.is_open()
+        assert win1.controller.scorebook is None
+        assert not out_xlsx.exists()
+        assert alerts == []
+        # 关窗后直接调 controller.export 同样静默返回
+        win1.controller.export(str(out_xlsx))
+        assert not out_xlsx.exists()
+        book1.close()
+
+        # 2) 导入名单模态阻塞期间主窗关窗：不导入名单、不写偏好、不抛错
+        buttons.clear()
+        win2 = exam_win_mod.ExamWindow(headless_tk.widget(tcl_error=tcl_error), _controller().host)
+        roster_xlsx = write_import_template(tmp_path / "roster.xlsx")
+        monkeypatch.setattr(
+            exam_win_mod.filedialog,
+            "askopenfilename",
+            lambda **_k: win2.controller.prepare_for_app_close() or str(roster_xlsx),
+        )
+        buttons["导入名单…"]()
+        assert not win2.is_open()
+        assert win2.controller.session.rows == []
+        assert alerts == []
+
+        # 3) 下载导入模板模态阻塞期间主窗关窗：不写文件、不弹完成提示
+        buttons.clear()
+        win3 = exam_win_mod.ExamWindow(headless_tk.widget(tcl_error=tcl_error), _controller().host)
+        tpl_xlsx = tmp_path / "tpl.xlsx"
+        monkeypatch.setattr(
+            exam_win_mod.filedialog,
+            "asksaveasfilename",
+            lambda **_k: win3.controller.prepare_for_app_close() or str(tpl_xlsx),
+        )
+        buttons["下载导入模板…"]()
+        assert not win3.is_open()
+        assert not tpl_xlsx.exists()
+        assert alerts == []
+
+
+def test_headless_tk_doubles_work_under_real_tcl_error_and_missing_tkinter(
+    monkeypatch, headless_tk, tmp_path: Path
+) -> None:
+    """双分支回归：无论宿主装有真实 tkinter 还是缺失 tkinter，共享无头替身均绑定激活 TclError。"""
+
+    class _SimulatedRealTclError(Exception):
+        """模拟 Windows 标准库 _tkinter.TclError（与 HeadlessTclError 无继承关系）。"""
+
+    for simulated_err, expected_err in (
+        (_SimulatedRealTclError, _SimulatedRealTclError),
+        (None, HeadlessTclError),
+    ):
+        with isolated_tk_import_env(monkeypatch, simulated_tcl_error=simulated_err):
+            with headless_tk.modules("apps.tk.views.exam_window") as ((exam_win_mod,), tcl_error):
+                assert tcl_error is expected_err
+                buttons: dict[str, object] = {}
+
+                def make_button(parent=None, *, text: str = "", command=None, **kw):
+                    btn = headless_tk.widget(
+                        parent, text=text, command=command, tcl_error=tcl_error, **kw
+                    )
+                    buttons[text] = command
+                    return btn
+
+                headless_tk.patch_widgets(
+                    exam_win_mod, tcl_error=tcl_error, ttk_overrides={"Button": make_button}
+                )
+                win = exam_win_mod.ExamWindow(
+                    headless_tk.widget(tcl_error=tcl_error), _controller().host
+                )
+                book, sess = _book_session(
+                    [ExamCandidate(1, "S1", "甲")], "completed", run_id="run-dual"
+                )
+                win.controller.session = sess
+                win.controller.scorebook = book
+                win.controller.run_dir = tmp_path
+                out_xlsx = tmp_path / f"dual_{expected_err.__name__}.xlsx"
+                monkeypatch.setattr(
+                    exam_win_mod.filedialog,
+                    "asksaveasfilename",
+                    lambda **_k: win.controller.prepare_for_app_close() or str(out_xlsx),
+                )
+                buttons["导出成绩…"]()
+                with pytest.raises(expected_err):
+                    win.win.winfo_exists()
+                assert not win.is_open()
+                assert not out_xlsx.exists()
+                book.close()
+
+
+def test_exam_controller_retest_aborts_start_when_closed_during_ask(tmp_path: Path) -> None:
+    book, session = _book_session(
+        [ExamCandidate(1, "S1", "甲")], "completed", pointer=1, run_id="run-close"
+    )
+    book.update_row(book.rows[0], status="completed", combined_percent=90, combined_score=0.9)
+    events: list = []
+    controller = _controller(session, lifecycle=events)
+    controller.scorebook = book
+    controller.run_dir = tmp_path
+    controller.view.select_row(book.rows[0].row_id)
+    commands: list = []
+    controller.dispatch = commands.extend
+    save_roi_calls: list[bool] = []
+
+    def close_during_ask(_title: str, _text: str) -> bool:
+        controller.prepare_for_app_close()
+        return True
+
+    controller.view.ask = close_during_ask
+    controller.retest(lambda: save_roi_calls.append(True) or True)
+
+    assert not controller.view.is_open()
+    assert controller.scorebook is None
+    assert save_roi_calls == []
+    assert controller.session.phase != "calling"
+    assert ("active", True) not in events
+    assert all(cmd.kind != "ANNOUNCE" for cmd in commands)
+    book.close()
+
+
+def test_exam_host_and_practice_controller_suppress_modals_when_closing(
+    monkeypatch, headless_tk
+) -> None:
+    from apps.tk.controllers import exam_host as exam_host_mod
+    from apps.tk.controllers.flags import LiveFlags
+    from core.live import LiveControls
+    from core.workflows import PRACTICE, ModeManager, ScorebookRegistry, WorkflowHost
+
+    with headless_tk.modules("apps.tk.controllers.practice") as ((practice_mod,), _tcl_error):
+        shown: list[tuple] = []
+        monkeypatch.setattr(
+            practice_mod.messagebox, "showinfo", lambda *a, **k: shown.append((a, k))
+        )
+        monkeypatch.setattr(
+            practice_mod.messagebox, "showwarning", lambda *a, **k: shown.append((a, k))
+        )
+        monkeypatch.setattr(
+            practice_mod.messagebox, "showerror", lambda *a, **k: shown.append((a, k))
+        )
+
+        modes = ModeManager()
+        modes.enter(PRACTICE)
+        flags = LiveFlags(closing=True)
+        scorebooks = ScorebookRegistry()
+        adapter = exam_host_mod.ExamHostAdapter(
+            root=None,
+            workflows=WorkflowHost(scorebooks),
+            scorebooks=scorebooks,
+            modes=modes,
+            controls=LiveControls(),
+            flags=flags,
+            post=lambda cb: cb(),
+            session_active=lambda: False,
+            open_window=lambda *_a: None,
+        )
+        adapter.open()  # closing=True 时不弹“请先退出学生练习”也不开窗
+
+        result_updates: list[dict] = []
+        window = SimpleNamespace(
+            practice=SimpleNamespace(
+                controls=SimpleNamespace(
+                    history=lambda: SimpleNamespace(
+                        review=lambda *_a: setattr(flags, "closing", True) or {"id": "r1"}
+                    )
+                ),
+                status_var=SimpleNamespace(set=lambda _t: None),
+                set_result_text=lambda _t: None,
+            ),
+            status=SimpleNamespace(status_var=SimpleNamespace(set=lambda _t: None)),
+            result_panel=SimpleNamespace(set_record=result_updates.append),
+            root=None,
+        )
+        flags.closing = False
+        p_ctrl = practice_mod.PracticeController(
+            window,
+            session=SimpleNamespace(active=lambda: False),
+            cameras=SimpleNamespace(),
+            recording=SimpleNamespace(),
+            modes=modes,
+            workflows=WorkflowHost(scorebooks),
+            controls=LiveControls(),
+            flags=flags,
+            exam=lambda: None,
+        )
+        p_ctrl.review("r1", "c1", "confirmed", "师", "")
+        assert result_updates == []  # review 期间 flags.closing 变 True 后不再更新结果页
+
+        p_ctrl.alert("标题", "内容", error=True)
+        p_ctrl.enter()
+        p_ctrl.start()
+        assert shown == []

@@ -1134,7 +1134,9 @@ def test_extract_pose_pair_second_spawn_failure_cancels_and_joins_first_worker(
         def close(self) -> None:
             first_closed.set()
 
-    real_group_cls = extract_mod.TaskGroup
+    from core.pose import pair_extract as pair_extract_mod
+
+    real_group_cls = pair_extract_mod.TaskGroup
     spawn_count = [0]
 
     class FailingSecondSpawnGroup(real_group_cls):
@@ -1149,7 +1151,7 @@ def test_extract_pose_pair_second_spawn_failure_cancels_and_joins_first_worker(
             spawned_handles.append(handle)
             return handle
 
-    monkeypatch.setattr(extract_mod, "TaskGroup", FailingSecondSpawnGroup)
+    monkeypatch.setattr(pair_extract_mod, "TaskGroup", FailingSecondSpawnGroup)
     with pytest.raises(RuntimeError, match="spawn-second-boom"):
         extract_pose_pair(
             v1,

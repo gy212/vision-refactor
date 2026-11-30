@@ -6,18 +6,23 @@
   结果含空白时再整体写成 JSON 字符串。因此每个值要么是不含空白的单词，要么是一个 JSON 字符串。
 - Python 关键字字段用尾随下划线传入（``from_=`` 写成 ``from``）。
 - 源码运行写 stderr；冻结包里 ``desktop_launcher`` 已把 stderr 重定向到 ``desktop.log``，
-  没有可用的 stderr 时直接追加 ``<repo_root>/desktop.log``。写失败静默，诊断不影响业务。
+  没有可用的 stderr 时，冻结态追加 ``<repo_root>/desktop.log``，非冻结源码态追加
+  ``<outputs_dir>/desktop.log``。写失败静默，诊断不影响业务。
 """
+
 from __future__ import annotations
 
 import json
+import logging
 import sys
 import threading
 from datetime import datetime
+from pathlib import Path
 from typing import Any, TextIO
 
 from core.foundation import paths
 
+_logger = logging.getLogger(__name__)
 _lock = threading.Lock()
 _UNSAFE = set(" \t\r\n=\"'")
 
@@ -47,12 +52,19 @@ def format_line(name: str, fields: dict[str, Any], ts: datetime | None = None) -
     return " ".join(parts)
 
 
+def _desktop_log_path() -> Path:
+    base = paths.repo_root() if getattr(sys, "frozen", False) else paths.outputs_dir()
+    return base / "desktop.log"
+
+
 def _write(line: str, stream: TextIO | None) -> None:
-    if stream is not None:
+    if stream is not None and not getattr(stream, "closed", False):
         stream.write(line + "\n")
         stream.flush()
         return
-    with (paths.repo_root() / "desktop.log").open("a", encoding="utf-8") as log:
+    log_path = _desktop_log_path()
+    log_path.parent.mkdir(parents=True, exist_ok=True)
+    with log_path.open("a", encoding="utf-8") as log:
         log.write(line + "\n")
 
 
@@ -63,4 +75,7 @@ def event(name: str, **fields: Any) -> None:
         with _lock:
             _write(line, sys.stderr)
     except Exception:
-        pass
+        try:
+            _logger.debug("诊断事件写入失败：%s", name, exc_info=True)
+        except (OSError, ValueError):
+            return

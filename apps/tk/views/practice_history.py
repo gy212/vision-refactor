@@ -11,7 +11,9 @@ from tkinter import StringVar, Text, Toplevel, messagebox, ttk
 from typing import Any
 
 from core.evaluation import ACTIONS, STATE_LABELS
-from core.reporting import format_fusion, format_report
+from core.reporting import REVIEW_LABELS, format_fusion, format_report
+
+from apps.tk.views.widgets import focus_window, window_exists
 
 _RETENTION_NOTE = (
     "已存副本与结果从首次导入/分析起保留14天；重分析不延长。外部原视频不由此模块删除。"
@@ -20,9 +22,7 @@ _RETENTION_NOTE = (
 
 def check_state_text(check: dict) -> str:
     default_label = STATE_LABELS.get(check.get("status"), STATE_LABELS["unable"])
-    return {"confirmed": "教师已确认", "revoked": "教师已撤销"}.get(
-        check.get("review"), default_label
-    )
+    return REVIEW_LABELS.get(check.get("review"), default_label)
 
 
 def check_detail_text(record: dict, check: dict) -> str:
@@ -73,18 +73,12 @@ class HistoryWindow:
         buttons = ttk.Frame(window)
         buttons.pack(fill="x", padx=12, pady=8)
         ttk.Button(buttons, text="刷新", command=self.refresh).pack(side="left")
-        ttk.Button(
-            buttons, text="补充分析所选记录", command=self.reanalyze_selected
-        ).pack(side="left", padx=8)
-        ttk.Button(buttons, text="导出当前记录", command=controls.export).pack(
-            side="left"
+        ttk.Button(buttons, text="补充分析所选记录", command=self.reanalyze_selected).pack(
+            side="left", padx=8
         )
-        ttk.Button(buttons, text="查看证据帧", command=self.show_evidence).pack(
-            side="left", padx=5
-        )
-        ttk.Label(window, text=_RETENTION_NOTE, wraplength=990).pack(
-            anchor="w", padx=12
-        )
+        ttk.Button(buttons, text="导出当前记录", command=controls.export).pack(side="left")
+        ttk.Button(buttons, text="查看证据帧", command=self.show_evidence).pack(side="left", padx=5)
+        ttk.Label(window, text=_RETENTION_NOTE, wraplength=990).pack(anchor="w", padx=12)
         self._build_checks(window)
         self._build_review(window)
         self.detail = Text(window, height=9, wrap="word", state="disabled")
@@ -109,9 +103,7 @@ class HistoryWindow:
             self.check_tree.heading(col, text=label)
             self.check_tree.column(col, width=width)
         self.check_tree.pack(side="left", fill="both", expand=True)
-        scroll = ttk.Scrollbar(
-            check_frame, orient="vertical", command=self.check_tree.yview
-        )
+        scroll = ttk.Scrollbar(check_frame, orient="vertical", command=self.check_tree.yview)
         scroll.pack(side="right", fill="y")
         self.check_tree.configure(yscrollcommand=scroll.set)
         self.check_tree.bind("<<TreeviewSelect>>", self.select_check)
@@ -127,34 +119,30 @@ class HistoryWindow:
         ttk.Entry(review, textvariable=self.review_reason).pack(
             side="left", fill="x", expand=True, padx=5
         )
-        ttk.Button(
-            review, text="确认问题", command=lambda: self.review("confirmed")
-        ).pack(side="left", padx=3)
-        ttk.Button(
-            review, text="撤销问题", command=lambda: self.review("revoked")
-        ).pack(side="left")
+        ttk.Button(review, text="确认问题", command=lambda: self.review("confirmed")).pack(
+            side="left", padx=3
+        )
+        ttk.Button(review, text="撤销问题", command=lambda: self.review("revoked")).pack(
+            side="left"
+        )
 
     def exists(self) -> bool:
-        try:
-            return bool(self.window.winfo_exists())
-        except Exception:
-            return False
+        return window_exists(self.window)
 
     def lift(self) -> None:
-        self.window.lift()
+        focus_window(self.window)
 
     def destroy(self) -> None:
-        self.window.destroy()
+        if self.exists():
+            self.window.destroy()
 
     def refresh(self) -> None:
-        if self.analysis.busy:
+        if not self.exists() or self.analysis.busy:
             return
         try:
             student_id = self.controls.identity()["studentId"]
             records = self.analysis.history().list(student_id)
-            self.history_title.configure(
-                text=f"学号：{student_id} · {len(records)} 条未到期记录"
-            )
+            self.history_title.configure(text=f"学号：{student_id} · {len(records)} 条未到期记录")
             self.history_tree.delete(*self.history_tree.get_children())
             for record in records:
                 self.history_tree.insert(
@@ -175,10 +163,11 @@ class HistoryWindow:
             else:
                 self.controls.set_current(None)
         except (OSError, ValueError) as exc:
-            messagebox.showerror("读取历史失败", str(exc), parent=self.window)
+            if self.exists():
+                messagebox.showerror("读取历史失败", str(exc), parent=self.window)
 
     def select_record(self, _event: object = None) -> None:
-        if self.analysis.busy:
+        if not self.exists() or self.analysis.busy:
             return
         selection = self.history_tree.selection()
         if not selection:
@@ -187,9 +176,7 @@ class HistoryWindow:
             record = self.analysis.history().get(selection[0])
             self.check_tree.delete(*self.check_tree.get_children())
             for check in record["result"]["checks"]:
-                clean_name = str(check.get("name") or "未命名检查项").removesuffix(
-                    "（试用）"
-                )
+                clean_name = str(check.get("name") or "未命名检查项").removesuffix("（试用）")
                 self.check_tree.insert(
                     "",
                     "end",
@@ -205,7 +192,8 @@ class HistoryWindow:
             self.controls.show_result(format_report(record))
             self.controls.set_current(record)
         except (OSError, ValueError) as exc:
-            messagebox.showerror("读取记录失败", str(exc), parent=self.window)
+            if self.exists():
+                messagebox.showerror("读取记录失败", str(exc), parent=self.window)
 
     def _detail(self, text: str) -> None:
         self.detail.configure(state="normal")
@@ -227,7 +215,12 @@ class HistoryWindow:
 
     def review(self, decision: str) -> None:
         current = self.analysis.current
-        if self.analysis.busy or not current or not self.check_tree.selection():
+        if (
+            not self.exists()
+            or self.analysis.busy
+            or not current
+            or not self.check_tree.selection()
+        ):
             return
         try:
             self.analysis.current = self.analysis.history().review(
@@ -239,7 +232,8 @@ class HistoryWindow:
             )
             self.select_record()
         except (OSError, ValueError) as exc:
-            messagebox.showerror("复核失败", str(exc), parent=self.window)
+            if self.exists():
+                messagebox.showerror("复核失败", str(exc), parent=self.window)
 
     def reanalyze_selected(self) -> None:
         if self.history_tree.selection():
@@ -295,12 +289,7 @@ class EvidenceWindow:
         frame = None
         name = record["videos"].get(view)
         path = directory / name if name else None
-        if (
-            path
-            and path.resolve().parent == directory
-            and path.is_file()
-            and not path.is_symlink()
-        ):
+        if path and path.resolve().parent == directory and path.is_file() and not path.is_symlink():
             frame = read_frame_at(path, item["frame"])
         title = (
             "正面" if view == "front" else "侧面"

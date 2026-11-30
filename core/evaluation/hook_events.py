@@ -3,8 +3,6 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
-
 import numpy as np
 
 from core.evaluation.body_sides import sides_for_stance
@@ -12,8 +10,10 @@ from core.evaluation.measures.arms import segment_lengths
 from core.evaluation.measures.motion import normalized_motion
 from core.evaluation.motion_events import EventPolicy, MotionEvent, excursion_events
 from core.evaluation.punch_events import (
+    ArmMotionReference,
     PunchObservation,
-    baseline_facing,
+    arm_motion_landmarks,
+    arm_motion_reference,
     reach_events,
     settled_returns,
 )
@@ -26,22 +26,8 @@ HOOK_FRONT_REAR_REACH = 0.25
 HOOK_RETURN_REACH = 0.10
 _HOOK_PEAK_LEADING_SECONDS = 0.25
 
-
-@dataclass(frozen=True)
-class HookReference:
-    """摆拳观测真正使用的动作点与起始参照条件。"""
-
-    motion_landmarks: tuple[int, int]
-    motion_frames: int
-    direction_frames: int
-    facing: float
-    reason: str = ""
-
-
-def hook_motion_landmarks(role: str, stance: str) -> tuple[int, int]:
-    """摆拳位移的固定点与运动点，供选源和观测共用。"""
-    shoulder, _, wrist, *_ = sides_for_stance(role, stance)
-    return shoulder, wrist
+HookReference = ArmMotionReference
+hook_motion_landmarks = arm_motion_landmarks
 
 
 def hook_reference(
@@ -55,16 +41,9 @@ def hook_reference(
     cfg: FeedbackConfig,
 ) -> HookReference:
     """摆拳缺帧鲁棒起始参照：基线仅统计有效肩腕帧，侧面复用统一鼻髋朝向。"""
-    points = hook_motion_landmarks(role, stance)
-    visible = mask[baseline][:, points].all(axis=1) & (torso[baseline] > 1e-4)
-    motion_frames = int(visible.sum())
-    minimum = cfg.min_valid if view == "front" else 1
-    if motion_frames < minimum:
-        return HookReference(points, motion_frames, 0, 0.0, "起始护位肩腕点不足，无法确定摆拳位移")
-    if view == "front":
-        return HookReference(points, motion_frames, 0, 0.0)
-    direction_frames, facing, reason = baseline_facing(lm, mask, torso, baseline, cfg)
-    return HookReference(points, motion_frames, direction_frames, facing, reason)
+    return arm_motion_reference(
+        lm, mask, torso, baseline, role, stance, view, cfg, action_label="摆拳"
+    )
 
 
 def _leading_arc_mask(

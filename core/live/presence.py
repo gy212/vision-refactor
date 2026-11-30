@@ -6,8 +6,10 @@
 改 ROI）的结果丢弃，不把上一流程的结果交给下一流程。引擎在启用后第一次需要时构造、停用后关闭，
 构造、推理与关闭都在采样线程里。
 """
+
 from __future__ import annotations
 
+import logging
 import time
 from dataclasses import dataclass
 from typing import Callable, Protocol
@@ -15,11 +17,17 @@ from typing import Callable, Protocol
 from core.foundation.paths import models_dir
 from core.foundation.tasks import CancelToken
 from core.live.config import LiveControls, PresenceProbe
-from core.media import PRIMARY, CapturedFrame, apply_rotation, monotonic_of_capture
+from core.media import (
+    PRESENCE_INTERVAL_S,
+    PRIMARY,
+    CapturedFrame,
+    apply_rotation,
+    monotonic_of_capture,
+)
 from core.pose import EngineSpec, create_engine
 
-PRESENCE_INTERVAL_S = 0.1          # 约 10 次/秒（D-30）
-IDLE_POLL_S = 0.05                 # 未启用或没有新帧时再看一次的间隔
+_logger = logging.getLogger(__name__)
+IDLE_POLL_S = 0.05  # 未启用或没有新帧时再看一次的间隔
 
 
 @dataclass(frozen=True)
@@ -49,8 +57,13 @@ class PresenceSampler:
         self._last_ts = -1
         self._last_frame: tuple[int, int] | None = None
 
-    def run(self, token: CancelToken, feed: LatestFeed, controls: LiveControls,
-            emit: Callable[[str, object], None]) -> None:
+    def run(
+        self,
+        token: CancelToken,
+        feed: LatestFeed,
+        controls: LiveControls,
+        emit: Callable[[str, object], None],
+    ) -> None:
         try:
             while not token.cancelled:
                 started = time.monotonic()
@@ -60,7 +73,9 @@ class PresenceSampler:
         finally:
             self._close_engine()
 
-    def _sample(self, feed: LatestFeed, controls: LiveControls, emit: Callable[[str, object], None]) -> bool:
+    def _sample(
+        self, feed: LatestFeed, controls: LiveControls, emit: Callable[[str, object], None]
+    ) -> bool:
         """采一次；返回是否推理了新帧（据此决定等一个间隔还是很快再看）。"""
         version = controls.occupancy.version
         settings = controls.occupancy.get()
@@ -77,10 +92,14 @@ class PresenceSampler:
             pose, _ = engine.infer(image, timestamp_ms=self._timestamp_ms(frame.captured_at_ns))
             present = bool(self._probe(pose, settings.roi))
         except Exception:
+            _logger.debug("站位采样单帧推理失败，跳过本次采样", exc_info=True)
             return True
-        if controls.occupancy.version != version:   # 推理期间停用、重新启用或改了 ROI：结果作废
+        if controls.occupancy.version != version:  # 推理期间停用、重新启用或改了 ROI：结果作废
             return True
-        emit("presence", PresenceSample(present, monotonic_of_capture(frame.captured_at_ns), frame.seq))
+        emit(
+            "presence",
+            PresenceSample(present, monotonic_of_capture(frame.captured_at_ns), frame.seq),
+        )
         return True
 
     def _ensure_engine(self):
@@ -106,7 +125,7 @@ class PresenceSampler:
             try:
                 self._engine.close()
             except Exception:
-                pass
+                _logger.debug("关闭站位采样引擎失败", exc_info=True)
             self._engine = None
 
 

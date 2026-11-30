@@ -25,28 +25,30 @@
   已经交给时间轴的帧都到达于命令之前，估计时刻不晚于边界，推迟后的边界因此不会落在已交出的帧之前。
 - ``generation`` 变化（设备重开）时重新起算。
 """
+
 from __future__ import annotations
 
 from collections import deque
 from dataclasses import dataclass, replace
 
-from core.media.frames import CapturedFrame
+from core.media.frames import NS_PER_S, CapturedFrame
 
-NS_PER_S = 1_000_000_000
-LOOKAHEAD = 4          # 放出一帧前等它之后的帧数，用来区分"掉帧"与"这一帧送晚了"
-CLOCK_WINDOW_S = 1.0   # 跟踪摄像头时钟的回看时长
-CLOCK_RISE = 0.005     # 时钟每帧最多上调的周期比例：跟得上 ±0.5% 的帧率偏差，又不让窗口淘汰最小值时估计值跳变
+LOOKAHEAD = 4  # 放出一帧前等它之后的帧数，用来区分"掉帧"与"这一帧送晚了"
+CLOCK_WINDOW_S = 1.0  # 跟踪摄像头时钟的回看时长
+CLOCK_RISE = (
+    0.005  # 时钟每帧最多上调的周期比例：跟得上 ±0.5% 的帧率偏差，又不让窗口淘汰最小值时估计值跳变
+)
 
 
 @dataclass
 class FrameClockStats:
     """一路去抖的统计（写进 ``capture.json``）。"""
 
-    frames: int = 0                # 放出的帧数
-    inferred_drops: int = 0        # 判定摄像头掉的帧（seq 连续、时间空出来的周期数）
-    seq_gaps: int = 0              # seq 跳过的帧（读帧队列满了丢的）
-    max_correction_ns: int = 0     # 到达时刻减估计时刻的最大值
-    resets: int = 0                # 因设备重开（generation 变化）重新起算的次数
+    frames: int = 0  # 放出的帧数
+    inferred_drops: int = 0  # 判定摄像头掉的帧（seq 连续、时间空出来的周期数）
+    seq_gaps: int = 0  # seq 跳过的帧（读帧队列满了丢的）
+    max_correction_ns: int = 0  # 到达时刻减估计时刻的最大值
+    resets: int = 0  # 因设备重开（generation 变化）重新起算的次数
 
     def as_dict(self) -> dict[str, int]:
         return {
@@ -72,12 +74,14 @@ class FrameClock:
     """一路源帧的去抖：``push`` 推入到达顺序的帧，返回已能确定采集时刻的帧（``captured_at_ns`` 换成估计值）；
     ``flush`` 放出剩下的帧（前瞻不足 ``LOOKAHEAD`` 帧时按已到的帧判定），之后可以继续推入同一路的帧。"""
 
-    def __init__(self, fps: float = 30.0, *, lookahead: int = LOOKAHEAD, window_s: float = CLOCK_WINDOW_S) -> None:
+    def __init__(
+        self, fps: float = 30.0, *, lookahead: int = LOOKAHEAD, window_s: float = CLOCK_WINDOW_S
+    ) -> None:
         if fps <= 0:
             raise ValueError("fps 必须为正")
         self._period = NS_PER_S / float(fps)
         self._lookahead = max(0, int(lookahead))
-        self._window = max(2, int(round(window_s * fps)))   # 回看窗口，按网格周期数计
+        self._window = max(2, int(round(window_s * fps)))  # 回看窗口，按网格周期数计
         self.stats = FrameClockStats()
         self._pending: deque[CapturedFrame] = deque()
         self._last_arrival: int | None = None
@@ -88,19 +92,21 @@ class FrameClock:
         self._last_seq = 0
         self._last_n = -1
         self._last_est: int | None = None
-        self._offsets: deque[tuple[int, float]] = deque()   # 窗口内 (n, 到达 - n·P)，偏移递增，队首是最小值
-        self._clock: float | None = None                     # 摄像头时钟 b：网格号 0 的曝光时刻
+        self._offsets: deque[tuple[int, float]] = (
+            deque()
+        )  # 窗口内 (n, 到达 - n·P)，偏移递增，队首是最小值
+        self._clock: float | None = None  # 摄像头时钟 b：网格号 0 的曝光时刻
 
     def push(self, frame: CapturedFrame) -> list[CapturedFrame]:
         out: list[CapturedFrame] = []
         current = self._pending[-1].generation if self._pending else self._generation
-        if current is not None and frame.generation != current:   # 设备重开：放出旧代的帧，重新起算
+        if current is not None and frame.generation != current:  # 设备重开：放出旧代的帧，重新起算
             out += self.flush()
             self._restart(frame.generation)
             self._last_arrival = None
             self.stats.resets += 1
         if self._last_arrival is not None and frame.captured_at_ns <= self._last_arrival:
-            return out                                       # 乱序或重复的帧：到达时刻不前进就丢弃
+            return out  # 乱序或重复的帧：到达时刻不前进就丢弃
         self._last_arrival = frame.captured_at_ns
         self._pending.append(frame)
         while len(self._pending) > self._lookahead:
@@ -121,7 +127,7 @@ class FrameClock:
     def _release(self) -> CapturedFrame:
         frame = self._pending[0]
         drops = 0
-        if self._last_n < 0:                                  # 本代第一帧：网格号 0，时钟从它起算
+        if self._last_n < 0:  # 本代第一帧：网格号 0，时钟从它起算
             self._generation, n = frame.generation, 0
         else:
             n = self._last_n + max(1, frame.seq - self._last_seq)
@@ -179,4 +185,11 @@ class FrameClock:
             self._clock = min(lowest, self._clock + step)
 
 
-__all__ = ["BoundaryShift", "CLOCK_RISE", "CLOCK_WINDOW_S", "FrameClock", "FrameClockStats", "LOOKAHEAD"]
+__all__ = [
+    "BoundaryShift",
+    "CLOCK_RISE",
+    "CLOCK_WINDOW_S",
+    "FrameClock",
+    "FrameClockStats",
+    "LOOKAHEAD",
+]

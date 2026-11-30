@@ -5,21 +5,24 @@
 PATH 上的 ``ffmpeg`` → 源码环境里装了 imageio-ffmpeg（开发依赖）时它自带的可执行文件 → 都没有时返回 ``"ffmpeg"``，
 由启动子进程时报找不到。
 """
+
 from __future__ import annotations
 
 import shutil
 import subprocess
 import sys
 from functools import lru_cache
-from pathlib import Path
+
+from core.foundation.paths import bundle_root
 
 NO_WINDOW = subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
 
 
 def _bundled() -> str | None:
-    if not getattr(sys, "frozen", False):
+    root = bundle_root()
+    if root is None:
         return None
-    found = sorted((Path(getattr(sys, "_MEIPASS", "")) / "ffmpeg").glob("*.exe"))
+    found = sorted((root / "ffmpeg").glob("*.exe"))
     return str(found[0]) if found else None
 
 

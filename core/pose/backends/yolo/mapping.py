@@ -7,34 +7,23 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import Any
 
 import numpy as np
 
-
-# --------------------------------------------------------------------------- #
-# 常量：YOLO 侧 confidence / validity 策略
-# --------------------------------------------------------------------------- #
-# YOLO 侧 valid_conf_thr 已在 S3（#10）定为 0.6（替换 #7 占位值 0.5）。
-# 标定依据：docs/yolo_body_core_calibration.md（thr=0.6 时 YOLO↔MediaPipe body_core
-# 跨视频相关性 0.98、MAE 0.047、有效帧率 >= 0.87）。刻意与 MediaPipe 的
-# DEFAULT_VALID_CONF_THR 分开定义，避免把 YOLO keypoint confidence 当成 MediaPipe
-# visibility 复用同一阈值。S3 结论仍为仅预览 / 内部标定参考，YOLO-only 不进 full tech_eval。
-DEFAULT_YOLO_VALID_CONF_THR: float = 0.6
-
-YOLO_CONFIDENCE_KIND: str = "yolo_conf"
-YOLO_VALIDITY_POLICY: str = "confidence_thr"
-# S3（#10）已落 valid_conf_thr=0.6，但跨视频 go/no-go 未通过；仍不得对外评分。
-YOLO_CALIBRATION_STATUS: str = "unvalidated"
-YOLO_RAW_LAYOUT: str = "pose33_like_coco17"
-YOLO_FEATURE_LAYOUT: str = "body_core_v1"
-YOLO_CAPABILITY: str = "body_only"
-YOLO_DISPLAY_SCOPE_LIMITED: str = "limited"
-YOLO_DISPLAY_SCOPE_INTERNAL: str = "internal"
-YOLO_REALTIME_TARGET_POLICY: str = "select_main_person_largest_box_highest_score"
-
-DEFAULT_YOLO_MODEL_NAME: str = "yolo11n-pose.pt"
+from core.pose.backends.contracts import (
+    CAPABILITY_BODY_ONLY as YOLO_CAPABILITY,
+    DEFAULT_YOLO_VALID_CONF_THR,
+    DISPLAY_SCOPE_INTERNAL as YOLO_DISPLAY_SCOPE_INTERNAL,
+    DISPLAY_SCOPE_LIMITED as YOLO_DISPLAY_SCOPE_LIMITED,
+    FEATURE_LAYOUT_BODY_CORE as YOLO_FEATURE_LAYOUT,
+    RAW_LAYOUT_YOLO_COCO17 as YOLO_RAW_LAYOUT,
+    YOLO_CALIBRATION_STATUS,
+    YOLO_CONFIDENCE_KIND,
+    YOLO_VALIDITY_POLICY,
+)
+from core.pose.layouts import BODY_CORE_V1
 
 # 段边界 track 重置说明（写入 meta，供下游与 #9 多人扩展参考）。
 TRACK_RESET_NOTE: str = (
@@ -79,16 +68,16 @@ CALIBRATION_NOTE: str = (
 # --------------------------------------------------------------------------- #
 # 键：BlazePose33 索引；值：COCO17 索引。仅列出有真实对应的点。
 COCO17_TO_BLAZE33: dict[int, int] = {
-    0: 0,    # nose
-    2: 1,    # left_eye  → BlazePose 2（近似）
-    5: 2,    # right_eye → BlazePose 5（近似）
-    7: 3,    # left_ear
-    8: 4,    # right_ear
-    11: 5,   # left_shoulder
-    12: 6,   # right_shoulder
-    13: 7,   # left_elbow
-    14: 8,   # right_elbow
-    15: 9,   # left_wrist
+    0: 0,  # nose
+    2: 1,  # left_eye  → BlazePose 2（近似）
+    5: 2,  # right_eye → BlazePose 5（近似）
+    7: 3,  # left_ear
+    8: 4,  # right_ear
+    11: 5,  # left_shoulder
+    12: 6,  # right_shoulder
+    13: 7,  # left_elbow
+    14: 8,  # right_elbow
+    15: 9,  # left_wrist
     16: 10,  # right_wrist
     23: 11,  # left_hip
     24: 12,  # right_hip
@@ -100,21 +89,29 @@ COCO17_TO_BLAZE33: dict[int, int] = {
 
 # COCO17 在 BlazePose33 中结构性缺失、不可用的点（绝不伪造成有效点）。
 BLAZE33_MISSING_IN_COCO17: tuple[int, ...] = (
-    1, 3, 4, 6,              # 眼睛细分点
-    9, 10,                   # 嘴角
-    17, 18, 19, 20, 21, 22,  # 手指
-    29, 30, 31, 32,          # 脚跟、脚尖
+    1,
+    3,
+    4,
+    6,  # 眼睛细分点
+    9,
+    10,  # 嘴角
+    17,
+    18,
+    19,
+    20,
+    21,
+    22,  # 手指
+    29,
+    30,
+    31,
+    32,  # 脚跟、脚尖
 )
 
 NUM_BLAZE33: int = 33
 NUM_COCO17: int = 17
 
-# body_core_v1（12,2）布局在 BlazePose33 中的源索引（肩/肘/腕 11..16 + 髋/膝/踝 23..28）。
-# 这 12 个点**全部落在 COCO17 可映射点**（见 COCO17_TO_BLAZE33），因此 YOLO 路径下
-# body_core_v1 是真实点（非合成缺失点）。供 body_core 闭环按 valid_mask 统计有效帧。
-# 与 core.pose.layouts.BODY_CORE_V1.source_indices 保持一致（此处冗余定义仅为避免
-# yolo_adapter 反向依赖 feature_layout / 触发循环 import；定义不一致由测试守卫）。
-BODY_CORE_V1_VALID_INDICES: tuple[int, ...] = (11, 12, 13, 14, 15, 16, 23, 24, 25, 26, 27, 28)
+# body_core_v1（12,2）布局在 BlazePose33 中的源索引直接派生自唯一布局定义 BODY_CORE_V1。
+BODY_CORE_V1_VALID_INDICES: tuple[int, ...] = BODY_CORE_V1.source_indices
 
 
 # --------------------------------------------------------------------------- #
@@ -175,9 +172,7 @@ def map_coco17_to_blaze33(
     """
     xy_arr = np.asarray(xy, dtype=np.float32)
     if xy_arr.ndim != 2 or xy_arr.shape[0] < NUM_COCO17 or xy_arr.shape[1] < 2:
-        raise ValueError(
-            f"map_coco17_to_blaze33 期望 xy 形状 (17,2)，实际 {xy_arr.shape}"
-        )
+        raise ValueError(f"map_coco17_to_blaze33 期望 xy 形状 (17,2)，实际 {xy_arr.shape}")
     conf_arr = None if conf is None else np.asarray(conf, dtype=np.float32).reshape(-1)
 
     row = np.zeros((NUM_BLAZE33, 4), dtype=np.float32)

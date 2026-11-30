@@ -8,6 +8,7 @@
 视频文件的帧由会话线程写），提交不阻塞采集。
 处理计划由构建方给出：显式传入 ``plan``，或由构造时注入的 ``plan_for`` 按片段生成（返回 None 表示不提交）。
 """
+
 from __future__ import annotations
 
 import threading
@@ -17,13 +18,13 @@ from dataclasses import dataclass
 import numpy as np
 
 from core.recording.finalizer import ProcessingPlan, SegmentFinalizer
-from core.recording.recorder import (
+from core.recording.recorder import SegmentRecorder
+from core.recording.segment_types import (
     BeginError,
     FinishedSegment,
     RecorderSnapshot,
     RotationOf,
     SegmentMeta,
-    SegmentRecorder,
     SegmentRef,
     SegmentState,
     StartConfirm,
@@ -60,8 +61,14 @@ class RecordingService:
         return self._finalizer
 
     # ------------------------------------------------------------------ 会话（采集线程）
-    def begin_session(self, sizes: Mapping[str, tuple[int, int]], fps: float, *,
-                      feed: FrameFeed | None = None, rotation_of: RotationOf | None = None) -> None:
+    def begin_session(
+        self,
+        sizes: Mapping[str, tuple[int, int]],
+        fps: float,
+        *,
+        feed: FrameFeed | None = None,
+        rotation_of: RotationOf | None = None,
+    ) -> None:
         """摄像头会话给出 ``feed``，各路录像线程从中取帧；视频文件会话没有，由会话线程 ``write``。"""
         self._recorder.begin_session(sizes, fps, feed=feed, rotation_of=rotation_of)
 
@@ -71,11 +78,15 @@ class RecordingService:
     def close_session(self, *, plan: ProcessingPlan | None = None) -> FinishOutcome:
         """会话结束：结束仍在进行的片段并照常提交，等各路写完再关闭；不持锁等待（写完的回调要取这把锁）。"""
         outcome: list[FinishOutcome] = []
-        finished = self._recorder.close_session(on_finished=lambda seg: outcome.append(self._submit(seg, plan)))
+        finished = self._recorder.close_session(
+            on_finished=lambda seg: outcome.append(self._submit(seg, plan))
+        )
         return outcome[0] if outcome else FinishOutcome(finished, False)
 
     # ------------------------------------------------------------------ 片段（UI 线程）
-    def start(self, meta: SegmentMeta, on_confirm: StartConfirm | None = None) -> SegmentRef | BeginError:
+    def start(
+        self, meta: SegmentMeta, on_confirm: StartConfirm | None = None
+    ) -> SegmentRef | BeginError:
         """开录；``on_confirm(片段, 失败原因或 None)`` 在各路写出首帧或开录失败后回送一次（录制的任务线程）。"""
         with self._lock:
             return self._recorder.start_segment(meta, on_confirm)
@@ -97,7 +108,9 @@ class RecordingService:
                 return self._recorder.state
             return state
 
-    def finish(self, *, discard: bool = False, plan: ProcessingPlan | None = None) -> SegmentRef | None:
+    def finish(
+        self, *, discard: bool = False, plan: ProcessingPlan | None = None
+    ) -> SegmentRef | None:
         """结束当前片段，不等待写完；``discard`` 时只落盘不提交。返回正在结束的片段（没有则 None）。"""
         with self._lock:
             return self._end(discard=discard, plan=plan)
@@ -141,7 +154,9 @@ class RecordingService:
 
         return self._recorder.request_end(discard=discard, on_finished=finished)
 
-    def _submit(self, segment: FinishedSegment | None, plan: ProcessingPlan | None) -> FinishOutcome:
+    def _submit(
+        self, segment: FinishedSegment | None, plan: ProcessingPlan | None
+    ) -> FinishOutcome:
         with self._lock:
             if segment is None or not segment.has_activity:
                 return FinishOutcome(segment, False)

@@ -9,6 +9,7 @@
 from __future__ import annotations
 
 import ast
+import importlib.util
 import re
 import warnings
 from collections import Counter, defaultdict
@@ -318,6 +319,50 @@ def _string(value: str):
     return lambda node: isinstance(node, ast.Constant) and node.value == value
 
 
+def _is_meipass(node: ast.AST) -> bool:
+    return (isinstance(node, ast.Attribute) and node.attr == "_MEIPASS") or (
+        isinstance(node, ast.Constant) and node.value == "_MEIPASS"
+    )
+
+
+def _is_view_labels_literal(node: ast.AST) -> bool:
+    if isinstance(node, ast.Dict) and len(node.keys) == 2:
+        items = zip(node.keys, node.values)
+    elif (
+        isinstance(node, (ast.Tuple, ast.List))
+        and len(node.elts) == 2
+        and all(isinstance(e, (ast.Tuple, ast.List)) and len(e.elts) == 2 for e in node.elts)
+    ):
+        items = ((e.elts[0], e.elts[1]) for e in node.elts)
+    else:
+        return False
+    pairs = {
+        (k.value, v.value)
+        for k, v in items
+        if isinstance(k, ast.Constant) and isinstance(v, ast.Constant)
+    }
+    return pairs == {("front", "正面"), ("side", "侧面")}
+
+
+def _is_raw_visibility_compare(node: ast.AST) -> bool:
+    if not isinstance(node, ast.Compare) or not any(
+        isinstance(op, (ast.Gt, ast.GtE, ast.Lt, ast.LtE)) for op in node.ops
+    ):
+        return False
+    for expr in (node.left, *node.comparators):
+        if isinstance(expr, ast.Attribute) and expr.attr == "visibility":
+            return True
+        if not isinstance(expr, ast.Subscript):
+            continue
+        sl = expr.slice
+        if isinstance(sl, ast.Tuple) and sl.elts and isinstance(sl.elts[-1], ast.Constant):
+            if sl.elts[-1].value == 3:
+                return True
+        if isinstance(expr.value, ast.Subscript) and isinstance(sl, ast.Constant) and sl.value == 3:
+            return True
+    return False
+
+
 # 原语 → (匹配器, 允许出现的位置)。位置是相对路径前缀或精确文件。
 PRIMITIVES = {
     "video_capture": (_call_ends("cv2.VideoCapture"), ("core/media/",)),
@@ -329,7 +374,14 @@ PRIMITIVES = {
     ),
     "subsequence_dtw": (_call_ends("subsequence_dtw"), ("core/evaluation/matching/",)),
     "file_replace": (_is_file_replace, ("core/foundation/atomic_io.py",)),
+    "meipass": (_is_meipass, ("core/foundation/paths.py",)),
+    "view_labels_literal": (_is_view_labels_literal, ("core/media/segment_layout.py",)),
+    "raw_visibility_compare": (_is_raw_visibility_compare, ("core/pose/validity.py",)),
     "user_prefs_literal": (_string("user_prefs.json"), ("core/foundation/",)),
+    "feedback_config_literal": (
+        _string("feedback_config.json"),
+        ("core/evaluation/rules/feedback_config.py",),
+    ),
     "thread": (
         _call_ends("threading.Thread"),
         (
@@ -518,11 +570,11 @@ def tk_budget(rel: str) -> int | None:
 
 
 def test_tk_layer_size_budget():
-    over = {}
-    for rel, lines in sorted(module_sizes().items()):
-        limit = tk_budget(rel)
-        if limit is not None and lines > limit:
-            over[rel] = lines
+    over = {
+        rel: lines
+        for rel, lines in sorted(module_sizes().items())
+        if (limit := tk_budget(rel)) is not None and lines > limit
+    }
     _check("tk_module_size", over, AL.TK_MODULE_SIZE)
 
 
@@ -563,11 +615,7 @@ def test_allowlist_entry_count_only_shrinks():
 
 
 def test_every_module_declares_responsibility():
-    missing = []
-    for mod in modules().values():
-        doc = ast.get_docstring(mod.tree)
-        if not doc or not doc.strip():
-            missing.append(mod.rel)
+    missing = [m.rel for m in modules().values() if not (ast.get_docstring(m.tree) or "").strip()]
     assert not missing, "缺少写明职责的模块 docstring：\n" + "\n".join(missing)
 
 
@@ -620,6 +668,86 @@ def test_every_scanned_module_has_a_layer():
         layer_of(name)
 
 
+def test_tk_controllers_do_not_import_views():
+    """Tk 桌面层单向 MVC 边界：controllers 严禁逆向导入 views。"""
+    bad = []
+    for name, mod in modules().items():
+        if not mod.rel.startswith("apps/tk/controllers/"):
+            continue
+        for imp in imports_of(name):
+            if imp.target == "apps.tk.views" or imp.target.startswith("apps.tk.views."):
+                bad.append(f"{mod.rel}:{imp.lineno} -> {imp.target}")
+    assert not bad, "apps/tk/controllers/ 不得逆向导入 apps/tk/views/：\n" + "\n".join(bad)
+
+
+def test_core_does_not_call_print():
+    """core/ 领域核心统一经 logging/diag 观测，严禁散落 print()（无控制台 EXE 卫生）。"""
+    bad: list[str] = []
+    for mod in modules().values():
+        if mod.rel.startswith("core/"):
+            bad.extend(
+                f"{mod.rel}:{n.lineno}"
+                for n in ast.walk(mod.tree)
+                if isinstance(n, ast.Call) and isinstance(n.func, ast.Name) and n.func.id == "print"
+            )
+    assert not bad, "core/ 不得直接调用 print()，请改用 logging：\n" + "\n".join(bad)
+
+
+def test_no_utf8_bom_in_source_and_tests():
+    """源码、打包脚本与测试统一使用无 BOM UTF-8，防止标准 AST 工具链解析失败。"""
+    bad: list[str] = []
+    for top in (*SCAN_DIRS, "packaging", "tests"):
+        root = ROOT / top
+        if root.exists():
+            bad.extend(
+                p.relative_to(ROOT).as_posix()
+                for p in sorted(root.rglob("*.py"))
+                if "__pycache__" not in p.parts and p.read_bytes().startswith(b"\xef\xbb\xbf")
+            )
+    assert not bad, "以下模块含 UTF-8 BOM，请改用无 BOM UTF-8：\n" + "\n".join(bad)
+
+
+def test_pyinstaller_spec_hiddenimports_exist_and_exclude_yolo():
+    """PyInstaller 单文件 spec 声明的内部 hiddenimports 须真实存在、无语法告警且不混入 YOLO。"""
+    spec_path = ROOT / "packaging" / "pyinstaller" / "app_ui_onefile.spec"
+    src = spec_path.read_text(encoding="utf-8")
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always", SyntaxWarning)
+        compile(src, str(spec_path), "exec")
+    syntax_warns = [str(w.message) for w in caught if issubclass(w.category, SyntaxWarning)]
+    assert not syntax_warns, f"{spec_path.name} 存在 SyntaxWarning：{syntax_warns}"
+
+    declared: list[str] = []
+    for node in ast.parse(src, filename=str(spec_path)).body:
+        if (
+            isinstance(node, ast.AugAssign)
+            and isinstance(node.target, ast.Name)
+            and node.target.id == "hiddenimports"
+            and isinstance(node.value, ast.List)
+        ):
+            declared.extend(
+                e.value
+                for e in node.value.elts
+                if isinstance(e, ast.Constant) and isinstance(e.value, str)
+            )
+    assert declared, "未能从 app_ui_onefile.spec 解析到 hiddenimports 列表"
+    known = modules()
+    internal = [n for n in declared if n.startswith(("core.", "apps."))]
+    yolo_leaks = [
+        n
+        for n in internal
+        if n == "core.pose.backends.yolo" or n.startswith("core.pose.backends.yolo.")
+    ]
+    missing = [
+        n
+        for n in internal
+        if n not in yolo_leaks
+        and (n not in known or (n.startswith("core.") and importlib.util.find_spec(n) is None))
+    ]
+    assert not yolo_leaks, f"桌面 EXE hiddenimports 不得包含 YOLO 模块：{yolo_leaks}"
+    assert not missing, f"app_ui_onefile.spec 存在无效 hiddenimports：{missing}"
+
+
 # --------------------------------------------------------------------------- #
 # 棘轮本身的自检：登记值多一或少一都必须失败
 # --------------------------------------------------------------------------- #
@@ -633,6 +761,27 @@ def test_ratchet_rejects_growth_and_stale_limits():
     assert ratchet("t", {}, allowed)
     assert ratchet("t", {"a.py": 900, "b.py": 801}, allowed)
     assert ratchet("t", {"a.py": 900}, {"a.py": (900, "P10")})
+
+
+def test_raw_visibility_and_view_label_matchers():
+    for bad in (
+        "lm[0, 3] >= 0.5",
+        "lm[:, 3] < thr",
+        "0.5 <= lm[idx, 3]",
+        "lm[0][3] >= 0.5",
+        "pt.visibility >= 0.5",
+    ):
+        assert _is_raw_visibility_compare(ast.parse(bad, mode="eval").body), f"未拦截：{bad}"
+    for ok in ("lm[0, 0] >= 0.5", "lm[:, 1] < 0.2", "x == 3", "arr[3] >= 0"):
+        assert not _is_raw_visibility_compare(ast.parse(ok, mode="eval").body), f"误报：{ok}"
+    for bad_views in ("{'front': '正面', 'side': '侧面'}", "(('front', '正面'), ('side', '侧面'))"):
+        assert _is_view_labels_literal(ast.parse(bad_views, mode="eval").body), (
+            f"未拦截：{bad_views}"
+        )
+    for ok_views in ("{'front': 'f', 'side': 's'}", "{'front': '正面'}"):
+        assert not _is_view_labels_literal(ast.parse(ok_views, mode="eval").body), (
+            f"误报：{ok_views}"
+        )
 
 
 def test_size_entries_track_real_line_counts():

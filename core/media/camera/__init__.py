@@ -1,5 +1,6 @@
 # -*- coding: utf-8 -*-
 """摄像头子系统（L1）的公共 API：设备目录、采集规格、池、采集子进程、会话 reader 与 ``CameraService`` 门面。"""
+
 from core.media.camera.capture_process import ProcessCamera
 from core.media.camera.devices import (
     CameraDevice,
@@ -10,7 +11,8 @@ from core.media.camera.devices import (
     make_label,
     probe_camera,
 )
-from core.media.camera.pool import CameraLease, CameraPool
+from core.media.camera.lease import CameraLease
+from core.media.camera.pool import CameraPool
 from core.media.camera.reader import CameraReadError, CaptureReader, FrameQueue, LatestSlot
 from core.media.camera.service import (
     CameraService,

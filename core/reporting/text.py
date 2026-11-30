@@ -5,6 +5,8 @@ from __future__ import annotations
 
 from core.evaluation.action_catalog import SEGMENT_LABELS
 from core.evaluation.rules.sanda_v5 import ACTIONS, PHASES, STANCES, STATE_LABELS
+from core.media import VIEW_LABELS
+from core.reporting.practice_types import REVIEW_LABELS
 from core.reporting.timing_diagnostics import format_timing_diagnostics
 from core.reporting.saved_results import (
     MISSING_CHECKS_NOTE,
@@ -17,15 +19,12 @@ def format_fusion(check: dict) -> str:
     fusion = check.get("fusion")
     if not fusion:
         return ""
-    labels = {"front": "正面", "side": "侧面"}
-    base = " / ".join(f"{labels[v]}{w:.0%}" for v, w in fusion["baseWeights"].items())
+    base = " / ".join(f"{VIEW_LABELS[v]}{w:.0%}" for v, w in fusion["baseWeights"].items())
     lines = [f"视角基础权重：{base}（工程初值，待标定）"]
     for m in check.get("measurements", []):
-        ratio = (
-            "不可用" if m["violationRatio"] is None else f"{m['violationRatio']:.0%}"
-        )
+        ratio = "不可用" if m["violationRatio"] is None else f"{m['violationRatio']:.0%}"
         lines.append(
-            f"{labels[m['view']]}：有效帧{m['validFrames']}/{m['totalFrames']}，问题帧占比{ratio}"
+            f"{VIEW_LABELS[m['view']]}：有效帧{m['validFrames']}/{m['totalFrames']}，问题帧占比{ratio}"
         )
         for value in m.get("values", []):
             lines.append(
@@ -33,15 +32,11 @@ def format_fusion(check: dict) -> str:
             )
     if fusion["effectiveWeights"]:
         actual = " / ".join(
-            f"{labels[v]}{w:.0%}" for v, w in fusion["effectiveWeights"].items()
+            f"{VIEW_LABELS[v]}{w:.0%}" for v, w in fusion["effectiveWeights"].items()
         )
-        lines.append(
-            f"实际权重：{actual}；问题支持度{fusion['support']:.0%}（非成绩、非准确率）"
-        )
+        lines.append(f"实际权重：{actual}；问题支持度{fusion['support']:.0%}（非成绩、非准确率）")
     if fusion["method"] == "primary_view":
-        lines.append(
-            "本项只使用指定画面的检查结果，不要求另一面也单独判一次；不能称为双视角一致。"
-        )
+        lines.append("本项只使用指定画面的检查结果，不要求另一面也单独判一次；不能称为双视角一致。")
     return "\n".join(lines)
 
 
@@ -73,7 +68,7 @@ def _diagnostic_lines(result: dict) -> list[str]:
         31: "左脚尖",
         32: "右脚尖",
     }
-    for view, label in (("front", "正面"), ("side", "侧面")):
+    for view, label in VIEW_LABELS.items():
         diagnostic = result["diagnostics"].get(view)
         if not diagnostic:
             lines.append(label + "：缺少录像")
@@ -86,12 +81,11 @@ def _diagnostic_lines(result: dict) -> list[str]:
                 f"耗时{capture['analysisSeconds']:.1f}秒"
             )
         source = diagnostic.get("phaseSource", "own_view")
-        source_label = (
-            "本视角检测"
-            if source == "own_view"
-            else ("正面" if source.startswith("front") else "侧面")
-            + "提供同步时间段，各自测量"
-        )
+        if source == "own_view":
+            source_label = "本视角检测"
+        else:
+            source_view = "正面" if source.startswith("front") else "侧面"
+            source_label = f"{source_view}提供同步时间段，各自测量"
         lines.append(
             f"{label}：可见肩髋链{diagnostic['bodyValidFrames']}/{diagnostic['totalFrames']}帧；{source_label}；本路检测：{diagnostic['reason']}"
         )
@@ -105,9 +99,7 @@ def _diagnostic_lines(result: dict) -> list[str]:
             lines.append(
                 f"  {SEGMENT_LABELS.get(phase['segment'], phase['segment'])}/{PHASES[phase['phase']]}：{spans}"
             )
-    lines.extend(
-        format_timing_diagnostics(result["diagnostics"], result.get("alignment", {}))
-    )
+    lines.extend(format_timing_diagnostics(result["diagnostics"], result.get("alignment", {})))
     return lines
 
 
@@ -125,9 +117,7 @@ def _check_labels(check: dict) -> tuple[str, str, str]:
     parts = str(check.get("id") or "").split(":")
     seg = check.get("segment") or (parts[0] if parts else "")
     phase = check.get("phase") or (parts[1] if len(parts) > 1 else "")
-    seg_label = (
-        check.get("segmentLabel") or SEGMENT_LABELS.get(seg) or ACTIONS.get(seg, seg)
-    )
+    seg_label = check.get("segmentLabel") or SEGMENT_LABELS.get(seg) or ACTIONS.get(seg, seg)
     phase_label = check.get("phaseLabel") or PHASES.get(phase, phase)
     body_part = check.get("bodyPart") or "全身"
     return seg_label, phase_label, body_part
@@ -171,16 +161,12 @@ def format_report(record: dict) -> str:
         lines += _diagnostic_lines(result)
     lines += ["", "动作问题："]
     issues = [
-        c
-        for c in checks
-        if _effective_status(c) == "candidate" and c.get("review") != "revoked"
+        c for c in checks if _effective_status(c) == "candidate" and c.get("review") != "revoked"
     ]
     for i, c in enumerate(issues, 1):
-        state = "教师已确认" if c.get("review") == "confirmed" else "待教师确认"
+        state = REVIEW_LABELS["confirmed"] if c.get("review") == "confirmed" else "待教师确认"
         seg_label, phase_label, body_part = _check_labels(c)
-        lines.append(
-            f"{i}. {seg_label} / {phase_label} / {body_part}：{_check_name(c)}（{state}）"
-        )
+        lines.append(f"{i}. {seg_label} / {phase_label} / {body_part}：{_check_name(c)}（{state}）")
         if c.get("fusion"):
             lines.append(format_fusion(c))
     if not issues:
@@ -191,9 +177,7 @@ def format_report(record: dict) -> str:
         for c in incomplete:
             reason = c.get("reason") or c.get("blockedReason") or "暂无法判断"
             seg_label, phase_label, body_part = _check_labels(c)
-            lines.append(
-                f"- {seg_label} / {phase_label} / {body_part}：{_check_name(c)}；{reason}"
-            )
+            lines.append(f"- {seg_label} / {phase_label} / {body_part}：{_check_name(c)}；{reason}")
             if c.get("measurements"):
                 lines.append(format_fusion(c))
     if result.get("needsRerecord"):

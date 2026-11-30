@@ -4,19 +4,17 @@
 匹配在 ``core.evaluation.matching.body_core``，模板生成在 ``core.services.body_core_templates``。YOLO 只允许 ``body_core_v1``，分数
 未标定（``calibration_status=unvalidated``），不进入正式评分。
 """
+
 from __future__ import annotations
 
 from pathlib import Path
 
 import numpy as np
 
+from core.pose.backends.contracts import BACKEND_MEDIAPIPE, BACKEND_YOLO
 from core.pose.layouts import BODY_CORE_V1
 from core.pose.normalize import normalize_pose_body_core_v1
 from core.pose.raw_series import extract_pose_raw
-
-# 支持的后端。YOLO 只允许 body_core_v1（在评分入口强制）。
-BACKEND_MEDIAPIPE = "mediapipe"
-BACKEND_YOLO = "yolo"
 
 
 # --------------------------------------------------------------------------- #

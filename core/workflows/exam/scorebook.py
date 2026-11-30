@@ -7,6 +7,7 @@
 
 from __future__ import annotations
 
+import logging
 import threading
 import time
 from dataclasses import dataclass, field
@@ -17,6 +18,7 @@ from typing import Any, Callable, Iterable, Literal
 from core.foundation.atomic_io import atomic_target
 from core.foundation.tasks import CancelToken, TaskGroup
 
+_logger = logging.getLogger(__name__)
 # 各台账的后台落盘线程
 _WRITERS = TaskGroup("scorebook")
 
@@ -49,6 +51,7 @@ RowStatus = Literal[
     "skipped",
     "superseded",
 ]
+
 
 @dataclass(frozen=True)
 class ExamCandidate:
@@ -83,10 +86,7 @@ class ExamResultRow:
 
     def __post_init__(self) -> None:
         if not self.row_id:
-            self.row_id = (
-                f"{self.candidate.student_id}#{self.attempt_index}"
-                f"@{self.candidate.order}"
-            )
+            self.row_id = f"{self.candidate.student_id}#{self.attempt_index}@{self.candidate.order}"
 
 
 def local_timestamp() -> str:
@@ -111,9 +111,7 @@ def collect_action_names(rows: Iterable[ExamResultRow]) -> list[str]:
     return names
 
 
-def row_to_export_values(
-    row: ExamResultRow, action_names: list[str] | None = None
-) -> list[Any]:
+def row_to_export_values(row: ExamResultRow, action_names: list[str] | None = None) -> list[Any]:
     err = ""
     if row.error_code or row.error_message:
         err = f"{row.error_code or ''}: {row.error_message or ''}".strip(": ")
@@ -142,9 +140,14 @@ def row_to_export_values(
     return values
 
 
+def _sanitize_xlsx_row(values: Iterable[Any], illegal_re: Any) -> list[Any]:
+    return [illegal_re.sub("", v) if isinstance(v, str) else v for v in values]
+
+
 def write_scorebook_xlsx(path: Path | str, rows: Iterable[ExamResultRow]) -> None:
-    """同步写出成绩表（原子 replace）。调用方应处理 PermissionError。"""
+    """同步写出成绩表（原子 replace，自动过滤 Excel 非法控制字符）。调用方应处理 PermissionError。"""
     from openpyxl import Workbook
+    from openpyxl.cell.cell import ILLEGAL_CHARACTERS_RE
 
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -153,9 +156,12 @@ def write_scorebook_xlsx(path: Path | str, rows: Iterable[ExamResultRow]) -> Non
     wb = Workbook()
     ws = wb.active
     ws.title = "成绩"
-    ws.append(list(EXPORT_HEADERS) + [f"{n}分" for n in action_names])
+    headers = list(EXPORT_HEADERS) + [f"{n}分" for n in action_names]
+    ws.append(_sanitize_xlsx_row(headers, ILLEGAL_CHARACTERS_RE))
     for row in rows:
-        ws.append(row_to_export_values(row, action_names))
+        ws.append(
+            _sanitize_xlsx_row(row_to_export_values(row, action_names), ILLEGAL_CHARACTERS_RE)
+        )
 
     # 临时文件用 ASCII 名，避免部分环境下中文文件名 + 前导点的怪异行为
     with atomic_target(path) as tmp:
@@ -191,7 +197,10 @@ class ExamScorebook:
         self._wake = threading.Event()
         if self.path is not None:
             self._worker = _WRITERS.spawn(
-                "exam-scorebook-writer", self._writer_loop, owner="exam-scorebook", close_budget_s=3.0
+                "exam-scorebook-writer",
+                self._writer_loop,
+                owner="exam-scorebook",
+                close_budget_s=3.0,
             )
 
     @property
@@ -207,8 +216,7 @@ class ExamScorebook:
     def load_candidates(self, candidates: list[ExamCandidate]) -> None:
         with self._lock:
             self._rows = [
-                ExamResultRow(candidate=c, attempt_index=1, is_scoring_row=True)
-                for c in candidates
+                ExamResultRow(candidate=c, attempt_index=1, is_scoring_row=True) for c in candidates
             ]
             self._by_segment.clear()
             self._mark_dirty_unlocked()
@@ -243,9 +251,7 @@ class ExamScorebook:
         with self._lock:
             return self._by_segment.get(segment_id)
 
-    def bind_segment(
-        self, row: ExamResultRow, *, segment_id: str, segment_dir: str | None
-    ) -> None:
+    def bind_segment(self, row: ExamResultRow, *, segment_id: str, segment_dir: str | None) -> None:
         with self._lock:
             if row.segment_id and row.segment_id in self._by_segment:
                 self._by_segment.pop(row.segment_id, None)
@@ -259,9 +265,7 @@ class ExamScorebook:
             # 终态保护：
             # - completed/skipped/superseded 不得被 recording/processing 等弱状态盖回
             # - failed 允许回到 recording（BEGIN 失败后同人重试，见 begin_failed 契约）
-            _hard_terminal = frozenset(
-                {"completed", "skipped", "superseded", "cancelled"}
-            )
+            _hard_terminal = frozenset({"completed", "skipped", "superseded", "cancelled"})
             new_status = fields.get("status")
             if (
                 new_status is not None
@@ -284,9 +288,9 @@ class ExamScorebook:
                 "pending",
             }:
                 self._apply_scoring_policy_unlocked(row.candidate.student_id)
-            self._mark_dirty_unlocked(force=row.status in {
-                "completed", "failed", "skipped", "superseded", "processing"
-            })
+            self._mark_dirty_unlocked(
+                force=row.status in {"completed", "failed", "skipped", "superseded", "processing"}
+            )
 
     def _apply_scoring_policy_unlocked(self, student_id: str) -> None:
         """同学号计分行策略：
@@ -302,8 +306,7 @@ class ExamScorebook:
         completed = [
             r
             for r in rows
-            if r.combined_percent is not None
-            and r.status in {"completed", "superseded"}
+            if r.combined_percent is not None and r.status in {"completed", "superseded"}
         ]
         if completed:
             completed.sort(key=lambda r: r.attempt_index)
@@ -425,6 +428,11 @@ class ExamScorebook:
                 with self._lock:
                     self._write_error = f"scorebook_write_failed: {exc}"
                     self._dirty = not closed
+            except Exception as exc:
+                _logger.warning("成绩台账落盘异常：%s", path, exc_info=True)
+                with self._lock:
+                    self._write_error = f"scorebook_write_failed: {exc}"
+                    self._dirty = not closed
 
     def _writer_loop(self, _token: CancelToken) -> None:
         while True:
@@ -442,11 +450,7 @@ class ExamScorebook:
                         return
                     continue
                 now = time.monotonic()
-                if (
-                    (now - self._last_write) < self._throttle_s
-                    and not self._closed
-                    and self._dirty
-                ):
+                if (now - self._last_write) < self._throttle_s and not self._closed and self._dirty:
                     continue
                 closed = self._closed
             self._persist_latest(force=closed)
@@ -530,7 +534,7 @@ class ScorebookRegistry:
         try:
             scorebook.flush()
         except Exception:
-            pass
+            _logger.warning("移交台账时落盘失败", exc_info=True)
 
     def apply(self, update: Any) -> tuple[ExamScorebook, ExamResultRow] | None:
         """回填一条片段更新；返回 (台账, 行)，没有台账认领该片段时返回 None。"""
@@ -566,9 +570,13 @@ class ScorebookRegistry:
         for book in books:
             try:
                 book.flush()
-                book.close()
             except Exception:
-                pass
+                _logger.warning("关闭全部台账时落盘失败", exc_info=True)
+            finally:
+                try:
+                    book.close()
+                except Exception:
+                    _logger.warning("关闭全部台账时关闭线程失败", exc_info=True)
 
     def _flush_if_detached(self, scorebook: ExamScorebook) -> None:
         with self._lock:
@@ -577,4 +585,4 @@ class ScorebookRegistry:
             try:
                 scorebook.flush()
             except Exception:
-                pass
+                _logger.warning("已移交台账收尾落盘失败", exc_info=True)

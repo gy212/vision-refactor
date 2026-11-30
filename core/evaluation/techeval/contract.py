@@ -1,5 +1,6 @@
 # -*- coding: utf-8 -*-
 """技术指标的结果结构与关键点契约：指标结果、整段结果、有效掩码解析，补齐 required/missing landmarks 与 backend（原 ``_attach_contract``）。"""
+
 from __future__ import annotations
 
 from dataclasses import dataclass, replace
@@ -8,6 +9,7 @@ from typing import Any, Literal
 import numpy as np
 
 from core.pose import derive_valid_mask
+from core.pose.backends.contracts import BACKEND_MEDIAPIPE
 from core.pose.landmarks import (
     L_ANKLE,
     L_EAR,
@@ -37,10 +39,6 @@ from core.pose.validity import landmark_names, landmarks_missing_for_capabilitie
 
 
 Status = Literal["合格", "不合格", "无法判定"]
-
-# 后端标识（YOLO 迁移 S4 / Issue #11）。本期 #10 结论为「仅预览」，tech_eval 主链路
-# 仍是 MediaPipe；backend 字段让结果诚实声明数据来源，为后续 YOLO 路径预留。
-BACKEND_MEDIAPIPE = "mediapipe"
 
 
 @dataclass(frozen=True)
@@ -86,7 +84,9 @@ def all_valid(mask_row: np.ndarray, idxs: tuple[int, ...] | list[int]) -> bool:
     return all(bool(mask_row[i]) for i in idxs)
 
 
-def resolve_mask(landmarks: np.ndarray, valid_mask: np.ndarray | None, vis_thr: float) -> np.ndarray:
+def resolve_mask(
+    landmarks: np.ndarray, valid_mask: np.ndarray | None, vis_thr: float
+) -> np.ndarray:
     """统一解析 ``valid_mask``。
 
     ``None`` 时由集中式 ``derive_valid_mask`` 按 ``vis_thr`` 现场推导，等价旧式
@@ -104,26 +104,79 @@ def resolve_mask(landmarks: np.ndarray, valid_mask: np.ndarray | None, vis_thr: 
 # required_landmarks（声明）与 missing_landmarks（运行时/后端缺失），让结果诚实表达
 # “依赖什么、缺了什么”，下游无需解析中文 reason。
 COG_REQUIRED_INDICES: tuple[int, ...] = (
-    NOSE, L_SHOULDER, R_SHOULDER, L_HIP, R_HIP,
-    L_KNEE, R_KNEE, L_ANKLE, R_ANKLE,
-    L_HEEL, R_HEEL, L_FOOT_INDEX, R_FOOT_INDEX,
+    NOSE,
+    L_SHOULDER,
+    R_SHOULDER,
+    L_HIP,
+    R_HIP,
+    L_KNEE,
+    R_KNEE,
+    L_ANKLE,
+    R_ANKLE,
+    L_HEEL,
+    R_HEEL,
+    L_FOOT_INDEX,
+    R_FOOT_INDEX,
 )
 COG_COM_REQUIRED_INDICES: tuple[int, ...] = (
-    NOSE, L_EAR, R_EAR,
-    L_SHOULDER, R_SHOULDER, L_ELBOW, R_ELBOW, L_WRIST, R_WRIST,
-    L_PINKY, R_PINKY, L_INDEX, R_INDEX,
-    L_HIP, R_HIP, L_KNEE, R_KNEE, L_ANKLE, R_ANKLE,
-    L_HEEL, R_HEEL, L_FOOT_INDEX, R_FOOT_INDEX,
+    NOSE,
+    L_EAR,
+    R_EAR,
+    L_SHOULDER,
+    R_SHOULDER,
+    L_ELBOW,
+    R_ELBOW,
+    L_WRIST,
+    R_WRIST,
+    L_PINKY,
+    R_PINKY,
+    L_INDEX,
+    R_INDEX,
+    L_HIP,
+    R_HIP,
+    L_KNEE,
+    R_KNEE,
+    L_ANKLE,
+    R_ANKLE,
+    L_HEEL,
+    R_HEEL,
+    L_FOOT_INDEX,
+    R_FOOT_INDEX,
 )
 RETRACT_REQUIRED_INDICES: tuple[int, ...] = (
-    NOSE, L_SHOULDER, R_SHOULDER, L_ELBOW, R_ELBOW, L_WRIST, R_WRIST, L_HIP, R_HIP,
+    NOSE,
+    L_SHOULDER,
+    R_SHOULDER,
+    L_ELBOW,
+    R_ELBOW,
+    L_WRIST,
+    R_WRIST,
+    L_HIP,
+    R_HIP,
 )
 FORCE_REQUIRED_INDICES: tuple[int, ...] = (
-    L_SHOULDER, R_SHOULDER, L_ELBOW, R_ELBOW, L_WRIST, R_WRIST, L_HIP, R_HIP,
-    L_HEEL, R_HEEL, L_FOOT_INDEX, R_FOOT_INDEX,
+    L_SHOULDER,
+    R_SHOULDER,
+    L_ELBOW,
+    R_ELBOW,
+    L_WRIST,
+    R_WRIST,
+    L_HIP,
+    R_HIP,
+    L_HEEL,
+    R_HEEL,
+    L_FOOT_INDEX,
+    R_FOOT_INDEX,
 )
 WRIST_REQUIRED_INDICES: tuple[int, ...] = (
-    L_ELBOW, R_ELBOW, L_WRIST, R_WRIST, L_INDEX, R_INDEX, L_PINKY, R_PINKY,
+    L_ELBOW,
+    R_ELBOW,
+    L_WRIST,
+    R_WRIST,
+    L_INDEX,
+    R_INDEX,
+    L_PINKY,
+    R_PINKY,
 )
 
 

@@ -8,8 +8,10 @@
 （单摄转码，V-4）不取消，走单独的非守护 io 线 ``io-finish``，进程退出前会做完；其余任务（普通双摄、考试裁剪）的
 io 线与 analysis 线都是守护线程，超出关窗预算也不拖住进程退出（issue #10）。由 ``DualRecordingPostProcessor`` 演化而来（P4）。
 """
+
 from __future__ import annotations
 
+import logging
 import threading
 import time
 from collections import deque
@@ -22,7 +24,7 @@ from typing import Any
 from core.foundation.atomic_io import atomic_write_json
 from core.foundation.tasks import Cancelled, CancelToken, TaskGroup
 from core.media.segment_layout import SegmentLayout
-from core.recording.recorder import FinishedSegment
+from core.recording.segment_types import FinishedSegment
 from core.recording.steps import (
     TERMINAL_STATUSES,
     RecordingActiveFn,
@@ -32,6 +34,8 @@ from core.recording.steps import (
     PostprocessError,
     Terminal,
 )
+
+_logger = logging.getLogger(__name__)
 
 _EXAM_KEYS = ("exam_run_id", "student_id", "student_name", "student_order", "attempt_index")
 
@@ -103,7 +107,9 @@ class _Job:
 class _Lane:
     """一条 FIFO 执行线。有活时才有线程，队列空了线程就结束（不常驻、不阻塞进程退出）。"""
 
-    def __init__(self, name: str, tasks: TaskGroup, run: Callable[[_Job], None], *, daemon: bool) -> None:
+    def __init__(
+        self, name: str, tasks: TaskGroup, run: Callable[[_Job], None], *, daemon: bool
+    ) -> None:
         self.name = name
         self._tasks = tasks
         self._run = run
@@ -155,8 +161,12 @@ class SegmentFinalizer:
         # 键是 (步骤所在的线, 是否 finish_on_close)；只有 finish_on_close 的 io 线是非守护线程（V-4）
         self._lanes = {
             ("io", False): _Lane("io", tasks, lambda job: self._advance(job, "io"), daemon=True),
-            ("io", True): _Lane("io-finish", tasks, lambda job: self._advance(job, "io"), daemon=False),
-            ("analysis", False): _Lane("analysis", tasks, lambda job: self._advance(job, "analysis"), daemon=True),
+            ("io", True): _Lane(
+                "io-finish", tasks, lambda job: self._advance(job, "io"), daemon=False
+            ),
+            ("analysis", False): _Lane(
+                "analysis", tasks, lambda job: self._advance(job, "analysis"), daemon=True
+            ),
         }
         self._lock = threading.RLock()
         self._persistence_lock = threading.Lock()
@@ -181,13 +191,19 @@ class SegmentFinalizer:
     def submit(self, segment: FinishedSegment, plan: ProcessingPlan) -> bool:
         """提交一个片段；同一片段 id 或同一片段目录只接受一次。关闭后只接受 ``finish_on_close`` 的计划。"""
         try:
-            keys = SegmentLayout.directory_keys(segment.directory) if segment.directory is not None else ()
+            keys = (
+                SegmentLayout.directory_keys(segment.directory)
+                if segment.directory is not None
+                else ()
+            )
         except (OSError, RuntimeError):
             return False
         with self._lock:
             if self._closed and not plan.finish_on_close:
                 return False
-            if segment.segment_id in self._submitted or any(key in self._dir_owners for key in keys):
+            if segment.segment_id in self._submitted or any(
+                key in self._dir_owners for key in keys
+            ):
                 return False
             job = _Job(segment, plan, utc_timestamp(), CancelToken())
             job.ctx = self._context(job)
@@ -203,7 +219,8 @@ class SegmentFinalizer:
         with self._lock:
             self._closed = True
             victims = [
-                job for sid, job in self._jobs.items()
+                job
+                for sid, job in self._jobs.items()
                 if sid not in self._terminal and not job.plan.finish_on_close
             ]
             self._closing_cancelled.update(job.segment.segment_id for job in victims)
@@ -243,7 +260,9 @@ class SegmentFinalizer:
                 with self._lock:
                     closing = self._closed and not job.plan.finish_on_close
                 if closing:
-                    self._publish_terminal_safely(job, "cancelled", "应用关闭，后台比对已取消", "app_closing")
+                    self._publish_terminal_safely(
+                        job, "cancelled", "应用关闭，后台比对已取消", "app_closing"
+                    )
                     return
             steps = job.plan.steps
             while job.index < len(steps):
@@ -271,7 +290,9 @@ class SegmentFinalizer:
             if self._is_closing_cancelled(job):
                 self._publish_cancelled(job)
             else:
-                self._publish_terminal_safely(job, "failed", f"后台比对失败：{exc}", "compare_failed")
+                self._publish_terminal_safely(
+                    job, "failed", f"后台比对失败：{exc}", "compare_failed"
+                )
 
     def _lane_for(self, job: _Job, lane: str) -> _Lane:
         if lane == "io":
@@ -296,7 +317,13 @@ class SegmentFinalizer:
     def _finish(self, job: _Job, outcome: Terminal) -> None:
         if job.plan.result is None:
             return
-        self._publish(job, outcome.status, outcome.message, error_code=outcome.error_code, result=outcome.result)
+        self._publish(
+            job,
+            outcome.status,
+            outcome.message,
+            error_code=outcome.error_code,
+            result=outcome.result,
+        )
 
     def _is_closing_cancelled(self, job: _Job) -> bool:
         with self._lock:
@@ -312,8 +339,14 @@ class SegmentFinalizer:
         )
 
     # ------------------------------------------------------------------ 发布
-    def _payload(self, job: _Job, status: SegmentStatus, message: str, error_code: str | None,
-                 result: dict[str, Any] | None) -> dict[str, Any]:
+    def _payload(
+        self,
+        job: _Job,
+        status: SegmentStatus,
+        message: str,
+        error_code: str | None,
+        result: dict[str, Any] | None,
+    ) -> dict[str, Any]:
         spec = job.plan.result
         ctx = job.ctx
         warnings = list(ctx.warnings)
@@ -350,8 +383,12 @@ class SegmentFinalizer:
         result: dict[str, Any] | None = None,
     ) -> None:
         if job.plan.result is None or job.segment.directory is None:
-            if job.plan.result is None and status == "failed":   # 单摄不写结果 JSON，只把失败告诉订阅者（D-26）
-                self._notify(SegmentUpdate(job.segment.segment_id, status, message, error_code=error_code))
+            if (
+                job.plan.result is None and status == "failed"
+            ):  # 单摄不写结果 JSON，只把失败告诉订阅者（D-26）
+                self._notify(
+                    SegmentUpdate(job.segment.segment_id, status, message, error_code=error_code)
+                )
             return
         segment_id = job.segment.segment_id
         payload = self._payload(job, status, message, error_code, result)
@@ -391,13 +428,16 @@ class SegmentFinalizer:
                 raise Cancelled("app_close")
             return enrichment
 
-    def _publish_terminal_safely(self, job: _Job, status: SegmentStatus, message: str,
-                                 error_code: str | None = None) -> None:
+    def _publish_terminal_safely(
+        self, job: _Job, status: SegmentStatus, message: str, error_code: str | None = None
+    ) -> None:
         try:
             self._publish(job, status, message, error_code=error_code)
         except Cancelled:
             try:
-                self._publish(job, "cancelled", "应用关闭，后台比对已取消", error_code="app_closing")
+                self._publish(
+                    job, "cancelled", "应用关闭，后台比对已取消", error_code="app_closing"
+                )
             except Exception as exc:  # noqa: BLE001 - 持久化失败不得杀死执行线
                 self._notify_write_failure(job, exc)
         except Exception as exc:  # noqa: BLE001 - 持久化失败不得杀死执行线
@@ -406,13 +446,15 @@ class SegmentFinalizer:
     def _notify_write_failure(self, job: _Job, exc: BaseException) -> None:
         if job.plan.result is None:
             return
-        self._notify(SegmentUpdate(
-            segment_id=job.segment.segment_id,
-            status="failed",
-            message=f"结果文件写入失败：{exc}",
-            error_code="result_write_failed",
-            exam_run_id=(job.plan.result.exam or {}).get("exam_run_id"),
-        ))
+        self._notify(
+            SegmentUpdate(
+                segment_id=job.segment.segment_id,
+                status="failed",
+                message=f"结果文件写入失败：{exc}",
+                error_code="result_write_failed",
+                exam_run_id=(job.plan.result.exam or {}).get("exam_run_id"),
+            )
+        )
 
     def _notify(self, update: SegmentUpdate) -> None:
         if self._on_update is None:
@@ -420,7 +462,7 @@ class SegmentFinalizer:
         try:
             self._on_update(update)
         except Exception:
-            pass
+            _logger.warning("录后处理进度订阅回调执行失败：%s", update.segment_id, exc_info=True)
 
 
 def _update_from_payload(payload: dict[str, Any], message: str) -> SegmentUpdate:

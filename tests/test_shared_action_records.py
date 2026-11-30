@@ -8,7 +8,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from batch.batch_dual_compare import _write_pose33_jsonl
+from batch.batch_dual_compare import write_pose33_jsonl
 from core.evaluation import (
     FeedbackConfig,
     compare_dual_templates,
@@ -97,7 +97,7 @@ def test_final_files_keep_one_complete_record_for_each_paired_action(case, tmp_p
     )
     practice_path.write_text(json.dumps(to_jsonable(practice)), encoding="utf-8")
     write_result_json(exam_path, {"result": result_payload(exam)})
-    _write_pose33_jsonl(batch_path, [(batch, {}, [], [], {})])
+    write_pose33_jsonl(batch_path, [(batch, {}, [], [], {})])
     expected = json.loads(practice_path.read_text())["sharedActionRecord"]
     exam_reports = json.loads(exam_path.read_text())["result"]["rule_checks"]
     batch_saved = json.loads(batch_path.read_text())
@@ -161,7 +161,7 @@ def test_single_video_two_segments_save_their_independent_records(tmp_path):
     finally:
         H.clear_registry()
     path = tmp_path / "compare_results.jsonl"
-    _write_pose33_jsonl(path, [(result, {}, [], [], {})])
+    write_pose33_jsonl(path, [(result, {}, [], [], {})])
     records = json.loads(path.read_text())["shared_action_records"]
     assert [record["inputViews"] for record in records] == [["front"], ["side"]]
     assert records[0]["timingSource"] is None

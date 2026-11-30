@@ -1,1 +1,1 @@
-﻿"Application entry points"
+"Application entry points"

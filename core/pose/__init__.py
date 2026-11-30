@@ -4,6 +4,7 @@
 入口层（apps/batch/analysis/scripts）只从这里导入；YOLO 后端（``core.pose.backends.yolo``）不在此导出，
 避免桌面打包把 YOLO 链拉进来。
 """
+
 from core.pose.annotate import annotate_video
 from core.pose.engine import (
     MISSING_MODEL_HINTS,
@@ -18,16 +19,18 @@ from core.pose.engine import (
 )
 from core.pose.extract import (
     FORMAL,
-    MIN_CPUS_FOR_RECORDING_PARALLEL,
     PRACTICE_V4,
     ExtractionProfile,
-    can_parallel_pose_pair,
-    extract_pose_pair,
     extract_pose_sequence,
     formal_engine,
     practice_engine,
     practice_v4_profile,
     pose_cache,
+)
+from core.pose.pair_extract import (
+    MIN_CPUS_FOR_RECORDING_PARALLEL,
+    can_parallel_pose_pair,
+    extract_pose_pair,
 )
 from core.pose.landmarks import (
     L_ANKLE,
@@ -55,11 +58,29 @@ from core.pose.landmarks import (
     R_PINKY,
     R_SHOULDER,
     R_WRIST,
+    as_landmark_objects,
     landmarks_to_array,
 )
-from core.pose.layouts import BODY_CORE_V1, POSE33_V3, FeatureLayoutSpec, get_layout, resolve_layout_by_shape
+from core.pose.layouts import (
+    BODY_CORE_V1,
+    POSE33_V3,
+    FeatureLayoutSpec,
+    get_layout,
+    resolve_layout_by_shape,
+)
 from core.pose.live_labels import ACTION_LABELS_ZH, actions_text, classify_pose_actions
-from core.pose.models import MEDIAPIPE_MODELS, ModelSpec, download_model, installed_size_mb, is_installed
+from core.pose.models import (
+    MEDIAPIPE_MODELS,
+    ModelSpec,
+    download_model,
+    ensure_model_installed,
+    find_model_spec,
+    hand_model_spec,
+    installed_size_mb,
+    is_installed,
+    is_model_installed,
+    pose_model_spec,
+)
 from core.pose.normalize import (
     mirror_pose_features,
     normalize_pose_body_core_v1,
@@ -99,8 +120,13 @@ __all__ = [
     "MEDIAPIPE_MODELS",
     "ModelSpec",
     "download_model",
+    "ensure_model_installed",
+    "find_model_spec",
+    "hand_model_spec",
     "installed_size_mb",
     "is_installed",
+    "is_model_installed",
+    "pose_model_spec",
     "ACTION_LABELS_ZH",
     "BODY_CONNECTIONS",
     "BODY_CORE_V1",
@@ -153,6 +179,7 @@ __all__ = [
     "SmoothedLandmark",
     "SourceMeta",
     "actions_text",
+    "as_landmark_objects",
     "can_parallel_pose_pair",
     "classify_pose_actions",
     "create_engine",

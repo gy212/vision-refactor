@@ -1,5 +1,6 @@
 # -*- coding: utf-8 -*-
 """单帧 landmark 的统一读取：BlazePose 33 点的索引名，MediaPipe landmark 对象与 ``(33, 4)`` 数组行共用的访问函数。"""
+
 from __future__ import annotations
 
 import numpy as np
@@ -32,6 +33,11 @@ def as_rows(landmarks) -> np.ndarray | None:
 def visibility(lm) -> float:
     """landmark 对象的 visibility；缺省按 1.0（与旧绘制、分类、视角分数一致）。"""
     return float(getattr(lm, "visibility", 1.0))
+
+
+def landmark_px(lm, w: int, h: int) -> np.ndarray:
+    """将归一化 landmark ``(x, y)`` 换算为图像像素坐标 ``float32`` 二维向量。"""
+    return np.array([float(lm.x) * w, float(lm.y) * h], dtype=np.float32)
 
 
 def landmarks_to_array(pose_landmarks) -> np.ndarray:

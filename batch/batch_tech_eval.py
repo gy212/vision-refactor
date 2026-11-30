@@ -1,11 +1,10 @@
 # -*- coding: utf-8 -*-
 """批处理入口：批量计算直拳技术指标（重心、回收速度、发力顺序、拳面角度）并导出。"""
+
 from __future__ import annotations
 
 import argparse
-import csv
 import json
-from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime
 from pathlib import Path
 import sys
@@ -17,8 +16,8 @@ if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
 from core.evaluation import evaluate_video_assets, evaluate_video_detail, export_debug_video
-from core.foundation import to_jsonable
-from core.foundation import outputs_dir
+from core.foundation import outputs_dir, to_jsonable, write_dict_csv
+from core.media import iter_videos
 from batch.backend_options import (
     FEATURE_LAYOUT_BODY_CORE,
     add_backend_layout_args,
@@ -26,20 +25,8 @@ from batch.backend_options import (
     is_default_pose33_path,
     meta_for_backend,
     normalize_backend_layout,
+    run_in_order,
 )
-
-VIDEO_EXTS = {".mp4", ".mov", ".avi", ".mkv"}
-
-
-def _iter_videos(root: Path) -> list[Path]:
-    out: list[Path] = []
-    for p in root.iterdir():
-        if not p.is_file():
-            continue
-        if p.suffix.lower() not in VIDEO_EXTS:
-            continue
-        out.append(p)
-    return sorted(out)
 
 
 # (状态列, 说明/原因/缺失列的前缀, 结果字段)：CSV 列顺序即此顺序，CoM 列排在 backend 之后（见 _tech_row）。
@@ -54,15 +41,42 @@ _INDICATOR_COLUMNS = (
 
 
 def _parse_args() -> argparse.Namespace:
-    ap = argparse.ArgumentParser(description="Batch evaluate tech indicators for straight punches (重心/回收速度/发力顺序/拳面角度).")
-    ap.add_argument("--video_dir", "--student_dir", dest="video_dir", required=True, help="Folder containing videos")
-    ap.add_argument("--pose", default="heavy", choices=["lite", "full", "heavy"], help="Pose model variant")
-    ap.add_argument("--stance", default="left", choices=["left", "right"], help="Stance (default: left)")
-    ap.add_argument("--view", default="auto", choices=["auto", "front", "side"], help="View hint (auto/front/side)")
-    ap.add_argument("--out_dir", default=None, help="Output folder (default: outputs/tech_eval_<ts>)")
-    ap.add_argument("--full", action="store_true", help="Also export full jsonl with numeric details")
-    ap.add_argument("--debug-video", action="store_true", help="Export per-video debug skeleton mp4 (overlay skeleton + statuses)")
-    ap.add_argument("--workers", type=int, default=10, help="Number of worker threads (default: 10)")
+    ap = argparse.ArgumentParser(
+        description="Batch evaluate tech indicators for straight punches (重心/回收速度/发力顺序/拳面角度)."
+    )
+    ap.add_argument(
+        "--video_dir",
+        "--student_dir",
+        dest="video_dir",
+        required=True,
+        help="Folder containing videos",
+    )
+    ap.add_argument(
+        "--pose", default="heavy", choices=["lite", "full", "heavy"], help="Pose model variant"
+    )
+    ap.add_argument(
+        "--stance", default="left", choices=["left", "right"], help="Stance (default: left)"
+    )
+    ap.add_argument(
+        "--view",
+        default="auto",
+        choices=["auto", "front", "side"],
+        help="View hint (auto/front/side)",
+    )
+    ap.add_argument(
+        "--out_dir", default=None, help="Output folder (default: outputs/tech_eval_<ts>)"
+    )
+    ap.add_argument(
+        "--full", action="store_true", help="Also export full jsonl with numeric details"
+    )
+    ap.add_argument(
+        "--debug-video",
+        action="store_true",
+        help="Export per-video debug skeleton mp4 (overlay skeleton + statuses)",
+    )
+    ap.add_argument(
+        "--workers", type=int, default=10, help="Number of worker threads (default: 10)"
+    )
     add_backend_layout_args(ap)
     return ap.parse_args()
 
@@ -95,16 +109,26 @@ def _tech_row(v: Path, res: Any) -> dict[str, Any]:
     row: dict[str, Any] = {"video": str(v.name), "view_mode": str(res.view_mode)}
     for status_col, prefix, field in _INDICATOR_COLUMNS:
         row.update(_indicator_cells(status_col, prefix, getattr(res, field)))
-    row["backend"] = str(getattr(res.cog_final, "backend", "") or "") if res.cog_final is not None else ""
+    row["backend"] = (
+        str(getattr(res.cog_final, "backend", "") or "") if res.cog_final is not None else ""
+    )
     if res.cog_com is not None:
         row.update(_indicator_cells("重心_CoM(方案3)", "重心_CoM", res.cog_com))
     else:
-        row.update({"重心_CoM(方案3)": "未评估", "重心_CoM说明": "", "重心_CoM原因类型": "", "重心_CoM缺失关键点": ""})
+        row.update(
+            {
+                "重心_CoM(方案3)": "未评估",
+                "重心_CoM说明": "",
+                "重心_CoM原因类型": "",
+                "重心_CoM缺失关键点": "",
+            }
+        )
     return row
 
 
 def _full_record(v: Path, pose: str, res: Any, meta: Any) -> dict[str, Any]:
     """``--full`` 的 JSONL 记录：区间、元数据与每项指标的完整数值细节。"""
+
     def segment(seg):
         return None if seg is None else [int(seg[0]), int(seg[1])]
 
@@ -116,8 +140,18 @@ def _full_record(v: Path, pose: str, res: Any, meta: Any) -> dict[str, Any]:
         "front_segment": segment(res.front_segment),
         "side_segment": segment(res.side_segment),
         "meta": meta,
-        **{name: to_jsonable(getattr(res, name)) for name in (
-            "cog_side", "cog_front", "cog_final", "cog_com", "retract_speed", "force_sequence", "wrist_angle")},
+        **{
+            name: to_jsonable(getattr(res, name))
+            for name in (
+                "cog_side",
+                "cog_front",
+                "cog_final",
+                "cog_com",
+                "retract_speed",
+                "force_sequence",
+                "wrist_angle",
+            )
+        },
     }
 
 
@@ -129,15 +163,16 @@ def _tech_video(v: Path, args, debug_dir: Path) -> tuple[dict[str, Any], dict[st
     res, lm, vs, meta = evaluate_video_assets(v, **kw)
     full_data = _full_record(v, args.pose, res, meta) if args.full else None
     if args.debug_video:
-        export_debug_video(v, debug_dir / f"{v.stem}_debug.mp4", **kw, res=res, landmarks=lm, view_scores=vs, meta=meta)
+        export_debug_video(
+            v,
+            debug_dir / f"{v.stem}_debug.mp4",
+            **kw,
+            res=res,
+            landmarks=lm,
+            view_scores=vs,
+            meta=meta,
+        )
     return _tech_row(v, res), full_data
-
-
-def _write_rows_csv(path: Path, rows: list[dict[str, Any]]) -> None:
-    with path.open("w", encoding="utf-8-sig", newline="") as f:
-        w = csv.DictWriter(f, fieldnames=list(rows[0].keys()))
-        w.writeheader()
-        w.writerows(rows)
 
 
 def _run_pose33_tech_eval(videos: list[Path], out_dir: Path, args) -> None:
@@ -145,11 +180,7 @@ def _run_pose33_tech_eval(videos: list[Path], out_dir: Path, args) -> None:
     debug_dir = out_dir / "debug_videos"
     if args.debug_video:
         debug_dir.mkdir(parents=True, exist_ok=True)
-    if args.workers <= 1:
-        results = [_tech_video(v, args, debug_dir) for v in videos]
-    else:
-        with ThreadPoolExecutor(max_workers=int(args.workers)) as ex:
-            results = list(ex.map(lambda v: _tech_video(v, args, debug_dir), videos))
+    results = run_in_order(videos, lambda v: _tech_video(v, args, debug_dir), int(args.workers))
 
     full_jsonl = out_dir / "tech_report_full.jsonl"
     if args.full:
@@ -158,7 +189,7 @@ def _run_pose33_tech_eval(videos: list[Path], out_dir: Path, args) -> None:
                 if full_data is not None:
                     full_f.write(json.dumps(full_data, ensure_ascii=False) + "\n")
     csv_path = out_dir / "tech_report.csv"
-    _write_rows_csv(csv_path, [row for row, _full in results])
+    write_dict_csv(csv_path, [row for row, _full in results])
     print(f"Saved report: {csv_path}")
     if args.full:
         print(f"Saved full:   {full_jsonl}")
@@ -174,7 +205,7 @@ def main() -> None:
     ts = datetime.now().strftime("%Y%m%d_%H%M%S")
     out_dir = Path(args.out_dir) if args.out_dir else (outputs_dir() / f"tech_eval_{ts}")
     out_dir.mkdir(parents=True, exist_ok=True)
-    videos = _iter_videos(video_dir)
+    videos = iter_videos(video_dir)
     if not videos:
         raise FileNotFoundError(f"No videos found in: {video_dir}")
 
@@ -226,7 +257,9 @@ def _body_core_unvalidated_row(v: Path, meta: dict[str, Any]) -> dict[str, Any]:
         "重心_CoM缺失关键点": "",
         **csv_meta_fields(meta),
     }
-    row["review_status"] = "需人工复核" if bool(meta.get("review_required", False)) else "未标定跳过"
+    row["review_status"] = (
+        "需人工复核" if bool(meta.get("review_required", False)) else "未标定跳过"
+    )
     return row
 
 
@@ -237,7 +270,13 @@ def _body_core_meta_for_video(v: Path, *, backend: str, pose_variant: str) -> di
         _landmarks, _valid_mask, source_meta = extract_yolo_landmark_series(v)
         return meta_for_backend(backend, source_meta, pose_variant=pose_variant) | {
             key: source_meta[key]
-            for key in ("multi_person_detected", "max_persons", "multi_person_frames", "gate_status", "gate_note")
+            for key in (
+                "multi_person_detected",
+                "max_persons",
+                "multi_person_frames",
+                "gate_status",
+                "gate_note",
+            )
             if key in source_meta
         }
 
@@ -251,7 +290,9 @@ def _body_core_meta_for_video(v: Path, *, backend: str, pose_variant: str) -> di
     return meta_for_backend(backend, source_meta, pose_variant=pose_variant)
 
 
-def _run_unvalidated_body_core_batch(*, videos: list[Path], out_dir: Path, args, backend: str) -> None:
+def _run_unvalidated_body_core_batch(
+    *, videos: list[Path], out_dir: Path, args, backend: str
+) -> None:
     rows: list[dict[str, Any]] = []
     full_jsonl = out_dir / "tech_report_full.jsonl"
     full_f = full_jsonl.open("w", encoding="utf-8") if args.full else None
@@ -285,7 +326,7 @@ def _run_unvalidated_body_core_batch(*, videos: list[Path], out_dir: Path, args,
             full_f.close()
 
     csv_path = out_dir / "tech_report.csv"
-    _write_rows_csv(csv_path, rows)
+    write_dict_csv(csv_path, rows)
 
     print(f"Saved report: {csv_path}")
     if args.full:

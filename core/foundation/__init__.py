@@ -10,6 +10,7 @@ from core.foundation.atomic_io import (
     atomic_write_text,
     replace_file,
 )
+from core.foundation.csv_io import write_dict_csv
 from core.foundation.epoch import Epoch
 from core.foundation.geometry import (
     angle_deg,
@@ -28,7 +29,7 @@ from core.foundation.host import (
 )
 from core.foundation.memory import PagingCounter, memory_snapshot
 from core.foundation.power import power_status
-from core.foundation.paths import models_dir, outputs_dir, repo_root, templates_dir
+from core.foundation.paths import bundle_root, models_dir, outputs_dir, repo_root, templates_dir
 from core.foundation.prefs import (
     CAMERA_SELECTION,
     EXAM_EMPTY_HOLD_S,
@@ -103,6 +104,7 @@ __all__ = [
     "atomic_write_bytes",
     "atomic_write_json",
     "atomic_write_text",
+    "bundle_root",
     "contiguous_runs",
     "diag",
     "distance",
@@ -143,4 +145,5 @@ __all__ = [
     "volume_info",
     "UnbufferedReader",
     "system_cpu_times",
+    "write_dict_csv",
 ]

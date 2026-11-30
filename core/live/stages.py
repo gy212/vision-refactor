@@ -6,12 +6,12 @@ runner 在自己的线程里依次调用，stage 之间只通过 ``FramePacket``
 不在 ``process`` 里推理，而是由 runner 经 ``submit``/``take`` 投递与按序取回。站位检测不在逐帧 stage 里，
 由 ``live/presence.py`` 的采样线程按时间采样（D-30）。
 """
+
 from __future__ import annotations
 
+import logging
 from dataclasses import dataclass, field
 from typing import Callable, Protocol
-
-import numpy as np
 
 from core.evaluation import MatchResult, OnlineActionMatcher, load_template_library
 from core.foundation.paths import models_dir, templates_dir
@@ -30,9 +30,9 @@ from core.pose import (
 )
 from core.live.config import LiveControls, SessionConfig
 
+_logger = logging.getLogger(__name__)
+
 _MATCH_SUFFIXES = ("_正面", "_侧面", "_左侧", "_右侧")
-
-
 
 
 def match_text(result: MatchResult) -> str:
@@ -52,7 +52,7 @@ class FramePacket:
     index: int
     frames: FrameSet
     timestamp_ms: int = 0
-    captured_at_ns: int = 0          # 主路采集时刻（``capture_clock_ns``）
+    captured_at_ns: int = 0  # 主路采集时刻（``capture_clock_ns``）
     pose: dict[str, object] = field(default_factory=dict)
     hands: dict[str, list] = field(default_factory=dict)
     drawn_pose: dict[str, object] = field(default_factory=dict)
@@ -113,8 +113,10 @@ class PoseStage:
         if cfg.parallel:
             self._parallel = ParallelPoseEngine(
                 pipeline_factory=default_pipeline_factory(
-                    models_dir=directory, pose_variant=cfg.pose_variant,
-                    enable_hands=cfg.enable_hands, delegate=cfg.delegate,
+                    models_dir=directory,
+                    pose_variant=cfg.pose_variant,
+                    enable_hands=cfg.enable_hands,
+                    delegate=cfg.delegate,
                 ),
                 workers=cfg.workers,
                 drop_when_full=not cfg.is_file,
@@ -123,8 +125,10 @@ class PoseStage:
             self._parallel.start()
             return
         spec = EngineSpec(
-            pose_variant=cfg.pose_variant, running_mode="video",
-            enable_hands=cfg.enable_hands, delegate=cfg.delegate,
+            pose_variant=cfg.pose_variant,
+            running_mode="video",
+            enable_hands=cfg.enable_hands,
+            delegate=cfg.delegate,
         )
         for role in self._roles:
             self._engines[role] = create_engine(spec, models_dir=directory)
@@ -148,7 +152,7 @@ class PoseStage:
             try:
                 engine.close()
             except Exception:
-                pass
+                _logger.warning("关闭姿态推理引擎失败", exc_info=True)
         self._engines = {}
 
 
@@ -163,7 +167,9 @@ class SmoothStage:
 
     def process(self, packet: FramePacket, ctx: StageContext) -> FramePacket:
         for role, pose in packet.pose.items():
-            packet.drawn_pose[role] = self._smoothers[role].feed(pose, timestamp_ms=packet.timestamp_ms)
+            packet.drawn_pose[role] = self._smoothers[role].feed(
+                pose, timestamp_ms=packet.timestamp_ms
+            )
         return packet
 
     def close(self) -> None:
@@ -185,6 +191,7 @@ class OnlineMatchStage:
             templates = load_template_library(templates_dir() / "online")
             self._matcher = OnlineActionMatcher(templates, on_result) if templates else None
         except Exception:
+            _logger.warning("加载在线动作模板库失败，已禁用实时动作识别", exc_info=True)
             self._matcher = None
 
     def process(self, packet: FramePacket, ctx: StageContext) -> FramePacket:
@@ -236,7 +243,7 @@ class RoiStage:
             try:
                 draw_roi(packet.out[ctx.config.roles[0]], settings.roi)
             except Exception:
-                pass
+                _logger.debug("绘制站位 ROI 叠加框失败", exc_info=True)
         return packet
 
     def close(self) -> None:
@@ -253,7 +260,9 @@ class OverlayStage:
         primary = ctx.config.roles[0]
         frame = packet.out[primary]
         if ctx.config.hud == "cli":
-            draw_cli_hud(frame, packet.actions.get(primary, []), ctx.fps_text, hint=ctx.config.hud_hint)
+            draw_cli_hud(
+                frame, packet.actions.get(primary, []), ctx.fps_text, hint=ctx.config.hud_hint
+            )
         else:
             draw_tk_hud(frame, ctx.fps_text, hint=ctx.config.hud_hint)
         return packet

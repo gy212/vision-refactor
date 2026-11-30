@@ -23,20 +23,12 @@ from core.pose.normalize import normalize_pose_xy_v3
 from core.pose.validity import DEFAULT_VALID_CONF_THR, MEDIAPIPE_VALIDITY_POLICY
 from core.services.preview import export_match_preview
 from core.services.template_quality import (
-    MIN_CORE_VALID_RATIO,
-    MIN_DETECTED_RATIO,
-    MIN_TEMPLATE_FRAMES,
-    VIEW_SUFFIXES,
-    RecordingPair,
     TemplateAutoCropAnalysis,
     TemplateAutoCropReviewRequired,
-    TemplateQualityError,
     TemplateQualityReport,
     analyze_template_auto_crop,
     assess_template_quality,
-    discover_recording_videos,
     planned_template_paths,
-    sanitize_action_name,
     validate_frame_bounds,
 )
 
@@ -151,9 +143,7 @@ def _build_template_meta(
         "feature_layout": POSE33_V3.name,
         "running_mode": "video",
         "cfg": asdict(
-            EngineSpec(
-                pose_variant=pose_variant, running_mode="video", enable_hands=False
-            )
+            EngineSpec(pose_variant=pose_variant, running_mode="video", enable_hands=False)
         ),
         # 模板 metadata 扩展（YOLO 迁移 S1 / Issue #6）：增量字段，向后兼容。
         "backend": "mediapipe",
@@ -231,9 +221,7 @@ def create_template_from_video(
     video_path = Path(video_path)
     out_dir = templates_dir()
     resolved_out = (
-        Path(out_path)
-        if out_path
-        else (out_dir / f"{video_path.stem}_{pose_variant}.npz")
+        Path(out_path) if out_path else (out_dir / f"{video_path.stem}_{pose_variant}.npz")
     )
     if not overwrite and resolved_out.exists():
         raise FileExistsError(f"模板文件已存在：{resolved_out}")
@@ -298,9 +286,7 @@ def _stage_npz_and_previews(
         tmp_npz = temporary_sibling(target)
         tmp_cleanup.append(tmp_npz)
         with open(tmp_npz, "wb") as fh:
-            np.savez_compressed(
-                fh, features=seg_feats, meta=np.array(meta, dtype=object)
-            )
+            np.savez_compressed(fh, features=seg_feats, meta=np.array(meta, dtype=object))
         commit_pairs.append((tmp_npz, target))
 
     for _view, video_path, target, _sf, _m, _q, start_i, end_i, _fps in staged:
@@ -414,9 +400,7 @@ def create_template_pair(
     if start_s is not None and end_s is not None and float(start_s) > float(end_s):
         raise ValueError(f"起始时间 {start_s:.2f}s 不能大于结束时间 {end_s:.2f}s")
 
-    paths = planned_template_paths(
-        action_name, views=list(videos.keys()), out_dir=out_dir
-    )
+    paths = planned_template_paths(action_name, views=list(videos.keys()), out_dir=out_dir)
     if not overwrite:
         for target in paths.values():
             if target.exists():
@@ -427,20 +411,23 @@ def create_template_pair(
         if stop_evt is not None and stop_evt.is_set():
             raise InterruptedError("姿态特征提取已取消")
         video_path = Path(raw_video)
-        bounds_fn = lambda n_frames, fps, v=view: _pair_frame_bounds(
-            view=v,
-            n_frames=n_frames,
-            fps=fps,
-            start_s=start_s,
-            end_s=end_s,
-            frame_ranges=frame_ranges,
-        )
+
+        def _bounds(n_frames: int, fps: float, v: str = view) -> tuple[int, int]:
+            return _pair_frame_bounds(
+                view=v,
+                n_frames=n_frames,
+                fps=fps,
+                start_s=start_s,
+                end_s=end_s,
+                frame_ranges=frame_ranges,
+            )
+
         seg_feats, meta, quality, start_i, end_i, fps = _prepare_template_payload(
             video_path,
             pose_variant=pose_variant,
             auto_crop=False,
             validate_quality=True,
-            bounds_fn=bounds_fn,
+            bounds_fn=_bounds,
             progress_cb=progress_cb,
             stop_evt=stop_evt,
         )

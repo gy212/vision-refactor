@@ -8,7 +8,7 @@ import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from analysis import calibrate_body_core, spike_yolo_baseline  # noqa: E402
+from analysis import calibrate_body_core, yolo_report  # noqa: E402
 
 
 REQUIRED_YOLO_METADATA = {
@@ -22,8 +22,10 @@ REQUIRED_YOLO_METADATA = {
 }
 
 
-def test_spike_yolo_records_and_keypoint_export_include_authorization_metadata(tmp_path: Path) -> None:
-    mp_run = spike_yolo_baseline.BackendRun(
+def test_spike_yolo_records_and_keypoint_export_include_authorization_metadata(
+    tmp_path: Path,
+) -> None:
+    mp_run = yolo_report.BackendRun(
         backend="mediapipe",
         model_name="pose_full",
         n_frames=1,
@@ -34,7 +36,7 @@ def test_spike_yolo_records_and_keypoint_export_include_authorization_metadata(t
         track_ids=[None],
         boxes_xywh_norm=[None],
     )
-    yolo_run = spike_yolo_baseline.BackendRun(
+    yolo_run = yolo_report.BackendRun(
         backend="yolo",
         model_name="yolo26n-pose.pt",
         n_frames=1,
@@ -47,12 +49,12 @@ def test_spike_yolo_records_and_keypoint_export_include_authorization_metadata(t
         extra={"calibration_status": "validated"},
     )
 
-    frame_export = spike_yolo_baseline._frame_export(yolo_run, 0)
+    frame_export = yolo_report.frame_export(yolo_run, 0)
     for key, value in REQUIRED_YOLO_METADATA.items():
         assert frame_export[key] == value
 
     jsonl_path = tmp_path / "spike_keypoints.jsonl"
-    spike_yolo_baseline._append_keypoints_jsonl(jsonl_path, tmp_path / "sample.mp4", mp_run, yolo_run)
+    yolo_report.append_keypoints_jsonl(jsonl_path, tmp_path / "sample.mp4", mp_run, yolo_run)
     assert '"score_authorized":false' in jsonl_path.read_text(encoding="utf-8")
     assert '"calibration_status":"unvalidated"' in jsonl_path.read_text(encoding="utf-8")
 
@@ -72,7 +74,7 @@ def test_spike_yolo_records_and_keypoint_export_include_authorization_metadata(t
         "cross_backend_body_core_diff": {"median_diff": 0, "p90_diff": 0},
     }
     csv_path = tmp_path / "spike.csv"
-    spike_yolo_baseline._write_csv(csv_path, [rec])
+    yolo_report.write_spike_csv(csv_path, [rec])
     rows = list(csv.DictReader(csv_path.open(encoding="utf-8-sig")))
     assert rows[0]["yolo_backend"] == "yolo"
     assert rows[0]["yolo_score_authorized"] == "False"
@@ -111,8 +113,10 @@ def test_calibration_outputs_include_yolo_authorization_metadata(tmp_path: Path)
             **{f"yolo_{key}": value for key, value in meta.items()},
         }
     ]
+    from core.foundation import write_dict_csv
+
     csv_path = tmp_path / "calibration_pairwise.csv"
-    calibrate_body_core._write_csv(csv_path, rows)
+    write_dict_csv(csv_path, rows)
     exported = list(csv.DictReader(csv_path.open(encoding="utf-8-sig")))
     assert exported[0]["yolo_backend"] == "yolo"
     assert exported[0]["yolo_score_authorized"] == "False"
@@ -131,7 +135,7 @@ def test_calibration_outputs_include_yolo_authorization_metadata(tmp_path: Path)
         }
     ]
     gate_csv_path = tmp_path / "calibration_multi_person_gate.csv"
-    calibrate_body_core._write_csv(gate_csv_path, gate_rows)
+    write_dict_csv(gate_csv_path, gate_rows)
     gate_exported = list(csv.DictReader(gate_csv_path.open(encoding="utf-8-sig")))
     assert gate_exported[0]["yolo_backend"] == "yolo"
     assert gate_exported[0]["yolo_score_authorized"] == "False"

@@ -1,10 +1,12 @@
 # -*- coding: utf-8 -*-
 """业务流程层（L5）的公共 API：命令词表、到位录制周期、考试与学生练习流程、命令执行、事件路由、运行模式与片段计划。"""
+
 from core.workflows.announcer import Announcer
 from core.workflows.commands import Command, CommandKind
 from core.workflows.exam import (
     BEGIN_FAILED_MESSAGE,
     EXAM_CLOSE_BUDGET_S,
+    IDLE_PHASES,
     IMPORT_HEADERS,
     ClipResult,
     ExamCandidate,
@@ -65,6 +67,7 @@ __all__ = [
     "ExamScorebook",
     "ExamSession",
     "ExamSessionConfig",
+    "IDLE_PHASES",
     "IMPORT_HEADERS",
     "Mode",
     "ModeManager",

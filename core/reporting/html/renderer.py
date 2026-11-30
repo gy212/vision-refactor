@@ -1,19 +1,24 @@
 # -*- coding: utf-8 -*-
 """学生练习图文报告的渲染器：报告模型 + ``templates/`` 下的 HTML 模板 → 自包含的单文件离线报告。
 
-不发起任何外部请求；所有动态文字经 ``safe_clean`` 脱敏与转义；证据帧以有界数量、有界尺寸的
-Base64 JPEG 内嵌；样式表含 A4 打印规则。模板用 ``string.Template`` 的 ``${名字}`` 占位。
+不发起任何外部请求；所有动态文字经 ``safe_clean`` 脱敏与转义；证据帧默认按问题完整内嵌正侧代表画面
+（按 ``max_image_edge`` 缩略编码为 Base64 JPEG，传入 ``max_images`` 时按公共优先级限额）；
+样式表含 A4 打印规则。模板用 ``string.Template`` 的 ``${名字}`` 占位。
 """
 
 from __future__ import annotations
 
+import logging
 from functools import lru_cache
 from pathlib import Path
 from string import Template
 
+from core.media import VIEW_LABELS
 from core.reporting.evidence import (
+    annotate_evidence_frame,
     extract_evidence_frame,
     frame_to_data_uri,
+    iter_evidence_raw_frames,
     resolve_record_video_path,
 )
 from core.reporting.evidence_selection import (
@@ -27,24 +32,24 @@ from core.reporting.html.sanitize import safe_clean, safe_float
 from core.reporting.html.timeline import generate_phase_timeline_svg
 from core.reporting.issue_groups import group_action_issues
 from core.reporting.timing_diagnostics import format_timing_diagnostics
-from core.reporting.practice_model import (
+from core.reporting.practice_model import build_report_model
+from core.reporting.practice_types import (
+    REVIEW_LABELS,
     NormalizedCheck,
     NormalizedReportModel,
-    build_report_model,
     format_local_datetime,
+    parse_nonneg_int,
 )
 
+_logger = logging.getLogger(__name__)
 _TEMPLATE_DIR = Path(__file__).resolve().parent / "templates"
+_DEFAULT_EXTRACT_EVIDENCE_FRAME = extract_evidence_frame
 
 
 @lru_cache(maxsize=None)
 def _template(name: str) -> Template:
     """读取模板；去掉结尾换行，并把 CRLF 统一成 LF（Windows 检出可能转换行尾）。"""
-    text = (
-        (_TEMPLATE_DIR / f"{name}.html")
-        .read_text(encoding="utf-8")
-        .replace("\r\n", "\n")
-    )
+    text = (_TEMPLATE_DIR / f"{name}.html").read_text(encoding="utf-8").replace("\r\n", "\n")
     return Template(text[:-1] if text.endswith("\n") else text)
 
 
@@ -53,7 +58,7 @@ def _fill(template: str, /, **values: object) -> str:
 
 
 class _EvidenceEmbedder:
-    """按报告的数量与尺寸上限截取证据帧；同一视角、帧号、高亮关节只截一次。"""
+    """按报告尺寸上限（及可选数量上限）截取证据帧；按每路视频唯一帧号升序单趟流式解码并复用原帧。"""
 
     def __init__(
         self,
@@ -61,7 +66,7 @@ class _EvidenceEmbedder:
         model: NormalizedReportModel,
         history_root: Path | None,
         max_image_edge: int,
-        max_images: int,
+        max_images: int | None,
     ) -> None:
         self._videos = record.get("videos", {})
         self._model = model
@@ -69,13 +74,110 @@ class _EvidenceEmbedder:
         self._max_edge = max_image_edge
         self._max_images = max_images
         self._embedded = 0
+        self._video_paths: dict[str, Path | None] = {}
         self._cache: dict[tuple[str, int, tuple[int, ...]], str] = {}
+        self._failed_frames: set[tuple[str, int]] = set()
+        self._failed_keys: set[tuple[str, int, tuple[int, ...]]] = set()
         self._prepared: dict[EvidenceSelection, tuple[str | None, str]] = {}
 
     @property
     def catalog(self) -> dict[str, dict]:
         """保存的共享画面目录。"""
         return self._model.evidence_catalog
+
+    def _video_path(self, view: str) -> Path | None:
+        if self._root is None:
+            return None
+        if view not in self._video_paths:
+            self._video_paths[view] = resolve_record_video_path(
+                self._root, self._model.header.record_id, view, self._videos
+            )
+        return self._video_paths[view]
+
+    def _collect_prefetch_batch(
+        self, selections: list[EvidenceSelection]
+    ) -> list[tuple[EvidenceSelection, dict, str, int, Path]]:
+        batch: list[tuple[EvidenceSelection, dict, str, int, Path]] = []
+        pending_keys: set[tuple[str, int, tuple[int, ...]]] = set()
+        limit = None if self._max_images is None else self._max_images - self._embedded
+        if limit is not None and limit <= 0:
+            return batch
+        for selected in selections:
+            if selected in self._prepared:
+                continue
+            ev_data = self._model.evidence_catalog.get(selected.ref)
+            if not ev_data:
+                continue
+            view = str(ev_data.get("view", "front"))
+            frame_idx = parse_nonneg_int(ev_data.get("frame", 0))
+            if frame_idx is None:
+                caption = evidence_caption(selected, ev_data)
+                self._prepared[selected] = (None, f"{caption}（截帧解码失败）")
+                continue
+            cache_key = (view, frame_idx, selected.highlight_joints)
+            if (
+                cache_key in self._cache
+                or cache_key in self._failed_keys
+                or (view, frame_idx) in self._failed_frames
+            ):
+                continue
+            if limit is not None and cache_key not in pending_keys and len(pending_keys) >= limit:
+                break
+            video_path = self._video_path(view)
+            if not video_path:
+                caption = evidence_caption(selected, ev_data)
+                self._prepared[selected] = (None, f"{caption}（原录像文件不可用）")
+                continue
+            if not video_path.is_file() or video_path.is_symlink():
+                self._failed_frames.add((view, frame_idx))
+                continue
+            pending_keys.add(cache_key)
+            batch.append((selected, ev_data, view, frame_idx, video_path))
+        return batch
+
+    def _prefetch_batch(self, batch: list[tuple[EvidenceSelection, dict, str, int, Path]]) -> None:
+        grouped: dict[Path, dict[int, list[tuple[EvidenceSelection, dict, str, int]]]] = {}
+        for selected, ev_data, view, frame_idx, video_path in batch:
+            grouped.setdefault(video_path, {}).setdefault(frame_idx, []).append(
+                (selected, ev_data, view, frame_idx)
+            )
+        for video_path, by_pos in grouped.items():
+            decoded_positions: set[int] = set()
+            for pos, raw_bgr in iter_evidence_raw_frames(video_path, sorted(by_pos)):
+                decoded_positions.add(pos)
+                for selected, ev_data, view, frame_idx in by_pos[pos]:
+                    cache_key = (view, frame_idx, selected.highlight_joints)
+                    if cache_key in self._cache:
+                        continue
+                    if self._max_images is not None and self._embedded >= self._max_images:
+                        continue
+                    try:
+                        annotated = annotate_evidence_frame(
+                            raw_bgr,
+                            landmarks=ev_data.get("landmarks"),
+                            valid_mask=ev_data.get("validMask"),
+                            highlight_joints=(
+                                set(selected.highlight_joints)
+                                if selected.highlight_joints
+                                else None
+                            ),
+                        )
+                        self._cache[cache_key] = frame_to_data_uri(
+                            annotated, max_edge=self._max_edge
+                        )
+                        self._embedded += 1
+                    except Exception:
+                        _logger.debug(
+                            "绘制或编码证据帧失败：%s frame=%s",
+                            video_path,
+                            frame_idx,
+                            exc_info=True,
+                        )
+                        self._failed_keys.add(cache_key)
+            for pos, entries in by_pos.items():
+                if pos not in decoded_positions:
+                    for _, _, view, frame_idx in entries:
+                        self._failed_frames.add((view, frame_idx))
 
     def data_uri(self, selected: EvidenceSelection) -> tuple[str | None, str]:
         """证据帧的 data URI 与图注；截不到时 URI 为 None，图注说明原因。"""
@@ -87,19 +189,21 @@ class _EvidenceEmbedder:
         caption = evidence_caption(selected, ev_data)
         if self._root is None:
             return None, f"{caption}（未指定历史目录，跳过截帧）"
-        view = ev_data.get("view", "front")
-        frame_idx = ev_data.get("frame", 0)
+        view = str(ev_data.get("view", "front"))
+        frame_idx = parse_nonneg_int(ev_data.get("frame", 0))
+        if frame_idx is None:
+            return None, f"{caption}（截帧解码失败）"
         highlight_joints = selected.highlight_joints
         cache_key = (view, frame_idx, highlight_joints)
         if cache_key in self._cache:
             return self._cache[cache_key], caption
-        if self._embedded >= self._max_images:
-            return None, f"{caption}（图片数量已达上限，本阶段此机位图片已省略）"
-        video_path = resolve_record_video_path(
-            self._root, self._model.header.record_id, view, self._videos
-        )
+        if (view, frame_idx) in self._failed_frames or cache_key in self._failed_keys:
+            return None, f"{caption}（截帧解码失败）"
+        video_path = self._video_path(view)
         if not video_path:
             return None, f"{caption}（原录像文件不可用）"
+        if self._max_images is not None and self._embedded >= self._max_images:
+            return None, f"{caption}（图片数量已达上限，本阶段此机位图片已省略）"
         try:
             frame = extract_evidence_frame(
                 video_path,
@@ -109,16 +213,27 @@ class _EvidenceEmbedder:
                 highlight_joints=set(highlight_joints) if highlight_joints else None,
             )
             if frame is None:
+                self._failed_frames.add((view, frame_idx))
                 return None, f"{caption}（截帧解码失败）"
             data_uri = frame_to_data_uri(frame, max_edge=self._max_edge)
         except Exception:
+            _logger.debug("提取或编码证据帧失败：%s frame=%s", video_path, frame_idx, exc_info=True)
+            self._failed_keys.add(cache_key)
             return None, f"{caption}（截帧解码失败）"
         self._cache[cache_key] = data_uri
         self._embedded += 1
         return data_uri, caption
 
     def prepare(self, selections: list[EvidenceSelection]) -> None:
-        """按公共选图顺序分配整份报告的名额，卡片排版不再决定图片优先级。"""
+        """按公共选图顺序分配整份报告的名额，并按视频单趟升序批量取帧复用原帧。"""
+        if self._root is not None and extract_evidence_frame is _DEFAULT_EXTRACT_EVIDENCE_FRAME:
+            while True:
+                batch = self._collect_prefetch_batch(selections)
+                if not batch:
+                    break
+                self._prefetch_batch(batch)
+                if self._max_images is None or self._embedded >= self._max_images:
+                    break
         for selected in selections:
             self._prepared[selected] = self.data_uri(selected)
 
@@ -139,15 +254,13 @@ def _count_pills(model: NormalizedReportModel) -> str:
             f"{status_icon('unable', 16)} 暂无法判断：<strong>{counts.unable_count}</strong>项",
         ),
     ]
-    lines = [
-        _fill("count_pill", css_class=cls, content=content) for cls, content in pills
-    ]
+    lines = [_fill("count_pill", css_class=cls, content=content) for cls, content in pills]
     # 没有撤销项时保留一个空行，与旧版逐行拼接的输出逐字节一致
     lines.append(
         _fill(
             "count_pill",
             css_class="count-pill pill-revoked",
-            content=f"{status_icon('revoked', 16)} 教师已撤销：<strong>{counts.revoked_count}</strong>项",
+            content=f"{status_icon('revoked', 16)} {REVIEW_LABELS['revoked']}：<strong>{counts.revoked_count}</strong>项",
         )
         if counts.revoked_count > 0
         else ""
@@ -167,9 +280,7 @@ def _evidence_grid(check: NormalizedCheck, embedder: _EvidenceEmbedder) -> str:
     for selected in select_evidence(check, embedder.catalog):
         data_uri, caption = embedder.data_uri(selected)
         if data_uri:
-            boxes.append(
-                _fill("evidence_image", src=data_uri, caption=safe_clean(caption))
-            )
+            boxes.append(_fill("evidence_image", src=data_uri, caption=safe_clean(caption)))
         else:
             boxes.append(_fill("evidence_placeholder", caption=safe_clean(caption)))
     return _fill("evidence_grid", boxes="\n".join(boxes))
@@ -179,18 +290,13 @@ def _issue_details(check: NormalizedCheck) -> str:
     lines = []
     for member in check.members:
         review = member.review_display or "待教师复核"
-        lines.append(
-            f"<div>{safe_clean(member.phase_label)}：{safe_clean(review)}</div>"
-        )
+        lines.append(f"<div>{safe_clean(member.phase_label)}：{safe_clean(review)}</div>")
     if check.measurements_summary:
         lines.extend(
-            f"<div>{safe_clean(line)}</div>"
-            for line in check.measurements_summary.split("\n")
+            f"<div>{safe_clean(line)}</div>" for line in check.measurements_summary.split("\n")
         )
     if check.audit_logs:
-        lines.append(
-            '<div style="margin-top: 8px; font-weight: 600;">复核历史记录：</div>'
-        )
+        lines.append('<div style="margin-top: 8px; font-weight: 600;">复核历史记录：</div>')
         for audit in check.audit_logs:
             decision = "已确认" if audit.get("after") == "confirmed" else "已撤销"
             when = safe_clean(format_local_datetime(audit.get("at", "")))
@@ -198,9 +304,7 @@ def _issue_details(check: NormalizedCheck) -> str:
                 f"<div>• {when} 由 {safe_clean(audit.get('teacher'))} 复核为「{decision}」；"
                 f"原因：{safe_clean(audit.get('reason'))}</div>"
             )
-    return _fill(
-        "issue_details", lines="".join(f"\n            {line}" for line in lines)
-    )
+    return _fill("issue_details", lines="".join(f"\n            {line}" for line in lines))
 
 
 def _issue_card(idx: int, check: NormalizedCheck, embedder: _EvidenceEmbedder) -> str:
@@ -210,7 +314,7 @@ def _issue_card(idx: int, check: NormalizedCheck, embedder: _EvidenceEmbedder) -
     if check.measurements_summary or check.audit_logs or check.members:
         extras.append(_issue_details(check))
     review_badge = (
-        '<span class="issue-tag tag-confirmed">教师已确认</span>'
+        f'<span class="issue-tag tag-confirmed">{REVIEW_LABELS["confirmed"]}</span>'
         if check.review == "confirmed"
         else '<span class="issue-tag tag-pending">待教师复核</span>'
     )
@@ -229,9 +333,7 @@ def _issue_card(idx: int, check: NormalizedCheck, embedder: _EvidenceEmbedder) -
     )
 
 
-def _candidate_section(
-    model: NormalizedReportModel, embedder: _EvidenceEmbedder
-) -> str:
+def _candidate_section(model: NormalizedReportModel, embedder: _EvidenceEmbedder) -> str:
     issues = group_action_issues(model.candidate_checks, model.header.action)
     if issues:
         cards = "\n".join(_issue_card(i, c, embedder) for i, c in enumerate(issues, 1))
@@ -263,9 +365,7 @@ def _incomplete_details(check: NormalizedCheck, embedder: _EvidenceEmbedder) -> 
     )
 
 
-def _status_sections(
-    model: NormalizedReportModel, embedder: _EvidenceEmbedder
-) -> list[str]:
+def _status_sections(model: NormalizedReportModel, embedder: _EvidenceEmbedder) -> list[str]:
     """暂无法判断、已检查未发现、教师已撤销三个折叠区，各自只在有项目时输出。"""
     sections = []
     if model.unable_checks:
@@ -311,16 +411,15 @@ def _status_sections(
             for c in model.revoked_checks
         ]
         sections.append(
-            _fill(
-                "revoked_section", count=len(model.revoked_checks), rows="\n".join(rows)
-            )
+            _fill("revoked_section", count=len(model.revoked_checks), rows="\n".join(rows))
         )
     return sections
 
 
 def _diagnostics_section(model: NormalizedReportModel) -> str:
     lines = []
-    for view, label in [("front", "正面录像"), ("side", "侧面录像")]:
+    for view, name in VIEW_LABELS.items():
+        label = f"{name}录像"
         diag = model.diagnostics.get(view)
         cap = model.capture.get(view, {})
         if not diag and not cap:
@@ -353,7 +452,7 @@ def render_html_report(
     *,
     history_root: Path | None = None,
     max_image_edge: int = 480,
-    max_images: int = 12,
+    max_images: int | None = None,
 ) -> str:
     """Render 100% offline, self-contained single-file HTML graphic report.
 
@@ -361,14 +460,13 @@ def render_html_report(
     - Zero external HTTP/HTTPS requests (no CDN, no web fonts, no external scripts).
     - Strict html.escape(quote=True) on all user and dynamic text.
     - Strips local absolute machine paths.
-    - Embeds Base64 JPEG evidence thumbnails with memory and count limits.
+    - Embeds Base64 JPEG evidence thumbnails for all issues by default (front + side when available),
+      with optional ``max_images`` budget limit and ``max_image_edge`` downsampling.
     - Built-in @media print A4 printable stylesheet.
     """
     model = build_report_model(record)
     header = model.header
-    embedder = _EvidenceEmbedder(
-        record, model, history_root, max_image_edge, max_images
-    )
+    embedder = _EvidenceEmbedder(record, model, history_root, max_image_edge, max_images)
     student_id = safe_clean(header.student_id, "未登记学号")
     time_display = safe_clean(header.created_at_local)
     issues = group_action_issues(model.candidate_checks, model.header.action)

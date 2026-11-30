@@ -8,8 +8,10 @@
 - ``abandon`` 放弃：已打开、还没交出的 writer 立即释放；还在打开的，打开完由打开任务释放（这个 writer 从未写过）。
   交出之后 ``abandon`` 不再释放，所以无论在哪一步放弃都不会漏掉 writer。
 """
+
 from __future__ import annotations
 
+import logging
 import threading
 import time
 from collections.abc import Callable
@@ -19,7 +21,9 @@ from typing import Any
 
 from core.foundation.tasks import CancelToken, TaskGroup
 
-OpenWriter = Callable[[], tuple[Any, Path, str]]   # 打开一路 writer：返回 (writer, 实际路径, 编码)
+_logger = logging.getLogger(__name__)
+
+OpenWriter = Callable[[], tuple[Any, Path, str]]  # 打开一路 writer：返回 (writer, 实际路径, 编码)
 
 
 @dataclass(frozen=True)
@@ -35,15 +39,22 @@ class OpenedWriter:
 def _release(writer: Any) -> None:
     try:
         writer.release()
-    except Exception:  # noqa: BLE001 - 释放失败不影响放弃
-        pass
+    except Exception:
+        _logger.debug("放弃未使用的视频 writer 释放失败", exc_info=True)
 
 
 class WriterOpener:
     """一次后台打开；创建即开始。``take``/``abandon``/``elapsed_s`` 可在任意线程调用。"""
 
-    def __init__(self, open_writer: OpenWriter, tasks: TaskGroup, *, name: str, owner: str,
-                 close_budget_s: float) -> None:
+    def __init__(
+        self,
+        open_writer: OpenWriter,
+        tasks: TaskGroup,
+        *,
+        name: str,
+        owner: str,
+        close_budget_s: float,
+    ) -> None:
         self._open_writer = open_writer
         self._lock = threading.Lock()
         self._done = threading.Event()
@@ -58,14 +69,18 @@ class WriterOpener:
         error: Exception | None = None
         try:
             writer, path, codec = self._open_writer()
-            opened = OpenedWriter(writer, Path(path), str(codec),
-                                  round((time.perf_counter() - self._started) * 1000.0, 1))
+            opened = OpenedWriter(
+                writer,
+                Path(path),
+                str(codec),
+                round((time.perf_counter() - self._started) * 1000.0, 1),
+            )
         except Exception as exc:  # noqa: BLE001 - 打开失败交给 take 的调用方
             error = exc
         finally:
             if opened is None and error is None:
                 error = RuntimeError("打开 writer 的任务异常退出")
-            with self._lock:   # 先记下结果再置位，take 看到"已完成"时结果一定在
+            with self._lock:  # 先记下结果再置位，take 看到"已完成"时结果一定在
                 keep = not self._abandoned
                 self._error = error
                 if keep:

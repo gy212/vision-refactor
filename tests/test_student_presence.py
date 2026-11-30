@@ -1,12 +1,15 @@
 """学生练习经 WorkflowHost 驱动真实 PracticeSession 与 PresenceRecordingCycle；仅替换摄像头、录像落盘和语音设备。"""
+
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
 
-from apps.tk.controllers import practice as practice_mod
-from apps.tk.controllers import recording as recording_mod
+pytest.importorskip("tkinter")
+
+from apps.tk.controllers import practice as practice_mod  # noqa: E402
+from apps.tk.controllers import recording as recording_mod  # noqa: E402
 from core.foundation import prefs as user_prefs
 from core.live import PresenceSample, RunningInfo, SessionEvent
 from tests.tk_app_doubles import practice_app as _practice_app
@@ -21,7 +24,7 @@ def practice_app(root, monkeypatch, *, ready=True):
     def begin(_intent=None, on_confirm=None):
         app.recording.service.state = "recording"
         segment = SimpleNamespace(segment_id="record_1", directory=Path("record_1"))
-        if on_confirm is not None:   # 两路写出首帧的确认（真实录制经 Tk 线程回送）
+        if on_confirm is not None:  # 两路写出首帧的确认（真实录制经 Tk 线程回送）
             on_confirm(segment, None)
         return segment
 
@@ -31,18 +34,23 @@ def practice_app(root, monkeypatch, *, ready=True):
     app.recording.begin = begin
     app.recording.end = end
     monkeypatch.setattr(recording_mod, "is_installed", lambda _model: True)
-    user_prefs.PreferenceStore().set(user_prefs.EXAM_ROI, (.3, .2, .7, .9))
+    user_prefs.PreferenceStore().set(user_prefs.EXAM_ROI, (0.3, 0.2, 0.7, 0.9))
     monkeypatch.setattr(practice_mod.time, "monotonic", lambda: 100.0)
     return app
 
 
 def occupancy(app, present, now):
-    app.session.handle(SessionEvent("presence", app.session.live.token, PresenceSample(present, now)))
+    app.session.handle(
+        SessionEvent("presence", app.session.live.token, PresenceSample(present, now))
+    )
 
 
 def _buttons(app):
     block = app.window.practice
-    return {name: str(getattr(block, name).cget("state")) for name in ("start_btn", "end_btn", "judge_btn")}
+    return {
+        name: str(getattr(block, name).cget("state"))
+        for name in ("start_btn", "end_btn", "judge_btn")
+    }
 
 
 def test_cold_start_requests_student_format_without_blind_release(root, monkeypatch):
@@ -66,7 +74,7 @@ def test_wait_enter_record_leave_and_rearm(root, monkeypatch):
     app = practice_app(root, monkeypatch)
     app.practice.start()
     occ = app.controls.occupancy.get()
-    assert occ.roi == (.3, .2, .7, .9)
+    assert occ.roi == (0.3, 0.2, 0.7, 0.9)
     assert "practice" in occ.armed_by
     assert app.recording.state == "idle"
     assert _buttons(app) == {"start_btn": "disabled", "end_btn": "normal", "judge_btn": "disabled"}
@@ -108,7 +116,9 @@ def test_wait_enter_record_leave_and_rearm(root, monkeypatch):
 
 
 @pytest.mark.parametrize("cancel", [False, True])
-def test_camera_ready_only_arms_detection_and_cancel_blocks_late_callback(root, monkeypatch, cancel):
+def test_camera_ready_only_arms_detection_and_cancel_blocks_late_callback(
+    root, monkeypatch, cancel
+):
     app = practice_app(root, monkeypatch, ready=False)
     app.practice.start()
     assert app.practice.practice.waiting and app.practice.practice.presence.phase == "idle"
@@ -153,8 +163,11 @@ def test_failed_recording_does_not_announce_or_retry(root, monkeypatch):
 
 def test_windows_announcer_launches_without_console(monkeypatch):
     from core.workflows import announcer
+
     calls = []
-    monkeypatch.setattr(announcer.subprocess, "run", lambda *args, **kwargs: calls.append((args, kwargs)))
+    monkeypatch.setattr(
+        announcer.subprocess, "run", lambda *args, **kwargs: calls.append((args, kwargs))
+    )
     monkeypatch.setattr(announcer.sys, "platform", "win32")
     monkeypatch.setattr(announcer.subprocess, "CREATE_NO_WINDOW", 0x08000000, raising=False)
     announcer._default_windows_speak("开始'测试")

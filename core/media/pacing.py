@@ -14,15 +14,15 @@
 且不推采集于边界之后的帧（推了就会写出边界之后的输出槽）。暂停期间推入的帧只作为继续时的首帧候选，
 采集于继续边界之后的会在 ``resume`` 时补推。
 """
+
 from __future__ import annotations
 
 import math
 from collections import deque
 from dataclasses import dataclass, field
 
-from core.media.frames import CapturedFrame
+from core.media.frames import NS_PER_S, CapturedFrame
 
-NS_PER_S = 1_000_000_000
 PAUSED_BUFFER = 64  # 暂停中保留的源帧数：继续边界之后才处理到的帧在继续时补推
 
 
@@ -30,12 +30,12 @@ PAUSED_BUFFER = 64  # 暂停中保留的源帧数：继续边界之后才处理�
 class TimelineStats:
     """一路录像的采集统计（写进 ``capture.json``）：录制区间内的源帧、输出槽、重复与跳过、最大源帧间隔。"""
 
-    source_frames: int = 0       # 录制区间内收到的源帧，加上被用作区间首帧的边界前源帧
-    used_frames: int = 0         # 至少写进一个输出槽的源帧
-    slots: int = 0               # 输出帧数
-    repeated_slots: int = 0      # 与上一槽是同一源帧的输出槽（补帧）
-    skipped_frames: int = 0      # 收到但没写进任何槽的源帧（快于输出帧率时）
-    max_source_gap_ns: int = 0   # 同一录制区间内相邻源帧的最大间隔
+    source_frames: int = 0  # 录制区间内收到的源帧，加上被用作区间首帧的边界前源帧
+    used_frames: int = 0  # 至少写进一个输出槽的源帧
+    slots: int = 0  # 输出帧数
+    repeated_slots: int = 0  # 与上一槽是同一源帧的输出槽（补帧）
+    skipped_frames: int = 0  # 收到但没写进任何槽的源帧（快于输出帧率时）
+    max_source_gap_ns: int = 0  # 同一录制区间内相邻源帧的最大间隔
 
     def as_dict(self) -> dict[str, int]:
         return {
@@ -59,10 +59,10 @@ class Run:
 @dataclass
 class _State:
     runs: list[Run] = field(default_factory=list)
-    output_offset_ns: float = 0.0     # 当前区间开始时已经过的输出时间
+    output_offset_ns: float = 0.0  # 当前区间开始时已经过的输出时间
     held: CapturedFrame | None = None  # 已收到、可能还要填后面槽的最新源帧
     held_used: bool = False
-    held_active: bool = False          # held 是否在录制区间内收到（已计入 source_frames）
+    held_active: bool = False  # held 是否在录制区间内收到（已计入 source_frames）
     last_active_ns: int | None = None  # 当前区间内上一帧源帧的采集时刻
     paused: deque = field(default_factory=lambda: deque(maxlen=PAUSED_BUFFER))  # 暂停中推入的帧
 
@@ -113,11 +113,15 @@ class Timeline:
             raise RuntimeError("只有暂停中的时间轴可以继续")
         candidates = [frame for frame in (*state.paused, seed) if frame is not None]
         before = [frame for frame in candidates if frame.captured_at_ns <= at_ns]
-        after = sorted((frame for frame in state.paused if frame.captured_at_ns > at_ns),
-                       key=lambda frame: frame.captured_at_ns)
+        after = sorted(
+            (frame for frame in state.paused if frame.captured_at_ns > at_ns),
+            key=lambda frame: frame.captured_at_ns,
+        )
         state.paused.clear()
         best = max(before, key=lambda frame: frame.captured_at_ns, default=None)
-        if best is not None and (state.held is None or best.captured_at_ns > state.held.captured_at_ns):
+        if best is not None and (
+            state.held is None or best.captured_at_ns > state.held.captured_at_ns
+        ):
             self._replace_held(best, active=False)
         self._begin_run(at_ns, None)
         out: list[CapturedFrame] = []

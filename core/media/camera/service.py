@@ -7,24 +7,28 @@
 - 接管后每路由一个 ``CaptureReader`` 持续读帧（§8.8），``read`` 只从各路的最新帧槽取帧，不再按顺序直接读设备。
 - 池的生命周期事件写成 ``diag`` 诊断行（``device.state``、``camera.ready``、``camera.error``）。
 """
+
 from __future__ import annotations
 
+import logging
 from typing import Any, Callable, Mapping
 
 from core.foundation import diag
 from core.foundation.tasks import Cancelled, CancelToken, TaskGroup, TaskHandle
 from core.media.camera.devices import CatalogSnapshot, DeviceCatalog
-from core.media.camera.pool import CameraLease, CameraPool
+from core.media.camera.lease import CameraLease
+from core.media.camera.pool import CameraPool
 from core.media.camera.reader import CameraReadError, CaptureReader, FrameQueue
 from core.media.camera.spec import (
     PRIMARY,
     ROLES,
     SECONDARY,
-    CameraWarmupError,
     CameraWarmupStopped,
     CaptureSpec,
 )
 from core.media.frames import CapturedFrame
+
+_logger = logging.getLogger(__name__)
 
 RoleSpecs = Mapping[str, CaptureSpec]
 
@@ -122,13 +126,19 @@ class CameraStream:
         try:
             if self.dual:
                 frames = self._pool.wait_pair(
-                    self._specs[PRIMARY], self._specs[SECONDARY],
-                    timeout=self._ready_timeout, stop_event=stop,
+                    self._specs[PRIMARY],
+                    self._specs[SECONDARY],
+                    timeout=self._ready_timeout,
+                    stop_event=stop,
                 )
             else:
-                frames = (self._pool.wait_one(
-                    self._specs[PRIMARY], timeout=self._ready_timeout, stop_event=stop,
-                ),)
+                frames = (
+                    self._pool.wait_one(
+                        self._specs[PRIMARY],
+                        timeout=self._ready_timeout,
+                        stop_event=stop,
+                    ),
+                )
         except CameraWarmupStopped as exc:
             raise _cancelled(cancel) from exc
         ready = dict(zip(self._specs, frames))
@@ -139,7 +149,8 @@ class CameraStream:
         """模型加载期间的裸帧预览（D-8，单双摄都有）；``after`` 是各路已显示的帧序号，没有更新的帧时返回 None。"""
         if not self.dual:
             frame = self._pool.snapshot_one(
-                self._specs[PRIMARY], after=None if after is None else after[PRIMARY],
+                self._specs[PRIMARY],
+                after=None if after is None else after[PRIMARY],
             )
             return None if frame is None else {PRIMARY: frame}
         cursor = None if after is None else (after[PRIMARY], after[SECONDARY])
@@ -154,20 +165,31 @@ class CameraStream:
         try:
             if self.dual:
                 leases = self._pool.claim_pair(
-                    self._specs[PRIMARY], self._specs[SECONDARY],
-                    timeout=self._claim_timeout, expected_generations=expected, stop_event=stop,
+                    self._specs[PRIMARY],
+                    self._specs[SECONDARY],
+                    timeout=self._claim_timeout,
+                    expected_generations=expected,
+                    stop_event=stop,
                 )
             else:
-                leases = (self._pool.claim_one(
-                    self._specs[PRIMARY], timeout=self._claim_timeout,
-                    expected_generation=None if expected is None else expected[0], stop_event=stop,
-                ),)
+                leases = (
+                    self._pool.claim_one(
+                        self._specs[PRIMARY],
+                        timeout=self._claim_timeout,
+                        expected_generation=None if expected is None else expected[0],
+                        stop_event=stop,
+                    ),
+                )
         except CameraWarmupStopped as exc:
             raise _cancelled(cancel) from exc
         self._leases = dict(zip(self._specs, leases))
         self._readers = {
             role: CaptureReader(
-                role, lease, self._tasks, generation=self._generations.get(role, 0), numbered=self.dual,
+                role,
+                lease,
+                self._tasks,
+                generation=self._generations.get(role, 0),
+                numbered=self.dual,
             )
             for role, lease in self._leases.items()
         }
@@ -243,7 +265,9 @@ class CameraStream:
                 try:
                     self._pool.cancel(role, generation=generation)
                 except Exception:
-                    pass
+                    _logger.debug(
+                        "取消摄像头 %s (gen=%s) 预热失败", role, generation, exc_info=True
+                    )
             return
         for reader in self._readers.values():
             reader.request_stop()
@@ -273,8 +297,14 @@ class CameraService:
         ready_timeout: float = DEFAULT_READY_TIMEOUT_S,
         claim_timeout: float = DEFAULT_CLAIM_TIMEOUT_S,
     ) -> None:
-        self._pool = pool if pool is not None else CameraPool(
-            capture_factory, join_timeout=join_timeout, log=log_pool_event,
+        self._pool = (
+            pool
+            if pool is not None
+            else CameraPool(
+                capture_factory,
+                join_timeout=join_timeout,
+                log=log_pool_event,
+            )
         )
         self._catalog = catalog if catalog is not None else DeviceCatalog()
         self._ready_timeout = ready_timeout
@@ -308,7 +338,10 @@ class CameraService:
     def open_stream(self, specs: RoleSpecs) -> CameraStream:
         """本次会话的设备句柄；不阻塞，等待与接管在 ``CameraStream`` 上进行。"""
         return CameraStream(
-            self._pool, specs, ready_timeout=self._ready_timeout, claim_timeout=self._claim_timeout,
+            self._pool,
+            specs,
+            ready_timeout=self._ready_timeout,
+            claim_timeout=self._claim_timeout,
         )
 
     def close(self, timeout: float = DEFAULT_RELEASE_WAIT_S) -> bool:

@@ -16,7 +16,7 @@ from core.reporting.html.icons import (
     COLOR_UNABLE_BG,
     COLOR_UNABLE_BORDER,
 )
-from core.reporting.practice_model import PhaseTimelineItem, StatusCounts
+from core.reporting.practice_types import PhaseTimelineItem, StatusCounts
 
 _FONT = "font-family=\"-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Microsoft YaHei UI', sans-serif\""
 _NODE_H = 68
@@ -32,7 +32,7 @@ def _empty_svg(vb_w: int) -> str:
         '  <title id="flow-title">动作阶段时序流图</title>\n'
         '  <desc id="flow-desc">暂无记录的动作阶段时序信息。</desc>\n'
         '  <rect width="100%" height="100%" rx="6" fill="#F8FAFC" stroke="#D8E0EA" stroke-width="1"/>\n'
-        f'  <text x="400" y="45" fill="#475569" font-size="12" text-anchor="middle" {_FONT}>未记录动作阶段时间</text>\n'
+        f'  <text x="400" y="45" fill="{COLOR_UNABLE}" font-size="12" text-anchor="middle" {_FONT}>未记录动作阶段时间</text>\n'
         "</svg>"
     )
 
@@ -45,19 +45,17 @@ def _svg_head(vb_w: int, vb_h: int) -> list[str]:
         '  <desc id="flow-desc">展示散打动作各阶段起止时间、检查项与疑似问题分布时序图。</desc>',
         "  <defs>",
         '    <marker id="arrow" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto">',
-        '      <polygon points="0 0, 8 3, 0 6" fill="#475569"/>',
+        f'      <polygon points="0 0, 8 3, 0 6" fill="{COLOR_UNABLE}"/>',
         "    </marker>",
         '    <marker id="arrow-warn" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto">',
-        '      <polygon points="0 0, 8 3, 0 6" fill="#92400E"/>',
+        f'      <polygon points="0 0, 8 3, 0 6" fill="{COLOR_CANDIDATE}"/>',
         "    </marker>",
         "  </defs>",
         '  <rect width="100%" height="100%" rx="6" fill="#F8FAFC" stroke="#D8E0EA" stroke-width="1"/>',
     ]
 
 
-def _node_style(
-    i: int, phase: PhaseTimelineItem
-) -> tuple[str, str, str, str, str, str]:
+def _node_style(i: int, phase: PhaseTimelineItem) -> tuple[str, str, str, str, str, str]:
     """节点的填充、描边、强调线、徽标文字、徽标底色与徽标描边。"""
     if phase.candidate_count > 0:
         return (
@@ -74,7 +72,7 @@ def _node_style(
             COLOR_UNABLE_BORDER,
             COLOR_UNABLE,
             f"? {phase.unable_count}项",
-            "#E2E8F0",
+            COLOR_UNABLE_BORDER,
             COLOR_UNABLE,
         )
     if phase.not_observed_count > 0:
@@ -91,7 +89,7 @@ def _node_style(
         "#D8E0EA",
         "#64748B",
         "—",
-        "#F1F5F9",
+        COLOR_UNABLE_BG,
         "#64748B",
     )
 
@@ -99,8 +97,8 @@ def _node_style(
 def _node(i: int, phase: PhaseTimelineItem, nx: int, node_w: int) -> list[str]:
     ny, node_h = _NODE_Y, _NODE_H
     step_num = f"{i + 1:02d}"
-    fill_color, stroke_color, accent_line, badge_text, badge_fill, badge_stroke = (
-        _node_style(i, phase)
+    fill_color, stroke_color, accent_line, badge_text, badge_fill, badge_stroke = _node_style(
+        i, phase
     )
     badge_w = 40 if len(badge_text) > 2 else 22
     badge_x = nx + node_w - badge_w - 6
@@ -111,7 +109,7 @@ def _node(i: int, phase: PhaseTimelineItem, nx: int, node_w: int) -> list[str]:
         f'fill="{fill_color}" stroke="{stroke_color}" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>',
         f'  <line x1="{nx + 4}" y1="{ny + 8}" x2="{nx + 4}" y2="{ny + node_h - 8}" '
         f'stroke="{accent_line}" stroke-width="2" stroke-linecap="round"/>',
-        f'  <text x="{nx + 12}" y="{ny + 20}" fill="#475569" font-size="10" font-weight="600" '
+        f'  <text x="{nx + 12}" y="{ny + 20}" fill="{COLOR_UNABLE}" font-size="10" font-weight="600" '
         f"{_FONT}>{step_num}</text>",
         f'  <rect x="{badge_x}" y="{ny + 8}" width="{badge_w}" height="16" rx="4" '
         f'fill="{badge_fill}" stroke="{badge_stroke}" stroke-width="1"/>',
@@ -124,9 +122,7 @@ def _node(i: int, phase: PhaseTimelineItem, nx: int, node_w: int) -> list[str]:
     ]
 
 
-def generate_phase_timeline_svg(
-    phases: list[PhaseTimelineItem], counts: StatusCounts
-) -> str:
+def generate_phase_timeline_svg(phases: list[PhaseTimelineItem], counts: StatusCounts) -> str:
     """Generate self-contained inline SVG timeline compliant with diagram-design Process/Timeline standard.
 
     Adheres strictly to:
@@ -152,7 +148,7 @@ def generate_phase_timeline_svg(
     for i in range(n - 1):  # 连线先画，节点压在上面
         warn = phases[i].candidate_count > 0 or phases[i + 1].candidate_count > 0
         marker_id = "arrow-warn" if warn else "arrow"
-        stroke_color = "#92400E" if warn else "#475569"
+        stroke_color = COLOR_CANDIDATE if warn else COLOR_UNABLE
         parts.append(
             f'  <line x1="{xs[i] + node_w}" y1="{center_y}" x2="{xs[i + 1]}" y2="{center_y}" '
             f'stroke="{stroke_color}" stroke-width="2" stroke-linecap="round" marker-end="url(#{marker_id})"/>'

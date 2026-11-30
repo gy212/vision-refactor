@@ -10,14 +10,18 @@
 ``stamp`` 形如 ``20261011_093015_123456``（含微秒，快速重录不撞名）；日期父目录取 stamp 前 8 位，
 跨零点续写也落在开录当天。片段 id 是 ``record_<stamp>``。
 """
+
 from __future__ import annotations
 
 import os
+from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
+from types import MappingProxyType
 
 VIEWS = ("front", "side")
+VIEW_LABELS: Mapping[str, str] = MappingProxyType({"front": "正面", "side": "侧面"})
 VIDEO_SUFFIXES = frozenset({".mp4", ".avi", ".mkv", ".mov", ".wmv", ".m4v"})
 _ROLE_VIEWS = {"primary": "front", "secondary": "side"}
 _ID_PREFIX = "record_"
@@ -49,6 +53,30 @@ def role_for_view(view: str) -> str:
         if name == view:
             return role
     raise ValueError(f"未知视角：{view!r}")
+
+
+def iter_videos(
+    root: Path | str,
+    *,
+    recursive: bool = False,
+    skip_keywords: tuple[str, ...] = (),
+) -> list[Path]:
+    """列出目录下所有受支持视频后缀的文件（按路径排序）；可选递归遍历并按相对子目录段关键词跳过。"""
+    if isinstance(skip_keywords, (str, bytes)):
+        raise TypeError("skip_keywords 必须为关键词序列（如 tuple[str, ...]），不能直接传字符串")
+    keywords = tuple(kw for kw in skip_keywords if kw)
+    base = Path(root)
+    entries = base.rglob("*") if recursive else base.iterdir()
+    videos: list[Path] = []
+    for path in entries:
+        if not path.is_file() or path.suffix.lower() not in VIDEO_SUFFIXES:
+            continue
+        if keywords:
+            rel_dir_parts = path.relative_to(base).parts[:-1]
+            if any(kw in part for part in rel_dir_parts for kw in keywords):
+                continue
+        videos.append(path)
+    return sorted(videos)
 
 
 @dataclass(frozen=True)
@@ -98,10 +126,12 @@ class SegmentLayout:
                 directory.glob(view + ".*"),
                 key=lambda p: (p.suffix.lower() != ".mp4", p.name),
             )
-            found.append(next(
-                (p for p in candidates if p.is_file() and p.suffix.lower() in VIDEO_SUFFIXES),
-                None,
-            ))
+            found.append(
+                next(
+                    (p for p in candidates if p.is_file() and p.suffix.lower() in VIDEO_SUFFIXES),
+                    None,
+                )
+            )
         return found[0], found[1]
 
     @staticmethod

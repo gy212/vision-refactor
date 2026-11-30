@@ -1,6 +1,7 @@
 # -*- coding: utf-8 -*-
 """录制性能测试的桌面入口：控制器的开始条件、后台运行与报告保存（假测试、同步投递）、窗口的真实 Tk 冒烟（总结论醒目显示），
 以及"按当前设置录像"一段的处理循环负载（``BenchmarkSessionLoad``：在已接管的假摄像头上跑正式的会话循环、预览画到主窗口）。"""
+
 from __future__ import annotations
 
 import json
@@ -10,8 +11,6 @@ from types import SimpleNamespace
 
 import pytest
 
-tk = pytest.importorskip("tkinter")
-
 from apps.tk.controllers import benchmark as bench_mod
 from apps.tk.controllers.benchmark import BenchmarkContext, BenchmarkController
 from apps.tk.controllers.benchmark_load import BenchmarkSessionLoad
@@ -19,7 +18,6 @@ from core.foundation import CancelToken
 from core.live import camera_session
 from core.media import PRIMARY, SECONDARY, CameraPool, CameraService, CaptureSpec
 from tests.test_recording_benchmark import FakeEngine, TimedCapture
-from tests.tk_app_doubles import build_app, root  # noqa: F401
 
 
 class _View:
@@ -53,7 +51,9 @@ class _Cameras:
     def __init__(self, primary=0, secondary=1) -> None:
         self.indices = (primary, secondary)
         self.opened: list[dict] = []
-        self.service = SimpleNamespace(open_stream=lambda specs: self.opened.append(specs) or "stream")
+        self.service = SimpleNamespace(
+            open_stream=lambda specs: self.opened.append(specs) or "stream"
+        )
 
     def selected_indices(self):
         return self.indices
@@ -87,10 +87,16 @@ class _Preview:
 def _ctx(tmp_path, queue, *, cameras=None, active=False, mode="normal") -> BenchmarkContext:
     specs = {PRIMARY: CaptureSpec(0, 1920, 1080), SECONDARY: CaptureSpec(1, 1920, 1080)}
     return BenchmarkContext(
-        cameras=cameras or _Cameras(), session_active=lambda: active, mode_name=lambda: mode,
-        rotation_of=lambda role: 90 if role == PRIMARY else 0, pose_variant=lambda: "full",
-        enable_hands=lambda: True, record_dir=lambda: tmp_path / "录制", post=queue.post,
-        session_config=lambda: camera_session(specs, skeleton=True), preview=_Preview(),
+        cameras=cameras or _Cameras(),
+        session_active=lambda: active,
+        mode_name=lambda: mode,
+        rotation_of=lambda role: 90 if role == PRIMARY else 0,
+        pose_variant=lambda: "full",
+        enable_hands=lambda: True,
+        record_dir=lambda: tmp_path / "录制",
+        post=queue.post,
+        session_config=lambda: camera_session(specs, skeleton=True),
+        preview=_Preview(),
     )
 
 
@@ -103,11 +109,14 @@ def _wait(controller: BenchmarkController, queue: _Queue) -> None:
     assert not controller.running
 
 
-@pytest.mark.parametrize("kwargs, text", [
-    ({"active": True}, "停止"),
-    ({"mode": "exam"}, "普通模式"),
-    ({"cameras": _Cameras(None, None)}, "选择摄像头"),
-])
+@pytest.mark.parametrize(
+    "kwargs, text",
+    [
+        ({"active": True}, "停止"),
+        ({"mode": "exam"}, "普通模式"),
+        ({"cameras": _Cameras(None, None)}, "选择摄像头"),
+    ],
+)
 def test_problem_blocks_start_and_tells_why(tmp_path, kwargs, text):
     queue, view = _Queue(), _View()
     controller = BenchmarkController(_ctx(tmp_path, queue, **kwargs), view)
@@ -146,17 +155,19 @@ def test_run_saves_report_to_desktop_and_shows_full_path(tmp_path, monkeypatch):
     assert setup.labels == {PRIMARY: "正面相机", SECONDARY: "侧面相机"}
     assert setup.work_dir.parent == tmp_path / "录制" and setup.pose_variant == "full"
     assert ("show_progress", "第 1/4 段：只采集", 0.5) in view.calls
-    assert isinstance(setup.session_load, BenchmarkSessionLoad)     # 最后一段跑点「开始」时的会话配置
+    assert isinstance(setup.session_load, BenchmarkSessionLoad)  # 最后一段跑点「开始」时的会话配置
     _name, conclusion, summary, path, error = view.named("show_result")[0]
     assert conclusion == {} and error is None and summary == ["结论：可以"]
-    assert path.parent == desktop and path.name.startswith("录制性能测试_") and path.suffix == ".json"
+    assert (
+        path.parent == desktop and path.name.startswith("录制性能测试_") and path.suffix == ".json"
+    )
     assert json.loads(path.read_text(encoding="utf-8"))["summary"] == ["结论：可以"]
     assert controller.last_report_path == path
 
 
 def test_report_falls_back_to_data_folder_when_desktop_is_not_writable(tmp_path, monkeypatch):
     blocked = tmp_path / "not_a_dir"
-    blocked.write_text("x", encoding="utf-8")                    # 文件挡住了目录，mkdir 失败
+    blocked.write_text("x", encoding="utf-8")  # 文件挡住了目录，mkdir 失败
     monkeypatch.setattr(bench_mod, "desktop_dir", lambda: blocked)
     monkeypatch.setattr(bench_mod, "repo_root", lambda: tmp_path / "data")
     path, error = BenchmarkController(_ctx(tmp_path, _Queue()), _View())._save({"summary": []})
@@ -166,8 +177,12 @@ def test_report_falls_back_to_data_folder_when_desktop_is_not_writable(tmp_path,
 def test_cancel_reaches_the_running_benchmark(tmp_path, monkeypatch):
     def fake_run(setup, cancel, progress):
         assert cancel.wait(5)
-        return {"ok": False, "error": "已取消", "summary": ["测试中断：已取消"],
-                "conclusion": {"level": "incomplete", "ok": False, "text": "测试没有做完"}}
+        return {
+            "ok": False,
+            "error": "已取消",
+            "summary": ["测试中断：已取消"],
+            "conclusion": {"level": "incomplete", "ok": False, "text": "测试没有做完"},
+        }
 
     monkeypatch.setattr(bench_mod, "desktop_dir", lambda: tmp_path)
     monkeypatch.setattr(bench_mod, "run_recording_benchmark", fake_run)
@@ -177,10 +192,13 @@ def test_cancel_reaches_the_running_benchmark(tmp_path, monkeypatch):
     controller.cancel()
     _wait(controller, queue)
     _name, conclusion, summary, path, _error = view.named("show_result")[0]
-    assert not conclusion["ok"] and summary == ["测试中断：已取消"] and path is not None   # 中断时也保存已测到的部分
+    assert (
+        not conclusion["ok"] and summary == ["测试中断：已取消"] and path is not None
+    )  # 中断时也保存已测到的部分
 
 
 def test_dialog_smoke_shows_save_location_and_result_path(tmp_path, monkeypatch):
+    tk = pytest.importorskip("tkinter")
     from apps.tk.dispatcher import UiDispatcher
     from apps.tk.views import benchmark_dialog as dialog_mod
 
@@ -196,12 +214,21 @@ def test_dialog_smoke_shows_save_location_and_result_path(tmp_path, monkeypatch)
         dialog = dialog_mod.BenchmarkDialog(root, dispatcher.post, _ctx(tmp_path, _Queue()))
         assert dialog.is_open()
         report = tmp_path / "录制性能测试_20261021_093005.json"
-        dialog.show_result({"level": "fail", "ok": False, "text": "按当前设置不能稳定录像：正面 写盘跟不上。"},
-                           ["结论：按当前设置不能稳定录像：正面 写盘跟不上。", "", "各段明细"], report, None)
-        assert dialog.conclusion_var.get().startswith("按当前设置不能稳定录像")       # 总结论单独醒目显示
+        dialog.show_result(
+            {"level": "fail", "ok": False, "text": "按当前设置不能稳定录像：正面 写盘跟不上。"},
+            ["结论：按当前设置不能稳定录像：正面 写盘跟不上。", "", "各段明细"],
+            report,
+            None,
+        )
+        assert dialog.conclusion_var.get().startswith(
+            "按当前设置不能稳定录像"
+        )  # 总结论单独醒目显示
         assert str(dialog.conclusion_label.cget("foreground")) == "#c62828"
         assert dialog.path_var.get() == str(report)
-        assert str(dialog.open_btn.cget("state")) == "normal" and dialog.start_btn.cget("text") == "再测一次"
+        assert (
+            str(dialog.open_btn.cget("state")) == "normal"
+            and dialog.start_btn.cget("text") == "再测一次"
+        )
         assert str(report) in dialog.summary.get("1.0", "end")
         dialog.copy_path()
         assert root.clipboard_get() == str(report)
@@ -214,16 +241,26 @@ def test_dialog_smoke_shows_save_location_and_result_path(tmp_path, monkeypatch)
         root.destroy()
 
 
-def test_desktop_app_opens_dialog_from_hidden_shortcut_and_closes_it_on_exit(root):   # noqa: F811
-    app = build_app(root)
-    assert root.bind_all("<Control-Shift-KeyPress-B>") and root.bind_all("<Control-Shift-KeyPress-b>")
-    app.open_benchmark()
-    dialog = app._dialogs["benchmark"]
-    assert dialog.is_open()
-    app.open_benchmark()                                  # 再按一次只把已开的窗口提到前面
-    assert app._dialogs["benchmark"] is dialog
-    app._close_workflows()                                # 主程序退出的第 1 步顺带关掉测试窗口
-    assert not dialog.is_open()
+def test_desktop_app_opens_dialog_from_hidden_shortcut_and_closes_it_on_exit():
+    pytest.importorskip("tkinter")
+    from apps.tk.views.benchmark_dialog import BenchmarkDialog
+    from tests.tk_app_doubles import build_app, tk_root
+
+    window = tk_root()
+    try:
+        app = build_app(window)
+        assert window.bind_all("<Control-Shift-KeyPress-B>") and window.bind_all(
+            "<Control-Shift-KeyPress-b>"
+        )
+        app.open_benchmark()
+        dialog = app._dialogs["benchmark"]
+        assert isinstance(dialog, BenchmarkDialog) and dialog.is_open()
+        app.open_benchmark()  # 再按一次只把已开的窗口提到前面
+        assert app._dialogs["benchmark"] is dialog
+        app._close_workflows()  # 主程序退出的第 1 步顺带关掉测试窗口
+        assert not dialog.is_open()
+    finally:
+        window.destroy()
 
 
 def test_session_load_runs_the_production_loop_on_the_claimed_cameras(monkeypatch):
@@ -238,8 +275,11 @@ def test_session_load_runs_the_production_loop_on_the_claimed_cameras(monkeypatc
         stream.wait_ready(CancelToken())
         stream.claim(CancelToken())
         preview = _Preview()
-        load = BenchmarkSessionLoad(camera_session(stream.specs, skeleton=False, online_match=True),
-                                    rotation_of=lambda role: 90 if role == PRIMARY else 0, preview=preview)
+        load = BenchmarkSessionLoad(
+            camera_session(stream.specs, skeleton=False, online_match=True),
+            rotation_of=lambda role: 90 if role == PRIMARY else 0,
+            preview=preview,
+        )
         token, started, result = CancelToken(), threading.Event(), {}
         runner = threading.Thread(target=lambda: result.update(load(stream, token, started.set)))
         runner.start()
@@ -253,12 +293,14 @@ def test_session_load_runs_the_production_loop_on_the_claimed_cameras(monkeypatc
         runner.join(10)
         load.render()
         assert result["error"] is None and result["frames"] > 0 and result["fps"] > 0
-        assert result["settings"]["presence"] is True and result["settings"]["online_match"] is False   # D-7
+        assert (
+            result["settings"]["presence"] is True and result["settings"]["online_match"] is False
+        )  # D-7
         assert result["presence_samples"] > 0 and result["rendered"] >= 5
-        assert preview.shown[0][PRIMARY][0] > preview.shown[0][PRIMARY][1]          # 主路转正 90°：竖画面
+        assert preview.shown[0][PRIMARY][0] > preview.shown[0][PRIMARY][1]  # 主路转正 90°：竖画面
         assert preview.shown[0][SECONDARY][1] > preview.shown[0][SECONDARY][0]
         assert preview.layouts == [True, False]
-        assert stream.claimed and stream.latest(PRIMARY) is not None                # 摄像头仍归测试
+        assert stream.claimed and stream.latest(PRIMARY) is not None  # 摄像头仍归测试
     finally:
         stream.close()
         service.close(2.0)
@@ -267,16 +309,23 @@ def test_session_load_runs_the_production_loop_on_the_claimed_cameras(monkeypatc
 def test_missing_models_lists_lite_and_the_skeleton_models_actually_used():
     installed = {"pose_full", "hand"}
     missing = bench_mod.missing_models("full", True, installed=installed.__contains__)
-    assert list(missing) == ["lite"] and missing["lite"].startswith("缺少 Lite 模型（pose_landmarker_lite.task）")
+    assert list(missing) == ["lite"] and missing["lite"].startswith(
+        "缺少 Lite 模型（pose_landmarker_lite.task）"
+    )
     missing = bench_mod.missing_models("heavy", True, installed=set().__contains__)
     assert "pose_landmarker_heavy.task、hand_landmarker.task" in missing["skeleton"]
-    assert "hand_landmarker" not in bench_mod.missing_models("heavy", False, installed=set().__contains__)["skeleton"]
+    assert (
+        "hand_landmarker"
+        not in bench_mod.missing_models("heavy", False, installed=set().__contains__)["skeleton"]
+    )
     assert bench_mod.missing_models("full", True, installed=lambda _key: True) == {}
 
 
 def _run_load(load, stream, seconds=0.4):
     token, started, result = CancelToken(), threading.Event(), {}
-    runner = threading.Thread(target=lambda: (result.update(load(stream, token, started.set)), started.set()))
+    runner = threading.Thread(
+        target=lambda: (result.update(load(stream, token, started.set)), started.set())
+    )
     runner.start()
     started.wait(5)
     time.sleep(seconds)
@@ -290,19 +339,33 @@ def test_session_load_without_the_lite_model_does_not_arm_presence(monkeypatch):
     import core.live.presence as presence_mod
 
     created = []
-    monkeypatch.setattr(presence_mod, "create_engine", lambda spec, models_dir: created.append(spec) or FakeEngine(spec))
+    monkeypatch.setattr(
+        presence_mod,
+        "create_engine",
+        lambda spec, models_dir: created.append(spec) or FakeEngine(spec),
+    )
     service = CameraService(pool=CameraPool(TimedCapture, join_timeout=0.5))
     stream = service.open_stream({PRIMARY: CaptureSpec(0), SECONDARY: CaptureSpec(1)})
     try:
         stream.wait_ready(CancelToken())
         stream.claim(CancelToken())
-        load = BenchmarkSessionLoad(camera_session(stream.specs, skeleton=False), rotation_of=lambda _role: 0,
-                                    preview=_Preview(), missing={"lite": "缺少 Lite 模型"})
+        load = BenchmarkSessionLoad(
+            camera_session(stream.specs, skeleton=False),
+            rotation_of=lambda _role: 0,
+            preview=_Preview(),
+            missing={"lite": "缺少 Lite 模型"},
+        )
         result = _run_load(load, stream)
         assert result["error"] is None and result["frames"] > 0
-        assert result["presence_skipped"] is True and result["presence_samples"] == 0 and created == []
-        refused = BenchmarkSessionLoad(camera_session(stream.specs, skeleton=True), rotation_of=lambda _role: 0,
-                                       preview=_Preview(), missing={"skeleton": "缺少骨架识别模型"})
+        assert (
+            result["presence_skipped"] is True and result["presence_samples"] == 0 and created == []
+        )
+        refused = BenchmarkSessionLoad(
+            camera_session(stream.specs, skeleton=True),
+            rotation_of=lambda _role: 0,
+            preview=_Preview(),
+            missing={"skeleton": "缺少骨架识别模型"},
+        )
         result = _run_load(refused, stream, seconds=0.0)
         assert result["error"] == "缺少骨架识别模型，没有运行处理循环" and result["frames"] == 0
     finally:

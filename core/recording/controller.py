@@ -11,6 +11,7 @@ P4 从 ``core/recording_controller.py`` 原样迁入。
 
 from __future__ import annotations
 
+import logging
 import threading
 from dataclasses import dataclass
 from datetime import datetime
@@ -19,6 +20,8 @@ from typing import Callable, Literal, Optional, Protocol, Tuple
 
 from core.foundation.paths import outputs_dir
 from core.media.writer import open_video_writer
+
+_logger = logging.getLogger(__name__)
 
 # 录制状态：空闲 / 录制中 / 已暂停
 RecordingState = Literal["idle", "recording", "paused"]
@@ -186,14 +189,17 @@ class RecordingController:
                 self._frames_written += 1
             except Exception as exc:  # noqa: BLE001 - 任何创建/写入失败都需复位并记录
                 # 释放任何半开资源（创建成功但 write 失败，或工厂部分初始化）。
-                if self._writer is not None:
-                    try:
-                        self._writer.release()
-                    except Exception:  # noqa: BLE001 - 释放阶段的二次异常忽略
-                        pass
-                self._writer = None
+                self._release_writer_best_effort("写帧异常复位")
                 self._last_error = str(exc)
                 self._state = "idle"
+
+    def _release_writer_best_effort(self, stage: str) -> None:
+        if self._writer is not None:
+            try:
+                self._writer.release()
+            except Exception:
+                _logger.warning("录制%s阶段释放 writer 失败", stage, exc_info=True)
+            self._writer = None
 
     def release_writer(self) -> Optional[str]:
         """释放当前 writer 并回到 idle（之后的 ``write_frame`` 跳过，不再懒创建），返回释放时的错误文字；
@@ -232,12 +238,7 @@ class RecordingController:
             if not self._session_active:
                 return None
             result_path = self._result_path
-            if self._writer is not None:
-                try:
-                    self._writer.release()
-                except Exception:  # noqa: BLE001 - 释放失败不得阻断状态复位
-                    pass
-            self._writer = None
+            self._release_writer_best_effort("停止录制")
             self._state = "idle"
             self._result_path = None
             self._frames_written = 0
@@ -255,12 +256,7 @@ class RecordingController:
         - 返回本会话实际写入路径：曾录制过则为 ``_result_path``，否则 ``None``。
         """
         with self._lock:
-            if self._writer is not None:
-                try:
-                    self._writer.release()
-                except Exception:  # noqa: BLE001 - 释放失败不得阻断状态复位
-                    pass
-            self._writer = None
+            self._release_writer_best_effort("关闭会话")
             self._session_active = False
             self._state = "idle"
             self._last_error = None

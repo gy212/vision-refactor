@@ -20,12 +20,12 @@ writer 收未转正的源帧（转正在 writer 里，D-31），报告记下编�
 这些系统查询经 ``BenchmarkSetup.system`` 注入。测试不下载模型：入口层先查好本机缺哪些模型（``BenchmarkSetup.missing_models``，键 ``lite``、``skeleton``），
 用到缺失模型的段跳过，报告记下 ``missing_models``，总结论把缺模型的提示放在最前面并判"测试不完整"。
 """
+
 from __future__ import annotations
 
+import logging
 import shutil
-import threading
 import time
-from collections import deque
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field, replace
 from datetime import datetime
@@ -42,15 +42,12 @@ from core.foundation import (
     system_cpu_times,
 )
 from core.media import (
+    NS_PER_S,
     PRIMARY,
     CameraStream,
-    CapturedFrame,
     FrameQueue,
-    WriterOpener,
-    apply_rotation,
     capture_clock_ns,
     open_recording_writer,
-    rotated_size,
     view_for_role,
 )
 from core.pose import EngineSpec
@@ -64,22 +61,30 @@ from core.services.benchmark_verdict import (
     phase_verdict,
     summary_lines,
 )
+from core.services.benchmark_workers import (
+    SESSION_START_S,
+    Progress,
+    WriterFactory,
+    count_frames as _count_frames,
+    run_lite as _run_lite,
+    run_skeleton as _run_skeleton,
+    start_session as _start_session,
+    write_frames as _write_frames,
+)
 
-BENCH_QUEUE = 16               # 测试用的队列容量：两路 1080p 约 200 MB 上限
-LITE_INTERVAL_S = 0.1
-SESSION_START_S = 60.0         # 处理循环加载模型、开始逐帧处理的上限
-REPORT_SCHEMA = 2              # 2：加 production 段、总结论 conclusion、host.power/memory，整机项 memory_bandwidth、disk，
-                               # 每段 memory，写盘用录像 writer
+_logger = logging.getLogger(__name__)
+
+BENCH_QUEUE = 16  # 测试用的队列容量：两路 1080p 约 200 MB 上限
+REPORT_SCHEMA = (
+    2  # 2：加 production 段、总结论 conclusion、host.power/memory，整机项 memory_bandwidth、disk，
+)
+# 每段 memory，写盘用录像 writer
 REPORT_PREFIX = "录制性能测试"
 
 EngineFactory = Callable[[EngineSpec], Any]
-# writer 工厂（与录像线程的 ``ViewWriterFactory`` 同签名）：(目标路径, 帧率, 转正后的尺寸, 旋转) →
-# (writer, 实际落盘路径, codec 标签)，writer 收未转正的源帧；默认绑定 ``open_recording_writer``。
-WriterFactory = Callable[[Path, float, tuple[int, int], int], tuple[Any, Path, str]]
 # 正式录制时的处理循环负载：在已接管的摄像头上运行，直到 token 取消；开始逐帧处理时调用一次 ``on_running``；
 # 返回循环统计（``frames``、``fps``、``error``、``settings`` 等，原样写进报告）。
 SessionLoad = Callable[[CameraStream, CancelToken, Callable[[], None]], Mapping[str, Any]]
-Progress = Callable[[str, float], None]   # (说明文字, 总进度 0..1)
 
 
 @dataclass(frozen=True)
@@ -102,7 +107,9 @@ PHASES: tuple[Phase, ...] = (
 )
 
 
-def _default_writer_factory(path: Path, fps: float, size: tuple[int, int], rotation: int) -> tuple[Any, Path, str]:
+def _default_writer_factory(
+    path: Path, fps: float, size: tuple[int, int], rotation: int
+) -> tuple[Any, Path, str]:
     """默认 writer 工厂：绑定 ``open_recording_writer``（生产录像线程用的同一个）。"""
     return open_recording_writer(path, fps=fps, size=size, rotation=rotation)
 
@@ -134,190 +141,47 @@ def _rate(count: int, seconds: float) -> float | None:
 
 
 # --------------------------------------------------------------------------- #
-# 各段的工作线程
-# --------------------------------------------------------------------------- #
-
-
-def _count_frames(queue: FrameQueue, stamps: list[int], token: CancelToken) -> None:
-    """只记采集时刻（不持有像素），得到真实采集率与帧间隔。"""
-    while not token.cancelled:
-        frame = queue.get(0.2)
-        if frame is None:
-            if queue.closed:
-                return
-            continue
-        stamps.append(frame.captured_at_ns)
-
-
-def _start_open(factory: WriterFactory, path: Path, frame: CapturedFrame, rotation: int,
-                tasks: TaskGroup) -> WriterOpener:
-    """按首帧转正后的尺寸与旋转在任务线程里打开 writer（与生产的录像线程相同）。"""
-    height, width = frame.bgr.shape[:2]
-    size = rotated_size(int(width), int(height), rotation)
-    return WriterOpener(lambda: factory(path, TARGET_FPS, size, rotation), tasks,
-                        name=f"open-{path.stem}", owner="benchmark", close_budget_s=10.0)
-
-
-def _take_writer(opener: WriterOpener, backlog: deque, result: dict) -> Any | None:
-    """打开完成时记下编码、打开耗时与此刻的积压，返回 writer；仍在打开返回 None；失败抛出。"""
-    opened = opener.take(0.0)
-    if opened is None:
-        return None
-    result.update(codec=opened.codec, open_ms=opened.open_ms, actual=opened.path, open_backlog=len(backlog),
-                  opened_at=time.perf_counter())
-    return opened.writer
-
-
-def _write_one(writer: Any, frame: CapturedFrame, result: dict) -> None:
-    started = time.perf_counter()
-    writer.write(frame.bgr)
-    result["write_ms"].append((time.perf_counter() - started) * 1000.0)
-    result["stamps"].append(frame.captured_at_ns)
-
-
-def _write_frames(queue: FrameQueue, factory: WriterFactory, path: Path, rotation: int, tasks: TaskGroup,
-                  result: dict, token: CancelToken) -> None:
-    """按序取帧、写出（第 6 层录像线程的写法）：首帧到达后在后台打开 writer，打开期间按序积压
-    （超过生产允许的帧数就丢弃并计数），打开后每轮先取一帧再写一帧积压；记每帧耗时，出错时记下原因并停止取帧。"""
-    result.update(write_ms=[], stamps=[], backlog_peak=0, backlog_dropped=0)
-    backlog: deque[CapturedFrame] = deque()
-    opener: WriterOpener | None = None
-    writer: Any | None = None
-    try:
-        while not token.cancelled:
-            frame = queue.get(0.0 if writer is not None and backlog else 0.2)
-            if frame is not None:
-                opener = opener or _start_open(factory, path, frame, rotation, tasks)
-                if len(backlog) < BACKLOG_LIMIT:
-                    backlog.append(frame)
-                    result["backlog_peak"] = max(result["backlog_peak"], len(backlog))
-                else:
-                    result["backlog_dropped"] += 1
-            elif queue.closed and (writer is None or not backlog):
-                return
-            if writer is None and opener is not None:
-                writer = _take_writer(opener, backlog, result)
-            if writer is not None and backlog:
-                _write_one(writer, backlog.popleft(), result)
-                if not backlog and "catch_up_ms" not in result:
-                    result["catch_up_ms"] = round((time.perf_counter() - result["opened_at"]) * 1000.0, 1)
-    except Exception as exc:
-        result["error"] = f"打开录像文件失败：{exc}" if writer is None else f"写出失败：{exc}"
-    finally:
-        _close_writer(writer, opener, result)
-
-
-def _close_writer(writer: Any | None, opener: WriterOpener | None, result: dict) -> None:
-    """释放 writer（没打开完就放弃，由打开任务释放）；记下文件大小，释放失败或没打开完时记下原因。"""
-    if writer is not None:
-        try:
-            writer.release()
-        except Exception as exc:
-            result.setdefault("error", f"关闭录像文件失败：{exc}")
-    elif opener is not None:
-        opener.abandon()
-        result.setdefault("error", f"打开录像文件 {opener.elapsed_s():.1f} 秒仍未完成")
-    actual: Path | None = result.get("actual")
-    result["bytes"] = actual.stat().st_size if actual is not None and actual.is_file() else 0
-
-
-def _run_lite(stream: CameraStream, role: str, rotation: int, engine: Any, result: dict,
-              token: CancelToken) -> None:
-    """约每秒 10 次取最新主路画面做 Lite 推理（站位检测的负载）。"""
-    result["infer_ms"] = []
-    next_at = time.perf_counter()
-    try:
-        while not token.cancelled:
-            frame = stream.latest(role)
-            if frame is not None:
-                started = time.perf_counter()
-                engine.infer(apply_rotation(frame.bgr, rotation),
-                             timestamp_ms=engine.next_timestamp_ms(is_file=False, fps_for_ts=TARGET_FPS))
-                result["infer_ms"].append((time.perf_counter() - started) * 1000.0)
-            next_at += LITE_INTERVAL_S
-            token.wait(max(0.0, next_at - time.perf_counter()))
-    except Exception as exc:
-        result["error"] = f"Lite 推理失败：{exc}"
-
-
-def _run_skeleton(stream: CameraStream, rotations: Mapping[str, int], engines: Mapping[str, Any],
-                  result: dict, token: CancelToken) -> None:
-    """各路最新画面逐路推理并绘制（普通模式骨架开时处理循环的负载）。"""
-    result["loop_ms"] = []
-    try:
-        while not token.cancelled:
-            started = time.perf_counter()
-            for role, engine in engines.items():
-                frame = stream.latest(role)
-                if frame is None:
-                    continue
-                image = apply_rotation(frame.bgr, rotations.get(role, 0))
-                pose, hands = engine.infer(
-                    image, timestamp_ms=engine.next_timestamp_ms(is_file=False, fps_for_ts=TARGET_FPS))
-                engine.draw(image.copy(), pose, hands)
-            result["loop_ms"].append((time.perf_counter() - started) * 1000.0)
-    except Exception as exc:
-        result["error"] = f"骨架推理失败：{exc}"
-
-
-def _start_session(setup: BenchmarkSetup, tasks: TaskGroup, cancel: CancelToken, progress: Progress,
-                   done: float) -> dict[str, Any]:
-    """启动注入的处理循环，等它开始逐帧处理（最多 ``SESSION_START_S``）；返回它的状态（结束后含统计或错误）。"""
-    state: dict[str, Any] = {}
-    running = threading.Event()
-
-    def run(token: CancelToken) -> None:
-        try:
-            result = dict(setup.session_load(setup.stream, token, running.set))
-            result["error"] = state.get("error") or result.get("error")   # 没按时开始的原因不被覆盖
-            state.update(result)
-        except Exception as exc:
-            state["error"] = f"处理循环失败：{exc}"
-        finally:
-            running.set()
-
-    tasks.spawn("session", run, owner="benchmark", close_budget_s=10.0)
-    deadline = time.monotonic() + SESSION_START_S
-    progress("正在按当前设置启动处理循环（加载模型）…", done)
-    while not running.wait(0.2):
-        cancel.raise_if_cancelled()
-        if time.monotonic() >= deadline:
-            state.setdefault("error", f"处理循环 {SESSION_START_S:g} 秒内没有开始")
-            break
-    return state
-
-
-# --------------------------------------------------------------------------- #
 # 一段
 # --------------------------------------------------------------------------- #
 
 
-def _capture_stats(stamps: list[int], window: tuple[int, int], failure: BaseException | None) -> dict[str, Any]:
+def _capture_stats(
+    stamps: list[int], window: tuple[int, int], failure: BaseException | None
+) -> dict[str, Any]:
     """一路在本段窗口 ``(开始, 结束)`` 内的采集：采集率按整段窗口算（中途停止的那路不会因剩下的帧间隔正常而达标），
     ``covered_s`` 是最后一帧离段首的秒数，``error`` 是 reader 停止的原因。"""
     start, end = window
     inside = [t for t in stamps if start < t <= end]
     gaps = [(b - a) / 1e6 for a, b in zip(inside, inside[1:])]
-    seconds = (end - start) / 1e9
+    seconds = (end - start) / NS_PER_S
     return {
         "frames": len(inside),
         "fps": _rate(len(inside), seconds),
         "interval_ms": ms_summary(gaps),
-        "covered_s": round(((inside[-1] if inside else start) - start) / 1e9, 2),
+        "covered_s": round(((inside[-1] if inside else start) - start) / NS_PER_S, 2),
         "error": None if failure is None else str(failure),
     }
 
 
-def _start_phase_workers(setup: BenchmarkSetup, phase: Phase, sizes: Mapping[str, tuple[int, int]],
-                         engines: Mapping[str, Any], tasks: TaskGroup, phase_dir: Path) -> dict:
+def _start_phase_workers(
+    setup: BenchmarkSetup,
+    phase: Phase,
+    sizes: Mapping[str, tuple[int, int]],
+    engines: Mapping[str, Any],
+    tasks: TaskGroup,
+    phase_dir: Path,
+) -> dict:
     stream, state = setup.stream, {"roles": {}, "queues": {}, "window": [capture_clock_ns(), None]}
-    for role in sizes:                       # 先让各路都开始计数，段的窗口对各路相同
+    for role in sizes:  # 先让各路都开始计数，段的窗口对各路相同
         role_state: dict[str, Any] = {"stamps": []}
         state["roles"][role] = role_state
         counter = stream.subscribe(role, 64)
         state["queues"][(role, "count")] = counter
-        tasks.spawn(f"count-{role}", lambda t, q=counter, s=role_state["stamps"]: _count_frames(q, s, t),
-                    owner="benchmark")
+        tasks.spawn(
+            f"count-{role}",
+            lambda t, q=counter, s=role_state["stamps"]: _count_frames(q, s, t),
+            owner="benchmark",
+        )
     for role in sizes:
         rotation, role_state = setup.rotations.get(role, 0), state["roles"][role]
         if phase.write:
@@ -325,33 +189,50 @@ def _start_phase_workers(setup: BenchmarkSetup, phase: Phase, sizes: Mapping[str
             path = phase_dir / f"{view_for_role(role)}.mp4"
             queue = stream.subscribe(role, BENCH_QUEUE, watermark=PRODUCTION_QUEUE)
             state["queues"][(role, "write")] = queue
-            tasks.spawn(f"write-{role}", lambda t, q=queue, p=path, r=rotation, w=result:
-                        _write_frames(q, setup.writer_factory, p, r, tasks, w, t), owner="benchmark")
+            tasks.spawn(
+                f"write-{role}",
+                lambda t, q=queue, p=path, r=rotation, w=result: _write_frames(
+                    q, setup.writer_factory, p, r, tasks, w, t
+                ),
+                owner="benchmark",
+            )
     if phase.lite:
         state["lite"] = {}
-        tasks.spawn("lite", lambda t: _run_lite(stream, PRIMARY, setup.rotations.get(PRIMARY, 0),
-                                                engines["lite"], state["lite"], t), owner="benchmark")
+        tasks.spawn(
+            "lite",
+            lambda t: _run_lite(
+                stream, PRIMARY, setup.rotations.get(PRIMARY, 0), engines["lite"], state["lite"], t
+            ),
+            owner="benchmark",
+        )
     if phase.skeleton:
         state["skeleton"] = {}
         pose_engines = {role: engines[role] for role in sizes}
-        tasks.spawn("skeleton", lambda t: _run_skeleton(stream, setup.rotations, pose_engines, state["skeleton"], t),
-                    owner="benchmark")
+        tasks.spawn(
+            "skeleton",
+            lambda t: _run_skeleton(stream, setup.rotations, pose_engines, state["skeleton"], t),
+            owner="benchmark",
+        )
     return state
 
 
-def _wait_phase(phase: Phase, index: int, total: int, progress: Progress, cancel: CancelToken) -> None:
+def _wait_phase(
+    phase: Phase, index: int, total: int, progress: Progress, cancel: CancelToken
+) -> None:
     started = time.monotonic()
     while (elapsed := time.monotonic() - started) < phase.seconds:
         cancel.raise_if_cancelled()
         done = (index + elapsed / phase.seconds) / total
-        progress(f"第 {index + 1}/{total} 段：{phase.label}（{int(phase.seconds - elapsed)} 秒）", done)
+        progress(
+            f"第 {index + 1}/{total} 段：{phase.label}（{int(phase.seconds - elapsed)} 秒）", done
+        )
         cancel.wait(min(0.5, phase.seconds - elapsed))
 
 
 def _write_entry(writer: Mapping[str, Any], queue: FrameQueue) -> dict[str, Any]:
     written = len(writer.get("write_ms", []))
     stamps = writer.get("stamps", [])
-    seconds = (stamps[-1] - stamps[0]) / 1e9 if len(stamps) > 1 else 0.0
+    seconds = (stamps[-1] - stamps[0]) / NS_PER_S if len(stamps) > 1 else 0.0
     return {
         "error": writer.get("error"),
         "codec": writer.get("codec"),
@@ -370,29 +251,51 @@ def _write_entry(writer: Mapping[str, Any], queue: FrameQueue) -> dict[str, Any]
 
 
 def _collect_phase(phase: Phase, state: dict) -> dict[str, Any]:
-    result: dict[str, Any] = {"key": phase.key, "label": phase.label, "seconds": phase.seconds, "roles": {}}
+    result: dict[str, Any] = {
+        "key": phase.key,
+        "label": phase.label,
+        "seconds": phase.seconds,
+        "roles": {},
+    }
     window = tuple(state["window"])
     for role, role_state in state["roles"].items():
-        entry = {"capture": _capture_stats(role_state["stamps"], window, state["failures"].get(role))}
+        entry = {
+            "capture": _capture_stats(role_state["stamps"], window, state["failures"].get(role))
+        }
         writer = role_state.get("writer")
         if writer is not None:
             entry["write"] = _write_entry(writer, state["queues"][(role, "write")])
         result["roles"][view_for_role(role)] = entry
     if "lite" in state:
         times = state["lite"].get("infer_ms", [])
-        result["lite"] = {"runs": len(times), "per_s": _rate(len(times), phase.seconds), "infer_ms": ms_summary(times),
-                          "error": state["lite"].get("error")}
+        result["lite"] = {
+            "runs": len(times),
+            "per_s": _rate(len(times), phase.seconds),
+            "infer_ms": ms_summary(times),
+            "error": state["lite"].get("error"),
+        }
     if "skeleton" in state:
         times = state["skeleton"].get("loop_ms", [])
-        result["skeleton"] = {"loops": len(times), "fps": _rate(len(times), phase.seconds), "loop_ms": ms_summary(times),
-                              "error": state["skeleton"].get("error")}
+        result["skeleton"] = {
+            "loops": len(times),
+            "fps": _rate(len(times), phase.seconds),
+            "loop_ms": ms_summary(times),
+            "error": state["skeleton"].get("error"),
+        }
     if "session" in state:
         result["session"] = {"error": None, **state["session"]}
     return result
 
 
-def run_phase(setup: BenchmarkSetup, phase: Phase, index: int, sizes: Mapping[str, tuple[int, int]],
-              engines: Mapping[str, Any], progress: Progress, cancel: CancelToken) -> dict[str, Any]:
+def run_phase(
+    setup: BenchmarkSetup,
+    phase: Phase,
+    index: int,
+    sizes: Mapping[str, tuple[int, int]],
+    engines: Mapping[str, Any],
+    progress: Progress,
+    cancel: CancelToken,
+) -> dict[str, Any]:
     """运行一段并返回它的结果；有处理循环的一段先等循环开始再开计时。临时录像在段末删除。"""
     phase_dir = setup.work_dir / phase.key
     phase_dir.mkdir(parents=True, exist_ok=True)
@@ -400,7 +303,14 @@ def run_phase(setup: BenchmarkSetup, phase: Phase, index: int, sizes: Mapping[st
     session = None
     try:
         if phase.session:
-            session = _start_session(setup, tasks, cancel, progress, index / len(setup.phases))
+            session = _start_session(
+                setup,
+                tasks,
+                cancel,
+                progress,
+                index / len(setup.phases),
+                start_timeout_s=SESSION_START_S,
+            )
         cpu_start = system_cpu_times()
         state = _start_phase_workers(setup, phase, sizes, engines, tasks, phase_dir)
         memory = MemoryWatch(setup.system, tasks).start()
@@ -431,17 +341,21 @@ def run_phase(setup: BenchmarkSetup, phase: Phase, index: int, sizes: Mapping[st
 # --------------------------------------------------------------------------- #
 
 
-def _open_engines(setup: BenchmarkSetup, roles: tuple[str, ...], progress: Progress) -> dict[str, Any]:
+def _open_engines(
+    setup: BenchmarkSetup, roles: tuple[str, ...], progress: Progress
+) -> dict[str, Any]:
     engines: dict[str, Any] = {}
     if any(phase.lite for phase in setup.phases):
         progress("正在加载 Lite 模型…", 0.0)
-        engines["lite"] = setup.engine_factory(EngineSpec(pose_variant="lite", running_mode="video",
-                                                          enable_hands=False))
+        engines["lite"] = setup.engine_factory(
+            EngineSpec(pose_variant="lite", running_mode="video", enable_hands=False)
+        )
     if any(phase.skeleton for phase in setup.phases):
         progress(f"正在加载骨架模型（{setup.pose_variant}）…", 0.0)
         for role in roles:
-            engines[role] = setup.engine_factory(EngineSpec(pose_variant=setup.pose_variant,
-                                                            enable_hands=setup.enable_hands))
+            engines[role] = setup.engine_factory(
+                EngineSpec(pose_variant=setup.pose_variant, enable_hands=setup.enable_hands)
+            )
     return engines
 
 
@@ -460,14 +374,24 @@ def _camera_entries(setup: BenchmarkSetup, sizes: Mapping[str, tuple[int, int]])
     }
 
 
-def run_recording_benchmark(setup: BenchmarkSetup, cancel: CancelToken, progress: Progress) -> dict[str, Any]:
+def run_recording_benchmark(
+    setup: BenchmarkSetup, cancel: CancelToken, progress: Progress
+) -> dict[str, Any]:
     """接管摄像头、加载模型、依次运行各段，返回报告字典（出错或取消时也返回已完成的部分，并写明原因）。
     ``report["conclusion"]`` 是总结论，``report["ok"]`` 与它一致。"""
     missing = dict(setup.missing_models)
-    setup = replace(setup, phases=tuple(
-        phase for phase in setup.phases
-        if not (phase.session and setup.session_load is None)   # 没有注入处理循环（如测试）时不测 production 段
-        and not (phase.lite and "lite" in missing) and not (phase.skeleton and "skeleton" in missing)))
+    setup = replace(
+        setup,
+        phases=tuple(
+            phase
+            for phase in setup.phases
+            if not (
+                phase.session and setup.session_load is None
+            )  # 没有注入处理循环（如测试）时不测 production 段
+            and not (phase.lite and "lite" in missing)
+            and not (phase.skeleton and "skeleton" in missing)
+        ),
+    )
     report: dict[str, Any] = {
         "schema": REPORT_SCHEMA,
         "kind": "recording_benchmark",
@@ -485,7 +409,9 @@ def run_recording_benchmark(setup: BenchmarkSetup, cancel: CancelToken, progress
     try:
         progress(f"正在测内存（约 {setup.system.memory_seconds:g} 秒）…", 0.0)
         report["memory_bandwidth"] = memory_bandwidth(setup.system, cancel)
-        report["disk"] = disk_test(setup.work_dir, setup.system, cancel, lambda text: progress(text, 0.0))
+        report["disk"] = disk_test(
+            setup.work_dir, setup.system, cancel, lambda text: progress(text, 0.0)
+        )
         progress("正在打开摄像头…", 0.0)
         stream.wait_ready(cancel)
         stream.claim(cancel)
@@ -493,7 +419,9 @@ def run_recording_benchmark(setup: BenchmarkSetup, cancel: CancelToken, progress
         report["cameras"] = _camera_entries(setup, sizes)
         engines = _open_engines(setup, tuple(sizes), progress)
         for index, phase in enumerate(setup.phases):
-            report["phases"].append(run_phase(setup, phase, index, sizes, engines, progress, cancel))
+            report["phases"].append(
+                run_phase(setup, phase, index, sizes, engines, progress, cancel)
+            )
     except Cancelled:
         report["error"] = "已取消"
     except Exception as exc:
@@ -503,11 +431,11 @@ def run_recording_benchmark(setup: BenchmarkSetup, cancel: CancelToken, progress
             try:
                 engine.close()
             except Exception:
-                pass
+                _logger.debug("关闭基准测试推理引擎失败", exc_info=True)
         try:
             stream.close(keep_warm=True)
         except Exception:
-            pass
+            _logger.debug("关闭基准测试摄像头流失败", exc_info=True)
         shutil.rmtree(setup.work_dir, ignore_errors=True)
     report["conclusion"] = conclusion(report)
     report["ok"] = report["conclusion"]["ok"]

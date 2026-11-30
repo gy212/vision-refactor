@@ -3,14 +3,15 @@
 
 from __future__ import annotations
 
+import logging
 from collections.abc import Callable, Sequence
-from tkinter import BooleanVar, DoubleVar, Scrollbar, StringVar, Text, ttk
+from tkinter import BooleanVar, DoubleVar, Scrollbar, StringVar, TclError, Text, ttk
 from typing import Any
 
 import cv2
 from PIL import Image, ImageTk
 
-from core.media import VIDEO_SUFFIXES
+from core.media import VIDEO_SUFFIXES, VIEW_LABELS
 
 from apps.tk.controllers.template_builder import (
     format_range_summary,
@@ -24,6 +25,35 @@ def video_filetypes() -> list[tuple[str, str]]:
     """返回符合 Tk 规范的空格分隔视频文件过滤器，与 core.media.VIDEO_SUFFIXES 同步。"""
     patterns = " ".join(f"*{suffix}" for suffix in sorted(VIDEO_SUFFIXES))
     return [("视频文件", patterns), ("所有文件", "*.*")]
+
+
+def window_exists(win: Any) -> bool:
+    """检查 Tk 窗口是否仍存活；窗口或解释器已销毁抛 TclError 时返回 False。"""
+    try:
+        return bool(win.winfo_exists())
+    except TclError:
+        return False
+
+
+def guarded_post(
+    win: Any, post: Callable[[Callable[[], Any]], Any]
+) -> Callable[[Callable[[], Any]], Any]:
+    """包装 UI 投递函数：窗口已关闭时丢弃来自后台线程的回调。"""
+
+    def _dispatch(cb: Callable[[], Any]) -> Any:
+        return post(lambda: window_exists(win) and cb())
+
+    return _dispatch
+
+
+def focus_window(win: Any) -> None:
+    """将已有 Tk 顶层窗口恢复并置顶聚焦；窗口已销毁或平台拒绝时记 debug 日志。"""
+    try:
+        win.deiconify()
+        win.lift()
+        win.focus_force()
+    except TclError:
+        logging.getLogger(__name__).debug("置顶聚焦弹窗失败", exc_info=True)
 
 
 def _button_width(title: str) -> int:
@@ -94,18 +124,12 @@ class ProgressPanel:
         ttk.Label(self.frame, textvariable=self.text_var).pack(anchor="w", pady=(4, 0))
         self.hide()
 
-    def show(
-        self, stage: str, done: int, total: int, *, pady: tuple[int, int] = (8, 0)
-    ) -> None:
+    def show(self, stage: str, done: int, total: int, *, pady: tuple[int, int] = (8, 0)) -> None:
         self.frame.pack(fill="x", pady=pady)
-        self.bar.configure(
-            mode="determinate", maximum=float(total) if total > 0 else 100.0
-        )
+        self.bar.configure(mode="determinate", maximum=float(total) if total > 0 else 100.0)
         if total > 0:
             self.bar["value"] = float(done)
-            self.text_var.set(
-                f"{stage}：{done}/{total}（{(done / total) * 100.0:.1f}%）"
-            )
+            self.text_var.set(f"{stage}：{done}/{total}（{(done / total) * 100.0:.1f}%）")
         else:
             self.bar["value"] = 0.0
             self.text_var.set(f"{stage}…")
@@ -127,13 +151,9 @@ class FramePreviewSlot:
     ) -> None:
         self._size = preview_size
         self.frame = ttk.Labelframe(parent, text=title, padding=6)
-        self.frame.grid(
-            row=0, column=column, sticky="nsew", padx=(0, 6) if column == 0 else (6, 0)
-        )
+        self.frame.grid(row=0, column=column, sticky="nsew", padx=(0, 6) if column == 0 else (6, 0))
         self.title_var = StringVar(value="未加载")
-        ttk.Label(self.frame, textvariable=self.title_var, foreground="#555555").pack(
-            anchor="w"
-        )
+        ttk.Label(self.frame, textvariable=self.title_var, foreground="#555555").pack(anchor="w")
         self.image_label = ttk.Label(self.frame, text="暂无画面", anchor="center")
         self.image_label.pack(fill="both", expand=True, pady=(4, 0))
         self.photo: ImageTk.PhotoImage | None = None
@@ -183,10 +203,8 @@ class DualPreviewPanel:
             self.slots["side"].frame.grid()
             return
         active = next(iter(metas))
-        hide_key, show_key = (
-            ("front", "side") if active == "side" else ("side", "front")
-        )
-        title = {"side": "侧面画面", "front": "正面画面"}.get(active, "视频画面")
+        hide_key, show_key = ("front", "side") if active == "side" else ("side", "front")
+        title = f"{VIEW_LABELS[active]}画面" if active in VIEW_LABELS else "视频画面"
         self.slots[hide_key].frame.grid_remove()
         self.slots[show_key].frame.configure(text=title)
         self.slots[show_key].frame.grid()
@@ -197,9 +215,7 @@ class DualPreviewPanel:
         for view, (idx, bgr) in frames.items():
             slot_key = "side" if view == "side" else "front"
             fps = float(metas[view].fps) or 30.0
-            self.slots[slot_key].show_frame(
-                f"帧 {idx}（{idx / fps:.2f}s）", bgr, master=master
-            )
+            self.slots[slot_key].show_frame(f"帧 {idx}（{idx / fps:.2f}s）", bgr, master=master)
 
 
 def build_range_row(
@@ -216,28 +232,20 @@ def build_range_row(
     row = ttk.Frame(parent)
     row.pack(fill="x", pady=(6, 0))
     ttk.Label(row, text=label, width=10).pack(side="left")
-    scale = ttk.Scale(
-        row, from_=0.0, to=1.0, orient="horizontal", variable=var, command=on_slide
-    )
+    scale = ttk.Scale(row, from_=0.0, to=1.0, orient="horizontal", variable=var, command=on_slide)
     scale.pack(side="left", fill="x", expand=True, padx=(4, 8))
-    ttk.Label(row, textvariable=time_var, width=8, anchor="e").pack(
-        side="left", padx=(0, 6)
-    )
+    ttk.Label(row, textvariable=time_var, width=8, anchor="e").pack(side="left", padx=(0, 6))
     widgets: list[Any] = [scale]
     buttons: dict[int, ttk.Button] = {}
     for delta in deltas:
-        btn = ttk.Button(
-            row, text=f"{delta:+d}帧", width=5, command=lambda d=delta: on_nudge(d)
-        )
+        btn = ttk.Button(row, text=f"{delta:+d}帧", width=5, command=lambda d=delta: on_nudge(d))
         btn.pack(side="left", padx=(2, 0))
         buttons[delta] = btn
         widgets.append(btn)
     return scale, buttons, widgets
 
 
-def build_scrolled_text(
-    parent: ttk.Frame, *, height: int = 5, wrap: str = "word"
-) -> Text:
+def build_scrolled_text(parent: ttk.Frame, *, height: int = 5, wrap: str = "word") -> Text:
     """带垂直滚动条的只写/结果文本框。"""
     box = ttk.Frame(parent)
     box.pack(fill="both", expand=True, pady=(4, 0))
@@ -347,11 +355,7 @@ class SyncRangePanel:
         self.range_info_var.set(format_range_summary(self._get_metas(), s, e))
 
     def active_time(self) -> float:
-        return (
-            self.start_var.get()
-            if self.anchor_var.get() == "start"
-            else self.end_var.get()
-        )
+        return self.start_var.get() if self.anchor_var.get() == "start" else self.end_var.get()
 
     def _on_slide(self, which: str, value: str) -> None:
         metas = self._get_metas()
@@ -361,9 +365,7 @@ class SyncRangePanel:
         self._suppress = True
         try:
             if which == "start":
-                self.start_var.set(
-                    min(max(0.0, raw), max(0.0, self.end_var.get() - step))
-                )
+                self.start_var.set(min(max(0.0, raw), max(0.0, self.end_var.get() - step)))
             else:
                 self.end_var.set(
                     max(
@@ -386,15 +388,11 @@ class SyncRangePanel:
         try:
             if which == "start":
                 upper = max(0.0, self.end_var.get() - step)
-                self.start_var.set(
-                    nudge_time(self.start_var.get(), delta_frames, fps, 0.0, upper)
-                )
+                self.start_var.set(nudge_time(self.start_var.get(), delta_frames, fps, 0.0, upper))
             else:
                 lower = min(self._max_s, self.start_var.get() + step)
                 self.end_var.set(
-                    nudge_time(
-                        self.end_var.get(), delta_frames, fps, lower, self._max_s
-                    )
+                    nudge_time(self.end_var.get(), delta_frames, fps, lower, self._max_s)
                 )
             self.anchor_var.set(which)
         finally:

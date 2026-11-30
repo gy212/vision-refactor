@@ -171,9 +171,7 @@ def tk_root():
     return root
 
 
-def build_app(
-    root, *, pool: SyncPool | None = None, live: FakeLive | None = None
-) -> DesktopApp:
+def build_app(root, *, pool: SyncPool | None = None, live: FakeLive | None = None) -> DesktopApp:
     """在真实根窗口上组装应用：摄像头池换成替身、启动时不枚举；``live`` 给出时替换会话管理器。"""
     with patch("apps.tk.controllers.cameras.CameraController.start_enumeration"):
         app = DesktopApp(root, camera_service=CameraService(pool=pool or SyncPool()))
@@ -223,15 +221,13 @@ def activate_practice(app: DesktopApp, *, identity=None, clock=None, announcer=N
     import time
     from unittest.mock import Mock
 
-    from apps.tk.controllers.session import OccupancyPort
+    from apps.tk.controllers.session_config import OccupancyPort
     from core.workflows import CommandExecutor, PracticeSession, WorkflowPorts
 
     practice = app.practice
     if practice.practice is not None:
         app.workflows.deactivate(practice.practice)
-    practice.practice = PracticeSession(
-        identity or app.window.practice.controls.identity
-    )
+    practice.practice = PracticeSession(identity or app.window.practice.controls.identity)
     practice.announcer = announcer if announcer is not None else Mock()
     ports = WorkflowPorts(
         recorder=app.recording,

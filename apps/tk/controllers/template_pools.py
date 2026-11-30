@@ -6,13 +6,16 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+import logging
+from collections.abc import Callable, Sequence
 from pathlib import Path
 from tkinter import messagebox
 from typing import Any
 
 from core.foundation import save_template_pools
 from core.recording import try_load_heavy_template
+
+_logger = logging.getLogger(__name__)
 
 
 def template_status_text(front: int, side: int) -> str:
@@ -28,12 +31,16 @@ def template_status_text(front: int, side: int) -> str:
 class TemplatePools:
     """``panel`` 是录制面板（模板列表、提示文字与文件选择）。"""
 
-    def __init__(self, panel: Any) -> None:
+    def __init__(self, panel: Any, *, closing: Callable[[], bool] = lambda: False) -> None:
         self.panel = panel
+        self._closing = closing
         self._templates = (
             tuple(panel.pool_paths("front")),
             tuple(panel.pool_paths("side")),
         )
+
+    def _alive(self) -> bool:
+        return not self._closing() and self.panel.is_open()
 
     def lists(self) -> tuple[list[Path], list[Path]]:
         front, side = self._templates
@@ -64,8 +71,10 @@ class TemplatePools:
         return total
 
     def add(self, view: str) -> None:
+        if not self._alive():
+            return
         paths = self.panel.ask_templates(view)
-        if not paths:
+        if not paths or not self._alive():
             return
         existing = {str(p) for p in self.panel.pool_paths(view)}
         rejected: list[str] = []
@@ -77,7 +86,7 @@ class TemplatePools:
                 self.panel.add_pool_path(view, usable)
                 existing.add(str(usable))
         self.changed()
-        if rejected:
+        if rejected and self._alive():
             messagebox.showerror(
                 "部分模板无效",
                 "以下文件不是可用的 heavy + pose33_v3 模板，已跳过：\n"
@@ -97,14 +106,10 @@ class TemplatePools:
             tuple(self.panel.pool_paths("side")),
         )
         try:
-            save_template_pools(
-                front=list(self._templates[0]), side=list(self._templates[1])
-            )
+            save_template_pools(front=list(self._templates[0]), side=list(self._templates[1]))
         except Exception:
-            pass
+            _logger.warning("保存模板池偏好失败", exc_info=True)
         self.sync_status()
 
     def sync_status(self) -> None:
-        self.panel.template_status_var.set(
-            template_status_text(*map(len, self._templates))
-        )
+        self.panel.template_status_var.set(template_status_text(*map(len, self._templates)))

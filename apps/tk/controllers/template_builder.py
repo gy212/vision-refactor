@@ -14,7 +14,7 @@ from pathlib import Path
 from typing import Any, Protocol
 
 from core.foundation import TaskGroup
-from core.media import DecodeOptions, VideoMeta, VideoSource
+from core.media import VIEW_LABELS as _MEDIA_VIEW_LABELS, DecodeOptions, VideoMeta, VideoSource
 from core.services import (
     TemplateCreateResult,
     TemplateQualityError,
@@ -26,7 +26,7 @@ from core.services import (
 )
 
 POSE_VARIANT = "heavy"
-VIEW_LABELS = {"front": "正面", "side": "侧面", "single": "单视角"}
+VIEW_LABELS = {**_MEDIA_VIEW_LABELS, "single": "单视角"}
 COMPARE_BACKFILL_OPTIONS = ("仅加入正面", "仅加入侧面", "仅保存不入池")
 _COMPARE_BACKFILL_VIEW = {
     "仅加入正面": "front",
@@ -42,9 +42,7 @@ class TemplateBuilderView(Protocol):
     def set_running(self, running: bool) -> None: ...
     def set_status(self, text: str) -> None: ...
     def show_progress(self, stage: str, done: int, total: int) -> None: ...
-    def on_generated(
-        self, results: list[TemplateCreateResult], summary: str
-    ) -> None: ...
+    def on_generated(self, results: list[TemplateCreateResult], summary: str) -> None: ...
     def on_cancelled(self) -> None: ...
     def on_failed(self, message: str) -> None: ...
 
@@ -120,17 +118,13 @@ def format_sources_info(metas: Mapping[str, VideoMeta]) -> str:
     return "\n".join(parts)
 
 
-def format_range_summary(
-    metas: Mapping[str, VideoMeta], start_s: float, end_s: float
-) -> str:
+def format_range_summary(metas: Mapping[str, VideoMeta], start_s: float, end_s: float) -> str:
     """已选区间摘要：秒数、时长与各视角帧范围。"""
     if not metas:
         return "已选区间：—"
     ranges = frame_ranges_for_times(metas, start_s, end_s)
     dur = max(0.0, float(end_s) - float(start_s))
-    span_parts = [
-        f"{VIEW_LABELS.get(view, view)} {s}..{e} 帧" for view, (s, e) in ranges.items()
-    ]
+    span_parts = [f"{VIEW_LABELS.get(view, view)} {s}..{e} 帧" for view, (s, e) in ranges.items()]
     return f"已选区间：{start_s:.2f}s ~ {end_s:.2f}s（时长 {dur:.2f}s，{' / '.join(span_parts)}）"
 
 
@@ -203,9 +197,7 @@ class TemplateBuilderController:
     ) -> None:
         self._view = view
         self._post = post
-        self._open_source = open_source or (
-            lambda p: VideoSource(p, DecodeOptions(), None)
-        )
+        self._open_source = open_source or (lambda p: VideoSource(p, DecodeOptions(), None))
         self._create_pair = create_pair
         self._out_dir = out_dir
         self._sources: dict[str, VideoSource] = {}
@@ -274,9 +266,7 @@ class TemplateBuilderController:
             raise ValueError(f"目录中未找到正面或侧面视频：{dir_path}")
         return self._open_views(view_paths, single_mode=False)
 
-    def load_single_file(
-        self, file_path: str | Path, view: str
-    ) -> dict[str, VideoMeta]:
+    def load_single_file(self, file_path: str | Path, view: str) -> dict[str, VideoMeta]:
         """加载单个视频文件并绑定视角（front / side / single）。"""
         if view not in VIEW_LABELS:
             raise ValueError(f"不支持的视角：{view!r}")
@@ -315,9 +305,7 @@ class TemplateBuilderController:
         if not self._metas:
             return {}
         clean = sanitize_action_name(action_name)
-        return planned_template_paths(
-            clean, views=list(self._metas.keys()), out_dir=self._out_dir
-        )
+        return planned_template_paths(clean, views=list(self._metas.keys()), out_dir=self._out_dir)
 
     def existing_targets(self, action_name: str) -> list[Path]:
         """返回已存在、将被覆盖的目标模板路径。"""

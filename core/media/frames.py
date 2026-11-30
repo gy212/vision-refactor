@@ -5,6 +5,7 @@
 ``GetTickCount64``，分辨率 15.6 ms，约半个 30 fps 帧周期；``perf_counter`` 基于系统范围的 QPC，
 采集子进程与主进程取到的值可以直接比较（设计文档 §8.8）。
 """
+
 from __future__ import annotations
 
 import time
@@ -14,6 +15,11 @@ from typing import Any
 import numpy as np
 
 FrameSet = dict[str, np.ndarray]
+NS_PER_S = 1_000_000_000
+# 跨 L4（recording / live / services 基准压测）共用的实时采集与录制运行预算（D-27、D-30）。
+RECORDING_QUEUE_CAPACITY = 8  # 每路录像队列容量（甲方实测峰值 2 帧）
+WRITER_OPEN_TIMEOUT_S = 1.5  # 开录后台打开 writer 超时上限（超限即判开录失败）
+PRESENCE_INTERVAL_S = 0.1  # 站位采样间隔（约 10 次/秒）
 
 
 def capture_clock_ns() -> int:
@@ -23,7 +29,7 @@ def capture_clock_ns() -> int:
 
 def monotonic_of_capture(captured_at_ns: int) -> float:
     """把采集时刻换算到 ``time.monotonic`` 的秒数（工作流与界面用的时钟），误差在 ``monotonic`` 的分辨率以内。"""
-    return time.monotonic() - (capture_clock_ns() - captured_at_ns) / 1e9
+    return time.monotonic() - (capture_clock_ns() - captured_at_ns) / NS_PER_S
 
 
 @dataclass(frozen=True)
@@ -50,4 +56,14 @@ def is_valid_bgr(frame: Any) -> bool:
     )
 
 
-__all__ = ["CapturedFrame", "FrameSet", "capture_clock_ns", "is_valid_bgr", "monotonic_of_capture"]
+__all__ = [
+    "CapturedFrame",
+    "FrameSet",
+    "NS_PER_S",
+    "PRESENCE_INTERVAL_S",
+    "RECORDING_QUEUE_CAPACITY",
+    "WRITER_OPEN_TIMEOUT_S",
+    "capture_clock_ns",
+    "is_valid_bgr",
+    "monotonic_of_capture",
+]

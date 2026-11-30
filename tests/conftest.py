@@ -7,6 +7,7 @@
 临时地址。这里 autouse 把 ``core.foundation.prefs._prefs_path`` 钉到临时文件，任何测试都
 无法再污染真实偏好文件——不必逐个测试补 monkeypatch。
 """
+
 from __future__ import annotations
 
 import sys
@@ -16,6 +17,7 @@ import pytest
 
 from core.foundation import prefs as user_prefs
 from core.pose import engine as pose_engine_mod
+from tests.tk_headless_doubles import headless_tk  # noqa: F401
 
 # 问题 3/8 的回归守护用：会话加载时（任何测试、任何 monkeypatch 之前）记下真值，
 # 既用来比对是否被污染，也用来在发现污染时直接恢复，不必依赖"当时还没被二次污染"的猜测。

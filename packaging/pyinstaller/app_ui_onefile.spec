@@ -1,5 +1,5 @@
 # -*- mode: python ; coding: utf-8 -*-
-"""PyInstaller 单文件打包：把桌面 UI 打包成单个 vision_ui.exe（仓库唯一的 Tk spec）。
+r"""PyInstaller 单文件打包：把桌面 UI 打包成单个 vision_ui.exe（仓库唯一的 Tk spec）。
 
 构建命令（仓库根目录，依赖见 requirements.txt）：
     .\.venv\Scripts\python.exe -m PyInstaller packaging/pyinstaller/app_ui_onefile.spec --noconfirm
@@ -28,6 +28,7 @@ MediaPipe，完全不碰 YOLO。因此：
 """
 
 import importlib.util
+import sys
 from pathlib import Path
 
 import imageio_ffmpeg
@@ -36,6 +37,10 @@ from PyInstaller.utils.hooks import collect_all
 
 
 ROOT = Path(SPECPATH).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from core.pose import MEDIAPIPE_MODELS, is_model_installed
 
 
 def _load(name):
@@ -51,11 +56,10 @@ build_info = _load("build_info")
 delivery = _load("delivery")
 build_info.require_clean(ROOT)
 
-model_names = ["pose_landmarker_lite.task", "pose_landmarker_full.task",
-               "pose_landmarker_heavy.task", "hand_landmarker.task"]
-for name in model_names:
-    if not (ROOT / "models" / name).is_file():
-        raise SystemExit(f"离线打包缺少模型：models/{name}")
+model_names = [spec.filename for spec in MEDIAPIPE_MODELS]
+for spec in MEDIAPIPE_MODELS:
+    if not is_model_installed(spec.key, directory=ROOT / "models"):
+        raise SystemExit(f"离线打包缺少模型：models/{spec.filename}")
 info = build_info.collect(ROOT, [ROOT / "models" / name for name in model_names],
                           pyinstaller_version=PyInstaller.__version__)
 info_path = build_info.write(info, ROOT / "build" / build_info.BUILD_INFO_NAME)
@@ -83,16 +87,18 @@ hiddenimports += [
     "core.foundation",
     "core.foundation.paths",
     "core.evaluation",
-    "core.evaluation.rules.formal_v1",
     "core.evaluation.techeval",
     "core.services",
+    "core.services.benchmark_workers",
     "core.services.body_core_templates",
     "core.recording",
     "core.recording.controller",
+    "core.recording.segment_types",
     "core.media",
     "core.media.camera",
     "core.media.camera.capture_process",
     "core.media.camera.devices",
+    "core.media.camera.lease",
     "core.media.camera.pool",
     "core.media.camera.pool_checks",
     "core.media.camera.slot",
@@ -111,9 +117,11 @@ hiddenimports += [
     "core.pose.parallel",
     "core.pose.validity",
     "core.pose.extract",
+    "core.pose.pair_extract",
     "core.pose.raw_series",
     "core.pose.render",
     "core.pose.backends.body_core",
+    "core.pose.backends.contracts",
     "core.live",
     "core.live.config",
     "core.live.inputs",
@@ -122,8 +130,11 @@ hiddenimports += [
     "core.live.preview",
     "core.live.runner",
     "core.live.stages",
+    "core.reporting.practice_types",
     "core.reporting.html",
     "core.reporting.html.renderer",
+    "apps.tk.controllers.recording_status",
+    "apps.tk.controllers.session_config",
     "apps.tk.input_source",
     "pygrabber",
     "pygrabber.dshow_graph",

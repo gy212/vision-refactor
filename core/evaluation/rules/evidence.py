@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from dataclasses import dataclass
+import math
 
 import numpy as np
 
@@ -98,6 +99,60 @@ def _paired_references(
     return result
 
 
+def _companion_observations(
+    detail: dict,
+    outcome: RuleOutcome,
+    views: Mapping[str, dict],
+    diagnostics: Mapping[str, dict],
+    *,
+    excluded_views: set[str],
+) -> list[tuple[dict, dict]]:
+    """双摄场景下为非 any 规则补充同采集时刻的另一视角观测画面（已有测量参照的视角跳过），不影响主判定。"""
+    if outcome.spec.view == "any":
+        return []
+    target_time = float(detail["timeSeconds"])
+    if not math.isfinite(target_time):
+        return []
+    result = []
+    for view in ("front", "side"):
+        if view in excluded_views or view not in views:
+            continue
+        series = views[view]
+        times = np.asarray(series["times"], dtype=float)
+        finite_times = times[np.isfinite(times)]
+        if not len(finite_times):
+            continue
+        steps = np.diff(times)
+        valid_steps = steps[np.isfinite(steps) & (steps > 0)]
+        interval = float(np.median(valid_steps)) if len(valid_steps) else 0.0
+        if (
+            target_time < float(finite_times.min()) - 0.5 * interval - 1e-6
+            or target_time > float(finite_times.max()) + 0.5 * interval + 1e-6
+        ):
+            continue
+        diffs = np.abs(times - target_time)
+        index = int(np.nanargmin(diffs))
+        if not (diffs[index] <= interval + 1e-6):
+            continue
+        if not bool(series["valid_mask"][index].any()):
+            continue
+        frame = _frame(view, series, index)
+        observation = {
+            **detail,
+            "ref": frame["id"],
+            "frame": frame["frame"],
+            "timeSeconds": frame["timeSeconds"],
+            "view": view,
+            "purpose": "observation",
+            "referenceFor": detail["ref"],
+            "highlightJoints": [],
+            "weight": 0.0,
+            "timingSource": diagnostics.get(view, {}).get("timingSource", "own_view"),
+        }
+        result.append((observation, frame))
+    return result
+
+
 def build_rule_evidence(
     check: dict,
     view: str,
@@ -125,7 +180,18 @@ def build_rule_evidence(
         )
         details.append(detail)
         frames[frame["id"]] = frame
-        for reference, paired_frame in _paired_references(detail, outcome, views, diagnostics):
+        paired = _paired_references(detail, outcome, views, diagnostics)
+        for reference, paired_frame in paired:
             details.append(reference)
             frames[paired_frame["id"]] = paired_frame
+        excluded_views = {detail["view"], *(reference["view"] for reference, _ in paired)}
+        for observation, companion_frame in _companion_observations(
+            detail,
+            outcome,
+            views,
+            diagnostics,
+            excluded_views=excluded_views,
+        ):
+            details.append(observation)
+            frames[companion_frame["id"]] = companion_frame
     return EvidenceBundle(tuple(details), frames)

@@ -1,5 +1,6 @@
 # -*- coding: utf-8 -*-
 """考试的开考、重考与 ROI 判定规则：纯函数，只读会话与成绩行，返回拒绝理由（可以执行时返回 None）及会话计时配置。"""
+
 from __future__ import annotations
 
 from collections.abc import Sequence
@@ -68,11 +69,32 @@ def retest_refusal(row: ExamResultRow, same_student: Sequence[ExamResultRow]) ->
     if row.status == "processing":
         return f"{name} 正在后台比对（processing），请待出分后再重考。"
     if row.status == "recording":
-        return (f"{name} 正在录制。请先「强制结束」或「跳过当前」，"
-                "待本段结束后再重考；或等其正常离场完成后再补考。")
+        return (
+            f"{name} 正在录制。请先「强制结束」或「跳过当前」，"
+            "待本段结束后再重考；或等其正常离场完成后再补考。"
+        )
     if not any(r.status in RETESTABLE for r in same_student):
-        return (f"{name} 尚未完成首次作答（仍为 pending），无需重考。\n"
-                "请等待叫号上场，或用「跳过当前」后再安排补考。")
+        return (
+            f"{name} 尚未完成首次作答（仍为 pending），无需重考。\n"
+            "请等待叫号上场，或用「跳过当前」后再安排补考。"
+        )
     if any(r.status == "pending" and r.attempt_index > 1 for r in same_student):
         return f"{name} 已有待考的重考行在队尾，请先考完该次再追加。"
     return None
+
+
+def retest_resume_prompt(summary: str, phase_before: str) -> str:
+    """终态补考入队后的提示文案：提醒考务员需再次点击开始考试才会叫号。"""
+    return (
+        f"{summary}\n\n"
+        f"场次已从「{phase_before}」恢复为 ready。\n"
+        "重考不会自动叫号，必须再点一次「开始考试」。\n"
+        "（中止后会先续考名单中仍 pending 的人，重考行在队尾。）\n\n"
+        "是否现在开始考试？"
+    )
+
+
+def row_values(row: ExamResultRow) -> tuple:
+    """将考试成绩行格式化为表格显示列元组（无 ``tkinter`` 依赖，供视图与无头单测共用）。"""
+    score = "" if row.combined_percent is None else str(row.combined_percent)
+    return (row.candidate.order, row.candidate.student_id, row.candidate.name, row.status, score)

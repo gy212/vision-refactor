@@ -3,6 +3,7 @@
 
 取代 test_app_controls 与 test_app_ui_lifecycle 中对半成品 App 的录制用例；关窗相关的在 test_tk_close.py。
 """
+
 from __future__ import annotations
 
 import threading
@@ -11,8 +12,10 @@ from types import SimpleNamespace
 
 import pytest
 
-from apps.tk.controllers import recording as recording_mod
-from apps.tk.views.recording_panel import RECORD_BTN_TEXT
+pytest.importorskip("tkinter")
+
+from apps.tk.controllers import recording as recording_mod  # noqa: E402
+from apps.tk.views.recording_panel import RECORD_BTN_TEXT  # noqa: E402
 from core.recording import ProcessingPlan, SegmentFinalizer, SegmentMeta, SegmentUpdate
 from core.recording import recorder as recording_recorder
 from core.recording import steps as recording_steps
@@ -57,7 +60,12 @@ def _states(app) -> list[str]:
 
 # ---------------------------------------------------------------- 三态按钮
 def test_record_btn_text_mapping():
-    assert RECORD_BTN_TEXT == {"idle": "开始录制", "recording": "暂停录制", "paused": "继续录制", "stopping": "正在结束…"}
+    assert RECORD_BTN_TEXT == {
+        "idle": "开始录制",
+        "recording": "暂停录制",
+        "paused": "继续录制",
+        "stopping": "正在结束…",
+    }
 
 
 def test_toggle_drives_button_text_cycle(root, tmp_path):
@@ -167,7 +175,9 @@ def test_plan_uses_template_pools_cached_on_tk_thread(root, tmp_path):
     app, finalizer, _ = _dual_app(root, tmp_path)
     app.window.recording.add_pool_path("front", tmp_path / "front_a.npz")
     app.recording.pools.changed()
-    assert app.window.recording.template_status_var.get().startswith("模板池：正面 1 个 · 侧面 0 个")
+    assert app.window.recording.template_status_var.get().startswith(
+        "模板池：正面 1 个 · 侧面 0 个"
+    )
     app.recording.stop_clicked()
     assert app.recording.pools.lists() == ([tmp_path / "front_a.npz"], [])
     assert finalizer.jobs[0].plan is not None
@@ -197,7 +207,7 @@ def test_zero_frame_dual_segment_is_submitted_from_explicit_and_main_stop(root, 
 
 def test_second_dual_segment_can_start_before_first_result_finishes(root, tmp_path, monkeypatch):
     monkeypatch.setattr(recording_mod, "save_record_dir", lambda _path: None)
-    stamps = iter(["20260101_000000_000001", "20260101_000000_000002"])   # 两个片段的时间戳钉死
+    stamps = iter(["20260101_000000_000001", "20260101_000000_000002"])  # 两个片段的时间戳钉死
     monkeypatch.setattr(recording_recorder, "new_stamp", lambda: next(stamps))
     app, finalizer, _ = _dual_app(root, tmp_path)
     app.recording.stop_clicked()
@@ -219,7 +229,9 @@ def test_dual_submit_does_not_block_capture_writes(root, tmp_path):
 
     def submit(segment, plan) -> bool:
         # 提交在服务锁内，但采集线程写帧不经这把锁，不被提交阻塞
-        writer = threading.Thread(target=lambda: app.recording.service.write({"front": frame(), "side": frame()}))
+        writer = threading.Thread(
+            target=lambda: app.recording.service.write({"front": frame(), "side": frame()})
+        )
         writer.start()
         writer.join(1.0)
         write_returned.append(not writer.is_alive())
@@ -267,11 +279,16 @@ def test_single_camera_transcode_runs_on_non_daemon_finalizer_lane(root, tmp_pat
 
 
 # ---------------------------------------------------------------- 写错误与录制状态
-def test_side_writer_failure_submits_pair_once_without_modal_and_single_session_unaffected(root, tmp_path, monkeypatch):
+def test_side_writer_failure_submits_pair_once_without_modal_and_single_session_unaffected(
+    root, tmp_path, monkeypatch
+):
     errors: list[str] = []
-    monkeypatch.setattr(recording_mod.messagebox, "showerror", lambda _title, message: errors.append(message))
-    app, finalizer = _recording_app(root, tmp_path, failing=frozenset({"side"}),
-                                    plan_for=lambda _segment: ProcessingPlan(()))
+    monkeypatch.setattr(
+        recording_mod.messagebox, "showerror", lambda _title, message: errors.append(message)
+    )
+    app, finalizer = _recording_app(
+        root, tmp_path, failing=frozenset({"side"}), plan_for=lambda _segment: ProcessingPlan(())
+    )
     service = app.recording.service
     service.begin_session({"front": (4, 3), "side": (4, 3)}, 30.0)
     assert service.start(SegmentMeta(tmp_path))
@@ -300,7 +317,9 @@ def test_side_writer_failure_submits_pair_once_without_modal_and_single_session_
 
 def test_close_session_keeps_single_camera_error_for_next_tick(root, tmp_path, monkeypatch):
     errors: list[str] = []
-    monkeypatch.setattr(recording_mod.messagebox, "showerror", lambda _title, message: errors.append(message))
+    monkeypatch.setattr(
+        recording_mod.messagebox, "showerror", lambda _title, message: errors.append(message)
+    )
     app, _ = _recording_app(root, tmp_path, SegmentFinalizer(), failing=frozenset({"front"}))
     service = app.recording.service
     service.begin_session({"front": (4, 3)}, 30.0)
@@ -316,7 +335,9 @@ def test_close_session_keeps_single_camera_error_for_next_tick(root, tmp_path, m
 
 def test_writer_error_submits_formal_job_once_without_modal(root, tmp_path, monkeypatch):
     errors: list[str] = []
-    monkeypatch.setattr(recording_mod.messagebox, "showerror", lambda _title, message: errors.append(message))
+    monkeypatch.setattr(
+        recording_mod.messagebox, "showerror", lambda _title, message: errors.append(message)
+    )
     app, finalizer, _ = _dual_app(root, tmp_path, failing=frozenset({"side"}))
     app.recording.refresh_status()
     app.recording.close_session()
@@ -418,16 +439,20 @@ def test_compare_update_ignores_old_segment_and_formats_latest_score(root, tmp_p
     app, exam_updates = _update_app(root, tmp_path, "record_new")
     status = app.window.status
     status.compare_score_var.set("unchanged")
-    app.recording.post_update(SegmentUpdate("record_old", "completed", "done", front_score=0.1, side_score=0.2,
-                                            combined_percent=15))
-    assert exam_updates == []          # 只投递，Tk 线程排空时才应用
+    app.recording.post_update(
+        SegmentUpdate(
+            "record_old", "completed", "done", front_score=0.1, side_score=0.2, combined_percent=15
+        )
+    )
+    assert exam_updates == []  # 只投递，Tk 线程排空时才应用
     app.ui.pump()
     # 主界面比对条只跟最新片段；考试台账仍须收到旧片段终态
     assert status.compare_score_var.get() == "unchanged"
     assert exam_updates == ["record_old"]
 
-    latest = SegmentUpdate("record_new", "completed", "done", front_score=0.823, side_score=0.891,
-                           combined_percent=86)
+    latest = SegmentUpdate(
+        "record_new", "completed", "done", front_score=0.823, side_score=0.891, combined_percent=86
+    )
     app.recording.post_update(latest)
     app.ui.pump()
     assert status.compare_status_var.get() == "自动比对：已完成"
@@ -435,7 +460,7 @@ def test_compare_update_ignores_old_segment_and_formats_latest_score(root, tmp_p
     assert status.compare_error_var.get() == ""
     assert exam_updates == ["record_old", "record_new"]
 
-    app.flags.closing = True           # 关窗后没有考试台账要回填：不再投递
+    app.flags.closing = True  # 关窗后没有考试台账要回填：不再投递
     app.recording.post_update(latest)
     app.ui.pump()
     assert exam_updates == ["record_old", "record_new"]
@@ -444,9 +469,11 @@ def test_compare_update_ignores_old_segment_and_formats_latest_score(root, tmp_p
 def test_compare_update_formats_failed_skipped_and_cancelled_states(root, tmp_path):
     app, _ = _update_app(root, tmp_path, "record_terminal")
     status = app.window.status
-    for state, label, code, message in (("failed", "失败", "video_unreadable", "录像无法读取"),
-                                        ("skipped", "已跳过", "annotated_recording", "带骨架录像未自动比对"),
-                                        ("cancelled", "已取消", "app_closing", "应用关闭")):
+    for state, label, code, message in (
+        ("failed", "失败", "video_unreadable", "录像无法读取"),
+        ("skipped", "已跳过", "annotated_recording", "带骨架录像未自动比对"),
+        ("cancelled", "已取消", "app_closing", "应用关闭"),
+    ):
         status.compare_score_var.set("stale score")
         app.recording.post_update(SegmentUpdate("record_terminal", state, message, error_code=code))
         app.ui.pump()
@@ -467,10 +494,18 @@ def test_compare_update_in_progress_keeps_previous_score(root, tmp_path):
 def test_compare_update_already_queued_only_backfills_scorebook_after_close_starts(root, tmp_path):
     app, exam_updates = _update_app(root, tmp_path, "record_latest")
     app.window.status.compare_score_var.set("unchanged")
-    app.recording.post_update(SegmentUpdate("record_latest", "completed", "done", front_score=0.9, side_score=0.9,
-                                            combined_percent=90))
+    app.recording.post_update(
+        SegmentUpdate(
+            "record_latest",
+            "completed",
+            "done",
+            front_score=0.9,
+            side_score=0.9,
+            combined_percent=90,
+        )
+    )
     app.flags.closing = True
-    app.ui.close()                     # 关窗：比对更新以 during_close 投递，仍回填台账
+    app.ui.close()  # 关窗：比对更新以 during_close 投递，仍回填台账
     app.ui.pump()
     assert app.window.status.compare_score_var.get() == "unchanged"
     assert exam_updates == ["record_latest"]
@@ -500,13 +535,20 @@ def test_exam_lock_disables_manual_controls_and_forces_compare(root, tmp_path):
     panel.record_skeleton_var.set(True)
     app.recording.set_auto_compare(False)
     app.exam.lock_manual_record(True)
-    assert all(_state(w) == "disabled" for w in (panel.record_btn, panel.record_stop_btn,
-                                                  panel.record_skeleton_check, panel.auto_compare_scale))
+    assert all(
+        _state(w) == "disabled"
+        for w in (
+            panel.record_btn,
+            panel.record_stop_btn,
+            panel.record_skeleton_check,
+            panel.auto_compare_scale,
+        )
+    )
     assert panel.record_skeleton_var.get() is False and panel.auto_compare_var.get() is True
     assert app.flags.auto_compare is True
     app.exam.lock_manual_record(False)
     assert _state(panel.auto_compare_scale) == "normal"
-    assert _state(panel.record_btn) == "normal"   # 会话进行中且可录制
+    assert _state(panel.record_btn) == "normal"  # 会话进行中且可录制
 
 
 def test_auto_compare_slider_snaps_and_updates_hint(root):
@@ -516,7 +558,7 @@ def test_auto_compare_slider_snaps_and_updates_hint(root):
     assert panel.auto_compare_var.get() is False and panel.auto_compare_scale_var.get() == 0.0
     assert panel.auto_compare_hint_var.get() == "仅录制落盘，不自动比对"
     assert app.flags.auto_compare is False
-    panel.auto_compare_var.set(True)   # 变量写入同步滑块
+    panel.auto_compare_var.set(True)  # 变量写入同步滑块
     assert panel.auto_compare_scale_var.get() == 1.0 and app.flags.auto_compare is True
 
 
@@ -550,18 +592,22 @@ def test_stopping_disables_record_button_until_drained(root, tmp_path, monkeypat
 def test_manual_start_failure_resets_button_and_tells_the_user(root, tmp_path, monkeypatch):
     app, _finalizer = _recording_app(root, tmp_path)
     shown = []
-    monkeypatch.setattr(recording_mod.messagebox, "showerror", lambda title, text, **_k: shown.append((title, text)))
+    monkeypatch.setattr(
+        recording_mod.messagebox, "showerror", lambda title, text, **_k: shown.append((title, text))
+    )
     app.recording.service.begin_session({"front": (4, 3), "side": (4, 3)}, 30.0)
     segment = app.recording.begin()
     assert segment and _text(app.window.recording.record_btn) == "暂停录制"
-    app.recording.service.finish(discard=True)              # 录制端在开录失败时已结束整段
+    app.recording.service.finish(discard=True)  # 录制端在开录失败时已结束整段
     attempt = app.recording._attempt
     app.recording._confirmed(attempt, segment, "侧面：写盘失败", None)
     assert shown and "侧面：写盘失败" in shown[0][1]
     assert _text(app.window.recording.record_btn) == "开始录制"
     forwarded = []
-    app.recording._confirmed(attempt, segment, "侧面：写盘失败", lambda seg, err: forwarded.append(err))
-    assert forwarded == ["侧面：写盘失败"] and len(shown) == 1   # 工作流开录的失败由工作流提示
+    app.recording._confirmed(
+        attempt, segment, "侧面：写盘失败", lambda seg, err: forwarded.append(err)
+    )
+    assert forwarded == ["侧面：写盘失败"] and len(shown) == 1  # 工作流开录的失败由工作流提示
 
 
 def test_queued_confirmation_of_an_ended_attempt_is_dropped(root, tmp_path):
@@ -574,7 +620,7 @@ def test_queued_confirmation_of_an_ended_attempt_is_dropped(root, tmp_path):
     first = app.recording.begin(on_confirm=lambda seg, err: forwarded.append((seg, err)))
     app.recording.end(discard=True)
     second = app.recording.begin(on_confirm=lambda seg, err: forwarded.append((seg, err)))
-    assert first and second and len(queued) == 2           # 视频会话开录即确认，两次确认都在排队
+    assert first and second and len(queued) == 2  # 视频会话开录即确认，两次确认都在排队
     for deliver in queued:
         deliver()
     assert forwarded == [(second, None)]
@@ -588,10 +634,15 @@ def test_record_button_recovers_after_a_failed_segment_drains(root, tmp_path, mo
     monkeypatch.setattr(type(service), "state", property(lambda _self: state["value"]))
     monkeypatch.setattr(service, "finish", lambda **_k: state.update(value="stopping"))
     view = SimpleNamespace(result_path=None)
-    monkeypatch.setattr(service, "snapshot", lambda: SimpleNamespace(
-        views={"front": view, "side": view}, errors={"side": "写盘失败"}, state=state["value"]))
+    monkeypatch.setattr(
+        service,
+        "snapshot",
+        lambda: SimpleNamespace(
+            views={"front": view, "side": view}, errors={"side": "写盘失败"}, state=state["value"]
+        ),
+    )
     panel = app.window.recording
-    app.recording.refresh_status()                          # 首次发现错误：结束整段
+    app.recording.refresh_status()  # 首次发现错误：结束整段
     assert _text(panel.record_btn) == "正在结束…" and _state(panel.record_btn) == "disabled"
     app.recording.refresh_status()
     assert _state(panel.record_btn) == "disabled"

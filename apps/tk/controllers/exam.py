@@ -4,8 +4,10 @@
 控制器经 ``ExamHost``（组合根提供：录制与站位端口、开考预检、考试模式、手动录制锁、工作流路由、台账登记表）
 与主窗口协作，经 ``ExamView`` 更新界面与弹框。它自己实现 ``WorkflowUi``，供 ``CommandExecutor`` 回写状态。
 """
+
 from __future__ import annotations
 
+import logging
 import time
 import traceback
 from collections.abc import Callable, Sequence
@@ -16,31 +18,19 @@ from apps.tk.controllers.exam_rules import (
     NO_SCOREBOOK_TEXT,
     NO_SELECTION_TEXT,
     retest_refusal,
+    retest_resume_prompt,
     roi_problem,
     session_config,
     start_refusal,
 )
-from core.foundation import (
-    EXAM_ROI,
-    EXAM_ROI_ROTATE,
-    EXAM_ROSTER_PATH,
-    PreferenceStore,
-)
-from core.workflows import (
-    Announcer,
-    Command,
-    CommandExecutor,
-    ExamCandidate,
-    ExamResultRow,
-    ExamScorebook,
-    ExamSession,
-    RosterError,
-    WorkflowPorts,
-    import_roster_xlsx,
-    write_scorebook_xlsx,
-)
+from core.foundation import EXAM_ROI, EXAM_ROI_ROTATE, EXAM_ROSTER_PATH, PreferenceStore
+from core.workflows import IDLE_PHASES, Announcer, Command, CommandExecutor, ExamCandidate
+from core.workflows import ExamResultRow, ExamScorebook, ExamSession, RosterError, WorkflowPorts
+from core.workflows import import_roster_xlsx, write_scorebook_xlsx
 
-IDLE_PHASES = frozenset({"idle", "ready", "completed", "aborted"})
+_logger = logging.getLogger(__name__)
+
+
 class ExamHost(Protocol):
     """主窗口为考试提供的公共接口。"""
 
@@ -70,21 +60,32 @@ class ExamView(Protocol):
     def select_row(self, row_id: str) -> None: ...
     def selected(self) -> tuple[str, str] | None: ...
     def is_open(self) -> bool: ...
+    def lift(self) -> None: ...
     def destroy(self) -> None: ...
 
 
 class ExamController:
-    def __init__(self, host: ExamHost, view: ExamView, *, prefs: dict | None = None,
-                 announcer: Any = None, restore: bool = True) -> None:
+    def __init__(
+        self,
+        host: ExamHost,
+        view: ExamView,
+        *,
+        prefs: dict | None = None,
+        announcer: Any = None,
+        restore: bool = True,
+    ) -> None:
         self.host = host
         self.view = view
         prefs = PreferenceStore().raw() if prefs is None else prefs
         self.session = ExamSession(session_config(prefs))
         self.roi = EXAM_ROI.read(prefs)
         self.run_dir: Path | None = None
-        self._announcer = announcer if announcer is not None else Announcer(on_text=self._on_announce_text)
+        self._announcer = (
+            announcer if announcer is not None else Announcer(on_text=self._on_announce_text)
+        )
         self.executor = CommandExecutor(host.exam_ports(ui=self, announcer=self._announcer))
         self.scorebook = None
+        self._closing = False
         self._row_by_id: dict[str, ExamResultRow] = {}
         view.set_roi(self.roi)
         if restore:
@@ -108,20 +109,29 @@ class ExamController:
         """播报线程回调：经 dispatcher 回到 Tk 线程更新文字。"""
         self.host.post(lambda: self.view.is_open() and self.view.set_announce(f"播报：{text}"))
 
+    def _alive(self) -> bool:
+        return not self._closing and self.view.is_open()
+
     # ------------------------------------------------------------------ 名单
     def can_import(self) -> bool:
+        if not self._alive():
+            return False
         if self.session.phase not in IDLE_PHASES:
-            self.view.error("无法导入", f"当前阶段 {self.session.phase}，请先中止当前考试再更换名单")
+            self.view.error(
+                "无法导入", f"当前阶段 {self.session.phase}，请先中止当前考试再更换名单"
+            )
             return False
         return True
 
     def import_roster(self, path: Path) -> None:
+        if not self._alive():
+            return
         try:
             count = self.load_roster(path, persist=True)
         except RosterError as exc:
-            self.view.error("导入失败", exc.message)
+            self.alert("导入失败", exc.message, error=True)
             return
-        self.view.set_status(f"已导入 {count} 人")
+        self.status(f"已导入 {count} 人")
 
     def load_roster(self, path: Path, *, persist: bool) -> int:
         candidates = import_roster_xlsx(path)
@@ -140,44 +150,44 @@ class ExamController:
             return
         self.view.set_status(f"已恢复上次名单：{count} 人")
 
+    def _run_cleanup(self, step_name: str, fn: Callable[[], Any]) -> None:
+        try:
+            fn()
+        except Exception:
+            _logger.warning("考试控制器清理步骤失败：%s", step_name, exc_info=True)
+
     def replace_roster(self, candidates: list[ExamCandidate]) -> None:
         """新名单 = 新场次：关闭旧台账（仍有 processing 行时移交登记表），解除占用、考试模式与手动锁。"""
         if self.scorebook is not None:
             self._hand_over_scorebook()
         self.run_dir = None
-        for release in (
-            lambda: self.executor.ports.occupancy.arm(False),
-            lambda: self.host.set_exam_mode(False),
-            lambda: self.host.lock_manual_record(False),
+        for label, release in (
+            ("disarm_occupancy", lambda: self.executor.ports.occupancy.arm(False)),
+            ("exit_exam_mode", lambda: self.host.set_exam_mode(False)),
+            ("unlock_manual_record", lambda: self.host.lock_manual_record(False)),
         ):
-            try:
-                release()
-            except Exception:
-                pass
+            self._run_cleanup(label, release)
         self.session.load_roster(candidates)
         self._row_by_id = {r.row_id: r for r in self.session.rows}
         self.refresh_rows()
 
     def _hand_over_scorebook(self) -> None:
         book = self.scorebook
-        try:
-            book.flush()
-        except Exception:
-            pass
+        self._run_cleanup("scorebook_flush", book.flush)
         if any(row.status == "processing" for row in book.rows):
             self.host.exam_scorebooks.detach(book)
         else:
-            try:
-                book.close()
-            except Exception:
-                pass
+            self._run_cleanup("scorebook_close", book.close)
         self.scorebook = None
 
     # ------------------------------------------------------------------ ROI 与开考
     def save_roi(self, values: Callable[[], Sequence[float]]) -> bool:
+        if not self._alive():
+            return False
         try:
             roi = tuple(float(v) for v in values())
         except Exception:
+            _logger.debug("解析考试 ROI 数值失败", exc_info=True)
             self.view.error("ROI", "ROI 数值无效")
             return False
         problem = roi_problem(roi)
@@ -189,6 +199,7 @@ class ExamController:
         try:
             rotate = int(self.host.exam_primary_rotation())
         except Exception:
+            _logger.debug("读取考试主摄旋转角度失败，按 0° 保存", exc_info=True)
             rotate = 0
         PreferenceStore().update({EXAM_ROI: self.roi, EXAM_ROI_ROTATE: rotate})
         self.view.set_roi(self.roi)
@@ -197,6 +208,8 @@ class ExamController:
         return True
 
     def start_exam(self, save_roi: Callable[[], bool]) -> None:
+        if not self._alive():
+            return
         refusal = start_refusal(self.session)
         if refusal:
             self.view.error("无法开考", refusal)
@@ -205,7 +218,7 @@ class ExamController:
         if problems:
             self.view.error("无法开考", problems[0])
             return
-        if not save_roi():
+        if not save_roi() or not self._alive():
             return
         # 已有台账（例如整场完成后追加重考）时复用，禁止 load_candidates 清空成绩
         if self.scorebook is None:
@@ -242,7 +255,9 @@ class ExamController:
             row = self._row_by_id.get(row_id)
             if row is not None or not student_id:
                 return row
-            return next((r for r in self.session.rows if r.candidate.student_id == student_id), None)
+            return next(
+                (r for r in self.session.rows if r.candidate.student_id == student_id), None
+            )
         current = self.session.current
         if current is not None and self.session.phase not in IDLE_PHASES:
             return current
@@ -250,6 +265,8 @@ class ExamController:
 
     def retest(self, save_roi: Callable[[], bool]) -> None:
         """队尾追加同名重考行（设计 §7.6）；不立即改叫号，除非场次已结束/中止后再次开考。"""
+        if not self._alive():
+            return
         selected = self.retest_target()
         if selected is None:
             self.view.info("重考", NO_SELECTION_TEXT)
@@ -274,15 +291,9 @@ class ExamController:
         self.view.set_status(summary)
         # 终态入队后 phase 会回到 ready，但不会自动叫号——这是现场最易踩坑处
         if self.session.phase == "ready" and phase_before in {"completed", "aborted"}:
-            tip = (
-                f"{summary}\n\n"
-                f"场次已从「{phase_before}」恢复为 ready。\n"
-                "重考不会自动叫号，必须再点一次「开始考试」。\n"
-                "（中止后会先续考名单中仍 pending 的人，重考行在队尾。）\n\n"
-                "是否现在开始考试？"
-            )
-            if self.view.ask("重考已入队", tip):
-                self.start_exam(save_roi)
+            if self.view.ask("重考已入队", retest_resume_prompt(summary, phase_before)):
+                if self._alive() and self.scorebook is not None:
+                    self.start_exam(save_roi)
             return
         if phase_before not in IDLE_PHASES:
             self.view.info(
@@ -293,6 +304,8 @@ class ExamController:
     # ------------------------------------------------------------------ 导出
     def export_default_name(self) -> str | None:
         """导出前 flush 台账并给出默认文件名；没有台账时提示并返回 None。"""
+        if not self._alive():
+            return None
         if self.scorebook is None:
             self.view.info("导出", "无成绩台账")
             return None
@@ -300,18 +313,22 @@ class ExamController:
         return Path(str(self.run_dir / "成绩汇总.xlsx") if self.run_dir else "成绩汇总.xlsx").name
 
     def export(self, path: str) -> None:
+        if not self._alive() or self.scorebook is None:
+            return
         try:
             write_scorebook_xlsx(path, self.scorebook.rows)
-            self.view.info("导出", f"已导出：{path}")
+            self.alert("导出", f"已导出：{path}")
         except Exception as exc:
-            self.view.error("导出失败", str(exc))
+            self.alert("导出失败", str(exc), error=True)
 
     # ------------------------------------------------------------------ WorkflowUi
     def status(self, text: str) -> None:
-        self.view.set_status(text)
+        if self._alive():
+            self.view.set_status(text)
 
     def alert(self, title: str, text: str, *, error: bool = False) -> None:
-        (self.view.error if error else self.view.info)(title, text)
+        if self._alive():
+            (self.view.error if error else self.view.info)(title, text)
 
     def lock_manual_record(self, locked: bool) -> None:
         self.host.lock_manual_record(locked)
@@ -329,6 +346,8 @@ class ExamController:
 
     def refresh(self) -> None:
         """每次分派后同步阶段、占用与台账写入错误。"""
+        if not self._alive():
+            return
         self.view.set_phase(f"阶段：{self.session.phase}")
         if self.session.present is not None:
             self.view.set_present("占用：有人" if self.session.present else "占用：无人")
@@ -345,19 +364,10 @@ class ExamController:
             self.executor.dispatch(self.session, "session_stopped", now=time.monotonic())
         except Exception:
             traceback.print_exc()
-        try:
-            self.host.set_exam_mode(False)
-        except Exception:
-            pass
-        try:
-            self._announcer.close()
-        except Exception:
-            pass
+        self._run_cleanup("exit_exam_mode", lambda: self.host.set_exam_mode(False))
+        self._run_cleanup("close_announcer", self._announcer.close)
         if self.scorebook is not None:
-            try:
-                self.scorebook.flush()
-            except Exception:
-                pass
+            self._run_cleanup("scorebook_flush", self.scorebook.flush)
             self.host.exam_scorebooks.detach(self.scorebook)
             self.scorebook = None
         self._detach()
@@ -369,10 +379,9 @@ class ExamController:
                 self.dispatch(self.session.handle("abort_exam", now=time.monotonic()))
         except Exception:
             traceback.print_exc()
-            try:
-                self.executor.ports.recorder.finish(discard=True)
-            except Exception:
-                pass
+            self._run_cleanup(
+                "discard_recording", lambda: self.executor.ports.recorder.finish(discard=True)
+            )
         self.executor.ports.occupancy.arm(False)
         self.host.set_exam_mode(False)
         self.host.lock_manual_record(False)
@@ -383,9 +392,7 @@ class ExamController:
         self._detach()
 
     def _detach(self) -> None:
+        self._closing = True
         self.host.workflows.deactivate(self.session)
         self.host.exam_closed(self)
-        try:
-            self.view.destroy()
-        except Exception:
-            pass
+        self._run_cleanup("destroy_exam_view", self.view.destroy)

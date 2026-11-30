@@ -20,12 +20,7 @@ from typing import Any
 import cv2
 import numpy as np
 
-from core.evaluation.segmentation import (
-    estimate_action_range,
-)  # 动作区间迁入 segmentation，考试裁剪与旧导入继续从这里取
-from core.evaluation.segmentation import (
-    estimate_action_range_from_features as estimate_action_range_from_feature_seq,
-)  # noqa: F401
+from core.evaluation.segmentation import estimate_action_range
 from core.foundation.tasks import Cancelled, CancelToken, translate_interrupted
 from core.media.video_source import DecodeOptions, open_video
 from core.media.writer import is_mjpeg_avi, open_video_writer, trim_mjpeg_avi
