@@ -3,11 +3,10 @@
 
 from __future__ import annotations
 
-import importlib
-import sys
-from contextlib import contextmanager
 from pathlib import Path
-from types import ModuleType, SimpleNamespace
+from types import SimpleNamespace
+
+import pytest
 
 from apps.tk.controllers import exam_rules as exam_mod
 from apps.tk.controllers.exam import ExamController
@@ -20,6 +19,7 @@ from core.workflows import (
     WorkflowPorts,
     write_import_template,
 )
+from tests.tk_headless_doubles import HeadlessTclError, isolated_tk_import_env
 
 
 class _View:
@@ -469,160 +469,20 @@ def test_exam_window_builds_on_real_tk() -> None:
         root.destroy()
 
 
-class _ExamTclError(Exception):
-    """无 tkinter 环境下的 TclError 替身。"""
-
-
-class _ExamFakeVar:
-    def __init__(self, value=None) -> None:
-        self._value = value
-
-    def get(self):
-        return self._value
-
-    def set(self, value) -> None:
-        self._value = value
-
-
-class _ExamFakeWidget:
-    def __init__(self, master=None, *, text: str = "", command=None, **_kwargs) -> None:
-        self.text = text
-        self.command = command
-        self.alive = True
-
-    def pack(self, *_a, **_k):
-        return self
-
-    def title(self, *_a) -> None:
-        pass
-
-    def geometry(self, *_a) -> None:
-        pass
-
-    def protocol(self, *_a, **_k) -> None:
-        pass
-
-    def heading(self, *_a, **_k) -> None:
-        pass
-
-    def column(self, *_a, **_k) -> None:
-        pass
-
-    def get_children(self) -> tuple:
-        return ()
-
-    def insert(self, *_a, **_k) -> None:
-        pass
-
-    def winfo_exists(self) -> bool:
-        if not self.alive:
-            raise _ExamTclError("window destroyed")
-        return True
-
-    def destroy(self) -> None:
-        self.alive = False
-
-
-@contextmanager
-def _headless_exam_window_mod(monkeypatch):
-    try:
-        import tkinter  # noqa: F401
-
-        import apps.tk.views.exam_window as exam_window_mod
-
-        yield exam_window_mod, tkinter.TclError
-        return
-    except ImportError:
-        pass
-
-    before = set(sys.modules)
-    apps_tk_pkg = sys.modules.get("apps.tk")
-    had_views_attr = apps_tk_pkg is not None and hasattr(apps_tk_pkg, "views")
-    controllers_pkg = sys.modules.get("apps.tk.controllers")
-    had_practice_attr = controllers_pkg is not None and hasattr(controllers_pkg, "practice")
-    pil_pkg = sys.modules.get("PIL")
-    had_imagetk = pil_pkg is not None and hasattr(pil_pkg, "ImageTk")
-
-    fake_tk = ModuleType("tkinter")
-    fake_tk.TclError = _ExamTclError
-    fake_tk.Tk = _ExamFakeWidget
-    fake_tk.Toplevel = _ExamFakeWidget
-    fake_tk.BooleanVar = _ExamFakeVar
-    fake_tk.DoubleVar = _ExamFakeVar
-    fake_tk.IntVar = _ExamFakeVar
-    fake_tk.StringVar = _ExamFakeVar
-    fake_tk.Listbox = _ExamFakeWidget
-    fake_tk.Scrollbar = _ExamFakeWidget
-    fake_tk.Text = _ExamFakeWidget
-    fake_tk.Canvas = _ExamFakeWidget
-    fake_tk.ttk = SimpleNamespace(
-        Frame=_ExamFakeWidget,
-        Labelframe=_ExamFakeWidget,
-        Label=_ExamFakeWidget,
-        Entry=_ExamFakeWidget,
-        Combobox=_ExamFakeWidget,
-        Button=_ExamFakeWidget,
-        Checkbutton=_ExamFakeWidget,
-        Scale=_ExamFakeWidget,
-        Progressbar=_ExamFakeWidget,
-        Radiobutton=_ExamFakeWidget,
-        Spinbox=_ExamFakeWidget,
-        Treeview=_ExamFakeWidget,
-    )
-    fake_tk.filedialog = SimpleNamespace(
-        asksaveasfilename=lambda **_k: "",
-        askopenfilename=lambda **_k: "",
-        askopenfilenames=lambda **_k: (),
-        askdirectory=lambda **_k: "",
-    )
-    fake_tk.messagebox = SimpleNamespace(
-        showinfo=lambda *_a, **_k: None,
-        showerror=lambda *_a, **_k: None,
-        showwarning=lambda *_a, **_k: None,
-        askyesno=lambda *_a, **_k: False,
-    )
-    monkeypatch.setitem(sys.modules, "tkinter", fake_tk)
-    try:
-        mod = importlib.import_module("apps.tk.views.exam_window")
-        yield mod, _ExamTclError
-    finally:
-        for key in list(sys.modules):
-            if key not in before:
-                sys.modules.pop(key, None)
-        if apps_tk_pkg is not None and not had_views_attr and hasattr(apps_tk_pkg, "views"):
-            delattr(apps_tk_pkg, "views")
-        if (
-            controllers_pkg is not None
-            and not had_practice_attr
-            and hasattr(controllers_pkg, "practice")
-        ):
-            delattr(controllers_pkg, "practice")
-        if pil_pkg is not None and not had_imagetk and hasattr(pil_pkg, "ImageTk"):
-            delattr(pil_pkg, "ImageTk")
-
-
 def test_exam_window_modals_abort_silently_after_prepare_for_app_close(
-    monkeypatch, tmp_path: Path
+    monkeypatch, headless_tk, tmp_path: Path
 ) -> None:
-    with _headless_exam_window_mod(monkeypatch) as (exam_win_mod, tcl_error):
+    with headless_tk.modules("apps.tk.views.exam_window") as ((exam_win_mod,), tcl_error):
         buttons: dict[str, object] = {}
 
         def make_button(parent=None, *, text: str = "", command=None, **kw):
-            btn = _ExamFakeWidget(parent, text=text, command=command, **kw)
+            btn = headless_tk.widget(parent, text=text, command=command, tcl_error=tcl_error, **kw)
             buttons[text] = command
             return btn
 
-        fake_ttk = SimpleNamespace(
-            Frame=_ExamFakeWidget,
-            Label=_ExamFakeWidget,
-            Entry=_ExamFakeWidget,
-            Button=make_button,
-            Treeview=_ExamFakeWidget,
+        headless_tk.patch_widgets(
+            exam_win_mod, tcl_error=tcl_error, ttk_overrides={"Button": make_button}
         )
-        monkeypatch.setattr(exam_win_mod, "Toplevel", _ExamFakeWidget)
-        monkeypatch.setattr(exam_win_mod, "StringVar", _ExamFakeVar)
-        monkeypatch.setattr(exam_win_mod, "DoubleVar", _ExamFakeVar)
-        monkeypatch.setattr(exam_win_mod, "ttk", fake_ttk)
 
         alerts: list[tuple] = []
 
@@ -636,7 +496,7 @@ def test_exam_window_modals_abort_silently_after_prepare_for_app_close(
 
         # 1) 导出成绩模态阻塞期间主窗关窗：不访问 None.rows，不抛 TclError/AttributeError
         host1 = _controller().host
-        win1 = exam_win_mod.ExamWindow(_ExamFakeWidget(), host1)
+        win1 = exam_win_mod.ExamWindow(headless_tk.widget(tcl_error=tcl_error), host1)
         book1, sess1 = _book_session([ExamCandidate(1, "S1", "甲")], "completed", run_id="run-1")
         win1.controller.session = sess1
         win1.controller.scorebook = book1
@@ -660,7 +520,7 @@ def test_exam_window_modals_abort_silently_after_prepare_for_app_close(
 
         # 2) 导入名单模态阻塞期间主窗关窗：不导入名单、不写偏好、不抛错
         buttons.clear()
-        win2 = exam_win_mod.ExamWindow(_ExamFakeWidget(), _controller().host)
+        win2 = exam_win_mod.ExamWindow(headless_tk.widget(tcl_error=tcl_error), _controller().host)
         roster_xlsx = write_import_template(tmp_path / "roster.xlsx")
         monkeypatch.setattr(
             exam_win_mod.filedialog,
@@ -674,7 +534,7 @@ def test_exam_window_modals_abort_silently_after_prepare_for_app_close(
 
         # 3) 下载导入模板模态阻塞期间主窗关窗：不写文件、不弹完成提示
         buttons.clear()
-        win3 = exam_win_mod.ExamWindow(_ExamFakeWidget(), _controller().host)
+        win3 = exam_win_mod.ExamWindow(headless_tk.widget(tcl_error=tcl_error), _controller().host)
         tpl_xlsx = tmp_path / "tpl.xlsx"
         monkeypatch.setattr(
             exam_win_mod.filedialog,
@@ -685,6 +545,56 @@ def test_exam_window_modals_abort_silently_after_prepare_for_app_close(
         assert not win3.is_open()
         assert not tpl_xlsx.exists()
         assert alerts == []
+
+
+def test_headless_tk_doubles_work_under_real_tcl_error_and_missing_tkinter(
+    monkeypatch, headless_tk, tmp_path: Path
+) -> None:
+    """双分支回归：无论宿主装有真实 tkinter 还是缺失 tkinter，共享无头替身均绑定激活 TclError。"""
+
+    class _SimulatedRealTclError(Exception):
+        """模拟 Windows 标准库 _tkinter.TclError（与 HeadlessTclError 无继承关系）。"""
+
+    for simulated_err, expected_err in (
+        (_SimulatedRealTclError, _SimulatedRealTclError),
+        (None, HeadlessTclError),
+    ):
+        with isolated_tk_import_env(monkeypatch, simulated_tcl_error=simulated_err):
+            with headless_tk.modules("apps.tk.views.exam_window") as ((exam_win_mod,), tcl_error):
+                assert tcl_error is expected_err
+                buttons: dict[str, object] = {}
+
+                def make_button(parent=None, *, text: str = "", command=None, **kw):
+                    btn = headless_tk.widget(
+                        parent, text=text, command=command, tcl_error=tcl_error, **kw
+                    )
+                    buttons[text] = command
+                    return btn
+
+                headless_tk.patch_widgets(
+                    exam_win_mod, tcl_error=tcl_error, ttk_overrides={"Button": make_button}
+                )
+                win = exam_win_mod.ExamWindow(
+                    headless_tk.widget(tcl_error=tcl_error), _controller().host
+                )
+                book, sess = _book_session(
+                    [ExamCandidate(1, "S1", "甲")], "completed", run_id="run-dual"
+                )
+                win.controller.session = sess
+                win.controller.scorebook = book
+                win.controller.run_dir = tmp_path
+                out_xlsx = tmp_path / f"dual_{expected_err.__name__}.xlsx"
+                monkeypatch.setattr(
+                    exam_win_mod.filedialog,
+                    "asksaveasfilename",
+                    lambda **_k: win.controller.prepare_for_app_close() or str(out_xlsx),
+                )
+                buttons["导出成绩…"]()
+                with pytest.raises(expected_err):
+                    win.win.winfo_exists()
+                assert not win.is_open()
+                assert not out_xlsx.exists()
+                book.close()
 
 
 def test_exam_controller_retest_aborts_start_when_closed_during_ask(tmp_path: Path) -> None:
@@ -717,15 +627,15 @@ def test_exam_controller_retest_aborts_start_when_closed_during_ask(tmp_path: Pa
     book.close()
 
 
-def test_exam_host_and_practice_controller_suppress_modals_when_closing(monkeypatch) -> None:
+def test_exam_host_and_practice_controller_suppress_modals_when_closing(
+    monkeypatch, headless_tk
+) -> None:
     from apps.tk.controllers import exam_host as exam_host_mod
     from apps.tk.controllers.flags import LiveFlags
     from core.live import LiveControls
     from core.workflows import PRACTICE, ModeManager, ScorebookRegistry, WorkflowHost
 
-    with _headless_exam_window_mod(monkeypatch) as (_exam_win_mod, _tcl_error):
-        from apps.tk.controllers import practice as practice_mod
-
+    with headless_tk.modules("apps.tk.controllers.practice") as ((practice_mod,), _tcl_error):
         shown: list[tuple] = []
         monkeypatch.setattr(
             practice_mod.messagebox, "showinfo", lambda *a, **k: shown.append((a, k))

@@ -2,12 +2,9 @@
 
 from __future__ import annotations
 
-import importlib
-import sys
 import threading
-from contextlib import contextmanager
 from pathlib import Path
-from types import ModuleType, SimpleNamespace
+from types import SimpleNamespace
 
 import pytest
 
@@ -256,213 +253,17 @@ def test_dialogs_build_and_close_on_real_tk(monkeypatch):
         root.destroy()
 
 
-class _FakeTclError(Exception):
-    """无 tkinter 环境下的 TclError 替身。"""
-
-
-class _FakeVar:
-    def __init__(self, master=None, value=None) -> None:
-        self._value = value
-
-    def get(self):
-        return self._value
-
-    def set(self, value) -> None:
-        self._value = value
-
-    def trace_add(self, *_args) -> str:
-        return "trace-1"
-
-
-class _FakeWidget:
-    def __init__(self, master=None, *, text: str = "", command=None, **kwargs) -> None:
-        self.master = master
-        self.text = text
-        self.command = command
-        self.attrs = dict(kwargs)
-        self.children: list[_FakeWidget] = []
-        self.alive = True
-        self.deleted: list[tuple] = []
-        self.inserted: list[tuple] = []
-        self.list_items: list[str] = []
-        if isinstance(master, _FakeWidget):
-            master.children.append(self)
-
-    def _require_alive(self, tcl_error: type[Exception]) -> None:
-        if not self.alive:
-            raise tcl_error("bad window path name")
-
-    def __getattr__(self, _name: str):
-        return lambda *_a, **_k: self
-
-    def configure(self, **kw) -> None:
-        self.attrs.update(kw)
-
-    def cget(self, key: str):
-        return self.attrs.get(key, "normal")
-
-    def __setitem__(self, key: str, value) -> None:
-        self.attrs[key] = value
-
-    def after(self, *_a) -> str:
-        return "after-1"
-
-    def create_window(self, *_a, **_k) -> int:
-        return 1
-
-    def bbox(self, *_a) -> tuple[int, int, int, int]:
-        return (0, 0, 100, 100)
-
-    def winfo_exists(self) -> bool:
-        return self.alive
-
-    def destroy(self) -> None:
-        self.alive = False
-        for child in self.children:
-            child.destroy()
-
-    def delete(self, *args) -> None:
-        self._require_alive(_FakeTclError)
-        self.deleted.append(args)
-
-    def insert(self, *args) -> None:
-        self._require_alive(_FakeTclError)
-        if len(args) == 2 and args[0] == "end":
-            self.list_items.append(str(args[1]))
-        self.inserted.append(args)
-
-    def size(self) -> int:
-        return len(self.list_items)
-
-    def get(self, index: int, end=None):
-        if end == "end":
-            return list(self.list_items[index:])
-        return self.list_items[index]
-
-    def curselection(self) -> tuple[int, ...]:
-        return ()
-
-
-def _make_fake_tk() -> ModuleType:
-    mod = ModuleType("tkinter")
-    mod.TclError = _FakeTclError
-    mod.Tk = _FakeWidget
-    mod.Toplevel = _FakeWidget
-    mod.StringVar = _FakeVar
-    mod.BooleanVar = _FakeVar
-    mod.DoubleVar = _FakeVar
-    mod.IntVar = _FakeVar
-    mod.Listbox = _FakeWidget
-    mod.Scrollbar = _FakeWidget
-    mod.Text = _FakeWidget
-    mod.Canvas = _FakeWidget
-    mod.ttk = SimpleNamespace(
-        Frame=_FakeWidget,
-        Labelframe=_FakeWidget,
-        Label=_FakeWidget,
-        Entry=_FakeWidget,
-        Combobox=_FakeWidget,
-        Button=_FakeWidget,
-        Checkbutton=_FakeWidget,
-        Scale=_FakeWidget,
-        Progressbar=_FakeWidget,
-        Radiobutton=_FakeWidget,
-        Spinbox=_FakeWidget,
-        Scrollbar=_FakeWidget,
-        Treeview=_FakeWidget,
-    )
-    mod.filedialog = SimpleNamespace(
-        askopenfilename=lambda **_k: "",
-        askopenfilenames=lambda **_k: (),
-        asksaveasfilename=lambda **_k: "",
-        askdirectory=lambda **_k: "",
-    )
-    mod.messagebox = SimpleNamespace(
-        showinfo=lambda *_a, **_k: None,
-        showerror=lambda *_a, **_k: None,
-        showwarning=lambda *_a, **_k: None,
-        askyesno=lambda *_a, **_k: False,
-    )
-    return mod
-
-
-@contextmanager
-def _headless_tk_modules(monkeypatch, *names: str):
-    """无显示/无 tkinter 环境下导入 Tk 视图与控制器模块，结束时还原 sys.modules。"""
-    try:
-        import tkinter  # noqa: F401
-
-        yield tuple(importlib.import_module(name) for name in names), tkinter.TclError
-        return
-    except ImportError:
-        pass
-
-    before = set(sys.modules)
-    apps_tk_pkg = sys.modules.get("apps.tk")
-    had_views_attr = apps_tk_pkg is not None and hasattr(apps_tk_pkg, "views")
-    controllers_pkg = sys.modules.get("apps.tk.controllers")
-    had_ctrl_attrs = (
-        {
-            name: hasattr(controllers_pkg, name)
-            for name in ("recording", "template_pools", "template_builder")
-        }
-        if controllers_pkg is not None
-        else {}
-    )
-    pil_pkg = sys.modules.get("PIL")
-    had_imagetk = pil_pkg is not None and hasattr(pil_pkg, "ImageTk")
-
-    monkeypatch.setitem(sys.modules, "tkinter", _make_fake_tk())
-    try:
-        yield tuple(importlib.import_module(name) for name in names), _FakeTclError
-    finally:
-        for key in list(sys.modules):
-            if key not in before:
-                sys.modules.pop(key, None)
-        if apps_tk_pkg is not None and not had_views_attr and hasattr(apps_tk_pkg, "views"):
-            delattr(apps_tk_pkg, "views")
-        if controllers_pkg is not None:
-            for attr, existed in had_ctrl_attrs.items():
-                if not existed and hasattr(controllers_pkg, attr):
-                    delattr(controllers_pkg, attr)
-        if pil_pkg is not None and not had_imagetk and hasattr(pil_pkg, "ImageTk"):
-            delattr(pil_pkg, "ImageTk")
-
-
-def _patch_tk_widgets(monkeypatch, *modules) -> None:
-    fake_tk = _make_fake_tk()
-    attrs = (
-        "Toplevel",
-        "StringVar",
-        "BooleanVar",
-        "DoubleVar",
-        "IntVar",
-        "Listbox",
-        "Text",
-        "Scrollbar",
-        "Canvas",
-        "ttk",
-    )
-    for mod in modules:
-        for attr in attrs:
-            if hasattr(mod, attr):
-                monkeypatch.setattr(mod, attr, getattr(fake_tk, attr))
-
-
-def test_practice_controls_import_and_export_abort_when_window_closes(monkeypatch, tmp_path):
-    with _headless_tk_modules(
-        monkeypatch, "apps.tk.views.practice_controls", "apps.tk.views.widgets"
-    ) as ((controls_mod, widgets_mod), tcl_error):
-        _patch_tk_widgets(monkeypatch, controls_mod, widgets_mod)
-
-        class _Root(_FakeWidget):
-            def winfo_exists(self) -> bool:
-                if not self.alive:
-                    raise tcl_error("application has been destroyed")
-                return True
+def test_practice_controls_import_and_export_abort_when_window_closes(
+    monkeypatch, headless_tk, tmp_path
+):
+    with headless_tk.modules("apps.tk.views.practice_controls", "apps.tk.views.widgets") as (
+        (controls_mod, widgets_mod),
+        tcl_error,
+    ):
+        headless_tk.patch_widgets(controls_mod, widgets_mod, tcl_error=tcl_error)
 
         def build_controls():
-            root = _Root()
+            root = headless_tk.widget(tcl_error=tcl_error)
             analyzed: list[tuple] = []
             statuses: list[str] = []
             exported: list[tuple] = []
@@ -536,12 +337,13 @@ def test_practice_controls_import_and_export_abort_when_window_closes(monkeypatc
 
 
 def test_template_builder_start_generate_aborts_when_closed_during_overwrite_prompt(
-    monkeypatch, tmp_path
+    monkeypatch, headless_tk, tmp_path
 ):
-    with _headless_tk_modules(
-        monkeypatch, "apps.tk.views.template_builder_dialog", "apps.tk.views.widgets"
-    ) as ((tbd_mod, widgets_mod), tcl_error):
-        _patch_tk_widgets(monkeypatch, tbd_mod, widgets_mod)
+    with headless_tk.modules("apps.tk.views.template_builder_dialog", "apps.tk.views.widgets") as (
+        (tbd_mod, widgets_mod),
+        tcl_error,
+    ):
+        headless_tk.patch_widgets(tbd_mod, widgets_mod, tcl_error=tcl_error)
         started: list[dict] = []
         fake_ctrl = SimpleNamespace(
             busy=False,
@@ -554,16 +356,9 @@ def test_template_builder_start_generate_aborts_when_closed_during_overwrite_pro
             close=lambda: None,
         )
         dialog = tbd_mod.TemplateBuilderDialog(
-            _FakeWidget(),
+            headless_tk.widget(tcl_error=tcl_error),
             lambda cb: cb(),
             controller_factory=lambda _v, _p: fake_ctrl,
-        )
-        # 确保若错误触及已销毁 result_text 会立刻暴露 TclError
-        orig_delete = dialog.result_text.delete
-        dialog.result_text.delete = (
-            lambda *a: (_ for _ in ()).throw(tcl_error("destroyed"))
-            if not dialog.result_text.alive
-            else orig_delete(*a)
         )
         dialog.action_name_var.set("直拳")
 
@@ -579,30 +374,26 @@ def test_template_builder_start_generate_aborts_when_closed_during_overwrite_pro
 
         assert len(prompts) == 1 and prompts[0][0] == "覆盖确认"
         assert not dialog.is_open()
+        assert not dialog.result_text.alive
+        with pytest.raises(tcl_error):
+            dialog.result_text.delete("1.0", "end")
         assert started == []
         assert dialog.result_text.deleted == []
 
 
 def test_recording_panel_and_controllers_abort_modals_when_closing_or_destroyed(
-    monkeypatch, tmp_path
+    monkeypatch, headless_tk, tmp_path
 ):
-    with _headless_tk_modules(
-        monkeypatch,
+    with headless_tk.modules(
         "apps.tk.views.recording_panel",
         "apps.tk.views.widgets",
         "apps.tk.controllers.template_pools",
         "apps.tk.controllers.recording",
     ) as ((panel_mod, widgets_mod, pools_mod, rec_mod), tcl_error):
-        _patch_tk_widgets(monkeypatch, panel_mod, widgets_mod)
+        headless_tk.patch_widgets(panel_mod, widgets_mod, tcl_error=tcl_error)
         from apps.tk.controllers.flags import LiveFlags
 
-        class _Root(_FakeWidget):
-            def winfo_exists(self) -> bool:
-                if not self.alive:
-                    raise tcl_error("application has been destroyed")
-                return True
-
-        root = _Root()
+        root = headless_tk.widget(tcl_error=tcl_error)
         panel = panel_mod.RecordingPanel(root, root=root, record_dir=tmp_path, front=[], side=[])
 
         # 1) RecordingPanel.ask_templates / ask_record_dir 必须传 parent=self.root，关窗返回空
@@ -671,24 +462,19 @@ def test_recording_panel_and_controllers_abort_modals_when_closing_or_destroyed(
         assert saved_dirs == []
 
 
-def test_dialogs_abort_after_modal_close_in_compare_checks_and_benchmark(monkeypatch, tmp_path):
-    with _headless_tk_modules(
-        monkeypatch,
+def test_dialogs_abort_after_modal_close_in_compare_checks_and_benchmark(
+    monkeypatch, headless_tk, tmp_path
+):
+    with headless_tk.modules(
         "apps.tk.views.compare_dialog",
         "apps.tk.views.practice_checks_dialog",
         "apps.tk.views.benchmark_dialog",
         "apps.tk.views.widgets",
     ) as ((cmp_mod, chk_mod, bench_mod, widgets_mod), tcl_error):
-        _patch_tk_widgets(monkeypatch, cmp_mod, chk_mod, bench_mod, widgets_mod)
+        headless_tk.patch_widgets(cmp_mod, chk_mod, bench_mod, widgets_mod, tcl_error=tcl_error)
 
         # 1) CompareDialog 多选添加模板：首项无效弹错期间关窗，循环立即中止且不碰已毁 listbox
-        cmp_dlg = cmp_mod.CompareDialog(_FakeWidget(), lambda cb: cb())
-        orig_get = cmp_dlg.template_listbox.get
-        cmp_dlg.template_listbox.get = (
-            lambda *a: (_ for _ in ()).throw(tcl_error("destroyed"))
-            if not cmp_dlg.template_listbox.alive
-            else orig_get(*a)
-        )
+        cmp_dlg = cmp_mod.CompareDialog(headless_tk.widget(tcl_error=tcl_error), lambda cb: cb())
         monkeypatch.setattr(
             cmp_mod.filedialog,
             "askopenfilenames",
@@ -702,11 +488,15 @@ def test_dialogs_abort_after_modal_close_in_compare_checks_and_benchmark(monkeyp
         )
         cmp_dlg.add_tpl_btn.command()
         assert cmp_errors == ["模板无效"] and not cmp_dlg.is_open()
+        with pytest.raises(tcl_error):
+            cmp_dlg.template_listbox.get(0, "end")
 
         # 2) PracticeChecksDialog.save 在 showinfo 期间关窗：不调用 on_saved 也不抛 TclError
         saved_callbacks: list[bool] = []
         chk_dlg = chk_mod.PracticeChecksDialog(
-            _FakeWidget(), stance="left", on_saved=lambda: saved_callbacks.append(True)
+            headless_tk.widget(tcl_error=tcl_error),
+            stance="left",
+            on_saved=lambda: saved_callbacks.append(True),
         )
         chk_dlg.set_group("stance:start", False)
         chk_dlg.set_group("stance:end", False)
@@ -731,7 +521,9 @@ def test_dialogs_abort_after_modal_close_in_compare_checks_and_benchmark(monkeyp
             session_config=lambda: None,
             preview=SimpleNamespace(),
         )
-        bench_dlg = bench_mod.BenchmarkDialog(_FakeWidget(), lambda cb: cb(), ctx)
+        bench_dlg = bench_mod.BenchmarkDialog(
+            headless_tk.widget(tcl_error=tcl_error), lambda cb: cb(), ctx
+        )
         monkeypatch.setattr(type(bench_dlg.controller), "running", property(lambda _s: True))
         monkeypatch.setattr(
             bench_mod.messagebox, "askyesno", lambda *_a, **_k: bench_dlg.close() or True
