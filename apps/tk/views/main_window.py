@@ -14,6 +14,7 @@ from tkinter import Canvas, TclError, ttk
 from typing import Any
 
 from apps.tk.views.capture_panel import CapturePanel
+from apps.tk.views.exam_workspace import ExamWorkspacePanel
 from apps.tk.views.practice_block import PracticeBlock
 from apps.tk.views.practice_result import FeedbackResultPanel
 from apps.tk.views.preview_surface import PreviewSurface
@@ -22,6 +23,7 @@ from apps.tk.views.status_panel import StatusPanel
 
 TEACHER_TITLE = "MediaPipe 动作识别（人体姿态 + 手部）"
 PRACTICE_TITLE = "学生练习（动作问题说明）"
+EXAM_TITLE = "考试模式（实时工作台）"
 
 
 class MainWindow:
@@ -62,11 +64,16 @@ class MainWindow:
         )
         self.compare_btn = ttk.Button(teacher, text="动作分析…")
         self.compare_btn.pack(fill="x", pady=(10, 0))
-        self.exam_btn = ttk.Button(teacher, text="考试模式…")
+        self.exam_btn = ttk.Button(teacher, text="考试模式")
         self.exam_btn.pack(fill="x", pady=(6, 0))
         self.student_practice_btn = ttk.Button(teacher, text="学生练习…")
         self.student_practice_btn.pack(fill="x", pady=(6, 0))
         self.practice = PracticeBlock(primary, root=root, post=post)  # 默认不显示
+        self.exam_block = ttk.Labelframe(primary, text="考试工作台", padding=8)
+        self.exit_exam_btn = ttk.Button(self.exam_block, text="退出考试模式")
+        self.exit_exam_btn.pack(fill="x", pady=(0, 6))
+        self.exam_workspace = ExamWorkspacePanel(self.exam_block, root=root)
+        self.exam_workspace.frame.pack(fill="both", expand=True)
 
         # 主要操作与次要选项之间的显式分隔线
         self.primary_secondary_separator = ttk.Separator(left, orient="horizontal")
@@ -117,33 +124,56 @@ class MainWindow:
         exam: Callable[[], None],
         practice: Callable[[], None],
         back_to_preview: Callable[[], None],
+        exit_exam: Callable[[], None] | None = None,
     ) -> None:
         self._back_to_preview = back_to_preview
         self.compare_btn.configure(command=compare)
         self.exam_btn.configure(command=exam)
         self.student_practice_btn.configure(command=practice)
+        if exit_exam is not None:
+            self.exit_exam_btn.configure(command=exit_exam)
 
-    def show_practice(self, active: bool) -> None:
-        """学生练习模式：隐藏教师块、分隔线、次要选项与状态区教师附加区，换上练习块；退出时按原顺序恢复。"""
-        if active:
-            for block in (
-                self.teacher_block,
-                self.primary_secondary_separator,
-                self.secondary_block,
-            ):
-                block.pack_forget()
-            self.status.show_teacher_extra(False)
-            self.capture.settings_btn.configure(state="disabled")
-            self.practice.frame.pack(fill="both", expand=True, pady=(10, 0))
-            self.root.title(PRACTICE_TITLE)
-            return
-        self.practice.frame.pack_forget()
+    def _enter_mode_layout(self, title: str, *, left_width: int = 360) -> None:
+        for block in (
+            self.teacher_block,
+            self.primary_secondary_separator,
+            self.secondary_block,
+        ):
+            block.pack_forget()
+        self.status.show_teacher_extra(False)
+        self.capture.settings_btn.configure(state="disabled")
+        self.left_canvas.configure(width=left_width)
+        self.root.title(title)
+
+    def _restore_teacher_layout(self) -> None:
         self.teacher_block.pack(fill="x")
         self.primary_secondary_separator.pack(fill="x", pady=8, before=self.status.frame)
         self.secondary_block.pack(fill="x", pady=(0, 10), before=self.status.frame)
         self.status.show_teacher_extra(True)
         self.capture.settings_btn.configure(state="normal")
+        self.left_canvas.configure(width=360)
         self.root.title(TEACHER_TITLE)
+
+    def show_practice(self, active: bool) -> None:
+        """学生练习模式：隐藏教师块、分隔线、次要选项与状态区教师附加区，换上练习块；退出时按原顺序恢复。"""
+        if active:
+            self.exam_block.pack_forget()
+            self._enter_mode_layout(PRACTICE_TITLE)
+            self.practice.frame.pack(fill="both", expand=True, pady=(10, 0))
+            return
+        self.practice.frame.pack_forget()
+        self._restore_teacher_layout()
+
+    def show_exam(self, active: bool) -> None:
+        """主窗左侧切换内嵌考试工作台与普通教师控制区。"""
+        if active:
+            self.practice.frame.pack_forget()
+            self._enter_mode_layout(EXAM_TITLE, left_width=470)
+            self.exam_block.pack(fill="both", expand=True, pady=(10, 0))
+            return
+        self.exam_block.pack_forget()
+        self.show_preview_page()
+        self._restore_teacher_layout()
 
     def show_result_page(self, record: dict) -> None:
         """练习结果页：隐藏控制区和预览，结果页跨两列显示。"""
@@ -151,6 +181,21 @@ class MainWindow:
         self.preview.frame.grid_remove()
         self.result_panel.grid(row=0, column=0, columnspan=2, sticky="nsew")
         self.result_panel.set_record(record)
+
+    def show_exam_result_page(
+        self,
+        model: Any,
+        *,
+        select_check_id: str | None = None,
+        **kwargs: Any,
+    ) -> None:
+        """考试复核详情页：保留左侧考试工作台，将右侧从实时预览切换为共享结果面板。"""
+        self.left_container.grid()
+        self.preview.frame.grid_remove()
+        self.result_panel.grid(row=0, column=1, columnspan=1, sticky="nsew")
+        self.result_panel.set_exam_result(model, **kwargs)
+        if select_check_id and select_check_id in self.result_panel.check_tree.get_children():
+            self.result_panel.select_check(select_check_id)
 
     def show_preview_page(self) -> None:
         self.result_panel.grid_remove()

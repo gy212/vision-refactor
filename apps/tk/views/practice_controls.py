@@ -286,7 +286,7 @@ class PracticeControls:
     def _current_stance(self) -> str:
         return next((k for k, v in STANCES.items() if v == self.stance.get()), DEFAULT_STANCE)
 
-    def _refresh_checks_button(self) -> None:
+    def refresh_checks_button(self) -> None:
         self.checks_button.configure(text=checks_button_text())
 
     def open_checks_dialog(self) -> None:
@@ -298,7 +298,7 @@ class PracticeControls:
         self.checks_dialog = PracticeChecksDialog(
             self.root,
             stance=self._current_stance(),
-            on_saved=self._refresh_checks_button,
+            on_saved=self.refresh_checks_button,
         )
 
     def import_video(self) -> None:

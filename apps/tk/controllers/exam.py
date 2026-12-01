@@ -1,34 +1,51 @@
 # -*- coding: utf-8 -*-
-"""考试窗口的控制器：名单导入与恢复、ROI、开考、重考、导出成绩与关窗收尾；叫号状态机与命令执行在 ``core.workflows``。
+"""考试控制器：名单导入与恢复、配置冻结、自动拉起双摄开考、重考、场次快照持久化与关窗收尾。
 
-控制器经 ``ExamHost``（组合根提供：录制与站位端口、开考预检、考试模式、手动录制锁、工作流路由、台账登记表）
-与主窗口协作，经 ``ExamView`` 更新界面与弹框。它自己实现 ``WorkflowUi``，供 ``CommandExecutor`` 回写状态。
+叫号状态机与命令执行在 ``core.workflows``；控制器经 ``ExamHost`` 与主窗口及录制/会话控制器协作，
+经 ``ExamView`` 更新界面，并自己实现 ``WorkflowUi`` 供 ``CommandExecutor`` 回写状态。
 """
 
 from __future__ import annotations
 
-import logging
-import time
-import traceback
 from collections.abc import Callable, Sequence
 from pathlib import Path
+import time
 from typing import Any, Protocol
 
-from apps.tk.controllers.exam_rules import (
-    NO_SCOREBOOK_TEXT,
-    NO_SELECTION_TEXT,
-    retest_refusal,
-    retest_resume_prompt,
-    roi_problem,
-    session_config,
-    start_refusal,
+from core.foundation import EXAM_ROI, EXAM_ROSTER_PATH, PreferenceStore
+from core.workflows import (
+    IDLE_PHASES,
+    Announcer,
+    Command,
+    CommandExecutor,
+    ExamCandidate,
+    ExamResultRow,
+    ExamScorebook,
+    ExamSession,
+    ExamSessionConfig,
+    LoadedExamSession,
+    RosterError,
+    WorkflowPorts,
+    import_roster_xlsx,
 )
-from core.foundation import EXAM_ROI, EXAM_ROI_ROTATE, EXAM_ROSTER_PATH, PreferenceStore
-from core.workflows import IDLE_PHASES, Announcer, Command, CommandExecutor, ExamCandidate
-from core.workflows import ExamResultRow, ExamScorebook, ExamSession, RosterError, WorkflowPorts
-from core.workflows import import_roster_xlsx, write_scorebook_xlsx
 
-_logger = logging.getLogger(__name__)
+from apps.tk.controllers.exam_rules import session_config
+from apps.tk.controllers.exam_snapshot import (
+    begin_dual_launch,
+    build_presence_cycle,
+    cancel_dual_launch,
+    ensure_exam_scorebook,
+    execute_retest,
+    finish_dual_launch,
+    hand_over_scorebook,
+    persist_exam_snapshot,
+    preflight_and_guard_start,
+    release_exam_locks,
+    resolve_retest_target,
+    run_cleanup,
+    save_validated_roi,
+    teardown_exam_session,
+)
 
 
 class ExamHost(Protocol):
@@ -38,7 +55,7 @@ class ExamHost(Protocol):
     exam_scorebooks: Any
 
     def exam_ports(self, *, ui: Any, announcer: Any) -> WorkflowPorts: ...
-    def exam_preflight(self) -> list[str]: ...
+    def exam_preflight(self, **kw: Any) -> list[str]: ...
     def set_exam_mode(self, active: bool) -> None: ...
     def lock_manual_record(self, locked: bool) -> None: ...
     def exam_primary_rotation(self) -> int: ...
@@ -48,6 +65,8 @@ class ExamHost(Protocol):
 
 
 class ExamView(Protocol):
+    """考试面板对控制器暴露的最小视图接口。"""
+
     def info(self, title: str, text: str) -> None: ...
     def error(self, title: str, text: str) -> None: ...
     def ask(self, title: str, text: str) -> bool: ...
@@ -60,11 +79,12 @@ class ExamView(Protocol):
     def select_row(self, row_id: str) -> None: ...
     def selected(self) -> tuple[str, str] | None: ...
     def is_open(self) -> bool: ...
-    def lift(self) -> None: ...
     def destroy(self) -> None: ...
 
 
 class ExamController:
+    """考试运行控制器，串联名单、双摄自启动、叫号与实时台账持久化。"""
+
     def __init__(
         self,
         host: ExamHost,
@@ -80,6 +100,10 @@ class ExamController:
         self.session = ExamSession(session_config(prefs))
         self.roi = EXAM_ROI.read(prefs)
         self.run_dir: Path | None = None
+        self.exam_config: Any = None
+        self._awaiting_dual: dict[str, Any] | None = None
+        self._last_saved_sig: tuple[Any, ...] | None = None
+        self.on_sync: Callable[[], None] | None = None
         self._announcer = (
             announcer if announcer is not None else Announcer(on_text=self._on_announce_text)
         )
@@ -90,8 +114,11 @@ class ExamController:
         view.set_roi(self.roi)
         if restore:
             self.restore_roster(EXAM_ROSTER_PATH.read(prefs))
-        # 站位样本、会话停止与定时 tick 由主窗口的 WorkflowHost 送来
         host.workflows.activate(self.session, self.executor)
+
+    @property
+    def awaiting_dual_start(self) -> bool:
+        return self._awaiting_dual is not None
 
     @property
     def scorebook(self) -> ExamScorebook | None:
@@ -99,32 +126,70 @@ class ExamController:
 
     @scorebook.setter
     def scorebook(self, book: ExamScorebook | None) -> None:
-        """当前场次的台账；同步给命令执行端口，UPDATE_ROW / EXPORT 写进它。"""
         self._scorebook = book
         executor = self.__dict__.get("executor")
         if executor is not None:
             executor.ports.scorebook = book
 
     def _on_announce_text(self, text: str) -> None:
-        """播报线程回调：经 dispatcher 回到 Tk 线程更新文字。"""
         self.host.post(lambda: self.view.is_open() and self.view.set_announce(f"播报：{text}"))
 
-    def _alive(self) -> bool:
+    def is_alive(self) -> bool:
         return not self._closing and self.view.is_open()
 
-    # ------------------------------------------------------------------ 名单
+    def index_rows(self) -> None:
+        self._row_by_id = {r.row_id: r for r in self.session.rows}
+
+    def set_pending_dual(self, run_id: str, exam_config: Any) -> None:
+        self._awaiting_dual = {"run_id": run_id, "exam_config": exam_config}
+
+    def pop_pending_dual(self) -> dict[str, Any] | None:
+        pending, self._awaiting_dual = self._awaiting_dual, None
+        return pending
+
+    def clear_pending_dual(self) -> None:
+        self._awaiting_dual = None
+
+    def close_announcer(self) -> None:
+        run_cleanup("close_announcer", self._announcer.close)
+
+    def finalize_detach(self) -> None:
+        self._closing = True
+        self.host.workflows.deactivate(self.session)
+        self.host.exam_closed(self)
+        run_cleanup("destroy_exam_view", self.view.destroy)
+
+    def notify_sync(self) -> None:
+        if self.on_sync is not None:
+            self.on_sync()
+
+    def _set_host_scoring_config(self, cfg: Any) -> None:
+        if hasattr(self.host, "set_exam_scoring_config"):
+            self.host.set_exam_scoring_config(cfg)
+
+    def apply_timing_config(self, timing: ExamSessionConfig) -> None:
+        """更新考试节拍参数；空闲阶段同步更新进退场检测门控。"""
+        self.session.config = timing
+        if self.session.phase in IDLE_PHASES:
+            self.session.presence = build_presence_cycle(timing)
+
+    def can_resume_session(self) -> bool:
+        """存在已挂载台账且尚有待考考生时可断点续考。"""
+        if self.scorebook is None or self.session.phase not in {"ready", "aborted"}:
+            return False
+        return any(r.status == "pending" for r in self.session.rows)
+
+    # ------------------------------------------------------------------ 名单与历史加载
     def can_import(self) -> bool:
-        if not self._alive():
+        if not self.is_alive():
             return False
-        if self.session.phase not in IDLE_PHASES:
-            self.view.error(
-                "无法导入", f"当前阶段 {self.session.phase}，请先中止当前考试再更换名单"
-            )
-            return False
-        return True
+        if self.session.phase in IDLE_PHASES and not self.awaiting_dual_start:
+            return True
+        self.view.error("无法导入", f"当前阶段 {self.session.phase}，请先中止当前考试再更换名单")
+        return False
 
     def import_roster(self, path: Path) -> None:
-        if not self._alive():
+        if not self.is_alive():
             return
         try:
             count = self.load_roster(path, persist=True)
@@ -150,184 +215,139 @@ class ExamController:
             return
         self.view.set_status(f"已恢复上次名单：{count} 人")
 
-    def _run_cleanup(self, step_name: str, fn: Callable[[], Any]) -> None:
-        try:
-            fn()
-        except Exception:
-            _logger.warning("考试控制器清理步骤失败：%s", step_name, exc_info=True)
-
     def replace_roster(self, candidates: list[ExamCandidate]) -> None:
-        """新名单 = 新场次：关闭旧台账（仍有 processing 行时移交登记表），解除占用、考试模式与手动锁。"""
+        """导入新名单等同新场次：移交旧台账并释放模式与录制锁。"""
         if self.scorebook is not None:
-            self._hand_over_scorebook()
-        self.run_dir = None
-        for label, release in (
-            ("disarm_occupancy", lambda: self.executor.ports.occupancy.arm(False)),
-            ("exit_exam_mode", lambda: self.host.set_exam_mode(False)),
-            ("unlock_manual_record", lambda: self.host.lock_manual_record(False)),
-        ):
-            self._run_cleanup(label, release)
+            hand_over_scorebook(self.host, self.scorebook)
+            self.scorebook = None
+        self.run_dir = self.exam_config = self._last_saved_sig = None
+        release_exam_locks(self.host, self.executor.ports.occupancy)
         self.session.load_roster(candidates)
-        self._row_by_id = {r.row_id: r for r in self.session.rows}
+        self.index_rows()
         self.refresh_rows()
+        self.notify_sync()
 
-    def _hand_over_scorebook(self) -> None:
-        book = self.scorebook
-        self._run_cleanup("scorebook_flush", book.flush)
-        if any(row.status == "processing" for row in book.rows):
-            self.host.exam_scorebooks.detach(book)
-        else:
-            self._run_cleanup("scorebook_close", book.close)
-        self.scorebook = None
+    def load_loaded_session(
+        self, loaded: LoadedExamSession, *, timing: ExamSessionConfig | None = None
+    ) -> None:
+        """挂载历史场次用于打开复核或断点续考。"""
+        if self.scorebook is not None and self.scorebook is not loaded.scorebook:
+            hand_over_scorebook(self.host, self.scorebook)
+        self.host.exam_scorebooks.mount(loaded.scorebook, run_id=loaded.run_id)
+        self.scorebook = loaded.scorebook
+        self.run_dir = loaded.run_dir
+        self.exam_config = loaded.exam_config
+        self._last_saved_sig = None
+        self.session = ExamSession.resume(loaded, config=timing or self.session.config)
+        self.host.workflows.activate(self.session, self.executor)
+        self.index_rows()
+        self.refresh_rows()
+        self.refresh()
 
     # ------------------------------------------------------------------ ROI 与开考
     def save_roi(self, values: Callable[[], Sequence[float]]) -> bool:
-        if not self._alive():
+        if not self.is_alive():
             return False
-        try:
-            roi = tuple(float(v) for v in values())
-        except Exception:
-            _logger.debug("解析考试 ROI 数值失败", exc_info=True)
-            self.view.error("ROI", "ROI 数值无效")
+        roi = save_validated_roi(
+            values, host=self.host, occupancy=self.executor.ports.occupancy, view=self.view
+        )
+        if roi is None:
             return False
-        problem = roi_problem(roi)
-        if problem:
-            self.view.error("ROI", problem)
-            return False
-        self.roi = roi  # type: ignore[assignment]
-        # ROI 在 primary 旋转后的画面上判定，一并记下当前旋转
-        try:
-            rotate = int(self.host.exam_primary_rotation())
-        except Exception:
-            _logger.debug("读取考试主摄旋转角度失败，按 0° 保存", exc_info=True)
-            rotate = 0
-        PreferenceStore().update({EXAM_ROI: self.roi, EXAM_ROI_ROTATE: rotate})
-        self.view.set_roi(self.roi)
-        self.executor.ports.occupancy.set_roi(self.roi)
-        self.view.set_status("ROI 已保存")
+        self.roi = roi
         return True
 
-    def start_exam(self, save_roi: Callable[[], bool]) -> None:
-        if not self._alive():
-            return
-        refusal = start_refusal(self.session)
-        if refusal:
-            self.view.error("无法开考", refusal)
-            return
-        problems = self.host.exam_preflight()
-        if problems:
-            self.view.error("无法开考", problems[0])
-            return
-        if not save_roi() or not self._alive():
-            return
-        # 已有台账（例如整场完成后追加重考）时复用，禁止 load_candidates 清空成绩
-        if self.scorebook is None:
-            run_id = time.strftime("%Y%m%d_%H%M%S")
-            self.run_dir = Path(self.host.exam_record_dir()) / f"exam_{run_id}"
-            self.run_dir.mkdir(parents=True, exist_ok=True)
-            self.scorebook = ExamScorebook(path=self.run_dir / "成绩汇总.xlsx")
-            self.scorebook.load_candidates([r.candidate for r in self.session.rows])
-        else:
-            run_id = self.session.run_id or time.strftime("%Y%m%d_%H%M%S")
-        # session 与 scorebook 用同一批 row 对象
-        self.session.rows = self.scorebook.rows
-        self._row_by_id = {r.row_id: r for r in self.session.rows}
-        self.host.exam_scorebooks.register(run_id, self.scorebook)
+    def start_exam(
+        self,
+        save_roi: Callable[[], bool],
+        *,
+        exam_config: Any = None,
+        auto_start_dual: bool = False,
+    ) -> bool:
+        if not self.is_alive() or self._awaiting_dual is not None:
+            return False
+        err = preflight_and_guard_start(
+            self.host,
+            self.session,
+            exam_config=exam_config,
+            auto_start_dual=auto_start_dual,
+            can_resume=self.can_resume_session(),
+        )
+        if err:
+            self.view.error("无法开考", err)
+            return False
+        if not save_roi() or not self.is_alive():
+            return False
+
+        self.exam_config = exam_config
+        self._set_host_scoring_config(exam_config)
+        self.scorebook, self.run_dir, run_id = ensure_exam_scorebook(
+            self.host, self.session, self.scorebook, self.run_dir, exam_config
+        )
+        self.index_rows()
+        if (
+            auto_start_dual
+            and hasattr(self.host, "is_dual_ready")
+            and not self.host.is_dual_ready()
+        ):
+            return begin_dual_launch(self, run_id, exam_config)
+        self.launch_exam_session(run_id)
+        return True
+
+    def launch_exam_session(self, run_id: str) -> None:
         self.host.set_exam_mode(True)
         self.dispatch(self.session.handle("start_exam", now=time.monotonic(), run_id=run_id))
         self.refresh_rows()
+        self.persist_session(force=True)
 
     def event(self, name: str) -> None:
+        if name == "abort_exam" and self._awaiting_dual is not None:
+            cancel_dual_launch(self)
+            if hasattr(self.host, "stop_dual_session") and self.host.is_session_active():
+                run_cleanup("stop_dual_session", self.host.stop_dual_session)
+            return self.status("已取消开考")
         self.dispatch(self.session.handle(name, now=time.monotonic()))
         self.refresh_rows()
 
     def dispatch(self, cmds: list[Command]) -> None:
-        """执行面板按钮产生的命令（命令失败只提示，不中断后续命令）。"""
+        """执行状态机发出的命令列表（单条失败不阻塞后续命令）。"""
         self.executor.run(self.session, cmds)
         self.refresh()
 
     # ------------------------------------------------------------------ 重考
     def retest_target(self) -> ExamResultRow | None:
-        """重考目标：优先列表选中行，否则回退到考试进行中的当前叫号行。"""
-        selected = self.view.selected()
-        if selected is not None:
-            row_id, student_id = selected
-            row = self._row_by_id.get(row_id)
-            if row is not None or not student_id:
-                return row
-            return next(
-                (r for r in self.session.rows if r.candidate.student_id == student_id), None
-            )
-        current = self.session.current
-        if current is not None and self.session.phase not in IDLE_PHASES:
-            return current
-        return None
+        return resolve_retest_target(self.session, self._row_by_id, self.view.selected())
 
-    def retest(self, save_roi: Callable[[], bool]) -> None:
-        """队尾追加同名重考行（设计 §7.6）；不立即改叫号，除非场次已结束/中止后再次开考。"""
-        if not self._alive():
+    def retest(
+        self,
+        save_roi: Callable[[], bool],
+        *,
+        config_provider: Callable[[], Any] | None = None,
+        auto_start_dual: bool = False,
+    ) -> None:
+        """队尾追加同名重考行；若原场次已结束则询问是否立即继续开考。"""
+        if not self.is_alive():
             return
-        selected = self.retest_target()
-        if selected is None:
-            self.view.info("重考", NO_SELECTION_TEXT)
-            return
-        if self.scorebook is None:
-            self.view.error("重考", NO_SCOREBOOK_TEXT)
-            return
-        cand = selected.candidate
-        same = [r for r in self.session.rows if r.candidate.student_id == cand.student_id]
-        refusal = retest_refusal(selected, same)
-        if refusal:
-            self.view.info("重考", refusal)
-            return
-        phase_before = self.session.phase
-        row = self.scorebook.append_retest(cand)
-        self.session.rows = self.scorebook.rows
-        self.session.queue_retest_row(row)
-        self._row_by_id[row.row_id] = row
-        self.refresh_rows()
-        self.view.select_row(row.row_id)
-        summary = f"已追加重考：{cand.name} 第{row.attempt_index}次（队尾，学号 {cand.student_id}）"
-        self.view.set_status(summary)
-        # 终态入队后 phase 会回到 ready，但不会自动叫号——这是现场最易踩坑处
-        if self.session.phase == "ready" and phase_before in {"completed", "aborted"}:
-            if self.view.ask("重考已入队", retest_resume_prompt(summary, phase_before)):
-                if self._alive() and self.scorebook is not None:
-                    self.start_exam(save_roi)
-            return
-        if phase_before not in IDLE_PHASES:
-            self.view.info(
-                "重考已入队",
-                f"{summary}\n\n考试仍在进行：新行已排在名单最末尾，不会打断当前考生；轮到队尾时才会叫号。",
-            )
+        execute_retest(
+            self, save_roi, config_provider=config_provider, auto_start_dual=auto_start_dual
+        )
 
-    # ------------------------------------------------------------------ 导出
-    def export_default_name(self) -> str | None:
-        """导出前 flush 台账并给出默认文件名；没有台账时提示并返回 None。"""
-        if not self._alive():
-            return None
-        if self.scorebook is None:
-            self.view.info("导出", "无成绩台账")
-            return None
-        self.scorebook.flush()
-        return Path(str(self.run_dir / "成绩汇总.xlsx") if self.run_dir else "成绩汇总.xlsx").name
+    # ------------------------------------------------------------------ 持久化与 WorkflowUi
+    def persist_session(self, *, force: bool = False) -> None:
+        self._last_saved_sig = persist_exam_snapshot(
+            self.run_dir,
+            self.scorebook,
+            self.session,
+            exam_config=self.exam_config,
+            last_sig=self._last_saved_sig,
+            force=force,
+        )
 
-    def export(self, path: str) -> None:
-        if not self._alive() or self.scorebook is None:
-            return
-        try:
-            write_scorebook_xlsx(path, self.scorebook.rows)
-            self.alert("导出", f"已导出：{path}")
-        except Exception as exc:
-            self.alert("导出失败", str(exc), error=True)
-
-    # ------------------------------------------------------------------ WorkflowUi
     def status(self, text: str) -> None:
-        if self._alive():
+        if self.is_alive():
             self.view.set_status(text)
 
     def alert(self, title: str, text: str, *, error: bool = False) -> None:
-        if self._alive():
+        if self.is_alive():
             (self.view.error if error else self.view.info)(title, text)
 
     def lock_manual_record(self, locked: bool) -> None:
@@ -337,62 +357,39 @@ class ExamController:
         pass
 
     def refresh_rows(self) -> None:
-        """台账被命令或录后结果更新后刷新表格与阶段。"""
         if not self.view.is_open():
             return
         self.view.show_rows(self.session.rows)
-        self._row_by_id = {r.row_id: r for r in self.session.rows}
+        self.index_rows()
         self.view.set_phase(f"阶段：{self.session.phase}")
+        self.persist_session()
+        self.notify_sync()
 
     def refresh(self) -> None:
-        """每次分派后同步阶段、占用与台账写入错误。"""
-        if not self._alive():
+        if not self.is_alive():
             return
+        if self._awaiting_dual is not None and hasattr(self.host, "is_dual_ready"):
+            if self.host.is_dual_ready():
+                finish_dual_launch(self)
+                return
+            if not self.host.is_session_active():
+                cancel_dual_launch(self, error_msg="双摄启动失败，请检查摄像头后重试")
+                return
+        if self.session.phase in {"completed", "aborted"} and self._awaiting_dual is None:
+            self._set_host_scoring_config(None)
         self.view.set_phase(f"阶段：{self.session.phase}")
         if self.session.present is not None:
             self.view.set_present("占用：有人" if self.session.present else "占用：无人")
         if self.scorebook is not None and self.scorebook.write_error:
             self.view.set_status(self.scorebook.write_error)
+        self.persist_session()
+        self.notify_sync()
 
-    # ------------------------------------------------------------------ 关闭
+    # ------------------------------------------------------------------ 退出与销毁
     def prepare_for_app_close(self) -> None:
-        """主窗口销毁前：中止考试、停播报、flush 台账并一律移交登记表（应用关闭末段统一 flush/close）。
-
-        主窗 ``root.destroy`` 不会触发本窗口的 ``WM_DELETE_WINDOW``，必须在此显式移交台账。
-        """
-        try:
-            self.executor.dispatch(self.session, "session_stopped", now=time.monotonic())
-        except Exception:
-            traceback.print_exc()
-        self._run_cleanup("exit_exam_mode", lambda: self.host.set_exam_mode(False))
-        self._run_cleanup("close_announcer", self._announcer.close)
-        if self.scorebook is not None:
-            self._run_cleanup("scorebook_flush", self.scorebook.flush)
-            self.host.exam_scorebooks.detach(self.scorebook)
-            self.scorebook = None
-        self._detach()
+        """主窗口关闭前：中止进行中考试、停播报、落盘并无条件移交台账。"""
+        teardown_exam_session(self, abort_running=False)
 
     def close(self) -> None:
-        """用户关窗：先中止（录制中则 discard，避免后台继续写），再解除锁与模式、收台账。"""
-        try:
-            if self.session.phase not in IDLE_PHASES:
-                self.dispatch(self.session.handle("abort_exam", now=time.monotonic()))
-        except Exception:
-            traceback.print_exc()
-            self._run_cleanup(
-                "discard_recording", lambda: self.executor.ports.recorder.finish(discard=True)
-            )
-        self.executor.ports.occupancy.arm(False)
-        self.host.set_exam_mode(False)
-        self.host.lock_manual_record(False)
-        self._announcer.close()
-        if self.scorebook is not None:
-            # 仍有 processing 行时移交台账登记表（可多场并存，禁止覆盖）；无未完成行才立即 close。
-            self._hand_over_scorebook()
-        self._detach()
-
-    def _detach(self) -> None:
-        self._closing = True
-        self.host.workflows.deactivate(self.session)
-        self.host.exam_closed(self)
-        self._run_cleanup("destroy_exam_view", self.view.destroy)
+        """退出工作台：中止进行中考试、解除锁与模式并妥善移交台账。"""
+        teardown_exam_session(self, abort_running=True)

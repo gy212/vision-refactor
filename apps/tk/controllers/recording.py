@@ -15,7 +15,6 @@ from tkinter import messagebox
 from typing import Any
 
 from core.foundation import outputs_dir, save_record_dir
-from core.pose import is_model_installed as model_installed
 from core.recording import (
     STOP_WAIT_S,
     BeginError,
@@ -33,6 +32,7 @@ from core.workflows import ModeManager, PreflightContext, SegmentIntent, Workflo
 from apps.tk.controllers.flags import LiveFlags
 from apps.tk.controllers.recording_status import (
     auto_compare_hint,
+    build_preflight_context,
     build_recording_plan,
     collect_recording_errors,
     compare_display,
@@ -72,7 +72,12 @@ class RecordingController:
         self._error_shown = False  # 同一录制错误只提示一次
         self._shown_state: SegmentState = "idle"  # 上次 tick 显示的录制状态（结束完成时复位按钮）
         self._attempt = 0  # 开录尝试编号：开录、结束、会话更替时加一，排队中的旧确认据此作废
+        self.exam_config: Any = None
         self.pools = TemplatePools(view.recording, closing=lambda: self.flags.closing)
+
+    def set_exam_config(self, exam_config: Any) -> None:
+        """设置或清除当前考试场次冻结的评分配置快照。"""
+        self.exam_config = exam_config
 
     def build_service(self) -> RecordingService:
         """结束片段并提交处理计划在 ``RecordingService`` 的同一把锁内完成；计划由 ``plan`` 构建。"""
@@ -106,7 +111,10 @@ class RecordingController:
     def start_segment(
         self, payload: dict, on_confirm: Callable[[SegmentRef, str | None], None]
     ) -> Any:
-        return self.begin(SegmentIntent(exam=payload.get("exam")), on_confirm=on_confirm)
+        exam_cfg = payload.get("exam_config") or self.exam_config
+        return self.begin(
+            SegmentIntent(exam=payload.get("exam"), exam_config=exam_cfg), on_confirm=on_confirm
+        )
 
     def pause_segment(self) -> None:
         self.service.pause()
@@ -316,6 +324,7 @@ class RecordingController:
             auto_compare=bool(self.current_auto_compare()) if segment.multi else False,
             front_templates=front,
             side_templates=side,
+            exam_config=self.exam_config,
         )
         if segment.multi:
             self.latest_segment_id = segment.segment_id
@@ -373,25 +382,11 @@ class RecordingController:
         self.sync_stop_enabled(recorder.state)
 
     # ------------------------------------------------------------------ 预检
-    def preflight_context(
-        self,
-        *,
-        practice: bool = False,
-        identity_error: str | None = None,
-        cameras_error: str | None = None,
-    ) -> PreflightContext:
-        """采集模式预检要用的事实；练习另查身份与双摄选择，考试另查模板池。"""
-        skeleton_on = self.flags.record_skeleton or bool(
-            self.view.recording.record_skeleton_var.get()
-        )
-        front, side = self.pools.lists() if (not practice and self.flags.dual_active) else ([], [])
-        return PreflightContext(
-            dual_active=self.flags.dual_active,
-            recording_ready=self.flags.recording_ready,
-            skeleton_on=skeleton_on,
-            front_templates=tuple(front),
-            side_templates=tuple(side),
-            model_installed=model_installed,
-            identity_error=identity_error,
-            cameras_error=cameras_error,
+    def preflight_context(self, **kw: Any) -> PreflightContext:
+        """采集模式预检要用的事实；练习另查身份与双摄选择，考试查冻结配置或模板池。"""
+        return build_preflight_context(
+            self.flags,
+            record_skeleton_checked=bool(self.view.recording.record_skeleton_var.get()),
+            pools=self.pools,
+            **kw,
         )

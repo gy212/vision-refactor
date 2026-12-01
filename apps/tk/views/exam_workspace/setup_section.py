@@ -276,7 +276,7 @@ class ExamSetupSection:
     def set_config(self, cfg: ExamScoringConfig) -> None:
         """从配置对象刷新全部考前配置控件。"""
         self._config = cfg
-        self._templates.update(cfg.templates)
+        self._templates = dict(cfg.templates)
         for act, var in self.action_vars.items():
             var.set(act in cfg.actions)
         self.scoring_mode_var.set(cfg.scoring_mode)

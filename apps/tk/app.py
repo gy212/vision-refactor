@@ -26,7 +26,6 @@ from apps.tk.dispatcher import UiDispatcher
 from apps.tk.shutdown import ShutdownCoordinator, ShutdownSteps, close_extra_budget_s
 from apps.tk.views.benchmark_dialog import BenchmarkDialog
 from apps.tk.views.compare_dialog import CompareDialog
-from apps.tk.views.exam_window import ExamWindow
 from apps.tk.views.main_window import MainWindow
 from apps.tk.views.settings_dialog import SettingsDialog
 from apps.tk.views.template_builder_dialog import TemplateBuilderDialog
@@ -55,7 +54,6 @@ class DesktopApp:
             scorebooks=self.scorebooks,
             controls=self.controls,
             session_active=lambda: self.session.active(),
-            open_window=ExamWindow,
             **shared,
         )
         self.cameras = CameraController(
@@ -74,7 +72,6 @@ class DesktopApp:
             **shared,
         )
         self.recording.build_service()
-        self.exam.recording = self.recording
         self.session = SessionController(
             win,
             controls=self.controls,
@@ -100,12 +97,9 @@ class DesktopApp:
         self.shutdown: ShutdownCoordinator | None = None
         self._connect()
         root.protocol("WM_DELETE_WINDOW", self.close)
-        for work in (
-            lambda: self.workflows.tick(time.monotonic()),
-            self.recording.refresh_status,
-            self.session.render_preview,
-        ):
-            self.ui.every_tick(work)
+        self.ui.every_tick(lambda: self.workflows.tick(time.monotonic()))
+        self.ui.every_tick(self.recording.refresh_status)
+        self.ui.every_tick(self.session.render_preview)
         self.ui.start()
         self.cameras.start_enumeration()
 
@@ -135,9 +129,11 @@ class DesktopApp:
         w.connect(
             compare=self.open_compare,
             exam=self.exam.open,
+            exit_exam=self.exam.exit,
             practice=p.enter,
             back_to_preview=p.show_preview_view,
         )
+        self.exam.attach(w, s, self.cameras, r)
         for key in ("<Control-Shift-KeyPress-B>", "<Control-Shift-KeyPress-b>"):
             self.root.bind_all(key, lambda _event: self.open_benchmark())
         w.practice.connect(
@@ -149,6 +145,7 @@ class DesktopApp:
             can_analyze=p.can_analyze,
             identity_changed=p.identity_changed,
             cancelled=p.cancelled,
+            toggle_roi=p.toggle_roi,
         )
         panel = w.result_panel
         panel.on_practice_again = p.practice_again

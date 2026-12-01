@@ -5,15 +5,17 @@ from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
-from tkinter import StringVar, ttk
+from tkinter import StringVar, filedialog, messagebox, ttk
 from typing import Any
 
 from core.evaluation import ExamScoringConfig
 from core.workflows import ExamSessionConfig
 
 from apps.tk.controllers.exam_rules import exam_button_states
+from apps.tk.views.exam_workspace.history_dialog import ExamHistoryDialog
 from apps.tk.views.exam_workspace.run_section import ExamRunSection
 from apps.tk.views.exam_workspace.setup_section import ExamSetupSection
+from apps.tk.views.practice_checks_dialog import PracticeChecksDialog
 from apps.tk.views.widgets import window_exists
 
 
@@ -55,6 +57,8 @@ class ExamWorkspacePanel:
         self._can_resume = False
         self._config_locked_override: bool | None = None
         self.active_tab = "setup"
+        self.checks_dialog: PracticeChecksDialog | None = None
+        self.history_dialog: ExamHistoryDialog | None = None
 
         self.session_banner_var = StringVar(
             self.root, value="场次：未开始（可先配置考题并导入名单）"
@@ -177,6 +181,7 @@ class ExamWorkspacePanel:
         next_text: str | None = None,
         progress_text: str | None = None,
         status_text: str | None = None,
+        starting: bool = False,
     ) -> None:
         self._phase = phase
         self._can_resume = bool(can_resume)
@@ -191,6 +196,11 @@ class ExamWorkspacePanel:
             status_text=status_text,
         )
         self.refresh_buttons()
+        if starting:
+            self.set_config_locked(True)
+            for key in ("start", "import_roster", "open_history", "download_template"):
+                if key in self.run.buttons:
+                    self.run.buttons[key].configure(state="disabled")
 
     def set_rows(self, rows: Sequence[Any], *, has_scorebook: bool | None = None) -> None:
         self._has_roster = len(rows) > 0
@@ -207,6 +217,8 @@ class ExamWorkspacePanel:
     def set_config_locked(self, locked: bool) -> None:
         self._config_locked_override = bool(locked)
         self.setup.set_config_locked(bool(locked))
+        if locked:
+            self.close_dialogs()
 
     def set_session_banner(self, text: str) -> None:
         self.session_banner_var.set(text)
@@ -237,11 +249,17 @@ class ExamWorkspacePanel:
     ) -> None:
         self.setup.set_rules_summary(disabled_ids, default_deduction, rule_deductions)
 
+    def get_roi_raw(self) -> tuple[str, str, str, str]:
+        return self.setup.get_roi_raw()
+
     def selected_row_index(self) -> int | None:
         return self.run.selected_row_index()
 
     def selected_row_id(self) -> str | None:
         return self.run.selected_row_id()
+
+    def selected(self) -> tuple[str, str] | None:
+        return self.run.selected()
 
     def select_row(self, row_id: str) -> None:
         self.run.select_row(row_id)
@@ -270,3 +288,125 @@ class ExamWorkspacePanel:
 
     def is_open(self) -> bool:
         return window_exists(self.root)
+
+    # ------------------------------------------------------------------ 弹窗与文件选择器
+    def _ask_file(self, fn: Callable[..., Any], **kwargs: Any) -> str:
+        if not self.is_open():
+            return ""
+        path = fn(parent=self.root, **kwargs)
+        if not path or not self.is_open():
+            return ""
+        return str(path)
+
+    def info(self, title: str, text: str) -> None:
+        if self.is_open():
+            messagebox.showinfo(title, text, parent=self.root)
+
+    def error(self, title: str, text: str) -> None:
+        if self.is_open():
+            messagebox.showerror(title, text, parent=self.root)
+
+    def ask(self, title: str, text: str) -> bool:
+        return bool(messagebox.askyesno(title, text, parent=self.root)) if self.is_open() else False
+
+    def ask_save_template(self) -> str:
+        return self._ask_file(
+            filedialog.asksaveasfilename,
+            title="保存名单模板",
+            defaultextension=".xlsx",
+            initialfile="考生名单模板.xlsx",
+            filetypes=[("Excel 表格", "*.xlsx"), ("所有文件", "*.*")],
+        )
+
+    def ask_import_roster(self) -> str:
+        return self._ask_file(
+            filedialog.askopenfilename,
+            title="导入考生名单",
+            filetypes=[
+                ("Excel / CSV 表格", "*.xlsx *.csv"),
+                ("Excel 表格", "*.xlsx"),
+                ("CSV 文件", "*.csv"),
+            ],
+        )
+
+    def ask_export_excel(self, default_name: str, initial_dir: Path | None) -> str:
+        return self._ask_file(
+            filedialog.asksaveasfilename,
+            title="导出成绩单 Excel",
+            defaultextension=".xlsx",
+            initialfile=default_name,
+            initialdir=str(initial_dir) if initial_dir else None,
+            filetypes=[("Excel 表格", "*.xlsx"), ("所有文件", "*.*")],
+        )
+
+    def ask_export_html(self, default_name: str, initial_dir: Path | None) -> str:
+        return self._ask_file(
+            filedialog.asksaveasfilename,
+            title="导出考生报告 HTML",
+            defaultextension=".html",
+            initialfile=default_name,
+            initialdir=str(initial_dir) if initial_dir else None,
+            filetypes=[("HTML 网页报告", "*.html"), ("所有文件", "*.*")],
+        )
+
+    def ask_export_batch_dir(self, initial_dir: Path | None) -> str:
+        return self._ask_file(
+            filedialog.askdirectory,
+            title="选择批量导出 HTML 目录",
+            initialdir=str(initial_dir) if initial_dir else None,
+        )
+
+    def open_rules_dialog(
+        self,
+        *,
+        stance: str,
+        default_deduction: float,
+        rule_deductions: Mapping[str, float],
+        on_save_config: Callable[..., None],
+        disabled_checks: Sequence[str] | None = None,
+    ) -> None:
+        """打开共享动作规则开关与考试扣分配置弹窗。"""
+        if not self.is_open():
+            return
+        if self.checks_dialog is not None and self.checks_dialog.is_open():
+            self.checks_dialog.focus()
+            return
+        self.checks_dialog = PracticeChecksDialog(
+            self.root,
+            stance=stance,
+            show_deductions=True,
+            default_deduction=default_deduction,
+            rule_deductions=rule_deductions,
+            on_save_config=on_save_config,
+            disabled_checks=disabled_checks,
+        )
+
+    def open_history_dialog(
+        self,
+        *,
+        sessions: Any,
+        record_dir: Path,
+        on_open_review: Callable[[Path], None],
+        on_resume: Callable[[Path], None],
+    ) -> None:
+        """打开历史场次列表弹窗。"""
+        if not self.is_open():
+            return
+        if self.history_dialog is not None and self.history_dialog.is_open():
+            self.history_dialog.focus()
+            return
+        self.history_dialog = ExamHistoryDialog(
+            self.root,
+            sessions=sessions,
+            record_dir=record_dir,
+            on_open_review=on_open_review,
+            on_resume=on_resume,
+        )
+
+    def close_dialogs(self) -> None:
+        """关闭工作台打开的所有子弹窗。"""
+        for attr in ("checks_dialog", "history_dialog"):
+            dlg = getattr(self, attr, None)
+            if dlg is not None and dlg.is_open():
+                dlg.close()
+            setattr(self, attr, None)

@@ -225,14 +225,19 @@ def _format_issues_column(
     violation_count: Any,
     needs_review_count: Any,
     total_deduction: Any,
+    pass_count: Any = None,
+    unable_count: Any = None,
 ) -> str:
     if scoring_mode == "template_only" and status in {"completed", "superseded"}:
         return "免规则"
     has_rule_payload = (
         rule_score is not None
-        or violation_count is not None
-        or needs_review_count is not None
         or isinstance(exam_scoring, Mapping)
+        or scoring_mode in {"rules_only", "hybrid"}
+        or int(violation_count or 0) > 0
+        or int(needs_review_count or 0) > 0
+        or int(pass_count or 0) > 0
+        or int(unable_count or 0) > 0
     )
     if not has_rule_payload or (
         status not in {"completed", "superseded"} and exam_scoring is None and rule_score is None
@@ -311,9 +316,11 @@ def format_score_table_row(row_like: Any) -> tuple[str, ...]:
     sim_score = _pick_metric(row_like, exam_scoring, "similarity_score")
     rule_score = _pick_metric(row_like, exam_scoring, "rule_score")
     violation_count = _pick_metric(row_like, exam_scoring, "violation_count")
+    pass_count = _pick_metric(row_like, exam_scoring, "pass_count")
+    unable_count = _pick_metric(row_like, exam_scoring, "unable_count")
     needs_review_count = _pick_metric(row_like, exam_scoring, "needs_review_count")
     if needs_review_count is None:
-        needs_review_count = _read_field(row_like, "unable_count", None)
+        needs_review_count = unable_count
     total_deduction = _pick_metric(row_like, exam_scoring, "total_deduction_points")
     combined_percent = _pick_metric(row_like, exam_scoring, "combined_percent")
 
@@ -341,6 +348,8 @@ def format_score_table_row(row_like: Any) -> tuple[str, ...]:
         violation_count=violation_count,
         needs_review_count=needs_review_count,
         total_deduction=total_deduction,
+        pass_count=pass_count,
+        unable_count=unable_count,
     )
     combined_text = f"{int(combined_percent)}分" if combined_percent is not None else "—"
     note_text = _format_row_note(row_like, status=status, cand_note=cand_note)
@@ -358,6 +367,6 @@ def format_score_table_row(row_like: Any) -> tuple[str, ...]:
 
 
 def row_values(row: ExamResultRow) -> tuple:
-    """将考试成绩行格式化为表格显示列元组（供旧 ``ExamWindow`` 兼容调用）。"""
+    """将考试成绩行格式化为表格显示列元组（供工作台成绩表兼容调用）。"""
     score = "" if row.combined_percent is None else str(row.combined_percent)
     return (row.candidate.order, row.candidate.student_id, row.candidate.name, row.status, score)
