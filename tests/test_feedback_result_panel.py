@@ -729,3 +729,69 @@ def test_practice_export_cancel_and_failure(root, monkeypatch, tmp_path):
 
     assert show_error.call_args.args == ("导出失败", "磁盘空间不足")
     show_info.assert_not_called()
+
+
+def test_result_panel_exam_mode_switch_filter_review_and_practice_roundtrip():
+    """真 Tk 环境下验证考试模式概览、多动作切换、三态筛选、改判回调与切回练习零回归。"""
+    from apps.tk.views.practice_result import ExamActionTab, ExamScoreBanner
+    from tests.test_exam_result_panel import _exam_check, _exam_model
+
+    root = tk.Tk()
+    root.withdraw()
+    panel = FeedbackResultPanel(root, on_switch_to_preview=lambda: None)
+    try:
+        c1 = _exam_check(
+            "stance:start:front:elbow",
+            action="stance",
+            action_label="实战式",
+            phase="start",
+            phase_label="开始实战式",
+            status="violation",
+        )
+        c2 = _exam_check(
+            "front_straight:motion:side:guard",
+            action="front_straight",
+            action_label="前手直拳",
+            status="unable",
+            applied=0.0,
+        )
+        model = _exam_model([c1, c2])
+        banner = ExamScoreBanner(
+            scoring_mode="hybrid",
+            scoring_mode_label="综合评分（相似度 + 规则）",
+            combined_percent=90,
+            similarity_percent=88.0,
+            rule_percent=92.0,
+            total_deduction_points=5.0,
+            violation_count=1,
+            unable_count=1,
+            needs_review_count=1,
+        )
+        tabs = [
+            ExamActionTab(action="stance", action_label="实战式", final_percent=90.0),
+            ExamActionTab(action="front_straight", action_label="前手直拳", final_percent=90.0),
+        ]
+        reviews: list[tuple] = []
+        panel.set_exam_result(
+            model,
+            score_banner=banner,
+            action_tabs=tabs,
+            on_exam_review=lambda a, cid, v, n: reviews.append((a, cid, v, n)),
+            on_export_html=lambda: None,
+            on_back=lambda: None,
+        )
+        assert panel.mode == "exam" and set(panel.check_tree.get_children()) == {c1.id, c2.id}
+        panel.select_action("front_straight")
+        assert panel.check_tree.get_children() == (c2.id,)
+        panel.select_status("unable")
+        assert panel.check_tree.get_children() == (c2.id,)
+        panel.select_check(c2.id)
+        panel.exam_review("pass")
+        assert reviews == [("front_straight", c2.id, "pass", "")]
+        panel.set_record(make_dummy_record())
+        assert panel.mode == "practice" and panel.action_tab_bar is None
+        panel.clear()
+        assert panel.check_tree.get_children() == ()
+    finally:
+        panel.destroy()
+        root.destroy()

@@ -1,14 +1,19 @@
 # -*- coding: utf-8 -*-
-"""结果页左栏的检查项列表：状态分类筛选按钮 + 检查项表格，按阶段与状态过滤报告模型的检查项。"""
+"""结果页左栏的检查项列表：状态分类筛选按钮 + 检查项表格，支持练习与考试双模式筛选与徽章展示。"""
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Mapping, Sequence
 import tkinter as tk
 from tkinter import ttk
+from typing import Any
 
 from core.reporting import NormalizedCheck
 
+from apps.tk.views.practice_result.exam_view_types import (
+    exam_check_row_values,
+    exam_check_tag,
+)
 from apps.tk.views.practice_result.style import FONT, STYLE_A, card, toggle_colors
 
 STATUS_FILTERS = [
@@ -17,6 +22,14 @@ STATUS_FILTERS = [
     ("not_observed", "未见异常"),
     ("unable", "无法判断"),
     ("revoked", "已撤销"),
+]
+
+EXAM_STATUS_FILTERS = [
+    ("all", "全部"),
+    ("violation", "违规扣分"),
+    ("unable", "暂无法判断"),
+    ("pass", "通过"),
+    ("reviewed", "已改判"),
 ]
 
 
@@ -36,9 +49,7 @@ def filter_checks(
     return checks
 
 
-def initial_check_id(
-    checks: list[NormalizedCheck], shown_ids: tuple[str, ...]
-) -> str | None:
+def initial_check_id(checks: list[NormalizedCheck], shown_ids: tuple[str, ...]) -> str | None:
     """默认选中项：列表里首个未撤销的疑似问题，没有则选首项。"""
     if not shown_ids:
         return None
@@ -59,15 +70,25 @@ class CheckList:
         on_filter: Callable[[str], None],
         on_select: Callable[[], None],
     ) -> None:
+        self._on_filter = on_filter
+        self._mode = "practice"
         self.frame = card(parent, padx=8, pady=8)
         self.frame.rowconfigure(1, weight=1)
         self.frame.columnconfigure(0, weight=1)
-        filter_row = tk.Frame(self.frame, bg=STYLE_A["bg_card"])
-        filter_row.grid(row=0, column=0, sticky="ew", pady=(0, 6))
+        self._filter_row = tk.Frame(self.frame, bg=STYLE_A["bg_card"])
+        self._filter_row.grid(row=0, column=0, sticky="ew", pady=(0, 6))
         self.filter_buttons: dict[str, tk.Button] = {}
-        for key, text in STATUS_FILTERS:
+        self._build_filter_buttons(STATUS_FILTERS)
+        self.tree = self._build_tree()
+        self.tree.bind("<<TreeviewSelect>>", lambda _event: on_select())
+
+    def _build_filter_buttons(self, filters: Sequence[tuple[str, str]]) -> None:
+        for child in self._filter_row.winfo_children():
+            child.destroy()
+        self.filter_buttons.clear()
+        for key, text in filters:
             btn = tk.Button(
-                filter_row,
+                self._filter_row,
                 text=text,
                 font=(FONT, 8),
                 bg=STYLE_A["bg_card"],
@@ -77,12 +98,10 @@ class CheckList:
                 padx=5,
                 pady=1,
                 cursor="hand2",
-                command=lambda k=key: on_filter(k),
+                command=lambda k=key: self._on_filter(k),
             )
             btn.pack(side="left", padx=2)
             self.filter_buttons[key] = btn
-        self.tree = self._build_tree()
-        self.tree.bind("<<TreeviewSelect>>", lambda _event: on_select())
 
     def _build_tree(self) -> ttk.Treeview:
         tree_frame = tk.Frame(self.frame, bg=STYLE_A["bg_card"])
@@ -110,6 +129,28 @@ class CheckList:
             tree.tag_configure(tag, foreground=STYLE_A[tag]["fg"])
         return tree
 
+    def set_mode(self, mode: str) -> None:
+        """在练习与考试模式间切换筛选按钮与表格列头。"""
+        if mode == self._mode:
+            return
+        self._mode = mode
+        if mode == "exam":
+            self._build_filter_buttons(EXAM_STATUS_FILTERS)
+            self.tree.heading("status", text="扣分 / 状态", anchor="w")
+            for tag in (
+                "violation",
+                "pass",
+                "unable",
+                "revoked",
+                "confirmed",
+                "adjudicated_violation",
+                "adjudicated_pass",
+            ):
+                self.tree.tag_configure(tag, foreground=STYLE_A[tag]["fg"])
+            return
+        self._build_filter_buttons(STATUS_FILTERS)
+        self.tree.heading("status", text="状态", anchor="w")
+
     def highlight_filter(self, selected: str) -> None:
         for key, btn in self.filter_buttons.items():
             btn.configure(**toggle_colors(key == selected))
@@ -128,6 +169,26 @@ class CheckList:
                     check.review_display,
                 ),
                 tags=(tag,),
+            )
+
+    def render_exam(
+        self,
+        checks: Sequence[NormalizedCheck],
+        *,
+        include_action: bool = False,
+        check_meta: Mapping[str, Mapping[str, Any]] | None = None,
+    ) -> None:
+        """按考试模式渲染检查项列表与扣分/复核徽章。"""
+        self.clear()
+        for check in checks:
+            self.tree.insert(
+                "",
+                "end",
+                iid=check.id,
+                values=exam_check_row_values(
+                    check, include_action=include_action, check_meta=check_meta
+                ),
+                tags=(exam_check_tag(check, check_meta=check_meta),),
             )
 
     def shown_ids(self) -> tuple[str, ...]:

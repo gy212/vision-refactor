@@ -13,15 +13,17 @@ from apps.tk.views.practice_result.style import FONT, STYLE_A, card
 
 _COLLAPSED_TEXT = "▶ 分析依据与技术诊断（分辨率 / FPS / 关键点比例 / 对齐残差 / 测量数据）"
 _EXPANDED_TEXT = "▼ 收起分析依据与技术诊断"
+_PRACTICE_FOOTER = "【注】本系统所有指标均基于几何投影与规则判定，不产生扣分或总成绩，仅供学员动作辅导与教师复核参考。"
+_EXAM_FOOTER = "【注】本场考试基于双摄几何测量、规则扣分与/或模板匹配计分；无法判断项（unable）不自动扣分，请结合正侧证据帧由考官复核裁定。"
 
 
-def diagnostics_lines(model: NormalizedReportModel) -> list[str]:
-    """折叠区里的诊断文字。"""
+def diagnostics_lines(model: NormalizedReportModel, *, mode: str | None = None) -> list[str]:
+    """折叠区里的诊断文字；按模式输出练习或考试页脚说明。"""
     diag, cap, align = model.diagnostics, model.capture, model.alignment
     lines = [
         f"【算法与后端】模型后端: {model.header.backend_description} | 规则版本: {model.header.rule_version}",
     ]
-    for view, label in VIEW_LABELS.items():
+    for view, lbl in VIEW_LABELS.items():
         capture, observation = cap.get(view, {}), diag.get(view, {})
         width, height, fps = (
             capture.get(key, "未记录") for key in ("width", "height", "sourceFps")
@@ -30,13 +32,15 @@ def diagnostics_lines(model: NormalizedReportModel) -> list[str]:
             observation.get(key, "未记录") for key in ("bodyValidFrames", "totalFrames")
         )
         lines.append(
-            f"【{label}录像】分辨率 {width}×{height}；标称帧率 {fps}；可见肩髋链 {valid}/{total} 帧"
+            f"【{lbl}录像】分辨率 {width}×{height}；标称帧率 {fps}；可见肩髋链 {valid}/{total} 帧"
         )
     lines.extend(format_timing_diagnostics(diag, align))
+    effective_mode = mode or getattr(model, "report_mode", "practice")
+    footer = _EXAM_FOOTER if effective_mode == "exam" else _PRACTICE_FOOTER
     lines.extend(
         [
             "--------------------------------------------------------------------------------",
-            "【注】本系统所有指标均基于几何投影与规则判定，不产生扣分或总成绩，仅供学员动作辅导与教师复核参考。",
+            footer,
         ]
     )
     return lines
@@ -85,9 +89,9 @@ class DiagnosticsAccordion:
             self.toggle_btn.configure(text=_COLLAPSED_TEXT)
             self.content.pack_forget()
 
-    def show(self, model: NormalizedReportModel) -> None:
+    def show(self, model: NormalizedReportModel, *, mode: str | None = None) -> None:
         self.text.delete("1.0", "end")
-        self.text.insert("1.0", "\n".join(diagnostics_lines(model)))
+        self.text.insert("1.0", "\n".join(diagnostics_lines(model, mode=mode)))
 
     def clear(self) -> None:
         self.text.delete("1.0", "end")
