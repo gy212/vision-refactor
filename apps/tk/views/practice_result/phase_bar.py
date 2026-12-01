@@ -1,5 +1,6 @@
 # -*- coding: utf-8 -*-
 """结果页的动作阶段导航栏：按报告的相位时间线动态生成"全部"与各阶段按钮，有疑似问题的阶段带星标。"""
+
 from __future__ import annotations
 
 from collections.abc import Callable
@@ -17,8 +18,13 @@ class PhaseBar:
         self._on_select = on_select
         self.frame = tk.Frame(parent, bg=STYLE_A["bg_page"])
         self.frame.pack(fill="x", pady=(0, 8))
-        label(self.frame, bold=True, bg=STYLE_A["bg_page"], fg=STYLE_A["text_secondary"],
-              text="动作阶段：").pack(side="left")
+        label(
+            self.frame,
+            bold=True,
+            bg=STYLE_A["bg_page"],
+            fg=STYLE_A["text_secondary"],
+            text="动作阶段：",
+        ).pack(side="left")
         self.buttons_frame = tk.Frame(self.frame, bg=STYLE_A["bg_page"])
         self.buttons_frame.pack(side="left", fill="x", expand=True)
 
@@ -36,7 +42,9 @@ class PhaseBar:
             **toggle_colors(active),
         ).pack(side="left", padx=2)
 
-    def render(self, phases: list[PhaseTimelineItem], total_checks: int, selected: str | None) -> None:
+    def render(
+        self, phases: list[PhaseTimelineItem], total_checks: int, selected: str | None
+    ) -> None:
         """重建按钮：当前选中的阶段高亮。"""
         self.clear()
         self._button(f"全部 ({total_checks})", selected is None, None)

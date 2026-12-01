@@ -1,9 +1,10 @@
 # -*- coding: utf-8 -*-
-"""学生练习检查项全局设置弹窗：按基础动作段分组展示全部检查项并支持批量勾选与保存。"""
+"""检查项全局设置弹窗：按基础动作段分组展示全部检查项，支持练习开关与考试可选扣分配置。"""
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterable
+import inspect
+from collections.abc import Callable, Collection, Iterable, Mapping
 from tkinter import BooleanVar, Canvas, StringVar, Toplevel, messagebox, ttk
 from typing import Any
 
@@ -11,46 +12,102 @@ from core.evaluation import DEFAULT_STANCE
 from core.foundation import load_practice_disabled_checks
 
 from apps.tk.controllers.practice_checks import (
+    DEFAULT_RULE_DEDUCTION,
     CheckGroup,
     build_check_groups,
     check_item_label,
     checks_summary_text,
+    format_deduction_input,
+    normalize_rule_deductions,
     validate_and_save_checks,
+    validate_deduction_config,
     zero_enabled_actions,
 )
 from apps.tk.views.widgets import focus_window, window_exists
 
+DeductionSaveCallback = Callable[[tuple[str, ...], float, dict[str, float]], None]
+
+
+def _accepts_three_args(fn: Callable[..., Any]) -> bool:
+    try:
+        params = list(inspect.signature(fn).parameters.values())
+    except (TypeError, ValueError):
+        return False
+    positional = [
+        p
+        for p in params
+        if p.kind
+        in (
+            inspect.Parameter.POSITIONAL_ONLY,
+            inspect.Parameter.POSITIONAL_OR_KEYWORD,
+        )
+    ]
+    has_varargs = any(p.kind == inspect.Parameter.VAR_POSITIONAL for p in params)
+    return has_varargs or len(positional) >= 3
+
 
 class PracticeChecksDialog:
-    """学生练习全部检查项的统一开关弹窗。"""
+    """练习与考试共用的检查项开关弹窗；``show_deductions=True`` 时开放扣分值编辑。"""
 
     def __init__(
         self,
         parent: Any,
         *,
         stance: str = DEFAULT_STANCE,
-        on_saved: Callable[[], None] | None = None,
+        on_saved: Callable[..., None] | None = None,
+        show_deductions: bool = False,
+        default_deduction: float = DEFAULT_RULE_DEDUCTION,
+        rule_deductions: Mapping[str, float] | None = None,
+        on_save_config: DeductionSaveCallback | None = None,
+        disabled_checks: Collection[str] | None = None,
     ) -> None:
         self._win = Toplevel(parent)
-        self._win.title("检查项设置")
-        self._win.geometry("640x680")
-        self._win.minsize(540, 480)
+        self.show_deductions = bool(show_deductions)
+        self._win.title("检查项与扣分设置" if self.show_deductions else "检查项设置")
+        self._win.geometry("760x720" if self.show_deductions else "640x680")
+        self._win.minsize(640 if self.show_deductions else 540, 480)
         self._on_saved = on_saved
+        self._on_save_config = on_save_config
         self._bulk_updating = False
         self.groups: list[CheckGroup] = build_check_groups(stance)
         self._all_ids: list[str] = [item["id"] for group in self.groups for item in group.items]
+        self._labels_by_id: dict[str, str] = {
+            item["id"]: str(item["name"]) for group in self.groups for item in group.items
+        }
         self._group_ids: dict[str, tuple[str, ...]] = {
             group.key: tuple(item["id"] for item in group.items) for group in self.groups
         }
         self.vars: dict[str, BooleanVar] = {}
+        self.deduction_vars: dict[str, StringVar] = {}
+        self.deduction_entries: dict[str, ttk.Entry] = {}
         self.group_frames: list[ttk.Labelframe] = []
         self.summary_var = StringVar(self._win, value="")
+        self.default_deduction_var: StringVar | None = (
+            StringVar(self._win, value=format_deduction_input(default_deduction))
+            if self.show_deductions
+            else None
+        )
+        self.default_deduction_entry: ttk.Entry | None = None
+        self.deduction_bar: ttk.Frame | None = None
+
+        initial_disabled = (
+            set(load_practice_disabled_checks())
+            if disabled_checks is None
+            else set(disabled_checks)
+        )
+        initial_deductions = (
+            normalize_rule_deductions(rule_deductions, valid_ids=self._all_ids)
+            if self.show_deductions
+            else {}
+        )
 
         outer = ttk.Frame(self._win, padding=12)
         outer.pack(fill="both", expand=True)
         self._build_header(outer)
+        if self.show_deductions:
+            self._build_deduction_bar(outer)
         content = self._build_scroll_area(outer)
-        self._build_groups(content, set(load_practice_disabled_checks()))
+        self._build_groups(content, initial_disabled, initial_deductions)
         self._build_footer(outer)
         self._update_summary()
         self._win.protocol("WM_DELETE_WINDOW", self.close)
@@ -58,13 +115,32 @@ class PracticeChecksDialog:
     def _build_header(self, outer: ttk.Frame) -> None:
         header = ttk.Frame(outer)
         header.pack(fill="x", pady=(0, 8))
-        ttk.Label(header, textvariable=self.summary_var, wraplength=420).pack(
-            side="left", fill="x", expand=True
-        )
+        ttk.Label(
+            header, textvariable=self.summary_var, wraplength=480 if self.show_deductions else 420
+        ).pack(side="left", fill="x", expand=True)
         self.enable_all_btn = ttk.Button(
             header, text="全部开启（恢复默认）", command=self.enable_all
         )
         self.enable_all_btn.pack(side="right", padx=(8, 0))
+
+    def _build_deduction_bar(self, outer: ttk.Frame) -> None:
+        bar = self.deduction_bar = ttk.Frame(outer)
+        bar.pack(fill="x", pady=(0, 8))
+        ttk.Label(bar, text="默认每条扣分（分）：").pack(side="left")
+        assert self.default_deduction_var is not None
+        self.default_deduction_entry = ttk.Entry(
+            bar, textvariable=self.default_deduction_var, width=8
+        )
+        self.default_deduction_entry.pack(side="left", padx=(2, 8))
+        ttk.Label(
+            bar,
+            text="（非负数；规则右侧留空即按默认扣分）",
+            foreground="#64748B",
+        ).pack(side="left", fill="x", expand=True)
+        self.clear_deductions_btn = ttk.Button(
+            bar, text="清空单项扣分", command=self.clear_custom_deductions
+        )
+        self.clear_deductions_btn.pack(side="right")
 
     def _build_scroll_area(self, outer: ttk.Frame) -> ttk.Frame:
         container = ttk.Frame(outer)
@@ -81,7 +157,7 @@ class PracticeChecksDialog:
         content.bind("<Configure>", lambda _e: canvas.configure(scrollregion=canvas.bbox("all")))
         canvas.bind("<Configure>", lambda e: canvas.itemconfigure(window, width=e.width))
 
-        def _on_mousewheel(event) -> None:
+        def _on_mousewheel(event: Any) -> None:
             if event.delta:
                 self._scroll_canvas(canvas, -1 if event.delta > 0 else 1)
 
@@ -95,7 +171,12 @@ class PracticeChecksDialog:
         if canvas.winfo_exists():
             canvas.yview_scroll(units, "units")
 
-    def _build_groups(self, content: ttk.Frame, disabled_set: set[str]) -> None:
+    def _build_groups(
+        self,
+        content: ttk.Frame,
+        disabled_set: set[str],
+        deductions: Mapping[str, float],
+    ) -> None:
         for group in self.groups:
             box = ttk.Labelframe(content, text=group.title, padding=8)
             box.pack(fill="x", pady=(0, 8))
@@ -117,8 +198,23 @@ class PracticeChecksDialog:
                 var = BooleanVar(self._win, value=cid not in disabled_set)
                 var.trace_add("write", lambda *_args: self._update_summary())
                 self.vars[cid] = var
-                ttk.Checkbutton(box, text=check_item_label(item), variable=var).pack(
-                    anchor="w", fill="x", pady=1
+                if not self.show_deductions:
+                    ttk.Checkbutton(box, text=check_item_label(item), variable=var).pack(
+                        anchor="w", fill="x", pady=1
+                    )
+                    continue
+                row = ttk.Frame(box)
+                row.pack(fill="x", pady=1)
+                ttk.Checkbutton(row, text=check_item_label(item), variable=var).pack(
+                    side="left", fill="x", expand=True
+                )
+                ded_var = StringVar(self._win, value=format_deduction_input(deductions.get(cid)))
+                self.deduction_vars[cid] = ded_var
+                entry = ttk.Entry(row, textvariable=ded_var, width=6)
+                entry.pack(side="right")
+                self.deduction_entries[cid] = entry
+                ttk.Label(row, text="扣分(空=默认):", foreground="#64748B").pack(
+                    side="right", padx=(6, 4)
                 )
 
     def _build_footer(self, outer: ttk.Frame) -> None:
@@ -133,7 +229,9 @@ class PracticeChecksDialog:
         if self._bulk_updating or not self.is_open():
             return
         enabled = sum(1 for cid in self._all_ids if self.vars[cid].get())
-        self.summary_var.set(checks_summary_text(enabled, len(self._all_ids)))
+        self.summary_var.set(
+            checks_summary_text(enabled, len(self._all_ids), show_deductions=self.show_deductions)
+        )
 
     def is_open(self) -> bool:
         return window_exists(self._win)
@@ -158,11 +256,30 @@ class PracticeChecksDialog:
         """恢复全部检查项为开启状态。"""
         self._set_vars(self._all_ids, True)
 
+    def clear_custom_deductions(self) -> None:
+        """清空全部单项扣分输入，使其统一回退到默认每条扣分。"""
+        for var in self.deduction_vars.values():
+            var.set("")
+
     def save(self) -> bool:
-        """校验并保存当前勾选结果；全部关闭或写盘失败时弹窗提示并保持窗口打开。"""
+        """校验并保存当前勾选与可选扣分配置；失败时弹窗提示并保持窗口打开。"""
         if not self.is_open():
             return False
         enabled_ids = [cid for cid in self._all_ids if self.vars[cid].get()]
+        default_val = DEFAULT_RULE_DEDUCTION
+        rule_deds: dict[str, float] = {}
+        if self.show_deductions and self.default_deduction_var is not None:
+            try:
+                default_val, rule_deds = validate_deduction_config(
+                    self.default_deduction_var.get(),
+                    {cid: var.get() for cid, var in self.deduction_vars.items()},
+                    self._all_ids,
+                    labels_by_id=self._labels_by_id,
+                )
+            except ValueError as exc:
+                if self.is_open():
+                    messagebox.showwarning("检查项设置", str(exc), parent=self._win)
+                return False
         try:
             saved = validate_and_save_checks(self._all_ids, enabled_ids)
         except ValueError as exc:
@@ -187,10 +304,36 @@ class PracticeChecksDialog:
             )
             if not self.is_open():
                 return False
-        if self._on_saved is not None:
-            self._on_saved()
+        try:
+            self._notify_saved(saved, default_val, rule_deds)
+        except OSError as exc:
+            if self.is_open():
+                messagebox.showerror(
+                    "检查项设置",
+                    f"保存扣分设置失败，请检查偏好文件读写权限：{exc}",
+                    parent=self._win,
+                )
+            return False
         self.close()
         return True
+
+    def _notify_saved(
+        self, saved: tuple[str, ...], default_val: float, rule_deds: dict[str, float]
+    ) -> None:
+        if not self.show_deductions:
+            if self._on_saved is not None:
+                self._on_saved()
+            return
+        if self._on_save_config is not None:
+            self._on_save_config(saved, default_val, rule_deds)
+            if self._on_saved is not None:
+                self._on_saved()
+            return
+        if self._on_saved is not None:
+            if _accepts_three_args(self._on_saved):
+                self._on_saved(saved, default_val, rule_deds)
+            else:
+                self._on_saved()
 
     def close(self) -> None:
         if self.is_open():
