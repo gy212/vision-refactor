@@ -561,7 +561,7 @@ def pool(monkeypatch, tmp_path):
 
 
 def test_exam_scores_each_rep_and_averages(monkeypatch, pool) -> None:
-    monkeypatch.setattr(exam_pool, "side_repetitions", lambda series, cfg: [(1.0, 2.0), (3.0, 4.0)])
+    monkeypatch.setattr(exam_pool, "action_side_repetitions", lambda *_a: [(1.0, 2.0), (3.0, 4.0)])
     res = exam_pool.score_exam_pools(
         pool.tpls,
         pool.tpls,
@@ -588,7 +588,7 @@ def test_exam_scores_each_rep_and_averages(monkeypatch, pool) -> None:
 
 
 def test_exam_notes_incomplete_reps_and_missing_window_compare(monkeypatch, pool) -> None:
-    monkeypatch.setattr(exam_pool, "side_repetitions", lambda series, cfg: [(1.0, 2.0)])
+    monkeypatch.setattr(exam_pool, "action_side_repetitions", lambda *_a: [(1.0, 2.0)])
     res = exam_pool.score_exam_pools(
         pool.tpls[:1],
         [],
@@ -602,7 +602,7 @@ def test_exam_notes_incomplete_reps_and_missing_window_compare(monkeypatch, pool
     assert res.action_scores[0]["score"] == pytest.approx(0.6)
     assert res.action_scores[0]["repetition_note"].startswith("检测到 1 次动作")
 
-    monkeypatch.setattr(exam_pool, "side_repetitions", lambda series, cfg: [])
+    monkeypatch.setattr(exam_pool, "action_side_repetitions", lambda *_a: [])
     res = exam_pool.score_exam_pools(
         pool.tpls[:1],
         [],

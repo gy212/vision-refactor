@@ -236,3 +236,9 @@ def test_refresh_keeps_camera_warmups_while_enumerating(root):
 
 def _never_release():
     raise AssertionError("刷新不得放弃预热")
+
+
+def test_dual_selection_problem_rejects_same_camera(root):
+    app, _pool = _warm_app(root, second_label="摄像头 0")
+    problem = app.cameras.dual_selection_problem()
+    assert problem is not None and "不同的摄像头" in problem

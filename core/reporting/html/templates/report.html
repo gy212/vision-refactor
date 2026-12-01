@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>学生练习分析报告 - ${student_id}</title>
+  <title>${page_title}</title>
   <style>
     /* Style A 简洁教学风 - 离线专用打印友好样式表 */
     :root {
@@ -217,20 +217,20 @@
       summary { display: none !important; }
       .details-content { display: block !important; }
     }
-  </style>
+${extra_css}  </style>
 </head>
 <body>
   <div class="report-container">
     <!-- Header -->
     <header class="header-bar">
       <div class="header-meta">
-        <h1>散打学生练习分析图文报告</h1>
-        <div class="student-info">学员：${student_display}</div>
-        <div class="action-info">动作：${action_display}</div>
+        <h1>${report_heading}</h1>
+        <div class="student-info">${student_label}：${student_display}</div>
+        <div class="action-info">动作：${action_display}</div>${header_extra}
       </div>
       <div class="header-date">
         <div>记录时间：${time_display}</div>
-        <div>记录版本：Rev ${revision}</div>
+        <div>${revision_line}</div>
         <div>规则版本：${rule_version}</div>
       </div>
     </header>
@@ -239,19 +239,15 @@
       <h2>${headline_title}</h2>
       <p>${headline_subtitle}</p>
     </div>
-    <!-- Conserved Counts Bar -->
+${score_summary_section}    <!-- Conserved Counts Bar -->
     <div class="counts-bar">
 ${count_pills}
     </div>
-    <!-- Diagram-Design Action Phase Timeline -->
-    <section class="timeline-section">
-      <div class="section-title">动作阶段时序流向图</div>
-      ${timeline_svg}
-    </section>
+${timeline_section}
 ${sections}
     <footer class="footer-note">
-      <div>武术散打动作识别系统 · 报告生成时间：${time_display} · 记录ID：${record_id}</div>
-      <div>声明：本报告由规则与几何算法辅助生成，不计算成绩分值，评定结论需由专业教师核实。</div>
+      <div>武术散打动作识别系统 · 报告生成时间：${time_display} · ${footer_id_text}</div>
+      <div>${footer_disclaimer}</div>
     </footer>
   </div>
 </body>

@@ -1,8 +1,7 @@
 # -*- coding: utf-8 -*-
 """结果页的 Style A 视觉规范：配色令牌、字体、卡片与按钮的统一构造，以及本地状态图标的加载。
 
-固定浅色底 #F5F7FB、白色卡片、细边线 #D8E0EA；三类核心状态与"教师已撤销"各有前景/底色/边线。
-不展示总分、扣分、合格率或进度条。
+固定浅色底 #F5F7FB、白色卡片、细边线 #D8E0EA；支持练习与考试共用视觉令牌。
 """
 
 from __future__ import annotations
@@ -18,6 +17,39 @@ from core.reporting import STATUS_STYLE
 
 logger = logging.getLogger(__name__)
 
+_EXAM_STYLE_FALLBACKS: dict[str, dict[str, str]] = {
+    "violation": {
+        "fg": "#B91C1C",
+        "bg": "#FEF2F2",
+        "border": "#FECACA",
+        "text": "违规扣分",
+    },
+    "pass": {
+        "fg": "#166534",
+        "bg": "#F0FDF4",
+        "border": "#BBF7D0",
+        "text": "通过",
+    },
+    "confirmed": {
+        "fg": "#991B1B",
+        "bg": "#FEE2E2",
+        "border": "#FCA5A5",
+        "text": "已确认违规",
+    },
+    "adjudicated_violation": {
+        "fg": "#991B1B",
+        "bg": "#FEF2F2",
+        "border": "#FCA5A5",
+        "text": "考官判违规",
+    },
+    "adjudicated_pass": {
+        "fg": "#15803D",
+        "bg": "#F0FDF4",
+        "border": "#86EFAC",
+        "text": "考官判通过",
+    },
+}
+
 STYLE_A: dict[str, Any] = {
     "bg_page": "#F5F7FB",
     "bg_card": "#FFFFFF",
@@ -29,6 +61,8 @@ STYLE_A: dict[str, Any] = {
     "accent_blue_border": "#BFDBFE",
     **{key: dict(tokens) for key, tokens in STATUS_STYLE.items()},
 }
+for _key, _tokens in _EXAM_STYLE_FALLBACKS.items():
+    STYLE_A.setdefault(_key, dict(_tokens))
 
 FONT = "Microsoft YaHei UI"
 _ICON_FILES = {

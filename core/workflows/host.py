@@ -10,7 +10,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from core.workflows.exam.scorebook import ScorebookRegistry
+from core.workflows.exam.registry import ScorebookRegistry
 from core.workflows.executor import CommandExecutor, Workflow
 
 

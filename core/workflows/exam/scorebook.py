@@ -1,176 +1,69 @@
 # -*- coding: utf-8 -*-
-"""考试成绩台账：考生行模型、计分行策略、异步落盘与 Excel 导出，以及按 ``exam_run_id`` 回填录后结果的 ``ScorebookRegistry``。
-
-分数口径：内部 front/side/combined_score 为 0..1；导出时正侧 ×100（一位小数），
-综合用 combined_percent（0–100 整数）。P4 从 ``core/exam_roster.py`` 的台账部分迁入。
-"""
+"""考试成绩台账：考生行模型、计分行策略、实时复核重算、异步落盘与场次快照同步。"""
 
 from __future__ import annotations
 
+from collections.abc import Callable, Iterable, Mapping, Sequence
+from copy import deepcopy
 import logging
+from pathlib import Path
 import threading
 import time
-from dataclasses import dataclass, field
-from datetime import datetime
-from pathlib import Path
-from typing import Any, Callable, Iterable, Literal
+from typing import Any
 
-from core.foundation.atomic_io import atomic_target
+from core.evaluation import ExamScoringConfig
 from core.foundation.tasks import CancelToken, TaskGroup
+from core.workflows.exam.export import (
+    DEDUCTION_DETAIL_HEADERS,
+    EXPORT_HEADERS,
+    RULE_SUMMARY_HEADERS,
+    collect_action_names,
+    row_to_export_values,
+    write_scorebook_xlsx,
+)
+from core.workflows.exam.records import (
+    EXAM_SESSION_FILENAME,
+    ExamCandidate,
+    ExamResultRow,
+    RowStatus,
+    apply_row_review_override,
+    build_session_snapshot,
+    exam_config_to_dict,
+    local_timestamp,
+    write_session_snapshot,
+)
 
 _logger = logging.getLogger(__name__)
 # 各台账的后台落盘线程
 _WRITERS = TaskGroup("scorebook")
 
-EXPORT_HEADERS = (
-    "序号",
-    "学号",
-    "姓名",
-    "班级",
-    "综合分",
-    "正面分",
-    "侧面分",
-    "状态",
-    "错误信息",
-    "片段ID",
-    "录制目录",
-    "叫号时间",
-    "开录时间",
-    "结束时间",
-    "备注",
-    "尝试次数",
-    "是否计分行",
+_HARD_TERMINAL = frozenset({"completed", "skipped", "superseded", "cancelled"})
+_POLICY_STATUSES = frozenset(
+    {"completed", "failed", "skipped", "superseded", "processing", "pending"}
 )
 
-RowStatus = Literal[
-    "pending",
-    "recording",
-    "processing",
-    "completed",
-    "failed",
-    "skipped",
-    "superseded",
-]
 
-
-@dataclass(frozen=True)
-class ExamCandidate:
-    order: int
-    student_id: str
-    name: str
-    class_name: str = ""
-    note: str = ""
-
-
-@dataclass
-class ExamResultRow:
-    candidate: ExamCandidate
-    status: RowStatus = "pending"
-    segment_id: str | None = None
-    segment_dir: str | None = None
-    front_score: float | None = None  # 0..1
-    side_score: float | None = None  # 0..1
-    combined_score: float | None = None  # 0..1
-    combined_percent: int | None = None  # 0..100
-    error_code: str | None = None
-    error_message: str | None = None
-    warnings: list[str] = field(default_factory=list)
-    # 逐动作子分：动作名 → 0..1 相似度分（宽表导出为「<动作>分」列，×100 一位小数）
-    action_scores: dict[str, float] = field(default_factory=dict)
-    called_at: str | None = None
-    record_started_at: str | None = None
-    record_ended_at: str | None = None
-    attempt_index: int = 1
-    is_scoring_row: bool = True
-    row_id: str = ""
-
-    def __post_init__(self) -> None:
-        if not self.row_id:
-            self.row_id = f"{self.candidate.student_id}#{self.attempt_index}@{self.candidate.order}"
-
-
-def local_timestamp() -> str:
-    return datetime.now().astimezone().isoformat(timespec="seconds")
-
-
-def _format_front_side_export(score: float | None) -> str | float:
-    if score is None:
-        return ""
-    return round(float(score) * 100.0, 1)
-
-
-def collect_action_names(rows: Iterable[ExamResultRow]) -> list[str]:
-    """按各行首次出现顺序收集所有动作名（去重保序）→ 宽表动作列顺序。"""
-    names: list[str] = []
-    seen: set[str] = set()
-    for row in rows:
-        for name in row.action_scores:
-            if name not in seen:
-                seen.add(name)
-                names.append(name)
-    return names
-
-
-def row_to_export_values(row: ExamResultRow, action_names: list[str] | None = None) -> list[Any]:
-    err = ""
-    if row.error_code or row.error_message:
-        err = f"{row.error_code or ''}: {row.error_message or ''}".strip(": ")
-    values: list[Any] = [
-        row.candidate.order,
-        row.candidate.student_id,
-        row.candidate.name,
-        row.candidate.class_name,
-        row.combined_percent if row.combined_percent is not None else "",
-        _format_front_side_export(row.front_score),
-        _format_front_side_export(row.side_score),
-        row.status,
-        err,
-        row.segment_id or "",
-        row.segment_dir or "",
-        row.called_at or "",
-        row.record_started_at or "",
-        row.record_ended_at or "",
-        row.candidate.note,
-        row.attempt_index,
-        "是" if row.is_scoring_row else "否",
-    ]
-    # 动作分列追加表尾：×100 一位小数，缺失动作留空
-    for name in action_names or []:
-        values.append(_format_front_side_export(row.action_scores.get(name)))
-    return values
-
-
-def _sanitize_xlsx_row(values: Iterable[Any], illegal_re: Any) -> list[Any]:
-    return [illegal_re.sub("", v) if isinstance(v, str) else v for v in values]
-
-
-def write_scorebook_xlsx(path: Path | str, rows: Iterable[ExamResultRow]) -> None:
-    """同步写出成绩表（原子 replace，自动过滤 Excel 非法控制字符）。调用方应处理 PermissionError。"""
-    from openpyxl import Workbook
-    from openpyxl.cell.cell import ILLEGAL_CHARACTERS_RE
-
-    path = Path(path)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    rows = list(rows)
-    action_names = collect_action_names(rows)
-    wb = Workbook()
-    ws = wb.active
-    ws.title = "成绩"
-    headers = list(EXPORT_HEADERS) + [f"{n}分" for n in action_names]
-    ws.append(_sanitize_xlsx_row(headers, ILLEGAL_CHARACTERS_RE))
-    for row in rows:
-        ws.append(
-            _sanitize_xlsx_row(row_to_export_values(row, action_names), ILLEGAL_CHARACTERS_RE)
-        )
-
-    # 临时文件用 ASCII 名，避免部分环境下中文文件名 + 前导点的怪异行为
-    with atomic_target(path) as tmp:
-        wb.save(tmp)
-        wb.close()
+def _infer_run_dir(
+    path: Path | None,
+    run_dir: Path | None,
+    exam_config: ExamScoringConfig | Mapping[str, Any] | None,
+) -> Path | None:
+    if run_dir is not None:
+        return Path(run_dir)
+    if path is None:
+        return None
+    resolved = Path(path)
+    if (
+        exam_config is not None
+        or resolved.name == "成绩汇总.xlsx"
+        or (resolved.parent / EXAM_SESSION_FILENAME).is_file()
+    ):
+        return resolved.parent
+    return None
 
 
 class ExamScorebook:
-    """考试成绩台账：行列表 + 可选异步落盘。"""
+    """考试成绩台账：行列表 + 实时复核重算 + 可选异步落盘与场次快照同步。"""
 
     def __init__(
         self,
@@ -178,13 +71,31 @@ class ExamScorebook:
         path: Path | None = None,
         write_fn: Callable[[Path, list[ExamResultRow]], None] | None = None,
         throttle_s: float = 2.0,
+        exam_config: ExamScoringConfig | Mapping[str, Any] | None = None,
+        roster: Sequence[ExamCandidate] | None = None,
+        run_dir: Path | None = None,
+        run_id: str = "",
+        session_phase: str = "",
+        created_at: str = "",
+        session_config: Mapping[str, Any] | None = None,
+        degraded_snapshot: bool = False,
     ) -> None:
         self.path = Path(path) if path else None
+        self.run_dir: Path | None = _infer_run_dir(self.path, run_dir, exam_config)
+        self.exam_config: dict[str, Any] | None = exam_config_to_dict(exam_config)
+        self.roster: list[ExamCandidate] = list(roster) if roster is not None else []
+        self.run_id: str = str(run_id or "")
+        self.session_phase: str = str(session_phase or "")
+        self.created_at: str = str(created_at or local_timestamp())
+        self.session_config: dict[str, Any] = (
+            dict(session_config) if isinstance(session_config, Mapping) else {}
+        )
+        self.degraded_snapshot: bool = bool(degraded_snapshot)
         self._write_fn = write_fn or write_scorebook_xlsx
         self._throttle_s = float(throttle_s)
         self._lock = threading.RLock()
-        # 串行化落盘，配合 generation 防止旧快照覆盖新快照
-        self._write_lock = threading.Lock()
+        # 串行化落盘（RLock 支持 _persist_latest 内调用 save_session），配合 generation 防止旧快照覆盖新快照
+        self._write_lock = threading.RLock()
         self._rows: list[ExamResultRow] = []
         self._by_segment: dict[str, ExamResultRow] = {}
         self._dirty = False
@@ -213,13 +124,94 @@ class ExamScorebook:
         with self._lock:
             return self._write_error
 
+    @property
+    def is_dirty(self) -> bool:
+        """当前是否存在尚未落盘的台账变更。"""
+        with self._lock:
+            return self._dirty or self._generation != self._written_generation
+
     def load_candidates(self, candidates: list[ExamCandidate]) -> None:
         with self._lock:
+            self.roster = list(candidates)
             self._rows = [
                 ExamResultRow(candidate=c, attempt_index=1, is_scoring_row=True) for c in candidates
             ]
             self._by_segment.clear()
+            self.degraded_snapshot = False
             self._mark_dirty_unlocked()
+
+    def restore_rows(
+        self,
+        rows: Sequence[ExamResultRow],
+        *,
+        roster: Sequence[ExamCandidate] | None = None,
+        exam_config: ExamScoringConfig | Mapping[str, Any] | None = None,
+        run_id: str = "",
+        session_phase: str = "",
+        created_at: str = "",
+        session_config: Mapping[str, Any] | None = None,
+        degraded_snapshot: bool | None = None,
+    ) -> None:
+        """从持久化快照恢复台账内容，不立即触发脏写。"""
+        with self._lock:
+            self._rows = list(rows)
+            self._by_segment = {r.segment_id: r for r in self._rows if r.segment_id}
+            if roster is not None:
+                self.roster = list(roster)
+            elif not self.roster and self._rows:
+                seen: set[str] = set()
+                restored_roster: list[ExamCandidate] = []
+                for r in self._rows:
+                    if r.candidate.student_id not in seen:
+                        seen.add(r.candidate.student_id)
+                        restored_roster.append(r.candidate)
+                self.roster = restored_roster
+            if exam_config is not None:
+                self.exam_config = exam_config_to_dict(exam_config)
+            if run_id:
+                self.run_id = str(run_id)
+            if session_phase:
+                self.session_phase = str(session_phase)
+            if created_at:
+                self.created_at = str(created_at)
+            if isinstance(session_config, Mapping):
+                self.session_config = dict(session_config)
+            if degraded_snapshot is not None:
+                self.degraded_snapshot = bool(degraded_snapshot)
+            seen_sids: set[str] = set()
+            for r in self._rows:
+                sid = r.candidate.student_id
+                if sid not in seen_sids:
+                    seen_sids.add(sid)
+                    self._apply_scoring_policy_unlocked(sid)
+            self._dirty = False
+            self._written_generation = self._generation
+
+    def reset_interrupted_row(self, row: ExamResultRow) -> None:
+        """跨进程续考时重置中断在 ``recording`` / ``processing`` 的行并清理过期片段绑定。"""
+        with self._lock:
+            if row.status not in {"recording", "processing"}:
+                return
+            old_seg_id = row.segment_id
+            if old_seg_id and self._by_segment.get(old_seg_id) is row:
+                self._by_segment.pop(old_seg_id, None)
+            row.status = "pending"
+            row.segment_id = None
+            row.segment_dir = None
+            row.error_code = None
+            row.error_message = None
+            self._apply_scoring_policy_unlocked(row.candidate.student_id)
+
+    def pending_candidates(self) -> list[ExamCandidate]:
+        """返回尚未完成计分的考生队列（用于断点续考）。"""
+        with self._lock:
+            if not self._rows and self.roster:
+                return list(self.roster)
+            return [
+                r.candidate
+                for r in self._rows
+                if r.status in {"pending", "recording", "processing"}
+            ]
 
     def append_retest(self, candidate: ExamCandidate) -> ExamResultRow:
         """队尾追加同学号重考行；计分行策略见 ``_apply_scoring_policy_unlocked``。"""
@@ -230,7 +222,6 @@ class ExamScorebook:
                 if r.candidate.student_id == candidate.student_id
             ]
             next_attempt = (max(attempts) if attempts else 0) + 1
-            # 已有成功分时，新补考暂不计分，直至其 completed
             has_completed = any(
                 r.candidate.student_id == candidate.student_id
                 and r.status in {"completed", "superseded"}
@@ -262,15 +253,11 @@ class ExamScorebook:
 
     def update_row(self, row: ExamResultRow, **fields: Any) -> None:
         with self._lock:
-            # 终态保护：
-            # - completed/skipped/superseded 不得被 recording/processing 等弱状态盖回
-            # - failed 允许回到 recording（BEGIN 失败后同人重试，见 begin_failed 契约）
-            _hard_terminal = frozenset({"completed", "skipped", "superseded", "cancelled"})
             new_status = fields.get("status")
             if (
                 new_status is not None
-                and row.status in _hard_terminal
-                and new_status not in _hard_terminal
+                and row.status in _HARD_TERMINAL
+                and new_status not in _HARD_TERMINAL
                 and new_status != "failed"
                 and new_status != row.status
             ):
@@ -279,27 +266,65 @@ class ExamScorebook:
                 if not hasattr(row, key):
                     raise AttributeError(key)
                 setattr(row, key, value)
-            if row.status in {
-                "completed",
-                "failed",
-                "skipped",
-                "superseded",
-                "processing",
-                "pending",
-            }:
+            if row.status in _POLICY_STATUSES:
                 self._apply_scoring_policy_unlocked(row.candidate.student_id)
             self._mark_dirty_unlocked(
                 force=row.status in {"completed", "failed", "skipped", "superseded", "processing"}
             )
 
-    def _apply_scoring_policy_unlocked(self, student_id: str) -> None:
-        """同学号计分行策略：
+    def apply_review_override(
+        self,
+        row_index: int,
+        action: str,
+        check_id: str,
+        verdict: str | None,
+        note: str = "",
+    ) -> ExamResultRow:
+        """更新考官复核改判，调用 ``recalculate_exam_scores``（SSOT）重算分数并事务性落盘。"""
+        with self._write_lock:
+            with self._lock:
+                if not (0 <= row_index < len(self._rows)):
+                    raise IndexError(f"row_index 越界：{row_index}")
+                target = self._rows[row_index]
+                backup = deepcopy(target)
+                prev_dirty = self._dirty
+                prev_gen = self._generation
+                row = apply_row_review_override(
+                    target,
+                    action,
+                    check_id,
+                    verdict,
+                    note,
+                    exam_config=self.exam_config,
+                )
+                self._mark_dirty_unlocked(force=True)
+            try:
+                self.flush(raise_on_error=True)
+            except Exception:
+                with self._lock:
+                    for field_name, field_val in backup.__dict__.items():
+                        setattr(target, field_name, field_val)
+                    self._apply_scoring_policy_unlocked(target.candidate.student_id)
+                    if self._generation == prev_gen + 1:
+                        self._dirty = prev_dirty
+                        self._generation = prev_gen
+                    restore_path = self.path
+                    restore_rows = [deepcopy(r) for r in self._rows] if restore_path else None
+                    err_text = self._write_error or ""
+                if (
+                    restore_path is not None
+                    and restore_rows is not None
+                    and "scorebook_" not in err_text
+                ):
+                    try:
+                        self._write_fn(restore_path, restore_rows)
+                    except Exception:
+                        _logger.warning("复核回滚恢复 Excel 失败：%s", restore_path, exc_info=True)
+                raise
+            return row
 
-        - 有成功分：最后一次 completed（含可恢复的 superseded）为唯一计分行；
-          更早成功 → superseded 且 is_scoring_row=False。
-        - 无成功分：仅 attempt_index 最大的一行 is_scoring_row=True
-          （避免「首次成功 + 补考失败」双行同时计分，也避免双失败双计分）。
-        """
+    def _apply_scoring_policy_unlocked(self, student_id: str) -> None:
+        """同学号计分行策略：最后成功为唯一计分行，无成功时仅最后一次尝试计分。"""
         rows = [r for r in self._rows if r.candidate.student_id == student_id]
         if not rows:
             return
@@ -334,7 +359,6 @@ class ExamScorebook:
             for r in self._rows:
                 by_sid.setdefault(r.candidate.student_id, []).append(r)
             out: list[ExamResultRow] = []
-            # 保持首次出现顺序
             seen: list[str] = []
             for r in self._rows:
                 if r.candidate.student_id not in seen:
@@ -348,32 +372,101 @@ class ExamScorebook:
                     out.append(max(group, key=lambda x: x.attempt_index))
             return out
 
-    def flush(self, *, timeout: float = 5.0) -> None:
-        """请求立即写盘并等待；同步落盘且不让旧快照覆盖更新代。"""
+    def save_session(
+        self,
+        *,
+        phase: str = "",
+        pending_queue: Iterable[ExamCandidate] = (),
+        exam_config: ExamScoringConfig | Mapping[str, Any] | None = None,
+        session_config: Mapping[str, Any] | None = None,
+        run_id: str = "",
+        run_dir: Path | str | None = None,
+        overwrite_degraded: bool = False,
+    ) -> Path | None:
+        """原子保存当前场次快照 ``exam_session.json``（自动保留 ``created_at`` 与 ``session_config``）。"""
+        target_dir = Path(run_dir) if run_dir is not None else self.run_dir
+        if target_dir is None:
+            return None
+        try:
+            with self._write_lock:
+                with self._lock:
+                    if self.degraded_snapshot and not overwrite_degraded:
+                        _logger.warning("场次快照处于降级保护状态，跳过隐式覆写：%s", target_dir)
+                        return None
+                    if exam_config is not None:
+                        self.exam_config = exam_config_to_dict(exam_config)
+                    if isinstance(session_config, Mapping):
+                        self.session_config = dict(session_config)
+                    if run_id:
+                        self.run_id = str(run_id)
+                    if phase:
+                        self.session_phase = str(phase)
+                    payload = build_session_snapshot(
+                        target_dir,
+                        [deepcopy(r) for r in self._rows],
+                        roster=list(self.roster),
+                        exam_config=self.exam_config,
+                        phase=phase or self.session_phase,
+                        pending_queue=list(pending_queue),
+                        run_id=self.run_id,
+                        created_at=self.created_at,
+                        session_config=self.session_config,
+                    )
+                written = write_session_snapshot(target_dir, payload)
+                with self._lock:
+                    if overwrite_degraded:
+                        self.degraded_snapshot = False
+                    if self._write_error and self._write_error.startswith("session_write_failed:"):
+                        self._write_error = None
+                return written
+        except Exception as exc:
+            with self._lock:
+                self._write_error = f"session_write_failed: {exc}"
+            raise
+
+    def flush(
+        self,
+        *,
+        timeout: float = 5.0,
+        raise_on_error: bool = False,
+        only_if_dirty: bool = False,
+    ) -> None:
+        """请求立即写盘并等待；``only_if_dirty=True`` 时仅在存在未落盘变更时写盘。"""
         with self._lock:
+            has_pending = self._dirty or self._generation != self._written_generation
+            if (only_if_dirty or self.degraded_snapshot or self._closed) and not has_pending:
+                return
             self._dirty = True
             self._last_write = 0.0
-            path = self.path
+            has_target = self.path is not None or self.run_dir is not None
         self._wake.set()
-        if path is None:
+        if not has_target:
             return
-        self._persist_latest(force=True)
+        self._persist_latest(force=True, raise_on_error=raise_on_error)
         _ = timeout  # API 兼容
 
-    def close(self) -> None:
-        """关闭台账：有限次终刷后停止后台 writer（文件被锁时不永久重试）。"""
+    def strict_flush(self, *, timeout: float = 5.0) -> None:
+        """同步写盘；若 Excel 或 ``exam_session.json`` 写入失败则抛出原始异常。"""
+        self.flush(timeout=timeout, raise_on_error=True)
+
+    def close(self, *, flush: bool = True) -> None:
+        """关闭台账：仅在存在未落盘变更时执行终刷，再停止后台 writer。"""
         with self._lock:
             self._closed = True
-            self._dirty = True
+            should_flush = (
+                flush
+                and not self.degraded_snapshot
+                and (self._dirty or self._generation != self._written_generation)
+            )
+            if not should_flush:
+                self._dirty = False
         self._wake.set()
-        # 同步有限次终刷（例如 Excel 占用时最多 2 次）
-        if self.path is not None:
+        if should_flush and (self.path is not None or self.run_dir is not None):
             for _ in range(2):
                 self._persist_latest(force=True)
                 with self._lock:
                     if not self._dirty:
                         break
-            # 仍失败则放弃后台重试，保留 write_error 供 UI 提示
             with self._lock:
                 self._dirty = False
         worker = self._worker
@@ -387,11 +480,46 @@ class ExamScorebook:
             self._last_write = 0.0
         self._wake.set()
 
-    def _persist_latest(self, *, force: bool = False) -> None:
-        """在写锁内取最新快照写盘；仅当 generation 未前进时清 dirty。"""
+    def _write_session_under_lock(self, target_dir: Path | None) -> BaseException | None:
+        if target_dir is None or self.degraded_snapshot:
+            return None
+        try:
+            self.save_session(run_dir=target_dir)
+            return None
+        except Exception as exc:
+            _logger.warning("考试场次快照写入失败：%s", target_dir, exc_info=True)
+            return exc
+
+    def _commit_write_result(
+        self,
+        gen: int,
+        closed: bool,
+        write_exc: BaseException | None,
+        err_msg: str,
+        session_exc: BaseException | None,
+    ) -> None:
+        with self._lock:
+            if write_exc is None and session_exc is None:
+                if gen >= self._written_generation:
+                    self._written_generation = gen
+                if gen == self._generation:
+                    self._dirty = False
+                self._write_error = None
+            else:
+                if write_exc is not None and session_exc is not None:
+                    self._write_error = f"{err_msg}；session_write_failed: {session_exc}"
+                elif write_exc is not None:
+                    self._write_error = err_msg
+                else:
+                    self._write_error = f"session_write_failed: {session_exc}"
+                self._dirty = not closed
+            self._last_write = time.monotonic()
+
+    def _persist_latest(self, *, force: bool = False, raise_on_error: bool = False) -> None:
+        """在写锁内取深拷贝快照写盘；Excel 与场次快照失败均记录 ``write_error``。"""
         with self._write_lock:
             with self._lock:
-                if self.path is None:
+                if self.path is None and self.run_dir is None:
                     return
                 if not self._dirty and self._generation == self._written_generation:
                     return
@@ -401,53 +529,47 @@ class ExamScorebook:
                     and (time.monotonic() - self._last_write) < self._throttle_s
                     and self._dirty
                 ):
-                    # 节流：后台循环会再试；force/flush/close 跳过
                     return
-                rows_snapshot = list(self._rows)
-                path = self.path
-                gen = self._generation
-                closed = self._closed
-            try:
-                self._write_fn(path, rows_snapshot)
-                with self._lock:
-                    if gen >= self._written_generation:
-                        self._written_generation = gen
-                    # 写盘期间若又有更新，保留 dirty 让后续再刷
-                    if gen == self._generation:
-                        self._dirty = False
-                    self._write_error = None
-                    self._last_write = time.monotonic()
-            except PermissionError as exc:
-                with self._lock:
-                    self._write_error = (
-                        f"scorebook_locked: 成绩文件被占用，请关闭 Excel 后重试（{exc}）"
-                    )
-                    # close 之后不再靠 dirty 驱动无限重试
-                    self._dirty = not closed
-            except OSError as exc:
-                with self._lock:
-                    self._write_error = f"scorebook_write_failed: {exc}"
-                    self._dirty = not closed
-            except Exception as exc:
-                _logger.warning("成绩台账落盘异常：%s", path, exc_info=True)
-                with self._lock:
-                    self._write_error = f"scorebook_write_failed: {exc}"
-                    self._dirty = not closed
+                rows_snapshot = [deepcopy(r) for r in self._rows]
+                path, run_dir = self.path, self.run_dir
+                gen, closed = self._generation, self._closed
+            session_exc: BaseException | None = None
+            write_exc: BaseException | None = None
+            err_msg = ""
+            if not raise_on_error:
+                session_exc = self._write_session_under_lock(run_dir)
+            if path is not None:
+                try:
+                    self._write_fn(path, rows_snapshot)
+                except PermissionError as exc:
+                    write_exc = exc
+                    err_msg = f"scorebook_locked: 成绩文件被占用，请关闭 Excel 后重试（{exc}）"
+                except OSError as exc:
+                    write_exc = exc
+                    err_msg = f"scorebook_write_failed: {exc}"
+                except Exception as exc:
+                    write_exc = exc
+                    _logger.warning("成绩台账落盘异常：%s", path, exc_info=True)
+                    err_msg = f"scorebook_write_failed: {exc}"
+            if raise_on_error and write_exc is None:
+                session_exc = self._write_session_under_lock(run_dir)
+            self._commit_write_result(gen, closed, write_exc, err_msg, session_exc)
+            if raise_on_error:
+                if write_exc is not None:
+                    raise write_exc
+                if session_exc is not None:
+                    raise session_exc
 
     def _writer_loop(self, _token: CancelToken) -> None:
         while True:
             self._wake.wait(timeout=0.5)
             self._wake.clear()
             with self._lock:
-                if self._closed and not self._dirty:
+                has_target = self.path is not None or self.run_dir is not None
+                has_pending = self._dirty or self._generation != self._written_generation
+                if self._closed and (not self._dirty or not has_target):
                     return
-                if self.path is None:
-                    if self._closed:
-                        return
-                    continue
-                if not self._dirty and self._generation == self._written_generation:
-                    if self._closed:
-                        return
+                if not has_target or not has_pending:
                     continue
                 now = time.monotonic()
                 if (now - self._last_write) < self._throttle_s and not self._closed and self._dirty:
@@ -456,133 +578,21 @@ class ExamScorebook:
             self._persist_latest(force=closed)
             with self._lock:
                 if self._closed:
-                    # close 周期只做有限尝试；避免 PermissionError 下永久循环
                     self._dirty = False
                     return
 
 
-# --------------------------------------------------------------------------- #
-# 录后结果回填
-# --------------------------------------------------------------------------- #
-
-_PROCESSING_STATUSES = frozenset({"queued", "transcoding", "validating", "comparing"})
-
-
-def apply_segment_update(scorebook: ExamScorebook, update: Any) -> ExamResultRow | None:
-    """把一条片段更新写进台账；台账里没有该片段时返回 None。"""
-    row = scorebook.get_by_segment(str(update.segment_id))
-    if row is None:
-        return None
-    if update.status == "completed":
-        # 逐动作子分：{name: 0..1}（同名后者覆盖前者，正常不重名）
-        action_scores = {
-            str(d.get("name")): float(d.get("score") or 0.0)
-            for d in getattr(update, "action_scores", ()) or ()
-            if d.get("name")
-        }
-        scorebook.update_row(
-            row,
-            status="completed",
-            front_score=float(update.front_score or 0.0),
-            side_score=float(update.side_score or 0.0),
-            combined_percent=int(update.combined_percent or 0),
-            combined_score=float(update.combined_percent or 0) / 100.0,
-            action_scores=action_scores,
-            error_code=None,
-            error_message=None,
-        )
-    elif update.status in {"failed", "skipped", "cancelled"}:
-        scorebook.update_row(
-            row,
-            status="failed" if update.status == "failed" else update.status,
-            error_code=update.error_code,
-            error_message=update.message,
-        )
-    elif update.status in _PROCESSING_STATUSES:
-        scorebook.update_row(row, status="processing")
-    return row
-
-
-class ScorebookRegistry:
-    """按 ``exam_run_id`` 持有各场考试的台账，录后结果按 run_id 回填；考试面板关闭后台账仍在这里接收回填。
-
-    同一台账可以登记在多个 run_id 下（整场结束后追加重考会开新场次但沿用台账）。面板持有台账时回填后由面板刷新；
-    面板放手后 ``detach``，此后每次回填若已无处理中的行就落盘一次。``close_all`` 在关窗最后一步落盘并关闭全部台账。
-    更新没带 run_id、或 run_id 未登记时，按片段 id 在全部台账里找。
-    """
-
-    def __init__(self) -> None:
-        self._lock = threading.Lock()
-        self._by_run: dict[str, ExamScorebook] = {}
-        self._books: list[ExamScorebook] = []
-        self._detached: list[ExamScorebook] = []
-
-    def register(self, run_id: str, scorebook: ExamScorebook) -> None:
-        with self._lock:
-            self._by_run[str(run_id)] = scorebook
-            if not any(book is scorebook for book in self._books):
-                self._books.append(scorebook)
-            self._detached = [book for book in self._detached if book is not scorebook]
-
-    def detach(self, scorebook: ExamScorebook) -> None:
-        """面板不再持有该台账（面板关闭、替换名单或关窗）：落盘一次，留在登记表里继续接收回填。"""
-        with self._lock:
-            if not any(book is scorebook for book in self._books):
-                self._books.append(scorebook)
-            if not any(book is scorebook for book in self._detached):
-                self._detached.append(scorebook)
-        try:
-            scorebook.flush()
-        except Exception:
-            _logger.warning("移交台账时落盘失败", exc_info=True)
-
-    def apply(self, update: Any) -> tuple[ExamScorebook, ExamResultRow] | None:
-        """回填一条片段更新；返回 (台账, 行)，没有台账认领该片段时返回 None。"""
-        run_id = getattr(update, "exam_run_id", None)
-        with self._lock:
-            book = self._by_run.get(str(run_id)) if run_id else None
-            books = [book] if book is not None else list(self._books)
-        for candidate in books:
-            row = apply_segment_update(candidate, update)
-            if row is None:
-                continue
-            self._flush_if_detached(candidate)
-            return candidate, row
-        return None
-
-    @property
-    def has_detached(self) -> bool:
-        with self._lock:
-            return bool(self._detached)
-
-    @property
-    def has_processing(self) -> bool:
-        with self._lock:
-            books = list(self._books)
-        return any(any(r.status == "processing" for r in book.rows) for book in books)
-
-    def close_all(self) -> None:
-        with self._lock:
-            books = list(self._books)
-            self._books.clear()
-            self._by_run.clear()
-            self._detached.clear()
-        for book in books:
-            try:
-                book.flush()
-            except Exception:
-                _logger.warning("关闭全部台账时落盘失败", exc_info=True)
-            finally:
-                try:
-                    book.close()
-                except Exception:
-                    _logger.warning("关闭全部台账时关闭线程失败", exc_info=True)
-
-    def _flush_if_detached(self, scorebook: ExamScorebook) -> None:
-        with self._lock:
-            detached = any(book is scorebook for book in self._detached)
-        if detached and not any(r.status == "processing" for r in scorebook.rows):
-            try:
-                scorebook.flush()
-            except Exception:
-                _logger.warning("已移交台账收尾落盘失败", exc_info=True)
+__all__ = [
+    "DEDUCTION_DETAIL_HEADERS",
+    "EXAM_SESSION_FILENAME",
+    "EXPORT_HEADERS",
+    "RULE_SUMMARY_HEADERS",
+    "ExamCandidate",
+    "ExamResultRow",
+    "ExamScorebook",
+    "RowStatus",
+    "collect_action_names",
+    "local_timestamp",
+    "row_to_export_values",
+    "write_scorebook_xlsx",
+]

@@ -1,0 +1,301 @@
+# -*- coding: utf-8 -*-
+"""考试评分配置与动作模板绑定模型及约束校验（不依赖视频推理，供配置持久化、考前校验与评分解耦共用）。"""
+
+from __future__ import annotations
+
+from collections.abc import Iterable, Mapping
+from dataclasses import dataclass, field
+import math
+from pathlib import Path
+from typing import Any, Literal
+
+import numpy as np
+
+from core.evaluation.action_catalog import ACTIONS, STANCES
+from core.evaluation.rules.sanda_v5 import select_practice_checks
+from core.evaluation.templates import EXAM_POOL, TemplateError, TemplateStore, load_template
+from core.foundation.prefs import (
+    EXAM_ACTIONS,
+    EXAM_ACTION_TEMPLATES,
+    EXAM_DEFAULT_DEDUCTION,
+    EXAM_RULE_DEDUCTIONS,
+    EXAM_RULE_WEIGHT,
+    EXAM_SCORING_MODE,
+    EXAM_SIMILARITY_WEIGHT,
+    EXAM_STANCE,
+    PRACTICE_DISABLED_CHECKS,
+    PreferenceStore,
+)
+
+ExamScoringMode = Literal["rules_only", "hybrid", "template_only"]
+VALID_EXAM_SCORING_MODES: tuple[str, ...] = ("rules_only", "hybrid", "template_only")
+TEMPLATE_LAYOUT = "pose33_v3"
+DEFAULT_EXAM_DEDUCTION: float = 5.0
+
+
+def is_finite_nonneg_number(value: Any) -> bool:
+    """判断入参是否为非布尔的有限非负实数（兼容 numpy 标量）。"""
+    if isinstance(value, (bool, np.bool_)) or not isinstance(value, (int, float, np.number)):
+        return False
+    numeric = float(value)
+    return math.isfinite(numeric) and numeric >= 0.0
+
+
+def validate_finite_number(
+    value: Any,
+    label: str,
+    *,
+    min_value: float = 0.0,
+    max_value: float | None = None,
+) -> float:
+    """校验非布尔有限数值及可选闭区间 ``[min_value, max_value]``，非法抛 ``ValueError``。"""
+    if isinstance(value, (bool, np.bool_)) or not isinstance(value, (int, float, np.number)):
+        raise ValueError(f"{label} 必须为数字")
+    numeric = float(value)
+    if not math.isfinite(numeric):
+        raise ValueError(f"{label} 必须为有限数字")
+    if max_value is not None and (numeric < min_value or numeric > max_value):
+        raise ValueError(f"{label} 必须在 {min_value:g}～{max_value:g} 之间")
+    if numeric < min_value:
+        raise ValueError(f"{label} 不能小于 {min_value:g}")
+    return numeric
+
+
+def validate_deduction_value(value: Any, label: str = "扣分值") -> float:
+    """校验单条扣分值为 ``0～100`` 的有限非负数字。"""
+    return validate_finite_number(value, label, min_value=0.0, max_value=100.0)
+
+
+def validate_deduction_map(rule_deductions: Mapping[str, float] | None) -> dict[str, float]:
+    """校验并规范化检查项扣分覆盖映射。"""
+    if not rule_deductions:
+        return {}
+    out: dict[str, float] = {}
+    for check_id, points in rule_deductions.items():
+        if not isinstance(check_id, str) or not check_id.strip():
+            raise ValueError("rule_deductions 包含空的检查项 ID")
+        out[check_id.strip()] = validate_deduction_value(points, f"检查项 {check_id} 扣分值")
+    return out
+
+
+def check_template(path: Path | str) -> Path:
+    """按 ``EXAM_POOL`` 契约校验单个模板，返回 Path；违规抛 ``TemplateError``。"""
+    load_template(Path(path), EXAM_POOL)
+    return Path(path)
+
+
+def usable_template(path: Path | str | None) -> Path | None:
+    """模板路径可用则返回规范化 Path，否则 None（缺文件、无效都视为未填入）。"""
+    usable = TemplateStore(EXAM_POOL).usable([path])
+    return usable[0] if usable else None
+
+
+def check_pair(front_path: Path, side_path: Path) -> None:
+    """正式路径：正/侧模板必须都可用且布局一致。"""
+    front = load_template(Path(front_path), EXAM_POOL)
+    side = load_template(Path(side_path), EXAM_POOL)
+    front_layout = str(front.raw_meta.get("feature_layout") or "") or TEMPLATE_LAYOUT
+    side_layout = str(side.raw_meta.get("feature_layout") or "") or TEMPLATE_LAYOUT
+    if front_layout != side_layout or front_layout != TEMPLATE_LAYOUT:
+        raise TemplateError(
+            "template_incompatible",
+            f"正侧模板布局不兼容：front={front_layout or '?'} side={side_layout or '?'}",
+        )
+
+
+def usable_pools(front: Iterable | None, side: Iterable | None) -> tuple[list[Path], list[Path]]:
+    """多模板池：各自过滤出可用模板（保序去重，单个坏模板跳过不整体失败）；两池都空抛 ``template_missing``。"""
+    store = TemplateStore(EXAM_POOL)
+    front_ok, side_ok = store.usable(front or []), store.usable(side or [])
+    if not front_ok and not side_ok:
+        raise TemplateError(
+            "template_missing",
+            "正/侧模板池均为空或不可用（需 heavy + pose33_v3）。请在主界面「录制」区至少为一侧添加模板。",
+        )
+    return front_ok, side_ok
+
+
+def _opt_path(value: Path | str | None) -> Path | None:
+    if value is None:
+        return None
+    if isinstance(value, (Path, str)) and not isinstance(value, bool):
+        text = str(value).strip()
+        return Path(text) if text else None
+    raise TypeError(f"模板路径必须为 Path/str/None，实际 {type(value).__name__}")
+
+
+@dataclass(frozen=True)
+class ActionTemplateBinding:
+    """单个考试动作的正/侧标准模板绑定。"""
+
+    action: str
+    front_template: Path | None = None
+    side_template: Path | None = None
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "action", str(self.action).strip())
+        object.__setattr__(self, "front_template", _opt_path(self.front_template))
+        object.__setattr__(self, "side_template", _opt_path(self.side_template))
+
+
+def _coerce_binding(action: str, raw: Any) -> ActionTemplateBinding:
+    if isinstance(raw, ActionTemplateBinding):
+        if raw.action == action:
+            return raw
+        return ActionTemplateBinding(action, raw.front_template, raw.side_template)
+    if isinstance(raw, Mapping):
+        return ActionTemplateBinding(action, raw.get("front"), raw.get("side"))
+    raise TypeError(f"动作 {action!r} 的模板绑定必须是 ActionTemplateBinding 或映射")
+
+
+def _coerce_templates(raw: Any) -> dict[str, ActionTemplateBinding]:
+    if not raw:
+        return {}
+    if isinstance(raw, Mapping):
+        return {
+            str(act).strip(): _coerce_binding(str(act).strip(), binding)
+            for act, binding in raw.items()
+            if str(act).strip()
+        }
+    if isinstance(raw, Iterable) and not isinstance(raw, (str, bytes)):
+        out: dict[str, ActionTemplateBinding] = {}
+        for item in raw:
+            if not isinstance(item, ActionTemplateBinding):
+                raise TypeError("templates 序列元素必须为 ActionTemplateBinding")
+            if item.action:
+                out[item.action] = item
+        return out
+    raise TypeError("templates 必须为字典或 ActionTemplateBinding 序列")
+
+
+def _coerce_actions(raw: Any) -> tuple[str, ...]:
+    if isinstance(raw, (str, bytes)):
+        raise TypeError("actions 必须为动作 ID 序列，不能传入单个字符串")
+    return tuple(str(item).strip() for item in raw if str(item).strip())
+
+
+def _coerce_disabled(raw: Any) -> tuple[str, ...]:
+    if isinstance(raw, (str, bytes)):
+        raise TypeError("disabled_checks 必须为检查项 ID 序列")
+    cleaned = [item.strip() for item in raw if isinstance(item, str) and item.strip()]
+    return tuple(dict.fromkeys(cleaned))
+
+
+@dataclass(frozen=True)
+class ExamScoringConfig:
+    """考试评分配置：动作序列、左右式、计分模式、权重、扣分值、共享禁用检查项与模板绑定。"""
+
+    actions: tuple[str, ...] = ()
+    stance: str = "left"
+    scoring_mode: ExamScoringMode = "hybrid"
+    similarity_weight: float = 0.4
+    rule_weight: float = 0.6
+    default_deduction: float = DEFAULT_EXAM_DEDUCTION
+    rule_deductions: Mapping[str, float] = field(default_factory=dict)
+    disabled_checks: tuple[str, ...] = ()
+    templates: Mapping[str, ActionTemplateBinding] = field(default_factory=dict)
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "actions", _coerce_actions(self.actions))
+        stance_val = self.stance.strip() if isinstance(self.stance, str) else self.stance
+        object.__setattr__(self, "stance", stance_val)
+        mode_val = (
+            self.scoring_mode.strip() if isinstance(self.scoring_mode, str) else self.scoring_mode
+        )
+        object.__setattr__(self, "scoring_mode", mode_val)
+        object.__setattr__(self, "rule_deductions", dict(self.rule_deductions or {}))
+        object.__setattr__(self, "disabled_checks", _coerce_disabled(self.disabled_checks))
+        object.__setattr__(self, "templates", _coerce_templates(self.templates))
+
+
+def _is_valid_deduction(value: Any) -> bool:
+    return is_finite_nonneg_number(value) and float(value) <= 100.0
+
+
+def _validate_actions_and_stance(cfg: ExamScoringConfig, errors: list[str]) -> None:
+    if not cfg.actions:
+        errors.append("请至少选择 1 个考试动作")
+    else:
+        invalid = [act for act in cfg.actions if act not in ACTIONS]
+        if invalid:
+            errors.append("存在不支持的考试动作：" + "、".join(invalid))
+        if len(set(cfg.actions)) != len(cfg.actions):
+            errors.append("考试动作列表中存在重复动作")
+    if cfg.stance not in STANCES:
+        errors.append(f"左右式仅支持 left 或 right，当前为 {cfg.stance!r}")
+
+
+def _validate_mode_weights_and_deductions(cfg: ExamScoringConfig, errors: list[str]) -> None:
+    if cfg.scoring_mode not in VALID_EXAM_SCORING_MODES:
+        errors.append(
+            f"计分模式仅支持 {'/'.join(VALID_EXAM_SCORING_MODES)}，当前为 {cfg.scoring_mode!r}"
+        )
+    sim_ok = is_finite_nonneg_number(cfg.similarity_weight)
+    rule_ok = is_finite_nonneg_number(cfg.rule_weight)
+    if not sim_ok:
+        errors.append("相似度权重必须为非负有限数字")
+    if not rule_ok:
+        errors.append("规则权重必须为非负有限数字")
+    if (
+        cfg.scoring_mode == "hybrid"
+        and sim_ok
+        and rule_ok
+        and (float(cfg.similarity_weight) + float(cfg.rule_weight)) <= 0.0
+    ):
+        errors.append("混合评分模式下相似度权重与规则权重不能同时为 0")
+    if not _is_valid_deduction(cfg.default_deduction):
+        errors.append("默认扣分值必须在 0～100 分之间")
+    for check_id, pts in cfg.rule_deductions.items():
+        if not isinstance(check_id, str) or not check_id.strip():
+            errors.append("单项扣分覆盖配置包含空的检查项 ID")
+        elif not _is_valid_deduction(pts):
+            errors.append(f"检查项 {check_id} 的扣分值必须在 0～100 分之间")
+
+
+def validate_exam_scoring_config(cfg: ExamScoringConfig) -> list[str]:
+    """校验考试评分配置；返回错误描述列表，空列表表示合法。"""
+    errors: list[str] = []
+    _validate_actions_and_stance(cfg, errors)
+    _validate_mode_weights_and_deductions(cfg, errors)
+    valid_actions = list(dict.fromkeys(act for act in cfg.actions if act in ACTIONS))
+    needs_templates = len(cfg.actions) >= 2 or cfg.scoring_mode in ("hybrid", "template_only")
+    if needs_templates:
+        for act in valid_actions:
+            binding = cfg.templates.get(act)
+            front_ok = usable_template(binding.front_template) if binding is not None else None
+            side_ok = usable_template(binding.side_template) if binding is not None else None
+            if front_ok is None and side_ok is None:
+                errors.append(
+                    f"动作「{ACTIONS[act]}」至少需要绑定正面或侧面其中一个可用模板（heavy + pose33_v3）"
+                )
+    if cfg.scoring_mode != "template_only" and cfg.stance in STANCES:
+        for act in valid_actions:
+            try:
+                select_practice_checks(act, cfg.stance, disabled_checks=cfg.disabled_checks)
+            except ValueError:
+                errors.append(f"动作「{ACTIONS[act]}」至少需要保留 1 个开启的检查项")
+    return errors
+
+
+def exam_scoring_config_from_prefs(store: PreferenceStore | None = None) -> ExamScoringConfig:
+    """从持久化偏好构造 ``ExamScoringConfig``（供工作流和 UI 共用）。"""
+    target = PreferenceStore() if store is None else store
+    raw = target.raw()
+    raw_templates = EXAM_ACTION_TEMPLATES.read(raw)
+    bindings = {
+        act: ActionTemplateBinding(act, entry.get("front"), entry.get("side"))
+        for act, entry in raw_templates.items()
+    }
+    mode = EXAM_SCORING_MODE.read(raw)
+    scoring_mode: ExamScoringMode = mode if mode in VALID_EXAM_SCORING_MODES else "hybrid"  # type: ignore[assignment]
+    return ExamScoringConfig(
+        actions=EXAM_ACTIONS.read(raw),
+        stance=EXAM_STANCE.read(raw),
+        scoring_mode=scoring_mode,
+        similarity_weight=EXAM_SIMILARITY_WEIGHT.read(raw),
+        rule_weight=EXAM_RULE_WEIGHT.read(raw),
+        default_deduction=EXAM_DEFAULT_DEDUCTION.read(raw),
+        rule_deductions=EXAM_RULE_DEDUCTIONS.read(raw),
+        disabled_checks=PRACTICE_DISABLED_CHECKS.read(raw),
+        templates=bindings,
+    )

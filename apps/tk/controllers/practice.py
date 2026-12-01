@@ -27,13 +27,18 @@ from core.workflows import (
 
 from apps.tk.controllers.flags import LiveFlags
 from apps.tk.controllers.practice_checks import validate_action_checks
-from apps.tk.controllers.session_config import OccupancyPort
+from apps.tk.controllers.session_config import (
+    OccupancyPort,
+    load_aligned_shared_roi,
+    save_shared_roi,
+    update_preview_roi_overlay,
+)
 
 READY_TEXT = "请选择正/侧双摄后点「开始」"
 INTRO_TEXT = (
     "动作问题说明由MediaPipe关键点与几何规则计算，候选问题待教师确认，不打分。\n"
     "流程：填学号、选择动作与左/右式 → 开始 → 进入黄框站稳，播报开始并录制 → 离开2秒，播报结束 → 动作评判。\n"
-    "黄框沿用考试模式保存的站位区域；可在考试模式中调整。也可手动点「结束」。\n"
+    "黄框站位区域与考试模式共用；可点「调整站位黄框」在右侧预览直接拖拽框选。也可手动点「结束」。\n"
     "也可导入仍保留的旧视频；个人历史支持图文报告导出和教师确认/撤销。"
 )
 PRACTICE_STATUS = "学生练习模式"
@@ -69,6 +74,7 @@ class PracticeController:
         self._announcer_factory = announcer_factory
         self.practice: PracticeSession | None = None
         self.announcer: Any = None
+        self._roi_editing = False
 
     @property
     def analysis_controls(self) -> Any:
@@ -77,20 +83,43 @@ class PracticeController:
     def _main_status(self, text: str) -> None:
         self.window.status.status_var.set(text)
 
+    def _sync_preview_roi(self, editable: bool, *, show_readonly: bool = False) -> None:
+        self._roi_editing = bool(editable)
+        if hasattr(self.block, "set_roi_editing"):
+            self.block.set_roi_editing(self._roi_editing)
+        update_preview_roi_overlay(
+            self.window,
+            editable=self._roi_editing,
+            on_change=self._on_roi_changed,
+            show_readonly=show_readonly,
+        )
+
+    def _on_roi_changed(self, roi_norm: tuple[float, float, float, float]) -> None:
+        saved = save_shared_roi(roi_norm, controls=self.controls)
+        self.status(
+            f"站位黄框已更新：({saved[0]:.2f}, {saved[1]:.2f})-({saved[2]:.2f}, {saved[3]:.2f})"
+        )
+
+    def toggle_roi(self) -> None:
+        """在练习界面开启或关闭主预览的可视化站位黄框拖拽编辑。"""
+        practice = self.practice
+        if practice is None or practice.busy or practice.waiting or practice.recording:
+            return
+        self._sync_preview_roi(not self._roi_editing, show_readonly=True)
+
     # ------------------------------------------------------------------ 进入与退出
+    def _info(self, text: str) -> None:
+        messagebox.showinfo("学生练习", text, parent=self.window.root)
+
     def enter(self) -> None:
         """切换到练习界面；骨架、手部、自动比对、在线识别由模式要求在会话配置里锁定为关，不改写用户勾选（V-5）。"""
         if self.flags.closing or self.modes.is_active("practice"):
             return
-        if self.modes.is_active("exam") or self.flags.exam_locked:
-            messagebox.showinfo(
-                "学生练习", "考试进行中，无法进入学生练习。", parent=self.window.root
-            )
+        if self.modes.is_active("exam") or self.flags.exam_locked or self._exam() is not None:
+            self._info("请先退出考试模式，再进入学生练习。")
             return
         if self.session.active():
-            messagebox.showinfo(
-                "学生练习", "请先停止当前识别会话，再进入学生练习。", parent=self.window.root
-            )
+            self._info("请先停止当前识别会话，再进入学生练习。")
             return
         self.modes.enter(PRACTICE)
         self.practice = PracticeSession(self.analysis_controls.identity)
@@ -106,6 +135,12 @@ class PracticeController:
         self.window.result_panel.clear()
         self.show_preview_view()
         self.window.show_practice(True)
+        load_aligned_shared_roi(self.window, self.controls, session_active=self.session.active())
+        self._roi_editing = False
+        if hasattr(self.block, "set_roi_editing"):
+            self.block.set_roi_editing(False)
+        if hasattr(self.analysis_controls, "refresh_checks_button"):
+            self.analysis_controls.refresh_checks_button()
         self.block.set_result_text(INTRO_TEXT)
         self.block.status_var.set(READY_TEXT)
         self.refresh()
@@ -113,16 +148,15 @@ class PracticeController:
         self.cameras.sync_warmup()
 
     def exit(self) -> None:
-        """退出练习并恢复教师控件；考试窗口仍开着时把站位与 tick 交还考试流程。"""
+        """退出练习并恢复教师控件与预热状态。"""
         practice = self.practice
         if practice is None:
             return
         if practice.busy:
             if not self.flags.closing:
-                messagebox.showinfo(
-                    "学生练习", "动作评判进行中，请稍候再退出。", parent=self.window.root
-                )
+                self._info("动作评判进行中，请稍候再退出。")
             return
+        self._sync_preview_roi(False, show_readonly=False)
         self.analysis_controls.close_dialogs()
         self.workflows.dispatch("exit")  # 若仍在录制则先结束片段，再停会话
         self._close_announcer()
@@ -131,17 +165,13 @@ class PracticeController:
         self.workflows.deactivate(practice)
         self.practice = None
         self.modes.leave("practice")
-        exam = self._exam()
-        if exam is not None:
-            self.workflows.activate(exam.session, exam.executor)
         self.window.result_panel.clear()
         self.show_preview_view()
         self.window.show_practice(False)
         if self.session.active():
-            # 会话尚在收尾：保持开始禁用，避免点击被静默丢弃；会话结束事件负责恢复
             self._main_status("正在停止…")
-            for button in (self.window.capture.start_btn, self.window.capture.stop_btn):
-                button.configure(state="disabled")
+            self.window.capture.start_btn.configure(state="disabled")
+            self.window.capture.stop_btn.configure(state="disabled")
             return
         self.session.set_running_controls(False)
         self.cameras.sync_warmup()
@@ -201,11 +231,11 @@ class PracticeController:
             messagebox.showwarning("学生练习", problems[0], parent=self.window.root)
             return
         self.controls.set_roi(PreferenceStore().get(EXAM_ROI))
+        if self._roi_editing:
+            self._sync_preview_roi(False, show_readonly=True)
         if self.session.active():
             self.dispatch(
-                "start",
-                now=time.monotonic(),
-                session_ready=bool(self.flags.recording_ready),
+                "start", now=time.monotonic(), session_ready=bool(self.flags.recording_ready)
             )
             return
         # 会话冻结 1080p 请求；池发现预热格式不一致时会在旧进程释放后重开
@@ -287,6 +317,8 @@ class PracticeController:
         if practice is None:
             return
         judging, active = practice.busy, practice.recording or practice.waiting
+        if (judging or active) and self._roi_editing:
+            self._sync_preview_roi(False, show_readonly=True)
         self.analysis_controls.set_recording(active)
         self.block.set_buttons(
             start=not (judging or active),

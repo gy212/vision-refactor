@@ -246,3 +246,14 @@ def shared_timeline(
         "phases": correspondence,
     }
     return windows, diagnostics, alignment, sources
+
+
+def side_action_repetitions(
+    series: dict, action: str, stance: str, cfg: FeedbackConfig
+) -> list[tuple[float, float]]:
+    """按规则目录动作在侧面序列上切分逐次区间（秒）；非逐次评分动作或切不出时为空列表。"""
+    if action_definition(action).scoring != "per_repetition":
+        return []
+    _, diagnostics, _, _ = shared_timeline({"side": series}, action, stance, cfg)
+    reps = diagnostics.get("side", {}).get("repetitions", ())
+    return [(float(rep["start"]), float(rep["end"])) for rep in reps]

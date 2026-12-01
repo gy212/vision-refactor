@@ -83,6 +83,7 @@ class RecordingPanel:
     def _build_pools(self, group: Any, seeds: dict[str, list[Path]]) -> None:
         """正/侧两个模板池（正对正、侧对侧，每边可多个动作模板；动作名 = 文件 stem）。"""
         self._pool_buttons: list[tuple[str, Any, Any]] = []
+        self.pool_buttons: dict[str, tuple[Any, Any]] = {}
         for view, label in TEMPLATE_VIEWS:
             frame = ttk.Frame(group)
             frame.pack(fill="x", pady=(6, 0))
@@ -94,6 +95,7 @@ class RecordingPanel:
             remove = ttk.Button(head, text="移除选中", width=8)
             remove.pack(side="right", padx=(0, 4))
             self._pool_buttons.append((view, add, remove))
+            self.pool_buttons[view] = (add, remove)
             box = self.pools[view] = Listbox(
                 frame, height=4, selectmode="extended", exportselection=False
             )
@@ -176,6 +178,9 @@ class RecordingPanel:
     def set_record_text(self, state: str) -> None:
         self.record_btn.configure(text=RECORD_BTN_TEXT[state])
 
+    def _pool_action_widgets(self) -> list[Any]:
+        return [btn for _view, add, remove in self._pool_buttons for btn in (add, remove)]
+
     def set_controls_state(self, state: str) -> None:
         """关窗时禁用录制相关的全部控件。"""
         for widget in (
@@ -185,19 +190,28 @@ class RecordingPanel:
             self.record_skeleton_check,
             self.record_dir_entry,
             self.record_dir_btn,
+            *self._pool_action_widgets(),
+            self.build_templates_btn,
         ):
             widget.configure(state=state)
 
     def set_manual_locked(
         self, locked: bool, *, session_active: bool, recording_ready: bool
     ) -> None:
-        """考试锁定/解锁手动录制控件：锁定时全部禁用并关骨架，解锁时按会话状态恢复。"""
+        """考试锁定/解锁手动录制、模板池增删、制模及保存目录控件；锁定时全部禁用并关骨架，解锁时按会话状态恢复。"""
+        pool_and_dir_widgets = (
+            self.record_dir_entry,
+            self.record_dir_btn,
+            *self._pool_action_widgets(),
+            self.build_templates_btn,
+        )
         if locked:
             for widget in (
                 self.record_btn,
                 self.record_stop_btn,
                 self.record_skeleton_check,
                 self.auto_compare_scale,
+                *pool_and_dir_widgets,
             ):
                 widget.configure(state="disabled")
             self.record_skeleton_var.set(False)
@@ -205,5 +219,7 @@ class RecordingPanel:
         if not session_active:
             self.record_skeleton_check.configure(state="normal")
         self.auto_compare_scale.configure(state="normal")
+        for widget in pool_and_dir_widgets:
+            widget.configure(state="normal")
         if recording_ready or session_active:
             self.record_btn.configure(state="normal")

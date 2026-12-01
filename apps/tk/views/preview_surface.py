@@ -1,18 +1,22 @@
 # -*- coding: utf-8 -*-
-"""实时预览面：主/侧两路预览控件的显示、双摄布局（竖画面左右并排、其余上下堆叠）与尺寸缓存。
+"""实时预览面：主/侧两路预览控件的显示、双摄布局（竖画面左右并排、其余上下堆叠）、尺寸缓存与 ROI 叠加编辑。
 
 点击某一路预览交给注入的 ``on_click(role)``（旋转该路）；预览尺寸由 Tk 主线程的 Configure 回调写入，
-会话线程按 ``size_of(role)`` 缩放预览帧（tuple 读写原子）。
+会话线程按 ``size_of(role)`` 缩放预览帧（tuple 读写原子）。主摄启用 ROI 编辑时屏蔽旋转点击并交由 ``RoiOverlay`` 处理。
 """
+
 from __future__ import annotations
 
-from collections.abc import Callable
-from tkinter import ttk
+from collections.abc import Callable, Sequence
+from tkinter import Canvas, ttk
 from typing import Any
 
 from PIL import Image, ImageTk
 
+from core.live import DEFAULT_ROI
 from core.media import PRIMARY, SECONDARY
+
+from apps.tk.views.roi_overlay import RoiNorm, RoiOverlay
 
 LAYOUTS = ("stacked", "side_by_side")
 
@@ -37,12 +41,30 @@ class PreviewSurface:
         frame.columnconfigure(1, weight=0)
         self._sizes: dict[str, tuple[int, int]] = {PRIMARY: (0, 0), SECONDARY: (0, 0)}
         self._photos: dict[str, Any] = {}
-        self.labels = {PRIMARY: ttk.Label(frame, cursor="hand2"), SECONDARY: ttk.Label(frame, cursor="hand2")}
-        for row, role in enumerate((PRIMARY, SECONDARY)):
-            label = self.labels[role]
-            label.grid(row=row, column=0, sticky="nsew")
-            label.bind("<Configure>", lambda event, r=role: self._resized(r, event))
-            label.bind("<Button-1>", lambda _event, r=role: self._clicked(r))
+        self._last_primary_pil: Image.Image | None = None
+        self._primary_image_size: tuple[int, int] | None = None
+        self._primary_source_size: tuple[int, int] | None = None
+
+        primary_canvas = self.primary_canvas = Canvas(
+            frame, highlightthickness=0, borderwidth=0, bg="#111827", cursor="hand2"
+        )
+        self._primary_image_id = primary_canvas.create_image(0, 0, anchor="center")
+        self.roi_overlay = RoiOverlay(primary_canvas)
+        secondary_label = ttk.Label(frame, cursor="hand2")
+        self.labels: dict[str, Any] = {PRIMARY: primary_canvas, SECONDARY: secondary_label}
+
+        primary_canvas.grid(row=0, column=0, sticky="nsew")
+        secondary_label.grid(row=1, column=0, sticky="nsew")
+
+        primary_canvas.bind("<Configure>", lambda event: self._resized(PRIMARY, event))
+        primary_canvas.bind("<ButtonPress-1>", self._on_primary_press)
+        primary_canvas.bind("<B1-Motion>", self._on_primary_drag)
+        primary_canvas.bind("<ButtonRelease-1>", self._on_primary_release)
+        primary_canvas.bind("<Motion>", self._on_primary_motion)
+
+        secondary_label.bind("<Configure>", lambda event: self._resized(SECONDARY, event))
+        secondary_label.bind("<Button-1>", lambda _event: self._clicked(SECONDARY))
+
         self.dual_visible = False
         self.layout = "stacked"
         self.set_dual_visible(False)
@@ -50,10 +72,75 @@ class PreviewSurface:
     def size_of(self, role: str) -> tuple[int, int]:
         return self._sizes[role]
 
+    def set_roi_editable(
+        self,
+        enabled: bool,
+        roi_norm: Sequence[float] = DEFAULT_ROI,
+        on_change: Callable[[RoiNorm], None] | None = None,
+        *,
+        show_readonly: bool = False,
+    ) -> None:
+        """开启或关闭主摄预览上的可视化站位黄框 ROI 交互编辑模式。"""
+        self.roi_overlay.set_editable(enabled, roi_norm, on_change, show_readonly=show_readonly)
+        self._sync_primary_viewport()
+
+    def set_roi(self, roi_norm: Sequence[float]) -> None:
+        """程序更新主摄预览显示的站位 ROI（不触发用户编辑回调）。"""
+        self.roi_overlay.set_roi(roi_norm)
+
     def _resized(self, role: str, event: Any) -> None:
-        self._sizes[role] = (event.width, event.height)
+        new_size = (event.width, event.height)
+        changed = self._sizes[role] != new_size
+        self._sizes[role] = new_size
+        if role == PRIMARY:
+            if changed and self._last_primary_pil is not None:
+                self._render_primary_image()
+            else:
+                self._sync_primary_viewport()
+
+    def _render_primary_image(self) -> None:
+        if self._last_primary_pil is None:
+            self._sync_primary_viewport()
+            return
+        cw, ch = self._sizes[PRIMARY]
+        pil_primary = self._last_primary_pil
+        if cw > 1 and ch > 1 and (pil_primary.width > cw or pil_primary.height > ch):
+            pil_primary = pil_primary.copy()
+            pil_primary.thumbnail((cw, ch), Image.Resampling.BILINEAR)
+        photo = self._photos[PRIMARY] = ImageTk.PhotoImage(pil_primary, master=self.frame)
+        self._primary_image_size = pil_primary.size
+        self.primary_canvas.itemconfigure(self._primary_image_id, image=photo)
+        self._sync_primary_viewport()
+
+    def _sync_primary_viewport(self) -> None:
+        cw, ch = self._sizes[PRIMARY]
+        if cw > 1 and ch > 1:
+            self.primary_canvas.coords(self._primary_image_id, cw / 2.0, ch / 2.0)
+            self.primary_canvas.itemconfigure(self._primary_image_id, anchor="center")
+        else:
+            self.primary_canvas.coords(self._primary_image_id, 0.0, 0.0)
+            self.primary_canvas.itemconfigure(self._primary_image_id, anchor="nw")
+        self.roi_overlay.update_viewport(
+            (cw, ch), self._primary_image_size, source_size=self._primary_source_size
+        )
+
+    def _on_primary_press(self, event: Any) -> None:
+        if self.roi_overlay.on_press(event.x, event.y):
+            return
+        self._clicked(PRIMARY)
+
+    def _on_primary_drag(self, event: Any) -> None:
+        self.roi_overlay.on_drag(event.x, event.y)
+
+    def _on_primary_release(self, event: Any) -> None:
+        self.roi_overlay.on_release(event.x, event.y)
+
+    def _on_primary_motion(self, event: Any) -> None:
+        self.roi_overlay.on_motion(event.x, event.y)
 
     def _clicked(self, role: str) -> None:
+        if role == PRIMARY and self.roi_overlay.editable:
+            return
         if role == SECONDARY and not self.dual_visible:
             return
         if self.on_click is not None:
@@ -96,10 +183,15 @@ class PreviewSurface:
 
     def show(self, images: dict[str, Any], sizes: dict[str, tuple[int, int]]) -> None:
         """显示一帧（各路 RGB 数组）；双摄按两路画面方向选择布局。"""
-        for role, image in images.items():
-            photo = self._photos[role] = ImageTk.PhotoImage(Image.fromarray(image))
-            self.labels[role].configure(image=photo)
+        if PRIMARY in images:
+            self._last_primary_pil = Image.fromarray(images[PRIMARY])
+            self._primary_source_size = sizes.get(PRIMARY)
+            self._render_primary_image()
         if SECONDARY in images:
+            photo2 = self._photos[SECONDARY] = ImageTk.PhotoImage(
+                Image.fromarray(images[SECONDARY]), master=self.frame
+            )
+            self.labels[SECONDARY].configure(image=photo2)
             layout = choose_dual_preview_layout(sizes[PRIMARY], sizes[SECONDARY])
             if layout != self.layout:
                 self.set_layout(layout)

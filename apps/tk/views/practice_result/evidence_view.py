@@ -1,16 +1,18 @@
 # -*- coding: utf-8 -*-
-"""结果页右栏的证据区：选中检查项的标题与元数据、正侧两路代表帧（叠加相关关节），以及标准与依据。
+"""结果页右栏的证据区：选中检查项的标题与元数据、正侧两路代表帧（含点击放大看图）、以及标准与依据。
 
-证据帧经 ``core.reporting.extract_evidence_frame`` 截取；录像只按片段目录内的文件名定位
-（``SegmentLayout.child``，拒绝越出目录）；PhotoImage 有界缓存 30 张。
+证据帧经 ``core.reporting.extract_evidence_frame`` 截取；录像按显式路径或片段目录定位，
+PhotoImage 与高清放大底图均有界缓存 30 张。
 """
 
 from __future__ import annotations
 
+from collections.abc import Callable, Mapping
 import logging
 from pathlib import Path
 import tkinter as tk
-from tkinter import StringVar
+from tkinter import StringVar, Toplevel
+from typing import Any
 
 import cv2
 from PIL import Image, ImageTk
@@ -24,17 +26,33 @@ from core.reporting import (
     select_evidence,
 )
 
+from apps.tk.views.practice_result.exam_view_types import (
+    EXAM_REVIEW_LABELS,
+    ExamCheckViewInfo,
+    format_points,
+)
 from apps.tk.views.practice_result.style import STYLE_A, card, label
 
 logger = logging.getLogger(__name__)
 
 _PHOTO_CACHE_LIMIT = 30
+_STATUS_TEXT = {
+    "violation": "违规扣分",
+    "pass": "通过",
+    "unable": "暂无法判断",
+}
 
 
 class _FrameBox:
     """一路视角的证据帧：标题与画面。"""
 
-    def __init__(self, parent: tk.Misc, view: str, column: int) -> None:
+    def __init__(
+        self,
+        parent: tk.Misc,
+        view: str,
+        column: int,
+        on_zoom: Callable[[str], None] | None = None,
+    ) -> None:
         self.view = view
         self.view_label = _VIEW_LABELS[view]
         self.box = card(parent, bg=STYLE_A["bg_page"], padx=4, pady=4)
@@ -52,6 +70,8 @@ class _FrameBox:
             height=9,
         )
         self.image_label.pack(fill="both", expand=True, pady=2)
+        if on_zoom is not None:
+            self.image_label.bind("<Button-1>", lambda _event, v=view: on_zoom(v))
         self.photo: ImageTk.PhotoImage | None = None  # 正在显示的画面，保持引用以免被回收
 
     def reset(self) -> None:
@@ -92,7 +112,10 @@ class EvidenceView:
         frames.pack(fill="x", pady=(0, 6))
         frames.columnconfigure(0, weight=1)
         frames.columnconfigure(1, weight=1)
-        self.boxes = {"front": _FrameBox(frames, "front", 0), "side": _FrameBox(frames, "side", 1)}
+        self.boxes = {
+            "front": _FrameBox(frames, "front", 0, self.zoom_view),
+            "side": _FrameBox(frames, "side", 1, self.zoom_view),
+        }
         basis = tk.Frame(self.frame, bg=STYLE_A["bg_card"])
         basis.pack(fill="x", pady=(0, 6))
         self.standard_var = StringVar(value="标准：-")
@@ -109,16 +132,44 @@ class EvidenceView:
             wraplength=480,
         ).pack(fill="x", pady=(2, 0))
         self._photo_cache: dict[str, ImageTk.PhotoImage] = {}
+        self._raw_cache: dict[str, Any] = {}
+        self._active_zoom: dict[str, tuple[str, Any]] = {}
+        self._zoom_windows: list[Any] = []
 
     @property
     def photo_count(self) -> int:
         return len(self._photo_cache)
+
+    def has_zoomable_frames(self) -> bool:
+        return bool(self._active_zoom)
 
     def show_check(self, check: NormalizedCheck) -> None:
         self.name_var.set(check.name)
         rev_tag = f"【{check.review_display}】" if check.review_display else ""
         self.meta_var.set(
             f"阶段：{check.segment_label} / {check.phase_label} · 部位：{check.body_part} · 状态：{check.status_display} {rev_tag}"
+        )
+        self.standard_var.set(f"动作标准：{check.standard}（出处：{check.source}）")
+        self.reason_var.set(
+            f"检查依据：{check.reason}"
+            + (f"\n{check.measurements_summary}" if check.measurements_summary else "")
+        )
+
+    def show_exam_check(self, check: NormalizedCheck, info: ExamCheckViewInfo) -> None:
+        self.name_var.set(check.name)
+        action_part = f"动作：{info.action_label} · " if info.action_label else ""
+        status_text = _STATUS_TEXT.get(info.effective_status, check.status_display)
+        if info.effective_status == "violation":
+            ded_text = f"（扣 {format_points(info.applied_deduction)} 分）"
+        elif info.effective_status == "unable":
+            ded_text = "（待复核·不扣分）"
+        else:
+            ded_text = ""
+        rev_label = EXAM_REVIEW_LABELS.get(info.review, "")
+        rev_tag = f"【{rev_label}】" if rev_label else ""
+        self.meta_var.set(
+            f"{action_part}阶段：{check.segment_label} / {check.phase_label} · "
+            f"部位：{check.body_part} · 状态：{status_text}{ded_text} {rev_tag}"
         )
         self.standard_var.set(f"动作标准：{check.standard}（出处：{check.source}）")
         self.reason_var.set(
@@ -135,15 +186,54 @@ class EvidenceView:
         self.reason_var.set("依据：-")
 
     def reset_frames(self) -> None:
+        self._active_zoom.clear()
         for box in self.boxes.values():
             box.reset()
 
     def clear(self) -> None:
         self._photo_cache.clear()
+        self._raw_cache.clear()
+        self._active_zoom.clear()
+        self._close_zoom_windows()
         self.show_empty("请从左侧选择检查项目查看依据")
 
+    def _close_zoom_windows(self) -> None:
+        for win in list(self._zoom_windows):
+            try:
+                if win.winfo_exists():
+                    win.destroy()
+            except Exception:
+                logger.debug("关闭放大看图窗口失败", exc_info=True)
+        self._zoom_windows.clear()
+
+    def zoom_view(self, view: str | None = None) -> Any:
+        """放大显示当前检查项的指定视角证据帧（或任一可用视角）。"""
+        chosen_view = view if view in self._active_zoom else next(iter(self._active_zoom), None)
+        if chosen_view is None:
+            return None
+        title, frame_bgr = self._active_zoom[chosen_view]
+        win = Toplevel(self.frame)
+        win.title(f"证据帧放大查看 · {title}")
+        rgb = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2RGB)
+        pil_img = Image.fromarray(rgb)
+        pil_img.thumbnail((900, 650), Image.Resampling.LANCZOS)
+        photo = ImageTk.PhotoImage(pil_img, master=win)
+        lbl = tk.Label(win, image=photo, bg="#111827")
+        lbl.pack(fill="both", expand=True)
+        # 在窗口实例属性上保留引用以免 PhotoImage 被 GC 回收
+        self._zoom_windows.append(win)
+        setattr(win, "zoom_photo", photo)
+        return win
+
     def load_frames(
-        self, record: dict, check: NormalizedCheck, catalog: dict[str, dict], video_dir: Path | None
+        self,
+        record: dict,
+        check: NormalizedCheck,
+        catalog: dict[str, dict],
+        video_dir: Path | None,
+        *,
+        video_paths: Mapping[str, Path | str] | None = None,
+        cache_prefix: str = "",
     ) -> None:
         """使用报告层共同选择的本项代表画面，不借用其他检查的证据。"""
         self.reset_frames()
@@ -155,11 +245,41 @@ class EvidenceView:
                 box.title_var.set(f"{box.view_label}视角（未关联证据帧）")
                 box.show_text(f"该项无{box.view_label}有效证据帧")
                 continue
-            self._show_evidence(box, record, selected, ev, video_dir)
+            self._show_evidence(
+                box,
+                record,
+                selected,
+                ev,
+                video_dir,
+                video_paths=video_paths,
+                cache_prefix=cache_prefix,
+            )
             if len(selections) > 1:
                 box.title_var.set(
                     box.title_var.get() + f"（其余{len(selections) - 1}张代表画面见导出报告）"
                 )
+
+    def _resolve_video_path(
+        self,
+        record: dict,
+        view: str,
+        video_dir: Path | None,
+        video_paths: Mapping[str, Path | str] | None,
+    ) -> Path | None:
+        if video_paths and view in video_paths and video_paths[view]:
+            candidate = Path(video_paths[view])
+            if candidate.is_file() and not candidate.is_symlink():
+                return candidate
+        if video_dir is None:
+            return None
+        explicit = record.get("videos", {}).get(view)
+        if explicit:
+            return SegmentLayout.child(video_dir, explicit)
+        for fallback in (f"{view}_exam.mp4", f"{view}.mp4", f"{view}.avi"):
+            resolved = SegmentLayout.child(video_dir, fallback)
+            if resolved is not None:
+                return resolved
+        return None
 
     def _show_evidence(
         self,
@@ -168,19 +288,22 @@ class EvidenceView:
         selected: EvidenceSelection,
         ev: dict,
         video_dir: Path | None,
+        *,
+        video_paths: Mapping[str, Path | str] | None = None,
+        cache_prefix: str = "",
     ) -> None:
         frame_idx = ev.get("frame", 0)
-        box.title_var.set(evidence_caption(selected, ev))
-        cache_key = f"{record.get('id')}_{box.view}_{frame_idx}_{selected.highlight_joints}"
+        caption = evidence_caption(selected, ev)
+        box.title_var.set(caption)
+        prefix = cache_prefix or str(record.get("id") or "exam")
+        cache_key = f"{prefix}_{box.view}_{frame_idx}_{selected.highlight_joints}"
         if cache_key in self._photo_cache:
             box.show_photo(self._photo_cache[cache_key])
+            if cache_key in self._raw_cache:
+                self._active_zoom[box.view] = (caption, self._raw_cache[cache_key])
             return
-        video_path = (
-            SegmentLayout.child(video_dir, record.get("videos", {}).get(box.view))
-            if video_dir
-            else None
-        )
-        if video_path is None:  # 没有目录、没有文件名，或文件名越出目录
+        video_path = self._resolve_video_path(record, box.view, video_dir, video_paths)
+        if video_path is None:
             box.show_text("原视频不可用")
             return
         frame_bgr = extract_evidence_frame(
@@ -197,9 +320,13 @@ class EvidenceView:
             pil_img = Image.fromarray(cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2RGB))
             pil_img.thumbnail((320, 240))
             photo = ImageTk.PhotoImage(pil_img, master=self.frame)
-            if len(self._photo_cache) >= _PHOTO_CACHE_LIMIT:  # 有界缓存：满了先丢最早的一张
-                del self._photo_cache[next(iter(self._photo_cache))]
+            if len(self._photo_cache) >= _PHOTO_CACHE_LIMIT:
+                oldest = next(iter(self._photo_cache))
+                del self._photo_cache[oldest]
+                self._raw_cache.pop(oldest, None)
             self._photo_cache[cache_key] = photo
+            self._raw_cache[cache_key] = frame_bgr
+            self._active_zoom[box.view] = (caption, frame_bgr)
             box.show_photo(photo)
         except Exception as exc:
             logger.debug("Failed to render photo for %s: %s", box.view, exc)

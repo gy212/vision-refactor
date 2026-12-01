@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""考试流程的公共 API：叫号状态机、名单导入、成绩台账与考试片段裁剪步骤。"""
+"""考试流程的公共 API：叫号状态机、名单导入、成绩台账、持久化续考、Excel/HTML 导出与片段裁剪。"""
 
 from core.workflows.exam.clip import (
     EXAM_CLOSE_BUDGET_S,
@@ -8,6 +8,28 @@ from core.workflows.exam.clip import (
     align_frame_counts,
     prepare_exam_pair,
 )
+from core.workflows.exam.export import (
+    DEDUCTION_DETAIL_HEADERS,
+    EXPORT_HEADERS,
+    RULE_SUMMARY_HEADERS,
+    build_row_report_model,
+    collect_action_names,
+    export_exam_batch_html,
+    export_row_html,
+    row_to_export_values,
+    write_scorebook_xlsx,
+)
+from core.workflows.exam.persistence import (
+    EXAM_SESSION_FILENAME,
+    ExamSessionSummary,
+    LoadedExamSession,
+    list_exam_sessions,
+    load_exam_session,
+    save_exam_session,
+    summarize_exam_session,
+)
+from core.workflows.exam.records import exam_config_from_dict, exam_config_to_dict
+from core.workflows.exam.registry import ScorebookRegistry, apply_segment_update
 from core.workflows.exam.roster import (
     IMPORT_HEADERS,
     RosterError,
@@ -18,10 +40,8 @@ from core.workflows.exam.scorebook import (
     ExamCandidate,
     ExamResultRow,
     ExamScorebook,
-    ScorebookRegistry,
-    apply_segment_update,
+    RowStatus,
     local_timestamp,
-    write_scorebook_xlsx,
 )
 from core.workflows.exam.session import (
     BEGIN_FAILED_MESSAGE,
@@ -35,7 +55,10 @@ from core.workflows.exam.session import (
 __all__ = [
     "BEGIN_FAILED_MESSAGE",
     "ClipResult",
+    "DEDUCTION_DETAIL_HEADERS",
     "EXAM_CLOSE_BUDGET_S",
+    "EXAM_SESSION_FILENAME",
+    "EXPORT_HEADERS",
     "ExamCandidate",
     "ExamClipStep",
     "ExamCommand",
@@ -44,15 +67,30 @@ __all__ = [
     "ExamScorebook",
     "ExamSession",
     "ExamSessionConfig",
+    "ExamSessionSummary",
     "IDLE_PHASES",
     "IMPORT_HEADERS",
+    "LoadedExamSession",
+    "RULE_SUMMARY_HEADERS",
     "RosterError",
+    "RowStatus",
     "ScorebookRegistry",
     "align_frame_counts",
     "apply_segment_update",
+    "build_row_report_model",
+    "collect_action_names",
+    "exam_config_from_dict",
+    "exam_config_to_dict",
+    "export_exam_batch_html",
+    "export_row_html",
     "import_roster_xlsx",
+    "list_exam_sessions",
+    "load_exam_session",
     "local_timestamp",
     "prepare_exam_pair",
+    "row_to_export_values",
+    "save_exam_session",
+    "summarize_exam_session",
     "write_import_template",
     "write_scorebook_xlsx",
 ]

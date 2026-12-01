@@ -1,11 +1,12 @@
 # -*- coding: utf-8 -*-
-"""学生练习结果页的容器：可滚动主区按顺序摆放头部、概览、结论、阶段栏、检查列表与证据、诊断和底部操作栏。
+"""统一结果详情页容器（练习与考试共用）：组织头部、概览、多动作标签、阶段栏、检查列表、证据与复核和诊断区。
 
-只消费 ``core.reporting`` 的报告模型；复核、导出、历史、再练一次都交给构造时注入的回调（练习控制器）。
+只消费 ``core.reporting`` 的报告模型与视图协议；复核、导出、历史、返回或再练一次交给注入的回调。
 """
+
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Mapping, Sequence
 import logging
 from pathlib import Path
 import tkinter as tk
@@ -13,12 +14,24 @@ from tkinter import Canvas, messagebox, ttk
 from typing import Any
 
 from core.foundation import outputs_dir
-from core.reporting import NormalizedReportModel, build_report_model
+from core.reporting import NormalizedCheck, NormalizedReportModel, build_report_model
 
 from apps.tk.views.practice_result.action_bar import ActionBar
+from apps.tk.views.practice_result.action_tabs import ActionTabBar
 from apps.tk.views.practice_result.check_list import CheckList, filter_checks, initial_check_id
 from apps.tk.views.practice_result.diagnostics import DiagnosticsAccordion
 from apps.tk.views.practice_result.evidence_view import EvidenceView
+from apps.tk.views.practice_result.exam_view_types import (
+    ExamActionTab,
+    ExamScoreBanner,
+    build_exam_phases,
+    filter_exam_checks,
+    filter_exam_checks_by_action,
+    initial_exam_check_id,
+    read_check_exam_info,
+    resolve_exam_action_tabs,
+    resolve_exam_banner,
+)
 from apps.tk.views.practice_result.header import HeaderCard, HeadlineBanner
 from apps.tk.views.practice_result.overview import OverviewCards
 from apps.tk.views.practice_result.phase_bar import PhaseBar
@@ -28,10 +41,17 @@ from apps.tk.views.practice_result.style import FONT, STYLE_A, label, load_statu
 logger = logging.getLogger(__name__)
 
 ReviewCallback = Callable[[str, str, str, str, str], None]  # (记录 id, 检查项 id, 结论, 教师, 说明)
+ExamReviewCallback = Callable[
+    [str, str, str | None, str], None
+]  # (action, check_id, verdict_or_none, note)
+
+_PRACTICE_TOP_TITLE = "学生练习动作问题分析结果"
+_PRACTICE_TOP_SUBTITLE = "仅指出动作问题 · 不打分 · 供辅助教学使用"
+_EXAM_TOP_TITLE = "考试动作评分与规则复核详情"
 
 
 class FeedbackResultPanel(ttk.Frame):
-    """Style A 散打学生练习动作分析结果面板。"""
+    """Style A 散打统一结果详情页面板（同时支持学生练习与考试评判复核）。"""
 
     def __init__(
         self,
@@ -51,37 +71,75 @@ class FeedbackResultPanel(ttk.Frame):
         self.on_view_history = on_view_history
         self.on_review_toggle = on_review_toggle
         self.history_root = history_root
+
+        self._mode = "practice"
         self._record: dict | None = None
         self._model: NormalizedReportModel | None = None
         self._record_dir: Path | None = None
+        self._video_paths: dict[str, Path | str] | None = None
+        self._check_meta: Mapping[str, Mapping[str, Any]] | None = None
+        self._score_banner: ExamScoreBanner | None = None
+        self._action_tabs: tuple[ExamActionTab, ...] = ()
+        self._selected_action: str = "all"
+        self._on_exam_review: ExamReviewCallback | None = None
+        self._on_exam_export_html: Callable[[], None] | None = None
+        self._on_exam_back: Callable[[], None] | None = None
+
         self._phase: str | None = None
         self._status_filter: str = "all"
         self._check_id: str | None = None
         self._icons = load_status_icons(self)
         self.columnconfigure(0, weight=1)
         self.rowconfigure(1, weight=1)
+        self._preview_btn: tk.Button | None = None
+        self._exam_top_buttons: list[tk.Button] = []
         self._build_top_bar(on_switch_to_preview)
-        content = self._build_scroll_area()
-        self.header = HeaderCard(content)
-        self.overview = OverviewCards(content, self._icons)
-        self.headline = HeadlineBanner(content)
-        self.phase_bar = PhaseBar(content, self.select_phase)
-        self._build_split(content)
-        self.diagnostics = DiagnosticsAccordion(content)
-        self.actions = ActionBar(self, on_history=self.view_history, on_export=self.export,
-                                 on_practice_again=self.practice_again)
+        self._content = self._build_scroll_area()
+        self.header = HeaderCard(self._content)
+        self.overview = OverviewCards(self._content, self._icons)
+        self.headline = HeadlineBanner(self._content)
+        self.action_tab_bar: ActionTabBar | None = None
+        self.phase_bar = PhaseBar(self._content, self.select_phase)
+        self._build_split(self._content)
+        self.diagnostics = DiagnosticsAccordion(self._content)
+        self.actions = ActionBar(
+            self,
+            on_history=self.view_history,
+            on_export=self.export,
+            on_practice_again=self.practice_again,
+        )
         self.actions.frame.grid(row=2, column=0, sticky="ew")
 
     def _build_top_bar(self, on_switch_to_preview: Callable[[], None] | None) -> None:
-        top_bar = tk.Frame(self, bg=STYLE_A["bg_page"], pady=4, padx=8)
+        top_bar = self._top_bar = tk.Frame(self, bg=STYLE_A["bg_page"], pady=4, padx=8)
         top_bar.grid(row=0, column=0, sticky="ew")
         if on_switch_to_preview:
-            tk.Button(top_bar, text="📹 返回录制预览", font=(FONT, 9), bg=STYLE_A["bg_card"], fg=STYLE_A["accent_blue"],
-                      activebackground=STYLE_A["accent_blue_bg"], relief="flat", bd=1, padx=8, pady=2,
-                      cursor="hand2", command=on_switch_to_preview).pack(side="left")
-        label(top_bar, size=11, bold=True, bg=STYLE_A["bg_page"], text="学生练习动作问题分析结果").pack(side="left", padx=12)
-        label(top_bar, bg=STYLE_A["bg_page"], fg=STYLE_A["text_secondary"],
-              text="仅指出动作问题 · 不打分 · 供辅助教学使用").pack(side="right")
+            self._preview_btn = tk.Button(
+                top_bar,
+                text="📹 返回录制预览",
+                font=(FONT, 9),
+                bg=STYLE_A["bg_card"],
+                fg=STYLE_A["accent_blue"],
+                activebackground=STYLE_A["accent_blue_bg"],
+                relief="flat",
+                bd=1,
+                padx=8,
+                pady=2,
+                cursor="hand2",
+                command=on_switch_to_preview,
+            )
+            self._preview_btn.pack(side="left")
+        self._top_title_lbl = label(
+            top_bar, size=11, bold=True, bg=STYLE_A["bg_page"], text=_PRACTICE_TOP_TITLE
+        )
+        self._top_title_lbl.pack(side="left", padx=12)
+        self._top_subtitle_lbl = label(
+            top_bar,
+            bg=STYLE_A["bg_page"],
+            fg=STYLE_A["text_secondary"],
+            text=_PRACTICE_TOP_SUBTITLE,
+        )
+        self._top_subtitle_lbl.pack(side="right")
 
     def _build_scroll_area(self) -> tk.Frame:
         """Canvas + 竖向滚动条的主内容区；鼠标在内容上时滚轮滚动。"""
@@ -122,6 +180,10 @@ class FeedbackResultPanel(ttk.Frame):
 
     # ------------------------------------------------------------------ 对外接口
     @property
+    def mode(self) -> str:
+        return self._mode
+
+    @property
     def record(self) -> dict | None:
         return self._record
 
@@ -141,9 +203,78 @@ class FeedbackResultPanel(ttk.Frame):
     def photo_count(self) -> int:
         return self.evidence.photo_count
 
+    def _clear_exam_top_buttons(self) -> None:
+        for btn in self._exam_top_buttons:
+            btn.destroy()
+        self._exam_top_buttons.clear()
+
+    def _configure_top_bar_for_mode(self, mode: str, subtitle: str = "") -> None:
+        self._clear_exam_top_buttons()
+        if mode == "exam":
+            if self._preview_btn is not None:
+                self._preview_btn.pack_forget()
+            if self._on_exam_back is not None:
+                back_btn = tk.Button(
+                    self._top_bar,
+                    text="返回成绩表",
+                    font=(FONT, 9),
+                    bg=STYLE_A["bg_card"],
+                    fg=STYLE_A["accent_blue"],
+                    activebackground=STYLE_A["accent_blue_bg"],
+                    relief="flat",
+                    bd=1,
+                    padx=8,
+                    pady=2,
+                    cursor="hand2",
+                    command=self._on_exam_back,
+                )
+                back_btn.pack(side="left", before=self._top_title_lbl)
+                self._exam_top_buttons.append(back_btn)
+            self._top_title_lbl.configure(text=_EXAM_TOP_TITLE)
+            self._top_subtitle_lbl.configure(text=subtitle)
+            if self._on_exam_export_html is not None:
+                exp_btn = tk.Button(
+                    self._top_bar,
+                    text="导出 HTML 报告",
+                    font=(FONT, 9),
+                    bg=STYLE_A["bg_card"],
+                    fg=STYLE_A["accent_blue"],
+                    activebackground=STYLE_A["accent_blue_bg"],
+                    relief="solid",
+                    bd=1,
+                    padx=10,
+                    pady=2,
+                    cursor="hand2",
+                    command=self._on_exam_export_html,
+                )
+                exp_btn.pack(side="right", padx=(8, 0), before=self._top_subtitle_lbl)
+                self._exam_top_buttons.append(exp_btn)
+            return
+        if self._preview_btn is not None:
+            self._preview_btn.pack(side="left", before=self._top_title_lbl)
+        self._top_title_lbl.configure(text=_PRACTICE_TOP_TITLE)
+        self._top_subtitle_lbl.configure(text=_PRACTICE_TOP_SUBTITLE)
+
+    def _destroy_action_tab_bar(self) -> None:
+        if self.action_tab_bar is not None:
+            self.action_tab_bar.destroy()
+            self.action_tab_bar = None
+
+    def _ensure_mode(self, mode: str) -> None:
+        if mode == self._mode:
+            return
+        self._mode = mode
+        self.check_list.set_mode(mode)
+        self.review_box.set_mode(mode, on_exam_decide=self.exam_review, on_zoom=self.zoom_evidence)
+        self.actions.set_mode(mode)
+        if mode == "practice":
+            self._destroy_action_tab_bar()
+            self._configure_top_bar_for_mode("practice")
+
     def set_record(self, record: dict, record_dir: Path | None = None) -> None:
         """加载已完成的学生动作分析记录并渲染全貌。"""
         self.clear()
+        self._ensure_mode("practice")
         self._record = record
         self._record_dir = record_dir
         try:
@@ -158,13 +289,67 @@ class FeedbackResultPanel(ttk.Frame):
         self.headline.show(model)
         self.phase_bar.render(model.phases, model.counts.total_checks, self._phase)
         self._refresh_checks()
-        self.diagnostics.show(model)
+        self.diagnostics.show(model, mode="practice")
+
+    def set_exam_result(
+        self,
+        model: NormalizedReportModel,
+        *,
+        score_banner: ExamScoreBanner | None = None,
+        action_tabs: Sequence[ExamActionTab] = (),
+        on_exam_review: ExamReviewCallback | None = None,
+        on_export_html: Callable[[], None] | None = None,
+        on_back: Callable[[], None] | None = None,
+        video_dir: Path | None = None,
+        video_paths: Mapping[str, Path | str] | None = None,
+        check_meta: Mapping[str, Mapping[str, Any]] | None = None,
+    ) -> None:
+        """以考试模式渲染统一结果页（支持成绩概览、多动作切换、三态筛选与考官复核改判）。"""
+        self.clear()
+        self._model = model
+        self._record = {}
+        self._record_dir = video_dir
+        self._video_paths = dict(video_paths) if video_paths else None
+        self._check_meta = check_meta
+        self._on_exam_review = on_exam_review
+        self._on_exam_export_html = on_export_html
+        self._on_exam_back = on_back
+
+        banner = self._score_banner = resolve_exam_banner(model, score_banner)
+        tabs = self._action_tabs = resolve_exam_action_tabs(model, action_tabs, score_banner=banner)
+        self._selected_action = tabs[0].action if tabs else "all"
+
+        self._ensure_mode("exam")
+        self._configure_top_bar_for_mode("exam", f"计分模式：{banner.scoring_mode_label}")
+        self.header.show_exam(model, banner)
+        self.overview.show_exam(banner)
+        self.headline.show(model)
+        if len(tabs) > 1:
+            self.action_tab_bar = ActionTabBar(
+                self._content, self.select_action, before=self.phase_bar.frame
+            )
+            self.action_tab_bar.render(tabs, self._selected_action)
+        else:
+            self._destroy_action_tab_bar()
+        self._render_exam_phase_bar()
+        self._refresh_checks()
+        self.diagnostics.show(model, mode="exam")
 
     def clear(self) -> None:
         """重置结果面板内容与内部缓存，安全可重入。"""
+        if self._mode == "exam":
+            self._ensure_mode("practice")
         self._record = None
         self._model = None
         self._record_dir = None
+        self._video_paths = None
+        self._check_meta = None
+        self._score_banner = None
+        self._action_tabs = ()
+        self._selected_action = "all"
+        self._on_exam_review = None
+        self._on_exam_export_html = None
+        self._on_exam_back = None
         self._phase = None
         self._status_filter = "all"
         self._check_id = None
@@ -184,11 +369,25 @@ class FeedbackResultPanel(ttk.Frame):
         self._icons.clear()
         super().destroy()
 
+    def select_action(self, action: str) -> None:
+        """考试模式下切换当前展示的动作标签页并刷新列表。"""
+        if self._mode != "exam" or not self._model:
+            return
+        self._selected_action = action
+        self._phase = None
+        if self.action_tab_bar is not None:
+            self.action_tab_bar.render(self._action_tabs, action)
+        self._render_exam_phase_bar()
+        self._refresh_checks()
+
     def select_phase(self, phase: str | None) -> None:
         """切换阶段筛选；``None`` 为全部阶段。"""
         self._phase = phase
         if self._model:
-            self.phase_bar.render(self._model.phases, self._model.counts.total_checks, phase)
+            if self._mode == "exam":
+                self._render_exam_phase_bar()
+            else:
+                self.phase_bar.render(self._model.phases, self._model.counts.total_checks, phase)
         self._refresh_checks()
 
     def select_status(self, status: str) -> None:
@@ -211,6 +410,29 @@ class FeedbackResultPanel(ttk.Frame):
         if self.on_review_toggle:
             self.on_review_toggle(self._record["id"], self._check_id, decision, teacher, reason)
 
+    def exam_review(self, verdict_or_none: str | None) -> None:
+        """考官复核改判当前选中项：触发 ``on_exam_review(action, check_id, verdict_or_none, note)``。"""
+        if not self._check_id or not self._model:
+            messagebox.showinfo("提示", "请先从左侧列表选择要复核的检查项。", parent=self)
+            return
+        check = next((c for c in self._model.all_checks if c.id == self._check_id), None)
+        if check is None:
+            return
+        info = read_check_exam_info(check, self._check_meta)
+        action = info.action or (
+            self._selected_action if self._selected_action != "all" else self._model.header.action
+        )
+        note = self.review_box.exam_note()
+        if self._on_exam_review is not None:
+            self._on_exam_review(action, self._check_id, verdict_or_none, note)
+
+    def zoom_evidence(self, view: str | None = None) -> Any:
+        """放大查看当前检查项的证据帧。"""
+        win = self.evidence.zoom_view(view)
+        if win is None:
+            messagebox.showinfo("放大看图", "当前检查项暂无可放大的有效证据画面。", parent=self)
+        return win
+
     def practice_again(self) -> None:
         if self.on_practice_again:
             self.on_practice_again()
@@ -219,9 +441,15 @@ class FeedbackResultPanel(ttk.Frame):
         if self.on_view_history:
             self.on_view_history()
         else:
-            messagebox.showinfo("提示", "可在主界面点击「个人历史」打开历史记录对话框。", parent=self)
+            messagebox.showinfo(
+                "提示", "可在主界面点击「个人历史」打开历史记录对话框。", parent=self
+            )
 
     def export(self) -> None:
+        if self._mode == "exam":
+            if self._on_exam_export_html is not None:
+                self._on_exam_export_html()
+            return
         if not self._record:
             messagebox.showinfo("提示", "当前没有可导出的分析结果。", parent=self)
             return
@@ -229,15 +457,48 @@ class FeedbackResultPanel(ttk.Frame):
             self.on_export_report(self._record)
 
     # ------------------------------------------------------------------ 内部
-    def _refresh_checks(self) -> None:
-        """按当前阶段与状态重建检查项列表，并默认选中首个疑似问题。"""
+    def _active_action_tab(self) -> ExamActionTab | None:
+        return next((tab for tab in self._action_tabs if tab.action == self._selected_action), None)
+
+    def _active_exam_checks(self) -> list[NormalizedCheck]:
+        if not self._model:
+            return []
+        return filter_exam_checks_by_action(
+            self._model.all_checks, self._active_action_tab(), check_meta=self._check_meta
+        )
+
+    def _render_exam_phase_bar(self) -> None:
         if not self._model:
             return
-        self.check_list.render(filter_checks(self._model.all_checks, self._phase, self._status_filter))
-        target = initial_check_id(self._model.all_checks, self.check_list.shown_ids())
+        active_checks = self._active_exam_checks()
+        phases = build_exam_phases(active_checks, self._model.phases, check_meta=self._check_meta)
+        self.phase_bar.render(phases, len(active_checks), self._phase)
+
+    def _refresh_checks(self) -> None:
+        """按当前动作/阶段与状态重建检查项列表，并默认选中首个问题或待复核项。"""
+        if not self._model:
+            return
+        if self._mode == "exam":
+            scoped = self._active_exam_checks()
+            filtered = filter_exam_checks(
+                scoped, self._phase, self._status_filter, check_meta=self._check_meta
+            )
+            include_action = len(self._action_tabs) > 1 and self._selected_action == "all"
+            self.check_list.render_exam(
+                filtered, include_action=include_action, check_meta=self._check_meta
+            )
+            target = initial_exam_check_id(
+                scoped, self.check_list.shown_ids(), check_meta=self._check_meta
+            )
+        else:
+            filtered = filter_checks(self._model.all_checks, self._phase, self._status_filter)
+            self.check_list.render(filtered)
+            target = initial_check_id(self._model.all_checks, self.check_list.shown_ids())
         if target is None:
             self._check_id = None
             self.evidence.show_empty("当前筛选下没有检查项目")
+            if self._mode == "exam":
+                self.review_box.clear()
             return
         self.select_check(target)
 
@@ -249,16 +510,35 @@ class FeedbackResultPanel(ttk.Frame):
         check = next((c for c in self._model.all_checks if c.id == check_id), None)
         if not check:
             return
+        if self._mode == "exam":
+            info = read_check_exam_info(check, self._check_meta)
+            self.evidence.show_exam_check(check, info)
+            self.review_box.show_exam(check, info)
+            self.evidence.load_frames(
+                self._record or {},
+                check,
+                self._model.evidence_catalog,
+                self._video_dir(),
+                video_paths=self._video_paths,
+                cache_prefix=f"exam_{self._model.header.record_id}",
+            )
+            return
         self.evidence.show_check(check)
         self.review_box.show(check)
-        self.evidence.load_frames(self._record or {}, check, self._model.evidence_catalog, self._video_dir())
+        self.evidence.load_frames(
+            self._record or {}, check, self._model.evidence_catalog, self._video_dir()
+        )
 
     def _video_dir(self) -> Path | None:
-        """录像所在的练习记录目录：优先显式目录，其次按练习历史根目录与记录 id 定位。"""
+        """录像所在的记录目录：优先显式目录，其次按练习历史根目录与记录 id 定位。"""
         if self._record_dir is not None and self._record_dir.is_dir():
             return self._record_dir
         record_id = (self._record or {}).get("id")
         if not record_id or not isinstance(record_id, str):
             return None
-        root = self.history_root if self.history_root is not None else outputs_dir() / "practice_feedback"
+        root = (
+            self.history_root
+            if self.history_root is not None
+            else outputs_dir() / "practice_feedback"
+        )
         return (root / record_id).resolve()

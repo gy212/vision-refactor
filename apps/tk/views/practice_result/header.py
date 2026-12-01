@@ -8,6 +8,7 @@ from tkinter import StringVar
 
 from core.reporting import NormalizedReportModel
 
+from apps.tk.views.practice_result.exam_view_types import ExamScoreBanner
 from apps.tk.views.practice_result.style import STYLE_A, card, label
 
 _TITLE_COLORS = {
@@ -48,6 +49,24 @@ class HeaderCard:
         self.sub_var.set(
             f"算法规则：{header.rule_version} · 结果版本：rev{header.revision} · {header.backend_description}"
         )
+
+    def show_exam(self, model: NormalizedReportModel, banner: ExamScoreBanner) -> None:
+        header = model.header
+        parts = [f"学号：{header.student_id}", f"姓名：{header.student_name or '未登记'}"]
+        if banner.student_class:
+            parts.append(f"班级：{banner.student_class}")
+        parts.append(f"动作：{header.action_label}（{header.stance_label}）")
+        if banner.attempt_index > 1:
+            parts.append(f"第{banner.attempt_index}次作答")
+        parts.append(f"时间：{header.created_at_local}")
+        self.meta_var.set(" · ".join(parts))
+
+        sub_parts = [f"算法规则：{header.rule_version}"]
+        if banner.exam_run_id:
+            sub_parts.append(f"场次：{banner.exam_run_id}")
+        if header.backend_description:
+            sub_parts.append(header.backend_description)
+        self.sub_var.set(" · ".join(sub_parts))
 
     def clear(self) -> None:
         self.meta_var.set("尚未加载记录")

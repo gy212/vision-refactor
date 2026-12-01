@@ -1,12 +1,14 @@
-"""把保存的动作计数与时间对应记录转换为各报告入口共用的说明。"""
+"""把保存的动作计数、时间对应记录与相位时间线转换为各报告入口共用的说明与模型。"""
 
 from __future__ import annotations
 
 from collections import Counter
+from collections.abc import Collection, Mapping
+from typing import Any
 
-from core.evaluation.action_catalog import PHASES, SEGMENT_LABELS
+from core.evaluation.action_catalog import ACTION_SEGMENTS, DERIVED_SEGMENTS, PHASES, SEGMENT_LABELS
 from core.media import VIEW_LABELS
-from core.reporting.practice_types import finite_float
+from core.reporting.practice_types import NormalizedCheck, PhaseTimelineItem, finite_float
 
 
 def _count_text(counts: dict) -> str:
@@ -130,3 +132,192 @@ def format_timing_diagnostics(diagnostics: dict, alignment: dict) -> list[str]:
             lines.extend(_view_lines(view, diagnostics.get(view, {}), counts))
     lines.extend(_correspondence_lines(diagnostics, alignment))
     return lines
+
+
+def timing_payload_from_shared_record(
+    shared_record: Mapping[str, Any] | None,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """从 ``sharedActionRecord`` 还原 ``format_timing_diagnostics`` 所需的 ``(diagnostics, alignment)``。"""
+    if not isinstance(shared_record, Mapping):
+        return {}, {}
+    raw_views = shared_record.get("views")
+    diagnostics: dict[str, Any] = {}
+    if isinstance(raw_views, Mapping):
+        for key, value in raw_views.items():
+            if isinstance(value, Mapping):
+                diagnostics[str(key)] = dict(value)
+    source = shared_record.get("timingSource")
+    if isinstance(source, str) and source in VIEW_LABELS:
+        if source not in diagnostics and (
+            "eventDetails" in shared_record or "events" in shared_record
+        ):
+            diagnostics[source] = {}
+        if source in diagnostics:
+            if "eventDetails" not in diagnostics[source] and "eventDetails" in shared_record:
+                diagnostics[source]["eventDetails"] = shared_record["eventDetails"]
+            if "events" not in diagnostics[source] and "events" in shared_record:
+                diagnostics[source]["events"] = shared_record["events"]
+    return diagnostics, dict(shared_record)
+
+
+def _valid_time_pairs(raw_ranges: Any) -> list[list[float]]:
+    pairs: list[list[float]] = []
+    if not isinstance(raw_ranges, (list, tuple)):
+        return pairs
+    for span in raw_ranges:
+        if isinstance(span, (list, tuple)) and len(span) >= 2:
+            lo = finite_float(span[0], allow_str=True)
+            hi = finite_float(span[1], allow_str=True)
+            if lo is not None and hi is not None:
+                pairs.append([lo, hi])
+    return pairs
+
+
+def _append_phase_span(
+    by_view: dict[str, dict[tuple[str, str], list[list[float]]]],
+    view: str,
+    segment: str,
+    phase: str,
+    span: list[float],
+) -> None:
+    if not segment or not phase:
+        return
+    bucket = by_view.setdefault(view, {}).setdefault((segment, phase), [])
+    if span not in bucket:
+        bucket.append(span)
+
+
+def phase_windows_from_shared_record(
+    shared_record: Mapping[str, Any] | None,
+) -> dict[str, list[dict[str, Any]]]:
+    """从 ``sharedActionRecord`` 提取可供 ``build_phase_timeline`` 消费的 ``phaseWindows`` 结构。"""
+    if not isinstance(shared_record, Mapping):
+        return {}
+    raw_source = shared_record.get("timingSource")
+    source = raw_source if isinstance(raw_source, str) and raw_source else "front"
+    by_view: dict[str, dict[tuple[str, str], list[list[float]]]] = {}
+
+    raw_phases = shared_record.get("phases")
+    if isinstance(raw_phases, Mapping):
+        for scope, entry in raw_phases.items():
+            if not isinstance(entry, Mapping) or ":" not in str(scope):
+                continue
+            segment, _, phase = str(scope).partition(":")
+            ranges = entry.get("ranges")
+            if isinstance(ranges, Mapping):
+                for view_name, view_ranges in ranges.items():
+                    for pair in _valid_time_pairs(view_ranges):
+                        _append_phase_span(by_view, str(view_name), segment, phase, pair)
+            else:
+                for pair in _valid_time_pairs(ranges):
+                    _append_phase_span(by_view, source, segment, phase, pair)
+
+    instances = shared_record.get("phaseInstances")
+    if isinstance(instances, (list, tuple)):
+        for inst in instances:
+            if not isinstance(inst, Mapping):
+                continue
+            lo = finite_float(inst.get("start"), allow_str=True)
+            hi = finite_float(inst.get("end"), allow_str=True)
+            if lo is not None and hi is not None:
+                _append_phase_span(
+                    by_view,
+                    source,
+                    str(inst.get("segment") or ""),
+                    str(inst.get("phase") or ""),
+                    [lo, hi],
+                )
+
+    return {
+        view: [
+            {"segment": seg, "phase": phase, "ranges": pairs}
+            for (seg, phase), pairs in entries.items()
+        ]
+        for view, entries in by_view.items()
+        if entries
+    }
+
+
+def _ordered_stages(action: str) -> list[tuple[str, str, str]]:
+    """时间线的阶段顺序：开始实战式 →（各动作段）→ 结束实战式。"""
+    if action == "stance":
+        return [("stance", "start", "开始实战式"), ("stance", "end", "结束实战式")]
+    stages = [("stance", "start", "开始实战式")]
+    for seg in ACTION_SEGMENTS.get(action, (action,)):
+        stages.append((seg, "segment", SEGMENT_LABELS.get(seg, seg)))
+    stages.append(("stance", "end", "结束实战式"))
+    return stages
+
+
+def _phase_times(phase_windows: Mapping[str, Any]) -> dict[tuple[str, str], list[float]]:
+    phase_times: dict[tuple[str, str], list[float]] = {}
+    for view_phases in phase_windows.values():
+        if isinstance(view_phases, (list, tuple)):
+            for pw in view_phases:
+                if not isinstance(pw, Mapping):
+                    continue
+                key = (str(pw.get("segment", "")), str(pw.get("phase", "")))
+                for r in pw.get("ranges", []):
+                    if isinstance(r, (list, tuple)) and len(r) >= 2:
+                        lo = finite_float(r[0], allow_str=True)
+                        hi = finite_float(r[1], allow_str=True)
+                        if lo is not None and hi is not None:
+                            phase_times.setdefault(key, []).extend([lo, hi])
+    return phase_times
+
+
+def build_phase_timeline(
+    action: str,
+    all_checks: list[NormalizedCheck],
+    phase_windows: Mapping[str, Any],
+    *,
+    issue_statuses: Collection[str] = ("candidate",),
+    pass_statuses: Collection[str] = ("not_observed",),
+    title_prefix: str = "",
+) -> list[PhaseTimelineItem]:
+    """相位时间线数据：各阶段的起止时间与按状态计数的检查项。"""
+    phase_times = _phase_times(phase_windows)
+    items: list[PhaseTimelineItem] = []
+    issue_set = set(issue_statuses)
+    pass_set = set(pass_statuses)
+    for seg, p_kind, stage_title in _ordered_stages(action):
+        if p_kind == "segment":
+            stage_checks = [
+                c for c in all_checks if c.segment == seg and c.phase not in {"start", "end"}
+            ]
+            times_list: list[float] = []
+            for (segment, phase), stamps in phase_times.items():
+                if segment == seg and phase not in {"start", "end"}:
+                    times_list.extend(stamps)
+        else:
+            stage_checks = [c for c in all_checks if c.segment == seg and c.phase == p_kind]
+            times_list = phase_times.get((seg, p_kind), [])
+        if p_kind == "segment" and seg in DERIVED_SEGMENTS and not stage_checks and not times_list:
+            continue
+        if times_list:
+            t_min, t_max = min(times_list), max(times_list)
+            time_text = f"{t_min:.2f}s ～ {t_max:.2f}s"
+        else:
+            t_min, t_max = 0.0, 0.0
+            time_text = "时间段未记录"
+        items.append(
+            PhaseTimelineItem(
+                segment=seg,
+                phase=p_kind,
+                title=f"{title_prefix}{stage_title}",
+                time_range_text=time_text,
+                start_seconds=t_min,
+                end_seconds=t_max,
+                candidate_count=sum(
+                    1 for c in stage_checks if c.status in issue_set and c.review != "revoked"
+                ),
+                unable_count=sum(1 for c in stage_checks if c.status == "unable"),
+                not_observed_count=sum(
+                    1
+                    for c in stage_checks
+                    if c.status in pass_set and ("pass" in pass_set or c.review != "revoked")
+                ),
+                checks=stage_checks,
+            )
+        )
+    return items

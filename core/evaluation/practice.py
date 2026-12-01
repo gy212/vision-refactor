@@ -21,12 +21,13 @@ from core.evaluation.rules.adapters import to_practice_check
 from core.evaluation.rules.sanda_v5 import (
     RULE_VERSION,
     FeedbackConfig,
-    build_checks,
     check_view_weights,
     load_feedback_config,
     rule_profile,
+    select_practice_checks,
 )
 from core.evaluation.rules.spec import RuleOutcome
+from core.evaluation.view_weights import fuse_weighted_support
 from core.foundation.geometry import torso_length
 from core.foundation.paths import models_dir
 from core.foundation.signal import contiguous_runs
@@ -234,13 +235,14 @@ def _fuse(
             _VIEW_LABELS[v] + "：" + problem for v, problem in c["viewProblems"].items()
         )
         return
-    total = sum(value[1] for value in outcomes.values())
-    effective = {view: value[1] / total for view, value in outcomes.items()}
-    support = sum(effective[view] * value[0] for view, value in outcomes.items())
-    c["fusion"].update(effectiveWeights=effective, support=float(support))
-    if support >= cfg.fusion_support - 1e-9:
+    fused = fuse_weighted_support(outcomes, cfg.fusion_support)
+    if fused.zero_weight:
+        c["reason"] = "正侧有效帧权重为 0，无法融合判断"
+        return
+    c["fusion"].update(effectiveWeights=fused.effective_weights, support=fused.support)
+    if fused.decision == "violation":
         c["status"] = "candidate"
-    elif support <= 1 - cfg.fusion_support + 1e-9:
+    elif fused.decision == "pass":
         c["status"] = "not_observed"
     else:
         c["reason"] = "正侧加权证据接近，暂不能确定，请教师复核"
@@ -335,23 +337,6 @@ def _phase_ranges(views: dict, windows: dict) -> dict:
         ]
         for view, series in views.items()
     }
-
-
-def select_practice_checks(
-    action: str,
-    stance: str,
-    *,
-    pose_variant: str = "full",
-    disabled_checks: Collection[str] = (),
-) -> tuple[list[dict], list[str], int]:
-    """按全局关闭 ID 过滤当前动作的检查项，并阻止当前动作全部检查项被关闭。"""
-    all_checks = build_checks(action, stance, pose_variant=pose_variant)
-    disabled_set = {s.strip() for s in (disabled_checks or ()) if isinstance(s, str) and s.strip()}
-    skipped_ids = [c["id"] for c in all_checks if c["id"] in disabled_set]
-    enabled_checks = [c for c in all_checks if c["id"] not in disabled_set]
-    if not enabled_checks:
-        raise ValueError("当前动作至少需要保留 1 个开启的检查项")
-    return enabled_checks, skipped_ids, len(all_checks)
 
 
 def evaluate_series(

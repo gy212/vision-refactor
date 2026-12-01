@@ -1,0 +1,232 @@
+# -*- coding: utf-8 -*-
+"""考试规则检查项与测量/复核字段归一：供 ``exam_model`` 构造标准化 ``NormalizedCheck`` 与合并证据目录。"""
+
+from __future__ import annotations
+
+from collections.abc import Mapping, Sequence
+from typing import Any
+
+from core.evaluation.action_catalog import ACTIONS, PHASES, SEGMENT_LABELS
+from core.media.segment_layout import VIEW_LABELS
+from core.reporting.practice_types import (
+    REVIEW_LABELS,
+    STATUS_LABELS,
+    NormalizedCheck,
+    finite_float,
+    parse_nonneg_int,
+)
+
+_EXAM_STATUSES = frozenset({"violation", "pass", "unable"})
+_EXAM_REVIEWS = frozenset(
+    {"pending", "confirmed", "revoked", "adjudicated_violation", "adjudicated_pass"}
+)
+_SKIP_REASON_TEXT = {
+    "missing_landmarks": "后端缺少所需关键点，暂无法判断",
+    "insufficient_valid_frames": "有效帧不足，暂无法判断",
+    "phase_not_found": "未检测到对应动作阶段，暂无法判断",
+}
+
+
+def collect_evidence_catalog(raw: Any, target: dict[str, dict]) -> list[str]:
+    """把字典或列表形式的证据目录归并到全局目录，并返回保序的证据 ID 列表。"""
+    refs: list[str] = []
+    if isinstance(raw, Mapping):
+        for key, item in raw.items():
+            if not isinstance(item, Mapping):
+                continue
+            ev_id = str(item.get("id") or key)
+            entry = dict(item)
+            entry.setdefault("id", ev_id)
+            target[ev_id] = entry
+            refs.append(ev_id)
+    elif isinstance(raw, (list, tuple)):
+        for item in raw:
+            if not isinstance(item, Mapping):
+                continue
+            ev_id = str(item.get("id") or "")
+            if not ev_id:
+                continue
+            target[ev_id] = dict(item)
+            refs.append(ev_id)
+    return refs
+
+
+def _format_scalar_measurement(value: Mapping[str, Any], *, indent: str = "") -> str | None:
+    name = value.get("name")
+    median = finite_float(value.get("median"), allow_str=True)
+    lo = finite_float(value.get("min"), allow_str=True)
+    hi = finite_float(value.get("max"), allow_str=True)
+    if not name or median is None or lo is None or hi is None:
+        return None
+    unit = str(value.get("unit") or "")
+    return f"{indent}{name}：中位{median:.2f}，范围{lo:.2f}～{hi:.2f} {unit}".rstrip()
+
+
+def format_exam_measurements(measurements: Sequence[Any]) -> str:
+    """将考试规则项的测量摘要（分视角或标量列表）格式化为多行文本。"""
+    lines: list[str] = []
+    for item in measurements:
+        if not isinstance(item, Mapping):
+            continue
+        if "view" in item and ("validFrames" in item or "values" in item):
+            view = str(item.get("view") or "")
+            view_label = VIEW_LABELS.get(view, view or "视角")
+            valid = parse_nonneg_int(item.get("validFrames")) or 0
+            total = parse_nonneg_int(item.get("totalFrames")) or 0
+            ratio = finite_float(item.get("violationRatio"), allow_str=True)
+            ratio_str = "不可用" if ratio is None else f"{ratio:.0%}"
+            lines.append(f"{view_label}：有效帧{valid}/{total}，异常帧占比{ratio_str}")
+            values = item.get("values")
+            if isinstance(values, (list, tuple)):
+                for sub in values:
+                    if isinstance(sub, Mapping):
+                        formatted = _format_scalar_measurement(sub, indent="  ")
+                        if formatted:
+                            lines.append(formatted)
+        else:
+            formatted = _format_scalar_measurement(item)
+            if formatted:
+                lines.append(formatted)
+    return "\n".join(lines)
+
+
+def _infer_review_code(raw: Mapping[str, Any], machine_status: str) -> str:
+    candidate = str(raw.get("status") or raw.get("after") or raw.get("decision") or "")
+    if candidate in _EXAM_REVIEWS:
+        return candidate
+    verdict = str(raw.get("verdict") or "")
+    if verdict == "violation":
+        return "confirmed" if machine_status == "violation" else "adjudicated_violation"
+    if verdict == "pass":
+        return "revoked" if machine_status == "violation" else "adjudicated_pass"
+    return "pending"
+
+
+def _normalize_review(
+    raw_review: Any, machine_status: str
+) -> tuple[str, str, list[dict[str, Any]]]:
+    if raw_review is None or raw_review == "":
+        return "pending", "", []
+    if isinstance(raw_review, str):
+        code = raw_review if raw_review in _EXAM_REVIEWS else "pending"
+        return code, REVIEW_LABELS.get(code, ""), []
+    if isinstance(raw_review, Mapping):
+        code = _infer_review_code(raw_review, machine_status)
+        audit_logs: list[dict[str, Any]] = []
+        note = str(raw_review.get("note") or raw_review.get("reason") or "")
+        teacher = str(raw_review.get("reviewer") or raw_review.get("teacher") or "考官")
+        at = str(raw_review.get("at") or raw_review.get("updated_at") or "")
+        if code != "pending" or note or at:
+            audit_logs.append({"after": code, "teacher": teacher, "reason": note, "at": at})
+        return code, REVIEW_LABELS.get(code, ""), audit_logs
+    return "pending", "", []
+
+
+def _extract_evidence_refs(
+    check: Mapping[str, Any], evidence_details: list[dict], catalog_refs: list[str]
+) -> list[str]:
+    raw_refs = check.get("evidence_refs") or check.get("evidence")
+    if isinstance(raw_refs, (list, tuple)) and raw_refs:
+        return list(dict.fromkeys(str(r) for r in raw_refs if r))
+    if evidence_details:
+        return list(
+            dict.fromkeys(
+                str(d["ref"]) for d in evidence_details if isinstance(d, Mapping) and d.get("ref")
+            )
+        )
+    return list(dict.fromkeys(catalog_refs))
+
+
+def _default_exam_reason(eff: str, skip_reason: str) -> str:
+    if eff == "unable":
+        return _SKIP_REASON_TEXT.get(skip_reason, skip_reason or "暂无法判断")
+    if eff == "pass":
+        return "规则判定通过"
+    return "未达到规则规范要求"
+
+
+def normalize_exam_check(
+    check: Mapping[str, Any],
+    *,
+    scoped_id: str,
+    action: str,
+    action_label: str,
+    evidence_catalog: dict[str, dict],
+) -> NormalizedCheck:
+    """将单条 ``exam_scoring`` 检查项字典归一为共享只读结构 ``NormalizedCheck``。"""
+    raw_id = str(check.get("check_id") or check.get("id") or scoped_id)
+    parts = raw_id.split(":")
+    segment = str(check.get("segment") or (parts[0] if parts and parts[0] else action) or "stance")
+    phase = str(check.get("phase") or (parts[1] if len(parts) >= 2 and parts[1] else "motion"))
+    code = str(check.get("code") or (parts[-1] if len(parts) >= 4 else raw_id))
+
+    eff = str(check.get("effective_status") or check.get("status") or "unable")
+    eff = eff if eff in _EXAM_STATUSES else "unable"
+    machine = str(check.get("machine_status") or eff)
+    machine = machine if machine in _EXAM_STATUSES else eff
+
+    review_code, review_display, audit_logs = _normalize_review(check.get("review"), machine)
+    ded_raw = finite_float(check.get("deduction_points"), allow_str=True)
+    deduction_points = 0.0 if ded_raw is None else float(ded_raw)
+    applied_raw = finite_float(check.get("applied_deduction"), allow_str=True)
+    if applied_raw is not None:
+        applied_deduction = float(applied_raw)
+    elif eff == "violation":
+        applied_deduction = deduction_points
+    else:
+        applied_deduction = 0.0
+    needs_review = bool(check["needs_review"]) if "needs_review" in check else (eff == "unable")
+    skip_reason = str(check.get("skip_reason") or "")
+    raw_reason = str(check.get("reason") or check.get("detail") or "")
+    raw_desc = str(check.get("description") or "")
+    raw_standard = str(check.get("standard") or "")
+    desc_reason = raw_desc if raw_desc and raw_desc.strip() != raw_standard.strip() else ""
+    default_reason = _default_exam_reason(eff, skip_reason)
+
+    evidence_details = [
+        {**d, "checkId": scoped_id}
+        for d in (check.get("evidence_details") or check.get("evidenceDetails") or ())
+        if isinstance(d, Mapping)
+    ]
+    catalog_refs = collect_evidence_catalog(check.get("evidence_catalog"), evidence_catalog)
+    measurements = [dict(m) for m in (check.get("measurements") or ()) if isinstance(m, Mapping)]
+    view = str(check.get("view") or "")
+
+    return NormalizedCheck(
+        id=scoped_id,
+        code=code,
+        name=str(check.get("name") or "未命名检查项").removesuffix("（试用）"),
+        body_part=str(check.get("body_part") or check.get("bodyPart") or "") or "未指定部位",
+        segment=segment,
+        segment_label=str(
+            check.get("segment_label")
+            or check.get("segmentLabel")
+            or SEGMENT_LABELS.get(segment)
+            or ACTIONS.get(segment, segment)
+        ),
+        phase=phase,
+        phase_label=str(
+            check.get("phase_label") or check.get("phaseLabel") or PHASES.get(phase, phase)
+        ),
+        standard=raw_standard or (raw_desc if raw_reason else ""),
+        source=str(check.get("source") or (VIEW_LABELS.get(view, view) if view else "")),
+        status=eff,
+        status_display=STATUS_LABELS[eff],
+        review=review_code,
+        review_display=review_display,
+        reason=raw_reason or desc_reason or default_reason,
+        evidence_refs=_extract_evidence_refs(check, evidence_details, catalog_refs),
+        measurements_summary=format_exam_measurements(measurements),
+        measurements=measurements,
+        fusion=None,
+        audit_logs=audit_logs,
+        evidence_details=evidence_details,
+        machine_status=machine,
+        deduction_points=deduction_points,
+        applied_deduction=applied_deduction,
+        needs_review=needs_review,
+        action=action,
+        action_label=action_label,
+        skip_reason=skip_reason,
+        view=view,
+    )

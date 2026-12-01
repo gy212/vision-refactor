@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""学生练习图文报告的渲染器：报告模型 + ``templates/`` 下的 HTML 模板 → 自包含的单文件离线报告。
+"""学生练习与考试图文报告的共享渲染器：报告模型 + ``templates/`` 下的 HTML 模板 → 自包含的单文件离线报告。
 
 不发起任何外部请求；所有动态文字经 ``safe_clean`` 脱敏与转义；证据帧默认按问题完整内嵌正侧代表画面
 （按 ``max_image_edge`` 缩略编码为 Base64 JPEG，传入 ``max_images`` 时按公共优先级限额）；
@@ -8,6 +8,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 import logging
 from functools import lru_cache
 from pathlib import Path
@@ -19,6 +20,7 @@ from core.reporting.evidence import (
     extract_evidence_frame,
     frame_to_data_uri,
     iter_evidence_raw_frames,
+    resolve_explicit_video_path,
     resolve_record_video_path,
 )
 from core.reporting.evidence_selection import (
@@ -27,17 +29,18 @@ from core.reporting.evidence_selection import (
     prioritize_evidence,
     select_evidence,
 )
+from core.reporting.html.exam_sections import exam_template_fields
 from core.reporting.html.icons import status_icon
-from core.reporting.html.sanitize import safe_clean, safe_float
+from core.reporting.html.sanitize import format_audit_divs, safe_clean, safe_float
 from core.reporting.html.timeline import generate_phase_timeline_svg
 from core.reporting.issue_groups import group_action_issues
 from core.reporting.timing_diagnostics import format_timing_diagnostics
 from core.reporting.practice_model import build_report_model
 from core.reporting.practice_types import (
+    AUDIT_LABELS,
     REVIEW_LABELS,
     NormalizedCheck,
     NormalizedReportModel,
-    format_local_datetime,
     parse_nonneg_int,
 )
 
@@ -67,10 +70,13 @@ class _EvidenceEmbedder:
         history_root: Path | None,
         max_image_edge: int,
         max_images: int | None,
+        video_paths: Mapping[str, Path | str] | None = None,
     ) -> None:
         self._videos = record.get("videos", {})
         self._model = model
         self._root = history_root
+        self._explicit_videos = dict(video_paths) if video_paths is not None else None
+        self._has_video_source = (self._root is not None) or bool(self._explicit_videos)
         self._max_edge = max_image_edge
         self._max_images = max_images
         self._embedded = 0
@@ -86,6 +92,10 @@ class _EvidenceEmbedder:
         return self._model.evidence_catalog
 
     def _video_path(self, view: str) -> Path | None:
+        if self._explicit_videos is not None:
+            if view not in self._video_paths:
+                self._video_paths[view] = resolve_explicit_video_path(self._explicit_videos, view)
+            return self._video_paths[view]
         if self._root is None:
             return None
         if view not in self._video_paths:
@@ -187,8 +197,13 @@ class _EvidenceEmbedder:
         if not ev_data:
             return None, "未找到关联证据数据"
         caption = evidence_caption(selected, ev_data)
-        if self._root is None:
-            return None, f"{caption}（未指定历史目录，跳过截帧）"
+        if not self._has_video_source:
+            missing_msg = (
+                "未提供原录像文件，跳过截帧"
+                if self._model.report_mode == "exam"
+                else "未指定历史目录，跳过截帧"
+            )
+            return None, f"{caption}（{missing_msg}）"
         view = str(ev_data.get("view", "front"))
         frame_idx = parse_nonneg_int(ev_data.get("frame", 0))
         if frame_idx is None:
@@ -226,7 +241,7 @@ class _EvidenceEmbedder:
 
     def prepare(self, selections: list[EvidenceSelection]) -> None:
         """按公共选图顺序分配整份报告的名额，并按视频单趟升序批量取帧复用原帧。"""
-        if self._root is not None and extract_evidence_frame is _DEFAULT_EXTRACT_EVIDENCE_FRAME:
+        if self._has_video_source and extract_evidence_frame is _DEFAULT_EXTRACT_EVIDENCE_FRAME:
             while True:
                 batch = self._collect_prefetch_batch(selections)
                 if not batch:
@@ -286,24 +301,28 @@ def _evidence_grid(check: NormalizedCheck, embedder: _EvidenceEmbedder) -> str:
     return _fill("evidence_grid", boxes="\n".join(boxes))
 
 
-def _issue_details(check: NormalizedCheck) -> str:
+_AUDIT_LABELS = AUDIT_LABELS
+
+
+def _issue_details(check: NormalizedCheck, *, exam_mode: bool = False) -> str:
     lines = []
     for member in check.members:
-        review = member.review_display or "待教师复核"
-        lines.append(f"<div>{safe_clean(member.phase_label)}：{safe_clean(review)}</div>")
+        if exam_mode:
+            review = member.review_display or "机判违规"
+            ded = f"{member.applied_deduction:.1f}".rstrip("0").rstrip(".")
+            lines.append(
+                f"<div>{safe_clean(member.phase_label)}：{safe_clean(review)}（扣 {ded} 分）</div>"
+            )
+        else:
+            review = member.review_display or "待教师复核"
+            lines.append(f"<div>{safe_clean(member.phase_label)}：{safe_clean(review)}</div>")
     if check.measurements_summary:
         lines.extend(
             f"<div>{safe_clean(line)}</div>" for line in check.measurements_summary.split("\n")
         )
     if check.audit_logs:
         lines.append('<div style="margin-top: 8px; font-weight: 600;">复核历史记录：</div>')
-        for audit in check.audit_logs:
-            decision = "已确认" if audit.get("after") == "confirmed" else "已撤销"
-            when = safe_clean(format_local_datetime(audit.get("at", "")))
-            lines.append(
-                f"<div>• {when} 由 {safe_clean(audit.get('teacher'))} 复核为「{decision}」；"
-                f"原因：{safe_clean(audit.get('reason'))}</div>"
-            )
+        lines.extend(format_audit_divs(check.audit_logs))
     return _fill("issue_details", lines="".join(f"\n            {line}" for line in lines))
 
 
@@ -352,10 +371,10 @@ def _row_names(c: NormalizedCheck) -> dict[str, str]:
 
 def _incomplete_details(check: NormalizedCheck, embedder: _EvidenceEmbedder) -> str:
     """无法判断仍展示原始取帧和已得到的测量，不冒充问题证据。"""
-    if not check.evidence_refs and not check.measurements_summary:
+    if not check.evidence_refs and not check.measurements_summary and not check.audit_logs:
         return ""
     images = _evidence_grid(check, embedder) if check.evidence_refs else ""
-    measurements = _issue_details(check) if check.measurements_summary else ""
+    measurements = _issue_details(check) if (check.measurements_summary or check.audit_logs) else ""
     return (
         "\n              "
         + '<details style="flex-basis: 100%;"><summary>查看所选画面与测量</summary>'
@@ -418,24 +437,36 @@ def _status_sections(model: NormalizedReportModel, embedder: _EvidenceEmbedder) 
 
 def _diagnostics_section(model: NormalizedReportModel) -> str:
     lines = []
+    is_multi_exam = model.report_mode == "exam" and len(model.action_sections) > 1
+    omit_empty = is_multi_exam and not model.diagnostics and not model.capture
     for view, name in VIEW_LABELS.items():
         label = f"{name}录像"
         diag = model.diagnostics.get(view)
         cap = model.capture.get(view, {})
         if not diag and not cap:
-            lines.append(f"<div>{label}：无元数据</div>")
+            if not omit_empty:
+                lines.append(f"<div>{label}：无元数据</div>")
             continue
-        diag = diag or {}
-        fps_val = safe_float(cap.get("sourceFps"), 0.0) if cap else 0.0
-        cap_str = (
-            f"录像{cap.get('width', 0)}×{cap.get('height', 0)} / {fps_val:.1f}fps"
-            if cap
-            else "未知规格"
-        )
-        lines.append(
-            f"<div>{label}：{safe_clean(cap_str)}；可见躯干链 {diag.get('bodyValidFrames', 0)}/"
-            f"{diag.get('totalFrames', 0)} 帧；分段原因：{safe_clean(diag.get('reason', '正常'))}</div>"
-        )
+        diag = diag if isinstance(diag, Mapping) else {}
+        cap = cap if isinstance(cap, Mapping) else {}
+        parts: list[str] = []
+        if cap:
+            fps_val = safe_float(cap.get("sourceFps"), 0.0)
+            parts.append(
+                safe_clean(f"录像{cap.get('width', 0)}×{cap.get('height', 0)} / {fps_val:.1f}fps")
+            )
+        elif model.report_mode != "exam":
+            parts.append("未知规格")
+        body_valid = diag.get("bodyValidFrames")
+        total_frames = diag.get("totalFrames")
+        if body_valid is not None and total_frames is not None:
+            parts.append(f"可见躯干链 {safe_clean(body_valid)}/{safe_clean(total_frames)} 帧")
+        reason = diag.get("reason", "正常")
+        if reason != "" or model.report_mode != "exam" or not parts:
+            parts.append(f"分段原因：{safe_clean(reason)}")
+        lines.append(f"<div>{label}：{'；'.join(parts)}</div>")
+    if omit_empty and any(sec.timing_diagnostics for sec in model.action_sections):
+        lines.append("<div>各动作的录像分段与时序诊断见上方对应动作分区。</div>")
     lines.extend(
         f"<div>{safe_clean(line)}</div>"
         for line in format_timing_diagnostics(model.diagnostics, model.alignment)
@@ -447,29 +478,17 @@ def _diagnostics_section(model: NormalizedReportModel) -> str:
     )
 
 
-def render_html_report(
-    record: dict,
-    *,
-    history_root: Path | None = None,
-    max_image_edge: int = 480,
-    max_images: int | None = None,
-) -> str:
-    """Render 100% offline, self-contained single-file HTML graphic report.
-
-    Security & Offline Guarantees:
-    - Zero external HTTP/HTTPS requests (no CDN, no web fonts, no external scripts).
-    - Strict html.escape(quote=True) on all user and dynamic text.
-    - Strips local absolute machine paths.
-    - Embeds Base64 JPEG evidence thumbnails for all issues by default (front + side when available),
-      with optional ``max_images`` budget limit and ``max_image_edge`` downsampling.
-    - Built-in @media print A4 printable stylesheet.
-    """
-    model = build_report_model(record)
-    header = model.header
-    embedder = _EvidenceEmbedder(record, model, history_root, max_image_edge, max_images)
-    student_id = safe_clean(header.student_id, "未登记学号")
-    time_display = safe_clean(header.created_at_local)
-    issues = group_action_issues(model.candidate_checks, model.header.action)
+def _prepare_embedder(model: NormalizedReportModel, embedder: _EvidenceEmbedder) -> None:
+    if model.report_mode == "exam" and model.action_sections:
+        issues = [
+            grouped
+            for sec in model.action_sections
+            for grouped in group_action_issues(
+                [c for c in sec.checks if c.status == "violation"], sec.action
+            )
+        ]
+    else:
+        issues = group_action_issues(model.candidate_checks, model.header.action)
     embedder.prepare(
         prioritize_evidence(
             [
@@ -479,26 +498,96 @@ def render_html_report(
             ]
         )
     )
+
+
+def _practice_template_fields(
+    model: NormalizedReportModel, embedder: _EvidenceEmbedder
+) -> dict[str, object]:
+    header = model.header
+    student_id = safe_clean(header.student_id, "未登记学号")
+    svg = generate_phase_timeline_svg(model.phases, model.counts)
     sections = [
         _candidate_section(model, embedder),
         *_status_sections(model, embedder),
         _diagnostics_section(model),
     ]
+    return {
+        "page_title": f"学生练习分析报告 - {student_id}",
+        "extra_css": "",
+        "report_heading": "散打学生练习分析图文报告",
+        "student_label": "学员",
+        "header_extra": "",
+        "revision_line": f"记录版本：Rev {header.revision}",
+        "score_summary_section": "",
+        "count_pills": _count_pills(model),
+        "timeline_section": (
+            "    <!-- Diagram-Design Action Phase Timeline -->\n"
+            '    <section class="timeline-section">\n'
+            '      <div class="section-title">动作阶段时序流向图</div>\n'
+            f"      {svg}\n"
+            "    </section>"
+        ),
+        "sections": "\n".join(sections),
+        "footer_id_text": f"记录ID：{safe_clean(header.record_id)}",
+        "footer_disclaimer": "声明：本报告由规则与几何算法辅助生成，不计算成绩分值，评定结论需由专业教师核实。",
+    }
+
+
+def render_model_html(
+    model: NormalizedReportModel,
+    *,
+    record: dict | None = None,
+    history_root: Path | None = None,
+    video_paths: Mapping[str, Path | str] | None = None,
+    max_image_edge: int = 480,
+    max_images: int | None = None,
+) -> str:
+    """将练习或考试共享报告模型渲染为 100% 离线自包含单文件 HTML。"""
+    header = model.header
+    embedder = _EvidenceEmbedder(
+        record or {}, model, history_root, max_image_edge, max_images, video_paths=video_paths
+    )
+    _prepare_embedder(model, embedder)
+    student_id = safe_clean(header.student_id, "未登记学号")
+    student_display = (
+        f"{student_id} · {safe_clean(header.student_name)}" if header.student_name else student_id
+    )
+    if model.report_mode == "exam":
+        mode_fields = exam_template_fields(
+            model,
+            fill_fn=_fill,
+            evidence_grid_fn=lambda c: _evidence_grid(c, embedder),
+            issue_details_fn=lambda c: _issue_details(c, exam_mode=True),
+            incomplete_details_fn=lambda c: _incomplete_details(c, embedder),
+            diagnostics_section_html=_diagnostics_section(model),
+        )
+    else:
+        mode_fields = _practice_template_fields(model, embedder)
     return _fill(
         "report",
-        student_id=student_id,
-        student_display=f"{student_id} · {safe_clean(header.student_name)}"
-        if header.student_name
-        else student_id,
+        student_display=student_display,
         action_display=f"{safe_clean(header.action_label)} · {safe_clean(header.stance_label)}",
-        time_display=time_display,
-        revision=header.revision,
+        time_display=safe_clean(header.created_at_local),
         rule_version=safe_clean(header.rule_version),
         headline_class=f"banner-{model.headline.status_tone}",
         headline_title=safe_clean(model.headline.title),
         headline_subtitle=safe_clean(model.headline.subtitle),
-        count_pills=_count_pills(model),
-        timeline_svg=generate_phase_timeline_svg(model.phases, model.counts),
-        sections="\n".join(sections),
-        record_id=safe_clean(header.record_id),
+        **mode_fields,
+    )
+
+
+def render_html_report(
+    record: dict,
+    *,
+    history_root: Path | None = None,
+    max_image_edge: int = 480,
+    max_images: int | None = None,
+) -> str:
+    """Render 100% offline, self-contained single-file HTML graphic report."""
+    return render_model_html(
+        build_report_model(record),
+        record=record,
+        history_root=history_root,
+        max_image_edge=max_image_edge,
+        max_images=max_images,
     )

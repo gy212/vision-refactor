@@ -1,20 +1,83 @@
 # -*- coding: utf-8 -*-
 """正侧视角权重表：类型、校验与归一化（设计文档 §3 第 41 项）。
 
-考试分数合并（``scoring.exam_pool.VIEW_WEIGHTS``，按动作）与练习证据融合（``FeedbackConfig.front_weights``，
-按动作族与检查项）共用这里的权重读取；合并方式各自保留：考试按分数加权，练习按证据支持度（``fusion_support``）。
+练习证据融合（``FeedbackConfig.front_weights``）与考试 ``view="any"`` 检查项正侧融合共用这里的权重读取，
+均按检查项基础权重与有效帧比例计算支持度。
 """
 
 from __future__ import annotations
 
-import math
 from collections.abc import Mapping
+from dataclasses import dataclass
+import math
+from typing import Literal
 
 ViewWeights = Mapping[str, float]  # {"front": w, "side": w}
 FrontWeightTable = Mapping[
     str, Mapping[str, float]
 ]  # 动作族 → {"default": w, 检查项: w}；值为正面权重
 FAMILIES = ("stance", "straight", "hook", "kick")
+
+
+@dataclass(frozen=True)
+class WeightedSupportResult:
+    """正侧加权支持度三态融合输出：``decision`` 为 ``'violation' | 'pass' | 'unable'``。"""
+
+    decision: Literal["violation", "pass", "unable"]
+    effective_weights: dict[str, float]
+    support: float | None
+    zero_weight: bool = False
+
+
+def fuse_weighted_support(
+    observations: Mapping[str, tuple[bool, float]],
+    threshold: float,
+) -> WeightedSupportResult:
+    """练习与考试共用的正侧加权支持度三态融合纯函数。
+
+    ``observations`` 为 ``{view: (是否触发违规/疑问, 基础权重 * 有效帧比例)}``；
+    ``threshold`` 为支持度判定阈值（须满足 ``0.5 < threshold <= 1.0``）。
+    """
+    if (
+        isinstance(threshold, bool)
+        or not isinstance(threshold, (int, float))
+        or not math.isfinite(float(threshold))
+        or not 0.5 < float(threshold) <= 1.0
+    ):
+        raise ValueError(f"融合支持阈值必须大于 0.5 且不超过 1.0，当前为 {threshold!r}")
+    thr = float(threshold)
+    cleaned: dict[str, tuple[bool, float]] = {}
+    for view, (issue, raw_weight) in observations.items():
+        if (
+            isinstance(raw_weight, bool)
+            or not isinstance(raw_weight, (int, float))
+            or not math.isfinite(float(raw_weight))
+            or float(raw_weight) < 0.0
+        ):
+            raise ValueError(f"视角 {view!r} 的有效权重必须为非负有限数字，当前为 {raw_weight!r}")
+        cleaned[str(view)] = (bool(issue), float(raw_weight))
+
+    total = sum(weight for _issue, weight in cleaned.values())
+    if total <= 0.0:
+        return WeightedSupportResult(
+            decision="unable", effective_weights={}, support=None, zero_weight=True
+        )
+    effective = {view: weight / total for view, (_issue, weight) in cleaned.items()}
+    support = float(
+        sum(effective[view] * (1.0 if issue else 0.0) for view, (issue, _weight) in cleaned.items())
+    )
+    if support >= thr - 1e-9:
+        decision: Literal["violation", "pass", "unable"] = "violation"
+    elif support <= 1.0 - thr + 1e-9:
+        decision = "pass"
+    else:
+        decision = "unable"
+    return WeightedSupportResult(
+        decision=decision,
+        effective_weights=effective,
+        support=support,
+        zero_weight=False,
+    )
 
 
 def normalized_pair(weights: ViewWeights) -> tuple[float, float] | None:

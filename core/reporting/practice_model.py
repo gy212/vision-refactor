@@ -10,25 +10,19 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from core.evaluation.rules.sanda_v5 import (
-    ACTION_SEGMENTS,
     ACTIONS,
-    DERIVED_SEGMENTS,
     PHASES,
-    SEGMENT_LABELS,
     STANCES,
 )
-from core.media.segment_layout import VIEW_LABELS
+from core.reporting.issue_groups import group_checks_by_reason
 from core.reporting.practice_types import (
     REVIEW_LABELS,
     STATUS_LABELS,
-    GroupedReason,
     HeadlineSummary,
     NormalizedCheck,
     NormalizedReportModel,
-    PhaseTimelineItem,
     ReportHeader,
     StatusCounts,
-    finite_float,
     format_local_datetime,
     parse_nonneg_int,
 )
@@ -38,8 +32,10 @@ from core.reporting.saved_results import (
     skipped_checks_note,
 )
 from core.reporting.text import format_fusion
+from core.reporting.timing_diagnostics import build_phase_timeline
 
 _RERECORD_HINT = " 请重新录制：全身及拳脚入画、光线充足、减少遮挡，保留开始和结束实战式。"
+_PRACTICE_STATUSES = frozenset({"candidate", "not_observed", "unable"})
 
 
 def _headline(
@@ -169,41 +165,6 @@ def get_headline_summary(
     )
 
 
-def group_checks_by_reason(checks: list[NormalizedCheck]) -> list[GroupedReason]:
-    """Group checks sharing identical reason within the same phase/view into collapsible clusters."""
-    groups_dict: dict[tuple[str, str], list[NormalizedCheck]] = {}
-    for c in checks:
-        key_reason = (c.reason or "未知原因").strip()
-        key_phase = c.phase_label or c.phase
-        groups_dict.setdefault((key_reason, key_phase), []).append(c)
-
-    grouped_list: list[GroupedReason] = []
-    for (reason_text, phase_text), item_list in groups_dict.items():
-        views = set()
-        for item in item_list:
-            for ref in item.evidence_refs:
-                if ":" in ref:
-                    views.add(ref.split(":", 1)[0])
-        if len(views) > 1:
-            view_label = "正面/侧面"
-        elif views:
-            view_label = VIEW_LABELS.get(next(iter(views)), "双视角")
-        else:
-            view_label = "全部"
-        grouped_list.append(
-            GroupedReason(
-                reason=reason_text,
-                phase=phase_text,
-                view=view_label,
-                count=len(item_list),
-                checks=item_list,
-            )
-        )
-
-    grouped_list.sort(key=lambda g: -g.count)
-    return grouped_list
-
-
 def _text_or(value: Any, default: str) -> str:
     return default if value is None else str(value)
 
@@ -250,7 +211,7 @@ def _review_map(result: dict) -> dict[str, list[dict]]:
 def _normalize_check(cid: str, c: dict, audit_logs: list[dict]) -> NormalizedCheck:
     """单个检查项归一：状态与复核取值兜底、原因回退、测量摘要。"""
     status = c.get("status")
-    if status not in STATUS_LABELS:
+    if status not in _PRACTICE_STATUSES:
         status = "unable"
     review = c.get("review", "pending")
     if review not in {"pending", "confirmed", "revoked"}:
@@ -318,79 +279,6 @@ class _Buckets:
             not_observed_count=len(self.not_observed),
             unable_count=len(self.unable),
         )
-
-
-def _ordered_stages(action: str) -> list[tuple[str, str, str]]:
-    """时间线的阶段顺序：开始实战式 →（各动作段）→ 结束实战式。"""
-    if action == "stance":
-        return [("stance", "start", "开始实战式"), ("stance", "end", "结束实战式")]
-    stages = [("stance", "start", "开始实战式")]
-    for seg in ACTION_SEGMENTS.get(action, (action,)):
-        stages.append((seg, "segment", SEGMENT_LABELS.get(seg, seg)))
-    stages.append(("stance", "end", "结束实战式"))
-    return stages
-
-
-def _phase_times(phase_windows: dict) -> dict[tuple[str, str], list[float]]:
-    phase_times: dict[tuple[str, str], list[float]] = {}
-    for view_phases in phase_windows.values():
-        if isinstance(view_phases, list):
-            for pw in view_phases:
-                key = (pw.get("segment", ""), pw.get("phase", ""))
-                for r in pw.get("ranges", []):
-                    if isinstance(r, (list, tuple)) and len(r) >= 2:
-                        lo = finite_float(r[0], allow_str=True)
-                        hi = finite_float(r[1], allow_str=True)
-                        if lo is not None and hi is not None:
-                            phase_times.setdefault(key, []).extend([lo, hi])
-    return phase_times
-
-
-def build_phase_timeline(
-    action: str, all_checks: list[NormalizedCheck], phase_windows: dict
-) -> list[PhaseTimelineItem]:
-    """相位时间线数据：各阶段的起止时间与按状态计数的检查项。"""
-    phase_times = _phase_times(phase_windows)
-    items: list[PhaseTimelineItem] = []
-    for seg, p_kind, stage_title in _ordered_stages(action):
-        if p_kind == "segment":
-            stage_checks = [
-                c for c in all_checks if c.segment == seg and c.phase not in {"start", "end"}
-            ]
-            times_list = [
-                stamp
-                for (segment, phase), stamps in phase_times.items()
-                if segment == seg and phase not in {"start", "end"}
-                for stamp in stamps
-            ]
-        else:
-            stage_checks = [c for c in all_checks if c.segment == seg and c.phase == p_kind]
-            times_list = phase_times.get((seg, p_kind), [])
-        if p_kind == "segment" and seg in DERIVED_SEGMENTS and not stage_checks and not times_list:
-            continue
-        if times_list:
-            t_min, t_max = min(times_list), max(times_list)
-            time_text = f"{t_min:.2f}s ～ {t_max:.2f}s"
-        else:
-            t_min, t_max = 0.0, 0.0
-            time_text = "时间段未记录"
-        items.append(
-            PhaseTimelineItem(
-                segment=seg,
-                phase=p_kind,
-                title=stage_title,
-                time_range_text=time_text,
-                start_seconds=t_min,
-                end_seconds=t_max,
-                candidate_count=sum(
-                    1 for c in stage_checks if c.status == "candidate" and c.review != "revoked"
-                ),
-                unable_count=sum(1 for c in stage_checks if c.status == "unable"),
-                not_observed_count=sum(1 for c in stage_checks if c.status == "not_observed"),
-                checks=stage_checks,
-            )
-        )
-    return items
 
 
 def _dict_field(result: dict, key: str) -> dict:

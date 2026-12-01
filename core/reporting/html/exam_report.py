@@ -1,0 +1,104 @@
+# -*- coding: utf-8 -*-
+"""考试离线 HTML 图文报告公开入口：``render_exam_html`` 渲染与 ``export_exam_html`` 原子导出。"""
+
+from __future__ import annotations
+
+from collections.abc import Mapping
+from pathlib import Path
+from typing import Any
+
+from core.foundation.atomic_io import atomic_write_text
+from core.reporting.exam_model import build_exam_report_model
+from core.reporting.html.renderer import render_model_html
+from core.reporting.practice_types import NormalizedReportModel
+
+
+def render_exam_html(
+    source: NormalizedReportModel | Mapping[str, Any],
+    *,
+    video_paths: Mapping[str, Path | str] | None = None,
+    history_root: Path | None = None,
+    student_id: str = "",
+    student_name: str = "",
+    student_class: str = "",
+    exam_run_id: str = "",
+    attempt_index: int = 1,
+    created_at_utc: str = "",
+    rule_version: str = "",
+    backend_description: str = "",
+    max_image_edge: int = 480,
+    max_images: int | None = None,
+) -> str:
+    """将考试报告模型或 ``exam_scoring`` 结果渲染为离线自包含单文件 HTML。"""
+    if isinstance(source, NormalizedReportModel):
+        model = source
+    elif isinstance(source, Mapping):
+        model = build_exam_report_model(
+            source,
+            student_id=student_id,
+            student_name=student_name,
+            student_class=student_class,
+            exam_run_id=exam_run_id,
+            attempt_index=attempt_index,
+            created_at_utc=created_at_utc,
+            rule_version=rule_version,
+            backend_description=backend_description,
+        )
+    else:
+        raise TypeError("source 必须是 NormalizedReportModel 或 exam_scoring Mapping")
+    return render_model_html(
+        model,
+        history_root=history_root,
+        video_paths=video_paths,
+        max_image_edge=max_image_edge,
+        max_images=max_images,
+    )
+
+
+def export_exam_html(
+    source: NormalizedReportModel | Mapping[str, Any],
+    destination: Path | str,
+    *,
+    video_paths: Mapping[str, Path | str] | None = None,
+    history_root: Path | None = None,
+    student_id: str = "",
+    student_name: str = "",
+    student_class: str = "",
+    exam_run_id: str = "",
+    attempt_index: int = 1,
+    created_at_utc: str = "",
+    rule_version: str = "",
+    backend_description: str = "",
+    max_image_edge: int = 480,
+    max_images: int | None = None,
+) -> Path:
+    """将考试 HTML 图文报告原子导出到本地 ``.html`` / ``.htm`` 文件。"""
+    dest = Path(destination)
+    if dest.suffix.lower() not in {".html", ".htm"}:
+        raise ValueError("请选择 .html 图文报告文件")
+    resolved_dest = dest.resolve()
+    for raw_vid in (video_paths or {}).values():
+        if (
+            raw_vid
+            and isinstance(raw_vid, (str, Path))
+            and Path(raw_vid).resolve() == resolved_dest
+        ):
+            raise ValueError("导出路径不能覆盖原视频文件")
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    html_text = render_exam_html(
+        source,
+        video_paths=video_paths,
+        history_root=history_root,
+        student_id=student_id,
+        student_name=student_name,
+        student_class=student_class,
+        exam_run_id=exam_run_id,
+        attempt_index=attempt_index,
+        created_at_utc=created_at_utc,
+        rule_version=rule_version,
+        backend_description=backend_description,
+        max_image_edge=max_image_edge,
+        max_images=max_images,
+    )
+    atomic_write_text(dest, html_text, encoding="utf-8")
+    return dest
