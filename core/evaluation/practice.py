@@ -21,10 +21,10 @@ from core.evaluation.rules.adapters import to_practice_check
 from core.evaluation.rules.sanda_v5 import (
     RULE_VERSION,
     FeedbackConfig,
-    build_checks,
     check_view_weights,
     load_feedback_config,
     rule_profile,
+    select_practice_checks,
 )
 from core.evaluation.rules.spec import RuleOutcome
 from core.foundation.geometry import torso_length
@@ -335,23 +335,6 @@ def _phase_ranges(views: dict, windows: dict) -> dict:
         ]
         for view, series in views.items()
     }
-
-
-def select_practice_checks(
-    action: str,
-    stance: str,
-    *,
-    pose_variant: str = "full",
-    disabled_checks: Collection[str] = (),
-) -> tuple[list[dict], list[str], int]:
-    """按全局关闭 ID 过滤当前动作的检查项，并阻止当前动作全部检查项被关闭。"""
-    all_checks = build_checks(action, stance, pose_variant=pose_variant)
-    disabled_set = {s.strip() for s in (disabled_checks or ()) if isinstance(s, str) and s.strip()}
-    skipped_ids = [c["id"] for c in all_checks if c["id"] in disabled_set]
-    enabled_checks = [c for c in all_checks if c["id"] not in disabled_set]
-    if not enabled_checks:
-        raise ValueError("当前动作至少需要保留 1 个开启的检查项")
-    return enabled_checks, skipped_ids, len(all_checks)
 
 
 def evaluate_series(

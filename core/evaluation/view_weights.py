@@ -1,8 +1,8 @@
 # -*- coding: utf-8 -*-
 """正侧视角权重表：类型、校验与归一化（设计文档 §3 第 41 项）。
 
-考试分数合并（``scoring.exam_pool.VIEW_WEIGHTS``，按动作）与练习证据融合（``FeedbackConfig.front_weights``，
-按动作族与检查项）共用这里的权重读取；合并方式各自保留：考试按分数加权，练习按证据支持度（``fusion_support``）。
+练习证据融合（``FeedbackConfig.front_weights``）与考试 ``view="any"`` 检查项正侧融合共用这里的权重读取，
+均按检查项基础权重与有效帧比例计算支持度。
 """
 
 from __future__ import annotations
