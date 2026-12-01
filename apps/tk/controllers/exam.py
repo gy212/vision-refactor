@@ -207,10 +207,12 @@ class ExamController:
 
     def restore_roster(self, raw_path: str) -> None:
         if not raw_path:
+            self.refresh_rows()
             return
         try:
             count = self.load_roster(Path(raw_path), persist=False)
         except RosterError as exc:
+            self.refresh_rows()
             self.view.set_status(f"上次名单未能恢复：{exc.message}；请重新导入")
             return
         self.view.set_status(f"已恢复上次名单：{count} 人")

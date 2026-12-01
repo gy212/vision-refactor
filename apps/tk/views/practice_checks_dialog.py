@@ -15,12 +15,13 @@ from apps.tk.controllers.practice_checks import (
     DEFAULT_RULE_DEDUCTION,
     CheckGroup,
     build_check_groups,
+    build_checks_save_payload,
     check_item_label,
     checks_summary_text,
     format_deduction_input,
     normalize_rule_deductions,
+    save_practice_disabled_checks,
     validate_and_save_checks,
-    validate_deduction_config,
     zero_enabled_actions,
 )
 from apps.tk.views.widgets import focus_window, window_exists
@@ -261,8 +262,14 @@ class PracticeChecksDialog:
         for var in self.deduction_vars.values():
             var.set("")
 
+    def _rollback_disabled_checks(self, prev_disabled: tuple[str, ...]) -> None:
+        try:
+            save_practice_disabled_checks(prev_disabled)
+        except OSError:
+            pass
+
     def save(self) -> bool:
-        """校验并保存当前勾选与可选扣分配置；失败时弹窗提示并保持窗口打开。"""
+        """先全量校验再保存；回调失败自动回滚关闭项并提示，保持窗口打开。"""
         if not self.is_open():
             return False
         enabled_ids = [cid for cid in self._all_ids if self.vars[cid].get()]
@@ -270,16 +277,19 @@ class PracticeChecksDialog:
         rule_deds: dict[str, float] = {}
         if self.show_deductions and self.default_deduction_var is not None:
             try:
-                default_val, rule_deds = validate_deduction_config(
-                    self.default_deduction_var.get(),
-                    {cid: var.get() for cid, var in self.deduction_vars.items()},
+                _, default_val, rule_deds = build_checks_save_payload(
                     self._all_ids,
+                    enabled_ids,
+                    default_deduction=self.default_deduction_var.get(),
+                    rule_deductions={cid: var.get() for cid, var in self.deduction_vars.items()},
                     labels_by_id=self._labels_by_id,
                 )
             except ValueError as exc:
                 if self.is_open():
                     messagebox.showwarning("检查项设置", str(exc), parent=self._win)
                 return False
+
+        prev_disabled = load_practice_disabled_checks()
         try:
             saved = validate_and_save_checks(self._all_ids, enabled_ids)
         except ValueError as exc:
@@ -294,6 +304,7 @@ class PracticeChecksDialog:
                     parent=self._win,
                 )
             return False
+
         zero_actions = zero_enabled_actions(saved)
         if zero_actions:
             messagebox.showinfo(
@@ -306,7 +317,13 @@ class PracticeChecksDialog:
                 return False
         try:
             self._notify_saved(saved, default_val, rule_deds)
+        except ValueError as exc:
+            self._rollback_disabled_checks(prev_disabled)
+            if self.is_open():
+                messagebox.showwarning("检查项设置", str(exc), parent=self._win)
+            return False
         except OSError as exc:
+            self._rollback_disabled_checks(prev_disabled)
             if self.is_open():
                 messagebox.showerror(
                     "检查项设置",

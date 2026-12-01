@@ -16,6 +16,7 @@ from core.evaluation import ExamScoringConfig
 from core.foundation import (
     EXAM_ROI,
     EXAM_ROI_ROTATE,
+    EXAM_ROSTER_PATH,
     PRACTICE_DISABLED_CHECKS,
     PreferenceStore,
 )
@@ -54,8 +55,7 @@ class _StatefulTree(FakeWidget):
     def insert(self, _p: str, _idx: str, *, iid: str = "", values: Any = (), **_kw: Any) -> str:
         key = str(iid or f"row_{len(self._order)}")
         self._items[key] = {"values": tuple(values)}
-        if key not in self._order:
-            self._order.append(key)
+        self._order.append(key) if key not in self._order else None
         return key
 
     def item(self, iid: str, option: str | None = None, **kw: Any) -> Any:
@@ -163,17 +163,8 @@ _WORKSPACE_MODS = (
 )
 
 
-def _chk(
-    check_id: str, label: str, phase: str, verdict: str, severity: str, deduction: float
-) -> dict[str, Any]:
-    return {
-        "check_id": check_id,
-        "label": label,
-        "phase": phase,
-        "verdict": verdict,
-        "severity": severity,
-        "deduction": deduction,
-    }
+def _chk(*vals: Any) -> dict[str, Any]:
+    return dict(zip(("check_id", "label", "phase", "verdict", "severity", "deduction"), vals))
 
 
 def _sample_multi_action_scoring() -> dict[str, Any]:
@@ -262,14 +253,10 @@ def _full_stack(
         )
         alerts: list[tuple[str, str, str]] = []
         for m in (panel_mod, setup_mod, history_mod, checks_mod):
-            monkeypatch.setattr(
-                m.messagebox, "showinfo", lambda t, s, **_k: alerts.append(("info", str(t), str(s)))
-            )
-            monkeypatch.setattr(
-                m.messagebox,
-                "showerror",
-                lambda t, s, **_k: alerts.append(("error", str(t), str(s))),
-            )
+            for kind, fn in (("info", "showinfo"), ("error", "showerror")):
+                monkeypatch.setattr(
+                    m.messagebox, fn, lambda t, s, k=kind, **_k: alerts.append((k, str(t), str(s)))
+                )
             monkeypatch.setattr(m.messagebox, "askyesno", lambda *_a, **_k: True)
 
         root = headless_tk.widget(tcl_error=tcl_error)
@@ -424,7 +411,7 @@ def test_main_window_embedded_exam_layout_and_mode_guards(
         monkeypatch.setattr(
             main_win_mod.ttk,
             "Style",
-            lambda *_a, **_k: SimpleNamespace(theme_use=lambda *_x: None),
+            lambda *_a, **_k: SimpleNamespace(theme_use=str),
             raising=False,
         )
         titles: list[str] = []
@@ -480,6 +467,27 @@ def test_main_window_embedded_exam_layout_and_mode_guards(
         env.host.exam_panel.session.phase = "idle"
         env.host.exit()
         assert env.host.exam_panel is None and env.exam_visible[-1] is False
+
+        # Re-entry resets stale Treeview rows/status when EXAM_ROSTER_PATH fails or is cleared
+        env.host.open()
+        stale_roster = write_import_template(tmp_path / "stale_roster.xlsx")
+        env.host.exam_panel.load_roster(stale_roster, persist=True)
+        assert len(env.ws_panel.run.tree.get_children()) == 2
+        env.host.exit()
+        stale_roster.unlink()
+        env.host.open()
+        assert env.ws_panel.run.tree.get_children() == () and env.host.exam_panel.session.rows == []
+        assert str(env.ws_panel.run.buttons["start"].cget("state")) == "disabled"
+        assert "请重新导入" in env.ws_panel.run.status_var.get()
+        env.host.exit()
+        PreferenceStore().set(EXAM_ROSTER_PATH, "")
+        env.host.open()
+        assert (
+            env.ws_panel.run.tree.get_children() == () and env.ws_panel.run.status_var.get() == ""
+        )
+        assert (
+            "未开始" in env.ws_panel.session_banner_var.get() and env.ws_panel.active_tab == "setup"
+        )
 
 
 def test_single_action_rules_only_auto_dual_and_frozen_config_snapshot(
@@ -710,11 +718,8 @@ def test_exam_detail_review_override_recalc_and_exports_end_to_end(
         assert len(env.result_panel.exam_calls) == 1
         call0 = env.result_panel.exam_calls[-1]
         assert call0["video_paths"] == {"front": str(front_vid), "side": str(side_vid)}
-        disambiguated = next(
-            c.id
-            for c in call0["model"].checks
-            if "shared_chk" in c.id and c.id.startswith("front_straight::")
-        )
+        disambiguated = "front_straight::shared_chk"
+        assert disambiguated in {c.id for c in call0["model"].checks}
 
         # 考官点击“撤销扣分 / 判为通过”改判，验证重算分数 + exam_session.json/xlsx 持久化 + 详情/表格实时刷新
         call0["on_exam_review"]("front_straight", disambiguated, "pass", "现场确认过关")
@@ -726,20 +731,15 @@ def test_exam_detail_review_override_recalc_and_exports_end_to_end(
         assert "100分" in env.ws_panel.run.tree.item(updated.row_id, "values")
 
         # 验证三种导出动作
-        xlsx_out, html_out, batch_dir = (
-            tmp_path / "export_out.xlsx",
-            tmp_path / "export_one.html",
-            tmp_path / "batch_html",
-        )
+        xlsx_out, html_out = tmp_path / "export_out.xlsx", tmp_path / "export_one.html"
+        batch_dir = tmp_path / "batch_html"
+        save_paths = [str(xlsx_out), str(html_out)]
         monkeypatch.setattr(
-            env.panel_mod.filedialog, "asksaveasfilename", lambda **_k: str(xlsx_out)
+            env.panel_mod.filedialog, "asksaveasfilename", lambda **_k: save_paths.pop(0)
         )
         env.ws_panel.run.buttons["export_excel"].command()
         assert xlsx_out.is_file() and xlsx_out.stat().st_size > 0
         env.ws_panel.select_row(updated.row_id)
-        monkeypatch.setattr(
-            env.panel_mod.filedialog, "asksaveasfilename", lambda **_k: str(html_out)
-        )
         env.ws_panel.run.buttons["export_html"].command()
         assert html_out.is_file() and html_out.stat().st_size > 200
         monkeypatch.setattr(env.panel_mod.filedialog, "askdirectory", lambda **_k: str(batch_dir))

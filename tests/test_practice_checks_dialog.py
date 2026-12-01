@@ -149,6 +149,22 @@ def test_practice_checks_dialog_practice_vs_exam_deductions_headless(monkeypatch
         assert warnings and "格式无效" in warnings[-1]
         assert dlg_e.is_open()
 
+        # 扣分超过 100 分上限时阻止保存，不抛未捕获异常且不破坏共享禁用列表
+        save_practice_disabled_checks((cid0,))
+        dlg_e.deduction_vars[cid2].set("")
+        dlg_e.default_deduction_var.set("150")
+        dlg_e.vars[cid1].set(False)
+        assert dlg_e.save() is False
+        assert warnings and "0～100" in warnings[-1]
+        assert load_practice_disabled_checks() == (cid0,)
+        assert dlg_e.is_open()
+        dlg_e.default_deduction_var.set("5")
+        dlg_e.deduction_vars[cid2].set("120")
+        assert dlg_e.save() is False
+        assert "0～100" in warnings[-1]
+        assert load_practice_disabled_checks() == (cid0,)
+        dlg_e.vars[cid1].set(True)
+
         # 清空单项扣分并重新输入合法值后保存成功
         dlg_e.clear_custom_deductions()
         assert dlg_e.deduction_vars[cid1].get() == ""
@@ -173,15 +189,36 @@ def test_practice_checks_dialog_practice_vs_exam_deductions_headless(monkeypatch
         assert dlg_compat.save() is True
         assert three_arg_calls == [((), DEFAULT_RULE_DEDUCTION, {})]
 
-        # 4) 回调写盘抛出 OSError 时报错提示并保持对话框打开
-        save_practice_disabled_checks(())
+        # 4) 回调写盘抛出 OSError / ValueError 时报错/警告并自动回滚禁用列表、保持对话框打开
+        save_practice_disabled_checks((cid0,))
+
+        def _raise_os_err(*_a):
+            raise OSError("磁盘已满")
+
+        def _raise_val_err(*_a):
+            raise ValueError("跨项校验失败")
+
         dlg_err = dlg_mod.PracticeChecksDialog(
             headless_tk.widget(tcl_error=tcl_error),
             show_deductions=True,
-            on_save_config=lambda *_a: (_ for _ in ()).throw(OSError("磁盘已满")),
+            on_save_config=_raise_os_err,
         )
+        dlg_err.vars[cid1].set(False)
         assert dlg_err.save() is False
         assert errors and "磁盘已满" in errors[-1]
+        assert load_practice_disabled_checks() == (cid0,)
         assert dlg_err.is_open()
         dlg_err.close()
+
+        dlg_val_err = dlg_mod.PracticeChecksDialog(
+            headless_tk.widget(tcl_error=tcl_error),
+            show_deductions=True,
+            on_save_config=_raise_val_err,
+        )
+        dlg_val_err.vars[cid2].set(False)
+        assert dlg_val_err.save() is False
+        assert warnings and "跨项校验失败" in warnings[-1]
+        assert load_practice_disabled_checks() == (cid0,)
+        assert dlg_val_err.is_open()
+        dlg_val_err.close()
         _ = SimpleNamespace(errors=errors, infos=infos)
