@@ -11,7 +11,8 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Iterable, Sequence
+from dataclasses import replace
 
 import numpy as np
 
@@ -25,6 +26,7 @@ from core.evaluation.rules.sanda_v5 import (
     FeedbackConfig,
     build_checks,
     rule_profile,
+    select_practice_checks,
 )
 from core.evaluation.rules.spec import RuleContext, RuleOutcome, RuleProfile
 from core.pose.validity import derive_valid_mask
@@ -151,13 +153,21 @@ def _view_checks(
     event_details=(),
     combo_pairs=(),
     repetitions=(),
+    checks: Sequence[dict] | None = None,
+    profile: RuleProfile | None = None,
 ) -> tuple[RuleCheck, ...]:
     """一路视角在给定相位窗口上的逐项结论（只列适用本视角的项）。"""
+    effective_profile = profile if profile is not None else rule_profile(action, stance, cfg)
+    effective_checks = (
+        checks
+        if checks is not None
+        else build_checks(action, stance, pose_variant=cfg.pose_variant)
+    )
     outcomes = view_outcomes(
         view,
         series,
         view_windows,
-        rule_profile(action, stance, cfg),
+        effective_profile,
         action,
         stance,
         cfg,
@@ -178,7 +188,7 @@ def _view_checks(
             evidence_diagnostics,
             phase_reason,
         )
-        for c in build_checks(action, stance, pose_variant=cfg.pose_variant)
+        for c in effective_checks
         if c["id"] in outcomes
     )
 
@@ -190,9 +200,18 @@ def judge_view(
     stance: str,
     cfg: FeedbackConfig,
     supported_capabilities=None,
+    *,
+    disabled_checks: Iterable[str] | None = None,
 ) -> tuple[tuple[RuleCheck, ...], dict]:
     """一路视角的逐项结论与相位诊断；没有同步的另一路时用它，不做正侧融合。"""
-    return judge_views({view: series}, action, stance, cfg, supported_capabilities)[view]
+    return judge_views(
+        {view: series},
+        action,
+        stance,
+        cfg,
+        supported_capabilities,
+        disabled_checks=disabled_checks,
+    )[view]
 
 
 def judge_views(
@@ -201,15 +220,31 @@ def judge_views(
     stance: str,
     cfg: FeedbackConfig,
     supported_capabilities=None,
+    *,
+    disabled_checks: Iterable[str] | None = None,
 ) -> dict[str, tuple[tuple[RuleCheck, ...], dict]]:
     """同步录制的各路视角（``{"front"/"side": 规则输入序列}``）的逐项结论与相位诊断；考试与 batch paired 用。
 
     相位与练习一样经 ``synchronized_windows`` 准备，诊断另带 ``phaseSource``；逐视角报告。
     躯干朝向在正面项中引用双机位共同证据，其余项仍按各路独立测量。
     """
+    checks, skipped_ids, _ = select_practice_checks(
+        action,
+        stance,
+        pose_variant=cfg.pose_variant,
+        disabled_checks=tuple(disabled_checks or ()),
+    )
     windows, diagnostics, alignment, sources = synchronized_windows(views, action, stance, cfg)
     record = shared_action_record(action, stance, diagnostics, alignment, sources)
-    profile = rule_profile(action, stance, cfg)
+    base_profile = rule_profile(action, stance, cfg)
+    if skipped_ids:
+        enabled_ids = {c["id"] for c in checks}
+        profile = replace(
+            base_profile,
+            rules=tuple(spec for spec in base_profile.rules if spec.code in enabled_ids),
+        )
+    else:
+        profile = base_profile
     paired = (
         paired_torso_measurements(views)
         if any(len(s.required_views) > 1 for s in profile.rules)
@@ -240,6 +275,8 @@ def judge_views(
                 ),
                 combo_pairs=diagnostics[view].get("comboPairs", ()),
                 repetitions=diagnostics[view].get("repetitions", ()),
+                checks=checks,
+                profile=profile,
             ),
             {
                 **diagnostics[view],

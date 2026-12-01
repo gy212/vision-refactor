@@ -10,6 +10,7 @@
 from __future__ import annotations
 
 import json
+import math
 import threading
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field
@@ -51,7 +52,7 @@ class PrefKey(Generic[T]):
                 value = self.default
         if self.fallback is not None and value == self.default:
             return self.fallback.read(raw)
-        return value
+        return dict(value) if isinstance(value, dict) else value
 
 
 class PreferenceStore:
@@ -79,9 +80,7 @@ class PreferenceStore:
     def set(self, key: PrefKey[T], value: T, *, strict: bool = False) -> None:
         self.update({key: value}, strict=strict)
 
-    def update(
-        self, values: Mapping[PrefKey[Any], Any], *, strict: bool = False
-    ) -> None:
+    def update(self, values: Mapping[PrefKey[Any], Any], *, strict: bool = False) -> None:
         """一次读改写写入多个键，其余键（含未知键）保留。"""
         with self._lock:
             data = self.raw()
@@ -108,9 +107,7 @@ def _camera_index(value: Any) -> int | None:
 def _parse_camera_selection(raw: Any) -> tuple[int | None, int | None]:
     if not isinstance(raw, dict):
         return None, None
-    return _camera_index(raw.get("primary_index")), _camera_index(
-        raw.get("secondary_index")
-    )
+    return _camera_index(raw.get("primary_index")), _camera_index(raw.get("secondary_index"))
 
 
 def _dump_camera_selection(
@@ -168,6 +165,78 @@ def _parse_disabled_checks(raw: Any) -> tuple[str, ...]:
     return _normalize_check_ids(raw)
 
 
+def _dump_str_list(value: Any) -> list[str]:
+    if isinstance(value, (str, bytes)) or not isinstance(value, Iterable):
+        return []
+    return list(_normalize_check_ids(value))
+
+
+_VALID_EXAM_SCORING_MODES = frozenset({"rules_only", "hybrid", "template_only"})
+_VALID_EXAM_STANCES = frozenset({"left", "right"})
+
+
+def _parse_choice(raw: Any, allowed: frozenset[str], label: str) -> str:
+    if not isinstance(raw, str):
+        raise ValueError(f"invalid {label}")
+    text = raw.strip()
+    if text not in allowed:
+        raise ValueError(f"invalid {label}")
+    return text
+
+
+def _parse_bounded_float(
+    raw: Any, *, min_value: float = 0.0, max_value: float | None = None
+) -> float:
+    if isinstance(raw, bool) or not isinstance(raw, (int, float, str)):
+        raise ValueError("invalid numeric value")
+    val = float(raw)
+    if not math.isfinite(val) or val < min_value:
+        raise ValueError("numeric value out of range")
+    if max_value is not None and val > max_value:
+        raise ValueError("numeric value out of range")
+    return val
+
+
+def _normalize_rule_deductions(raw: Any) -> dict[str, float]:
+    if not isinstance(raw, Mapping):
+        return {}
+    out: dict[str, float] = {}
+    for check_id, points in raw.items():
+        if not isinstance(check_id, str):
+            continue
+        cid = check_id.strip()
+        if not cid:
+            continue
+        try:
+            out[cid] = _parse_bounded_float(points, min_value=0.0, max_value=100.0)
+        except (TypeError, ValueError):
+            continue
+    return out
+
+
+def _normalize_action_templates(raw: Any) -> dict[str, dict[str, str]]:
+    if not isinstance(raw, Mapping):
+        return {}
+    out: dict[str, dict[str, str]] = {}
+    for action_id, binding in raw.items():
+        if not isinstance(action_id, str) or not isinstance(binding, Mapping):
+            continue
+        action = action_id.strip()
+        if not action:
+            continue
+        entry: dict[str, str] = {}
+        for view in ("front", "side"):
+            path_val = binding.get(view)
+            if isinstance(path_val, bool) or not isinstance(path_val, (str, Path)):
+                continue
+            text = str(path_val).strip()
+            if text:
+                entry[view] = text
+        if entry:
+            out[action] = entry
+    return out
+
+
 CAMERA_SELECTION: PrefKey[tuple[int | None, int | None]] = PrefKey(
     "camera_selection", (None, None), _parse_camera_selection, _dump_camera_selection
 )
@@ -210,6 +279,46 @@ PRACTICE_DISABLED_CHECKS: PrefKey[tuple[str, ...]] = PrefKey(
 )
 
 
+def _parse_scoring_mode(raw: Any) -> str:
+    return _parse_choice(raw, _VALID_EXAM_SCORING_MODES, "exam scoring mode")
+
+
+def _parse_stance(raw: Any) -> str:
+    return _parse_choice(raw, _VALID_EXAM_STANCES, "exam stance")
+
+
+def _parse_nonneg_float(raw: Any) -> float:
+    return _parse_bounded_float(raw, min_value=0.0)
+
+
+def _parse_deduction(raw: Any) -> float:
+    return _parse_bounded_float(raw, min_value=0.0, max_value=100.0)
+
+
+EXAM_SCORING_MODE: PrefKey[str] = PrefKey(
+    "exam_scoring_mode", "hybrid", _parse_scoring_mode, _parse_scoring_mode
+)
+EXAM_SIMILARITY_WEIGHT: PrefKey[float] = PrefKey(
+    "exam_similarity_weight", 0.4, _parse_nonneg_float, _parse_nonneg_float
+)
+EXAM_RULE_WEIGHT: PrefKey[float] = PrefKey(
+    "exam_rule_weight", 0.6, _parse_nonneg_float, _parse_nonneg_float
+)
+EXAM_DEFAULT_DEDUCTION: PrefKey[float] = PrefKey(
+    "exam_default_deduction", 5.0, _parse_deduction, _parse_deduction
+)
+EXAM_RULE_DEDUCTIONS: PrefKey[dict[str, float]] = PrefKey(
+    "exam_rule_deductions", {}, _normalize_rule_deductions, _normalize_rule_deductions
+)
+EXAM_STANCE: PrefKey[str] = PrefKey("exam_stance", "left", _parse_stance, _parse_stance)
+EXAM_ACTIONS: PrefKey[tuple[str, ...]] = PrefKey(
+    "exam_actions", (), _parse_disabled_checks, _dump_str_list
+)
+EXAM_ACTION_TEMPLATES: PrefKey[dict[str, dict[str, str]]] = PrefKey(
+    "exam_action_templates", {}, _normalize_action_templates, _normalize_action_templates
+)
+
+
 # --------------------------------------------------------------------------- #
 # 常用读写（原 core/paths.py 与 apps/recording_postprocess.py 的公开函数）
 # --------------------------------------------------------------------------- #
@@ -220,9 +329,7 @@ def load_camera_selection() -> tuple[int | None, int | None]:
     return PreferenceStore().get(CAMERA_SELECTION)
 
 
-def save_camera_selection(
-    primary_index: int | None, secondary_index: int | None
-) -> None:
+def save_camera_selection(primary_index: int | None, secondary_index: int | None) -> None:
     """持久化主/次摄像头索引并保留其他用户偏好。"""
     PreferenceStore().set(CAMERA_SELECTION, (primary_index, secondary_index))
 

@@ -11,6 +11,7 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from threading import Event
+from typing import Any
 
 import numpy as np
 
@@ -28,6 +29,7 @@ from core.evaluation.templates import (
     normalizer_for,
 )
 from core.pose.features import ProgressCb, extract_features
+from core.pose.normalize import mirror_pose_features
 
 
 def raise_if_cancelled(stop_evt: Event | None) -> None:
@@ -74,21 +76,12 @@ def assert_feature_layout_match(
     left_layout_c = canonical_feature_layout(left_layout)
     right_layout_c = canonical_feature_layout(right_layout)
     layout_matches = (
-        left_layout_c is None
-        or right_layout_c is None
-        or left_layout_c == right_layout_c
+        left_layout_c is None or right_layout_c is None or left_layout_c == right_layout_c
     )
-    if (
-        left_arr.ndim == 3
-        and right_arr.ndim == 3
-        and left_shape == right_shape
-        and layout_matches
-    ):
+    if left_arr.ndim == 3 and right_arr.ndim == 3 and left_shape == right_shape and layout_matches:
         return
 
-    def _desc(
-        label: str, arr: np.ndarray, frame_shape: tuple[int, ...], layout: str | None
-    ) -> str:
+    def _desc(label: str, arr: np.ndarray, frame_shape: tuple[int, ...], layout: str | None) -> str:
         layout_part = "" if layout is None else f", feature_layout={layout!r}"
         return f"{label}: sequence_shape={tuple(arr.shape)}, frame_shape={frame_shape}{layout_part}"
 
@@ -151,14 +144,10 @@ class QueryMatch:
     end_frame: int
 
 
-def match_query(
-    query: np.ndarray, seq: np.ndarray, *, stop_evt: Event | None = None
-) -> QueryMatch:
+def match_query(query: np.ndarray, seq: np.ndarray, *, stop_evt: Event | None = None) -> QueryMatch:
     """查询特征 ``query`` 对视频特征 ``seq`` 做一次子序列 DTW（不校验布局；模板比对用 ``match_templates``）。"""
     cost, start, end = subsequence_dtw(query, seq, stop_evt=stop_evt)
-    return QueryMatch(
-        float(cost), float(avg_cost_of(cost, query.shape[0])), int(start), int(end)
-    )
+    return QueryMatch(float(cost), float(avg_cost_of(cost, query.shape[0])), int(start), int(end))
 
 
 def _assert_pool_template_compatible(
@@ -223,6 +212,15 @@ def _pool_workers(workers: int, templates: Sequence[Template]) -> int:
     return effective_workers(workers, *modes) if modes else int(workers)
 
 
+def _template_stance(template: Any) -> str:
+    meta = getattr(template, "meta", None)
+    if isinstance(meta, dict):
+        stance = str(meta.get("stance") or "left").strip().lower()
+        if stance in ("left", "right"):
+            return stance
+    return "left"
+
+
 def match_templates(
     seq: np.ndarray,
     templates: Sequence[Template],
@@ -231,16 +229,20 @@ def match_templates(
     baseline: float = POSE33_BASELINE,
     stop_evt: Event | None = None,
     video_label: str = "video",
+    target_stance: str | None = None,
 ) -> list[TemplateMatch]:
     """视频特征 ``seq`` 对每个模板做一次子序列 DTW，按 ``templates`` 顺序返回。
 
     ``stop_evt`` 为 None 时 DTW 不响应取消（单模板比对的现状）；逐个校验每个模板自身的布局、
-    归一化版本与模型档位是否与基准一致。
+    归一化版本与模型档位是否与基准一致。传入 ``target_stance`` 时，若模板未标明对应左右式
+    （默认左式录制），先对 ``seq`` 做水平镜像后再比对。
     """
     out: list[TemplateMatch] = []
     if not templates:
         return out
     first = templates[0]
+    mirrored_seq: np.ndarray | None = None
+    canonical = canonical_feature_layout(layout)
     for template in templates:
         raise_if_cancelled(stop_evt)
         tpl_layout = template.layout if hasattr(template, "layout") else layout
@@ -253,7 +255,12 @@ def match_templates(
             right_layout=layout,
         )
         _assert_pool_template_compatible(first, template, video_layout=layout)
-        m = match_query(template.features, seq, stop_evt=stop_evt)
+        seq_for_match = seq
+        if target_stance is not None and _template_stance(template) != target_stance:
+            if mirrored_seq is None:
+                mirrored_seq = mirror_pose_features(seq, layout=canonical)
+            seq_for_match = mirrored_seq
+        m = match_query(template.features, seq_for_match, stop_evt=stop_evt)
         out.append(
             TemplateMatch(
                 template,
@@ -277,6 +284,7 @@ def match_video(
     progress_cb: ProgressCb | None = None,
     stop_evt: Event | None = None,
     load: Callable[[Path], Template] = lambda p: load_template(p, COMPARE),
+    target_stance: str | None = None,
 ) -> list[CompareResult]:
     """一条视频对多个模板：视频姿态只提取一次，复用给每个模板（原 ``compare_video_to_templates``）。
 
@@ -304,6 +312,7 @@ def match_video(
         baseline=baseline,
         stop_evt=stop_evt,
         video_label=f"video {video_path}",
+        target_stance=target_stance,
     )
     return [_compare_result(m, Path(video_path), pv, fps, workers_eff) for m in matches]
 
@@ -318,6 +327,7 @@ def match_video_windows(
     baseline: float = POSE33_BASELINE,
     stop_evt: Event | None = None,
     load: Callable[[Path], Template] = lambda p: load_template(p, COMPARE),
+    target_stance: str | None = None,
 ) -> list[list[CompareResult]]:
     """一条视频对多个模板，在每个帧范围 ``[起, 止]`` 内各做一次子序列 DTW（上步组合逐次评分，D-25）。
 
@@ -350,6 +360,7 @@ def match_video_windows(
             baseline=baseline,
             stop_evt=stop_evt,
             video_label=f"video {video_path}[{start}:{end}]",
+            target_stance=target_stance,
         )
         per_window.append(
             [

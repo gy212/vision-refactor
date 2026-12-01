@@ -35,9 +35,7 @@ FIX_DIR = Path(__file__).resolve().parent / "fixtures" / "pose33_v3"
 
 
 def _load_raw(name: str) -> np.ndarray:
-    return np.asarray(
-        np.load(FIX_DIR / name, allow_pickle=True)["landmarks"], dtype=np.float32
-    )
+    return np.asarray(np.load(FIX_DIR / name, allow_pickle=True)["landmarks"], dtype=np.float32)
 
 
 def _write_tpl(
@@ -119,9 +117,7 @@ def test_sanitize_action_name_rejects_empty_and_illegal(bad_name: str) -> None:
 def test_planned_template_paths_uses_view_suffixes_without_heavy(
     tmp_path: Path,
 ) -> None:
-    paths = planned_template_paths(
-        "  高鞭腿 ", views=["front", "side", "single"], out_dir=tmp_path
-    )
+    paths = planned_template_paths("  高鞭腿 ", views=["front", "side", "single"], out_dir=tmp_path)
     assert paths == {
         "front": tmp_path / "高鞭腿_正面.npz",
         "side": tmp_path / "高鞭腿_侧面.npz",
@@ -148,9 +144,7 @@ def test_create_template_validates_bounds_and_supports_single_bound(
         with pytest.raises(ValueError):
             create_template_from_video("v.mp4", out_path=tmp_path / "bad.npz", **bad_kw)
 
-    p_head = create_template_from_video(
-        "v.mp4", start=15, out_path=tmp_path / "head.npz"
-    )
+    p_head = create_template_from_video("v.mp4", start=15, out_path=tmp_path / "head.npz")
     with np.load(p_head, allow_pickle=True) as d:
         meta = dict(d["meta"].item())
         assert d["features"].shape[0] == 25
@@ -170,9 +164,7 @@ def test_create_template_forces_sequential_extraction_even_if_workers_gt_1(
     seen_workers: list[int] = []
     orig_extract_seq = pose_extract.extract_pose_sequence
 
-    def spy_extract_seq(
-        video, engine, profile=pose_extract.FORMAL, *, workers=1, **kwargs
-    ):
+    def spy_extract_seq(video, engine, profile=pose_extract.FORMAL, *, workers=1, **kwargs):
         seen_workers.append(int(workers))
         return orig_extract_seq(video, engine, profile, workers=workers, **kwargs)
 
@@ -270,9 +262,7 @@ def test_create_template_records_limb_warning_and_respects_overwrite_false(
         lambda *_a, **_k: pytest.fail("overwrite=False 命中已存在文件时不该启动推理"),
     )
     with pytest.raises(FileExistsError):
-        create_template_from_video(
-            "golden://limb_warn.mp4", overwrite=False, out_path=out_path
-        )
+        create_template_from_video("golden://limb_warn.mp4", overwrite=False, out_path=out_path)
 
 
 # --------------------------------------------------------------------------- #
@@ -346,15 +336,14 @@ def test_create_template_pair_is_all_or_nothing_on_quality_failure(
 # --------------------------------------------------------------------------- #
 # 4) exam_pool 视角后缀剥离 & matching.engine 混用拦截 & CLI 收口
 # --------------------------------------------------------------------------- #
-def test_exam_pool_strips_view_suffix_for_squeeze_kick_and_rules(
+def test_exam_pool_strips_view_suffix_for_rules(
     tmp_path: Path,
 ) -> None:
-    lo, hi = exam_pool.SCORE_SQUEEZE["背后七颠"]
-    assert exam_pool.action_score("背后七颠_正面", 1.0, None) == pytest.approx(hi)
-    assert exam_pool.action_score("背后七颠_侧面", 0.0, None) == pytest.approx(lo)
+    from core.evaluation import FeedbackConfig
+
     assert exam_pool.rule_action_for("上步前后手直拳组合_正面") == "step_straight_combo"
 
-    tpl = _write_tpl(tmp_path / "高鞭腿_侧面.npz")
+    tpl = _write_tpl(tmp_path / "前低鞭腿_侧面.npz")
     raw_calls: list[Path] = []
 
     def fake_raw(video, **_kw):
@@ -372,7 +361,7 @@ def test_exam_pool_strips_view_suffix_for_squeeze_kick_and_rules(
             lm[t, 28, :2] = (
                 0.54 + 0.2 * phase,
                 0.9 - 0.7 * phase,
-            )  # R_ANKLE (高鞭踢起)
+            )  # R_ANKLE
         return SimpleNamespace(
             landmarks=lm,
             meta={
@@ -387,20 +376,20 @@ def test_exam_pool_strips_view_suffix_for_squeeze_kick_and_rules(
         )
 
     def fake_compare(templates, video, **_kw):
-        return [
-            SimpleNamespace(score=0.8, start_frame=0, end_frame=10) for _ in templates
-        ]
+        return [SimpleNamespace(score=0.8, start_frame=0, end_frame=10) for _ in templates]
 
-    details, _mean, _targets = exam_pool.score_pool(
+    details, _mean, targets = exam_pool.score_pool(
         [tpl],
         Path("side.mp4"),
         "side",
         compare=fake_compare,
         raw_series=fake_raw,
         stop_evt=SimpleNamespace(is_set=lambda: False),
+        rule_cfg=FeedbackConfig(),
     )
     assert len(raw_calls) == 1
-    assert details[0]["geom_score"] is not None
+    assert details[0]["score"] == pytest.approx(0.8)
+    assert len(targets) == 1 and targets[0]["action"] == "front_low_kick"
 
 
 def test_match_video_rejects_mixed_pool_variants_normalizers_and_layouts(
@@ -420,9 +409,7 @@ def test_match_video_rejects_mixed_pool_variants_normalizers_and_layouts(
         ),
     )
 
-    t_v3_heavy = _write_tpl(
-        tmp_path / "a.npz", layout=POSE33_V3.name, pose_variant="heavy"
-    )
+    t_v3_heavy = _write_tpl(tmp_path / "a.npz", layout=POSE33_V3.name, pose_variant="heavy")
     t_alias_heavy = _write_tpl(
         tmp_path / "alias.npz",
         layout=LEGACY_POSE33_V3_FEATURE_LAYOUT,
@@ -434,9 +421,7 @@ def test_match_video_rejects_mixed_pool_variants_normalizers_and_layouts(
         normalizer_version="v1",
         pose_variant="heavy",
     )
-    t_v3_lite = _write_tpl(
-        tmp_path / "lite.npz", layout=POSE33_V3.name, pose_variant="lite"
-    )
+    t_v3_lite = _write_tpl(tmp_path / "lite.npz", layout=POSE33_V3.name, pose_variant="lite")
     t_body_core = _write_tpl(
         tmp_path / "bc.npz",
         shape=(10, 12, 2),
@@ -706,9 +691,7 @@ def test_template_creation_with_preview_cancel_preserves_existing_npz_and_previe
             monkeypatch.setattr(
                 services_templates,
                 "export_match_preview",
-                lambda *_a, **_k: (_ for _ in ()).throw(
-                    InterruptedError("预览导出已取消")
-                ),
+                lambda *_a, **_k: (_ for _ in ()).throw(InterruptedError("预览导出已取消")),
             )
             with pytest.raises(InterruptedError, match="预览导出已取消"):
                 create_template_from_video(
@@ -731,9 +714,7 @@ def test_template_creation_with_preview_cancel_preserves_existing_npz_and_previe
                     return Path(out_path)
                 raise InterruptedError("预览导出已取消")
 
-            monkeypatch.setattr(
-                services_templates, "export_match_preview", preview_fail_on_second
-            )
+            monkeypatch.setattr(services_templates, "export_match_preview", preview_fail_on_second)
             with pytest.raises(InterruptedError, match="预览导出已取消"):
                 create_template_pair(
                     {"front": "golden://tx_front.mp4", "side": "golden://tx_side.mp4"},

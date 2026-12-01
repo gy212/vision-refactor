@@ -18,9 +18,17 @@ from core.foundation import (
 from core.foundation.prefs import (
     CAMERA_SELECTION,
     DEFAULT_EXAM_ROI,
+    EXAM_ACTION_TEMPLATES,
+    EXAM_ACTIONS,
+    EXAM_DEFAULT_DEDUCTION,
     EXAM_MIN_RECORD_S,
     EXAM_ROI,
     EXAM_ROSTER_PATH,
+    EXAM_RULE_DEDUCTIONS,
+    EXAM_RULE_WEIGHT,
+    EXAM_SCORING_MODE,
+    EXAM_SIMILARITY_WEIGHT,
+    EXAM_STANCE,
     PRACTICE_DISABLED_CHECKS,
     PreferenceStore,
     PrefKey,
@@ -107,9 +115,7 @@ def test_template_pools_fall_back_to_legacy_single_keys(tmp_path, monkeypatch):
     data = json.loads(target.read_text(encoding="utf-8"))
     assert data["auto_compare_side_templates"] == ["D:/s1.npz", str(Path("D:/s2.npz"))]
     assert "auto_compare_front_templates" not in data  # 只写传入的一侧
-    assert (
-        data["auto_compare_front_template"] == " D:/front.npz "
-    )  # 旧键只读不写，保留原值
+    assert data["auto_compare_front_template"] == " D:/front.npz "  # 旧键只读不写，保留原值
     assert load_template_pools() == (
         [Path("D:/front.npz")],
         [Path("D:/s1.npz"), Path("D:/s2.npz")],
@@ -126,9 +132,7 @@ def test_concurrent_writes_do_not_lose_keys(tmp_path):
         for _ in range(5):
             PreferenceStore(lambda: target).set(key, value)
 
-    threads = [
-        threading.Thread(target=worker, args=(k, i + 1)) for i, k in enumerate(keys)
-    ]
+    threads = [threading.Thread(target=worker, args=(k, i + 1)) for i, k in enumerate(keys)]
     for t in threads:
         t.start()
     for t in threads:
@@ -152,18 +156,8 @@ def test_prefs_path_is_resolved_on_every_call(tmp_path, monkeypatch):
     current[0] = second
     assert load_camera_selection() == (None, None)
     save_camera_selection(2, None)
-    assert (
-        json.loads(first.read_text(encoding="utf-8"))["camera_selection"][
-            "primary_index"
-        ]
-        == 1
-    )
-    assert (
-        json.loads(second.read_text(encoding="utf-8"))["camera_selection"][
-            "primary_index"
-        ]
-        == 2
-    )
+    assert json.loads(first.read_text(encoding="utf-8"))["camera_selection"]["primary_index"] == 1
+    assert json.loads(second.read_text(encoding="utf-8"))["camera_selection"]["primary_index"] == 2
 
 
 def test_isolation_covers_all_keys_and_leaves_repo_prefs_untouched():
@@ -173,9 +167,7 @@ def test_isolation_covers_all_keys_and_leaves_repo_prefs_untouched():
 
     save_camera_selection(3, 1)
     save_template_pools(front=["D:/f.npz"], side=["D:/s.npz"])
-    PreferenceStore().update(
-        {EXAM_ROI: (0.1, 0.1, 0.9, 0.9), EXAM_ROSTER_PATH: "D:/r.xlsx"}
-    )
+    PreferenceStore().update({EXAM_ROI: (0.1, 0.1, 0.9, 0.9), EXAM_ROSTER_PATH: "D:/r.xlsx"})
     prefs.save_record_dir("D:/rec")
 
     assert load_camera_selection() == (3, 1)
@@ -245,9 +237,7 @@ def test_practice_disabled_checks_roundtrip_dedupe_and_reset(tmp_path):
         ([123, None, True, "", "  ", " a:b ", "a:b", "c:d"], ("a:b", "c:d")),
     ],
 )
-def test_practice_disabled_checks_invalid_data_falls_back_safely(
-    tmp_path, raw, expected
-):
+def test_practice_disabled_checks_invalid_data_falls_back_safely(tmp_path, raw, expected):
     target = tmp_path / "user_prefs.json"
     _write(target, {"practice_disabled_checks": raw})
     assert load_practice_disabled_checks(PreferenceStore(lambda: target)) == expected
@@ -276,3 +266,91 @@ def test_save_practice_disabled_checks_raises_on_unwritable_path(tmp_path):
         store.update({CAMERA_SELECTION: (1, None)}, strict=True)
     with pytest.raises(OSError):
         save_practice_disabled_checks(["stance:start:front:stance_elbow"], store=store)
+
+
+def test_exam_v2_prefs_defaults_and_roundtrip(tmp_path):
+    target = tmp_path / "user_prefs.json"
+    store = PreferenceStore(lambda: target)
+
+    assert store.get(EXAM_SCORING_MODE) == "hybrid"
+    assert store.get(EXAM_SIMILARITY_WEIGHT) == pytest.approx(0.4)
+    assert store.get(EXAM_RULE_WEIGHT) == pytest.approx(0.6)
+    assert store.get(EXAM_DEFAULT_DEDUCTION) == pytest.approx(5.0)
+    assert store.get(EXAM_RULE_DEDUCTIONS) == {}
+    assert store.get(EXAM_STANCE) == "left"
+    assert store.get(EXAM_ACTIONS) == ()
+    assert store.get(EXAM_ACTION_TEMPLATES) == {}
+
+    store.update(
+        {
+            EXAM_SCORING_MODE: "rules_only",
+            EXAM_SIMILARITY_WEIGHT: 0.25,
+            EXAM_RULE_WEIGHT: 0.75,
+            EXAM_DEFAULT_DEDUCTION: 8.5,
+            EXAM_RULE_DEDUCTIONS: {"front_straight:punch:side:snap": 10, " ": 3},
+            EXAM_STANCE: "right",
+            EXAM_ACTIONS: ["front_straight", "front_low_kick", "front_straight", " "],
+            EXAM_ACTION_TEMPLATES: {
+                "front_straight": {
+                    "front": tmp_path / "front.npz",
+                    "side": "  /tmp/side.npz ",
+                    "extra": "ignored",
+                },
+                "empty_action": {"front": "   "},
+            },
+        }
+    )
+
+    assert store.get(EXAM_SCORING_MODE) == "rules_only"
+    assert store.get(EXAM_SIMILARITY_WEIGHT) == pytest.approx(0.25)
+    assert store.get(EXAM_RULE_WEIGHT) == pytest.approx(0.75)
+    assert store.get(EXAM_DEFAULT_DEDUCTION) == pytest.approx(8.5)
+    assert store.get(EXAM_RULE_DEDUCTIONS) == {"front_straight:punch:side:snap": 10.0}
+    assert store.get(EXAM_STANCE) == "right"
+    assert store.get(EXAM_ACTIONS) == ("front_straight", "front_low_kick")
+    assert store.get(EXAM_ACTION_TEMPLATES) == {
+        "front_straight": {
+            "front": str(tmp_path / "front.npz"),
+            "side": "/tmp/side.npz",
+        }
+    }
+
+    # 返回字典必须是副本，原地修改不能污染默认值
+    deductions = store.get(EXAM_RULE_DEDUCTIONS)
+    deductions["x"] = 99.0
+    assert "x" not in store.get(EXAM_RULE_DEDUCTIONS)
+
+
+def test_exam_v2_prefs_invalid_values_fall_back_safely(tmp_path):
+    target = tmp_path / "user_prefs.json"
+    _write(
+        target,
+        {
+            "exam_scoring_mode": "unknown",
+            "exam_similarity_weight": -0.5,
+            "exam_rule_weight": True,
+            "exam_default_deduction": 150.0,
+            "exam_rule_deductions": {
+                "good:id": 12.5,
+                "neg:id": -1.0,
+                "too_big:id": 101.0,
+                "bool:id": True,
+                "bad:id": "NaN",
+            },
+            "exam_stance": "center",
+            "exam_actions": [123, True, " ", "hook_combo", "hook_combo"],
+            "exam_action_templates": ["bad"],
+        },
+    )
+    store = PreferenceStore(lambda: target)
+    assert store.get(EXAM_SCORING_MODE) == "hybrid"
+    assert store.get(EXAM_SIMILARITY_WEIGHT) == pytest.approx(0.4)
+    assert store.get(EXAM_RULE_WEIGHT) == pytest.approx(0.6)
+    assert store.get(EXAM_DEFAULT_DEDUCTION) == pytest.approx(5.0)
+    assert store.get(EXAM_RULE_DEDUCTIONS) == {"good:id": 12.5}
+    assert store.get(EXAM_STANCE) == "left"
+    assert store.get(EXAM_ACTIONS) == ("hook_combo",)
+    assert store.get(EXAM_ACTION_TEMPLATES) == {}
+
+    _write(target, {"exam_similarity_weight": float("nan") if False else "nan"})
+    assert store.get(EXAM_SIMILARITY_WEIGHT) == pytest.approx(0.4)
