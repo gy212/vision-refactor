@@ -227,7 +227,6 @@ class FeedbackResultPanel(ttk.Frame):
                     pady=2,
                     cursor="hand2",
                     command=self._on_exam_back,
-                    before=self._top_title_lbl,
                 )
                 back_btn.pack(side="left", before=self._top_title_lbl)
                 self._exam_top_buttons.append(back_btn)

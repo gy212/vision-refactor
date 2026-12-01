@@ -141,6 +141,11 @@ def resolve_exam_banner(
     """优先使用显式传入的 ``score_banner``；否则从报告模型适配考试概览。"""
     if score_banner is not None:
         return score_banner
+    header = model.header
+    student_class = str(getattr(header, "student_class", "") or "")
+    exam_run_id = str(getattr(header, "exam_run_id", "") or "")
+    raw_attempt = int(getattr(header, "attempt_index", 1) or 1)
+    attempt_index = raw_attempt if raw_attempt >= 1 else 1
     summary = getattr(model, "exam_score_summary", None)
     if summary is not None:
         mode = str(getattr(summary, "scoring_mode", "hybrid") or "hybrid")
@@ -161,6 +166,9 @@ def resolve_exam_banner(
             revoked_count=int(getattr(model.counts, "revoked_count", 0) or 0),
             similarity_weight=float(getattr(summary, "similarity_weight", 0.4) or 0.0),
             rule_weight=float(getattr(summary, "rule_weight", 0.6) or 0.0),
+            student_class=student_class,
+            exam_run_id=exam_run_id,
+            attempt_index=attempt_index,
         )
     violation_count = sum(1 for c in model.all_checks if c.status == "violation")
     pass_count = sum(1 for c in model.all_checks if c.status == "pass")
@@ -171,6 +179,9 @@ def resolve_exam_banner(
         unable_count=unable_count,
         needs_review_count=unable_count,
         revoked_count=model.counts.revoked_count,
+        student_class=student_class,
+        exam_run_id=exam_run_id,
+        attempt_index=attempt_index,
     )
 
 
@@ -322,13 +333,10 @@ def exam_check_tag(
     return info.effective_status
 
 
-def exam_review_buttons_for_check(
-    check: NormalizedCheck,
-    *,
-    check_meta: Mapping[str, Mapping[str, Any]] | None = None,
+def exam_review_buttons_for_info(
+    info: ExamCheckViewInfo,
 ) -> tuple[tuple[str, str | None, str], ...]:
-    """按当前检查项有效状态与人工改判记录生成动态操作按钮 ``(文案, verdict_or_none, kind)``。"""
-    info = read_check_exam_info(check, check_meta)
+    """根据已解析的 ``ExamCheckViewInfo`` 生成动态复核操作按钮。"""
     buttons: list[tuple[str, str | None, str]] = []
     if info.effective_status == "violation":
         buttons.append(("撤销扣分（改判通过）", "pass", "revoke"))
@@ -343,42 +351,111 @@ def exam_review_buttons_for_check(
     return tuple(buttons)
 
 
+def exam_review_buttons_for_check(
+    check: NormalizedCheck,
+    *,
+    check_meta: Mapping[str, Mapping[str, Any]] | None = None,
+) -> tuple[tuple[str, str | None, str], ...]:
+    """按当前检查项有效状态与人工改判记录生成动态操作按钮 ``(文案, verdict_or_none, kind)``。"""
+    return exam_review_buttons_for_info(read_check_exam_info(check, check_meta))
+
+
+def _phase_matches_active(
+    item: PhaseTimelineItem,
+    active_ids: set[str],
+    active_actions: set[str],
+    active_action_labels: set[str],
+) -> bool:
+    if item.checks:
+        return any(c.id in active_ids for c in item.checks)
+    if len(active_action_labels) == 1 and " · " in item.title:
+        return item.title.startswith(f"{next(iter(active_action_labels))} · ")
+    return not active_actions or item.segment in active_actions or item.segment == "stance"
+
+
+def _strip_action_prefix(title: str, action_labels: set[str], fallback: str) -> str:
+    for lbl in action_labels:
+        prefix = f"{lbl} · "
+        if title.startswith(prefix):
+            return title[len(prefix) :]
+    return fallback
+
+
 def build_exam_phases(
     active_checks: Sequence[NormalizedCheck],
     model_phases: Sequence[PhaseTimelineItem],
     *,
     check_meta: Mapping[str, Mapping[str, Any]] | None = None,
 ) -> list[PhaseTimelineItem]:
-    """按当前筛选动作的检查项重建阶段条计数，保留已知时间段。"""
+    """按当前筛选动作的检查项保序去重重建阶段条计数，保留已知时间段。"""
     grouped: dict[str, list[NormalizedCheck]] = {}
     labels: dict[str, str] = {}
+    infos: dict[str, ExamCheckViewInfo] = {}
+    active_ids: set[str] = set()
+    active_actions: set[str] = set()
+    active_action_labels: set[str] = set()
     for check in active_checks:
+        info = read_check_exam_info(check, check_meta)
+        infos[check.id] = info
+        active_ids.add(check.id)
+        if info.action:
+            active_actions.add(info.action)
+        if info.action_label:
+            active_action_labels.add(info.action_label)
         grouped.setdefault(check.phase, []).append(check)
         labels.setdefault(check.phase, check.phase_label or check.phase)
-    by_phase = {item.phase: item for item in model_phases}
-    ordered: list[str] = [item.phase for item in model_phases if item.phase in grouped]
+
+    matching = [
+        item
+        for item in model_phases
+        if _phase_matches_active(item, active_ids, active_actions, active_action_labels)
+    ]
+    by_phase: dict[str, PhaseTimelineItem] = {}
+    ordered: list[str] = []
+    seen: set[str] = set()
+    for item in matching:
+        if item.phase in grouped:
+            by_phase.setdefault(item.phase, item)
+            if item.phase not in seen:
+                seen.add(item.phase)
+                ordered.append(item.phase)
+        elif item.phase == "segment":
+            seg_phases = (
+                [c.phase for c in item.checks if c.phase in grouped]
+                if item.checks
+                else [p for p in grouped if p not in {"start", "end"}]
+            )
+            for p in seg_phases:
+                if p not in seen:
+                    seen.add(p)
+                    ordered.append(p)
     for phase in grouped:
-        if phase not in ordered:
+        if phase not in seen:
+            seen.add(phase)
             ordered.append(phase)
+
     items: list[PhaseTimelineItem] = []
     for phase in ordered:
         checks = grouped[phase]
         tpl = by_phase.get(phase)
-        violation_count = sum(
-            1 for c in checks if read_check_exam_info(c, check_meta).effective_status == "violation"
-        )
-        unable_count = sum(
-            1 for c in checks if read_check_exam_info(c, check_meta).effective_status == "unable"
-        )
-        pass_count = sum(
-            1 for c in checks if read_check_exam_info(c, check_meta).effective_status == "pass"
-        )
+        phase_actions = {infos[c.id].action for c in checks if infos[c.id].action}
+        multi_action_phase = len(phase_actions) > 1 or len(active_actions) > 1
+        title = labels[phase]
+        if tpl is not None:
+            title = (
+                _strip_action_prefix(tpl.title, active_action_labels, labels[phase])
+                if multi_action_phase
+                else tpl.title
+            )
+        violation_count = sum(1 for c in checks if infos[c.id].effective_status == "violation")
+        unable_count = sum(1 for c in checks if infos[c.id].effective_status == "unable")
+        pass_count = sum(1 for c in checks if infos[c.id].effective_status == "pass")
         default_segment = checks[0].segment if checks else "stance"
         items.append(
             PhaseTimelineItem(
                 segment=tpl.segment if tpl else default_segment,
                 phase=phase,
-                title=tpl.title if tpl else labels[phase],
+                title=title,
                 time_range_text=tpl.time_range_text if tpl else "时间段未记录",
                 start_seconds=tpl.start_seconds if tpl else 0.0,
                 end_seconds=tpl.end_seconds if tpl else 0.0,

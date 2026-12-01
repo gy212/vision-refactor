@@ -41,6 +41,7 @@ class PreviewSurface:
         frame.columnconfigure(1, weight=0)
         self._sizes: dict[str, tuple[int, int]] = {PRIMARY: (0, 0), SECONDARY: (0, 0)}
         self._photos: dict[str, Any] = {}
+        self._last_primary_pil: Image.Image | None = None
         self._primary_image_size: tuple[int, int] | None = None
         self._primary_source_size: tuple[int, int] | None = None
 
@@ -88,9 +89,28 @@ class PreviewSurface:
         self.roi_overlay.set_roi(roi_norm)
 
     def _resized(self, role: str, event: Any) -> None:
-        self._sizes[role] = (event.width, event.height)
+        new_size = (event.width, event.height)
+        changed = self._sizes[role] != new_size
+        self._sizes[role] = new_size
         if role == PRIMARY:
+            if changed and self._last_primary_pil is not None:
+                self._render_primary_image()
+            else:
+                self._sync_primary_viewport()
+
+    def _render_primary_image(self) -> None:
+        if self._last_primary_pil is None:
             self._sync_primary_viewport()
+            return
+        cw, ch = self._sizes[PRIMARY]
+        pil_primary = self._last_primary_pil
+        if cw > 1 and ch > 1 and (pil_primary.width > cw or pil_primary.height > ch):
+            pil_primary = pil_primary.copy()
+            pil_primary.thumbnail((cw, ch), Image.Resampling.BILINEAR)
+        photo = self._photos[PRIMARY] = ImageTk.PhotoImage(pil_primary, master=self.frame)
+        self._primary_image_size = pil_primary.size
+        self.primary_canvas.itemconfigure(self._primary_image_id, image=photo)
+        self._sync_primary_viewport()
 
     def _sync_primary_viewport(self) -> None:
         cw, ch = self._sizes[PRIMARY]
@@ -164,15 +184,9 @@ class PreviewSurface:
     def show(self, images: dict[str, Any], sizes: dict[str, tuple[int, int]]) -> None:
         """显示一帧（各路 RGB 数组）；双摄按两路画面方向选择布局。"""
         if PRIMARY in images:
-            pil_primary = Image.fromarray(images[PRIMARY])
-            cw, ch = self._sizes[PRIMARY]
-            if cw > 1 and ch > 1 and (pil_primary.width > cw or pil_primary.height > ch):
-                pil_primary.thumbnail((cw, ch), Image.Resampling.BILINEAR)
-            photo = self._photos[PRIMARY] = ImageTk.PhotoImage(pil_primary, master=self.frame)
-            self._primary_image_size = pil_primary.size
+            self._last_primary_pil = Image.fromarray(images[PRIMARY])
             self._primary_source_size = sizes.get(PRIMARY)
-            self.primary_canvas.itemconfigure(self._primary_image_id, image=photo)
-            self._sync_primary_viewport()
+            self._render_primary_image()
         if SECONDARY in images:
             photo2 = self._photos[SECONDARY] = ImageTk.PhotoImage(
                 Image.fromarray(images[SECONDARY]), master=self.frame

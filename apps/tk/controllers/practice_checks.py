@@ -104,15 +104,19 @@ def validate_and_save_checks(
     return save_practice_disabled_checks(disabled)
 
 
-def parse_deduction_value(
-    raw: object, *, allow_blank: bool = False, field_name: str = "扣分值"
+def parse_nonneg_finite_float(
+    raw: object,
+    *,
+    allow_blank: bool = False,
+    field_name: str = "数值",
+    max_val: float | None = None,
 ) -> float | None:
-    """将用户输入或配置中的扣分值解析为非负有限浮点数；``allow_blank=True`` 时空白返回 ``None``。"""
+    """将用户输入或配置中的值解析为非负有限浮点数；支持可选上界 ``max_val``。"""
     if raw is None:
         if allow_blank:
             return None
         raise ValueError(f"{field_name}不能为空，请输入大于或等于 0 的数字")
-    if isinstance(raw, bool):
+    if isinstance(raw, bool) or type(raw).__name__ == "bool_":
         raise ValueError(f"{field_name}必须是大于或等于 0 的数字")
     if isinstance(raw, str):
         text = raw.strip()
@@ -129,9 +133,18 @@ def parse_deduction_value(
         raise ValueError(f"{field_name}格式无效，请输入大于或等于 0 的数字") from exc
     if not math.isfinite(numeric) or numeric < 0.0:
         raise ValueError(f"{field_name}必须大于或等于 0")
-    if numeric > 100.0:
-        raise ValueError(f"{field_name}必须在 0～100 之间")
+    if max_val is not None and numeric > max_val:
+        raise ValueError(f"{field_name}必须在 0～{max_val:g} 之间")
     return 0.0 if numeric == 0.0 else numeric
+
+
+def parse_deduction_value(
+    raw: object, *, allow_blank: bool = False, field_name: str = "扣分值"
+) -> float | None:
+    """将用户输入或配置中的扣分值解析为 ``[0, 100]`` 有限浮点数；``allow_blank=True`` 时空白返回 ``None``。"""
+    return parse_nonneg_finite_float(
+        raw, allow_blank=allow_blank, field_name=field_name, max_val=100.0
+    )
 
 
 def format_deduction_input(value: float | None) -> str:

@@ -55,6 +55,7 @@ class ExamWorkspacePanel:
         self._has_roster = False
         self._has_scorebook = False
         self._can_resume = False
+        self._starting = False
         self._config_locked_override: bool | None = None
         self.active_tab = "setup"
         self.checks_dialog: PracticeChecksDialog | None = None
@@ -185,6 +186,7 @@ class ExamWorkspacePanel:
     ) -> None:
         self._phase = phase
         self._can_resume = bool(can_resume)
+        self._starting = bool(starting)
         self._config_locked_override = None
         if has_scorebook is not None:
             self._has_scorebook = bool(has_scorebook)
@@ -196,11 +198,6 @@ class ExamWorkspacePanel:
             status_text=status_text,
         )
         self.refresh_buttons()
-        if starting:
-            self.set_config_locked(True)
-            for key in ("start", "import_roster", "open_history", "download_template"):
-                if key in self.run.buttons:
-                    self.run.buttons[key].configure(state="disabled")
 
     def set_rows(self, rows: Sequence[Any], *, has_scorebook: bool | None = None) -> None:
         self._has_roster = len(rows) > 0
@@ -250,16 +247,25 @@ class ExamWorkspacePanel:
         self.setup.set_rules_summary(disabled_ids, default_deduction, rule_deductions)
 
     def reset_workspace(self) -> None:
-        """重新进入内嵌工作台时清空前次会话残留行、台账态、状态栏与编辑态。"""
+        """重新进入内嵌工作台时清空前次会话残留行、台账态、状态栏、校验文案与编辑态。"""
         self.close_dialogs()
         self._phase = "idle"
         self._has_roster = False
         self._has_scorebook = False
         self._can_resume = False
+        self._starting = False
         self._config_locked_override = None
+        self.session_banner_var.set("场次：未开始（可先配置考题并导入名单）")
+        self.setup.validation_var.set("")
         self.set_roi_editing(False)
         self.set_rows([], has_scorebook=False)
-        self.set_status("")
+        self.run.set_phase_info(
+            "idle",
+            current_text="当前考生：—",
+            next_text="下一位：—",
+            progress_text="进度：0/0",
+            status_text="",
+        )
         self.set_present("站位：—")
         self.set_announce("播报：—")
         self.switch_tab("setup")
@@ -286,6 +292,7 @@ class ExamWorkspacePanel:
             has_selected_row=self.run.selected_row_id() is not None,
             has_scorebook=self._has_scorebook,
             can_resume=self._can_resume,
+            starting=self._starting,
         )
         resume_mode = self._can_resume and self._phase in {"ready", "aborted", "idle"}
         self.run.apply_button_states(states, resume_mode=resume_mode)

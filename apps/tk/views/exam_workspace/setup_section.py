@@ -5,6 +5,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import replace
+import math
 from pathlib import Path
 from tkinter import BooleanVar, DoubleVar, StringVar, filedialog, messagebox, ttk
 from typing import Any
@@ -35,6 +36,16 @@ def _format_num(value: float, *, precision: int = 1) -> str:
     if abs(numeric - round(numeric)) < 1e-6:
         return str(int(round(numeric)))
     return f"{numeric:.{precision}f}".rstrip("0").rstrip(".")
+
+
+def _parse_finite_float(raw: object) -> float | None:
+    if isinstance(raw, bool):
+        return None
+    try:
+        numeric = float(raw)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return None
+    return numeric if math.isfinite(numeric) else None
 
 
 class ExamSetupSection:
@@ -114,30 +125,42 @@ class ExamSetupSection:
             chk.grid(row=idx // 2, column=idx % 2, sticky="w", padx=(0, 6), pady=1)
             self.action_checks[action_id] = chk
 
+    def _add_radios(
+        self,
+        parent: ttk.Frame,
+        caption: str,
+        options: Mapping[str, str],
+        var: StringVar,
+        store: dict[str, ttk.Radiobutton],
+        padx: tuple[int, int],
+    ) -> None:
+        row = ttk.Frame(parent)
+        row.pack(fill="x", pady=(0 if caption == "计分模式：" else 6, 0))
+        ttk.Label(row, text=caption).pack(side="left")
+        for val, text in options.items():
+            rb = ttk.Radiobutton(
+                row, text=text, value=val, variable=var, command=self._on_mode_or_stance_changed
+            )
+            rb.pack(side="left", padx=padx)
+            store[val] = rb
+
     def _build_mode_stance_box(self) -> None:
         box = ttk.Labelframe(self.frame, text="② 计分模式、权重与实战式", padding=8)
         box.pack(fill="x", pady=(0, 6))
-        mode_row = ttk.Frame(box)
-        mode_row.pack(fill="x")
-        ttk.Label(mode_row, text="计分模式：").pack(side="left")
-        for mode, text in EXAM_SCORING_MODE_LABELS.items():
-            rb = ttk.Radiobutton(
-                mode_row,
-                text=text,
-                value=mode,
-                variable=self.scoring_mode_var,
-                command=self._on_mode_or_stance_changed,
-            )
-            rb.pack(side="left", padx=(4, 6))
-            self.mode_radios[mode] = rb
+        self._add_radios(
+            box,
+            "计分模式：",
+            EXAM_SCORING_MODE_LABELS,
+            self.scoring_mode_var,
+            self.mode_radios,
+            (4, 6),
+        )
 
         w_row = ttk.Frame(box)
         w_row.pack(fill="x", pady=(6, 0))
         ttk.Label(w_row, text="相似度%").pack(side="left")
         self.sim_entry = ttk.Entry(w_row, textvariable=self.sim_pct_var, width=5)
         self.sim_entry.pack(side="left", padx=(2, 6))
-        self.sim_entry.bind("<FocusOut>", lambda _e: self._apply_weight_entry(is_sim=True))
-        self.sim_entry.bind("<Return>", lambda _e: self._apply_weight_entry(is_sim=True))
         self.weight_scale = ttk.Scale(
             w_row,
             from_=0.0,
@@ -150,26 +173,14 @@ class ExamSetupSection:
         ttk.Label(w_row, text="规则%").pack(side="left")
         self.rule_entry = ttk.Entry(w_row, textvariable=self.rule_pct_var, width=5)
         self.rule_entry.pack(side="left", padx=(2, 0))
-        self.rule_entry.bind("<FocusOut>", lambda _e: self._apply_weight_entry(is_sim=False))
-        self.rule_entry.bind("<Return>", lambda _e: self._apply_weight_entry(is_sim=False))
+        for entry, is_sim in ((self.sim_entry, True), (self.rule_entry, False)):
+            for seq in ("<FocusOut>", "<Return>"):
+                entry.bind(seq, lambda _e, s=is_sim: self._apply_weight_entry(is_sim=s))
 
         ttk.Label(
             box, textvariable=self.weight_summary_var, foreground="#475569", wraplength=400
         ).pack(anchor="w", pady=(3, 0))
-
-        stance_row = ttk.Frame(box)
-        stance_row.pack(fill="x", pady=(6, 0))
-        ttk.Label(stance_row, text="全场实战式：").pack(side="left")
-        for stance_id, label in STANCES.items():
-            rb = ttk.Radiobutton(
-                stance_row,
-                text=label,
-                value=stance_id,
-                variable=self.stance_var,
-                command=self._on_mode_or_stance_changed,
-            )
-            rb.pack(side="left", padx=(4, 8))
-            self.stance_radios[stance_id] = rb
+        self._add_radios(box, "全场实战式：", STANCES, self.stance_var, self.stance_radios, (4, 8))
 
     def _build_templates_box(self) -> None:
         box = ttk.Labelframe(self.frame, text="③ 动作模板绑定（.npz）", padding=8)
@@ -256,9 +267,8 @@ class ExamSetupSection:
 
     def get_config(self) -> ExamScoringConfig:
         """读取当前界面的完整考试评分配置快照。"""
-        try:
-            sim_pct = float(self.sim_pct_var.get())
-        except (TypeError, ValueError):
+        sim_pct = _parse_finite_float(self.sim_pct_var.get())
+        if sim_pct is None:
             sim_pct = float(self._config.similarity_weight) * 100.0
         sim_w = round(max(0.0, min(100.0, sim_pct)) / 100.0, 4)
         return ExamScoringConfig(
@@ -281,8 +291,10 @@ class ExamSetupSection:
             var.set(act in cfg.actions)
         self.scoring_mode_var.set(cfg.scoring_mode)
         self.stance_var.set(cfg.stance)
-        total_w = float(cfg.similarity_weight) + float(cfg.rule_weight)
-        sim_ratio = float(cfg.similarity_weight) / total_w if total_w > 0.0 else 0.4
+        sw = _parse_finite_float(cfg.similarity_weight)
+        rw = _parse_finite_float(cfg.rule_weight)
+        total_w = (sw if sw is not None else 0.0) + (rw if rw is not None else 0.0)
+        sim_ratio = (sw / total_w) if (sw is not None and total_w > 0.0) else 0.4
         self._sync_weight_vars(sim_ratio * 100.0)
         self.set_rules_summary(cfg.disabled_checks, cfg.default_deduction, cfg.rule_deductions)
         self._refresh_action_and_template_views()
@@ -318,9 +330,8 @@ class ExamSetupSection:
     def set_roi(self, roi: Sequence[float]) -> None:
         for idx, var in enumerate(self.roi_vars):
             var.set(f"{float(roi[idx]):.2f}")
-        self.roi_summary_var.set(
-            f"站位黄框：({float(roi[0]):.2f}, {float(roi[1]):.2f})-({float(roi[2]):.2f}, {float(roi[3]):.2f})"
-        )
+        x0, y0, x1, y1 = (float(roi[i]) for i in range(4))
+        self.roi_summary_var.set(f"站位黄框：({x0:.2f}, {y0:.2f})-({x1:.2f}, {y1:.2f})")
 
     def get_roi_raw(self) -> tuple[str, ...]:
         return tuple(var.get().strip() for var in self.roi_vars)
@@ -341,7 +352,12 @@ class ExamSetupSection:
         if self._locked and self._roi_editing:
             self.set_roi_editing(False, notify=True)
         state = "disabled" if self._locked else "normal"
-        widgets: list[Any] = [
+        row_btns = [
+            info[k]
+            for info in self.binding_rows.values()
+            for k in ("front_btn", "front_clear_btn", "side_btn", "side_clear_btn")
+        ]
+        for widget in (
             self.clear_actions_btn,
             self.rules_btn,
             self.roi_toggle_btn,
@@ -353,36 +369,36 @@ class ExamSetupSection:
             *self.stance_radios.values(),
             *self.timing_entries.values(),
             *self.roi_entries,
-        ]
-        for row_info in self.binding_rows.values():
-            widgets.extend(
-                row_info[k] for k in ("front_btn", "front_clear_btn", "side_btn", "side_clear_btn")
-            )
-        for widget in widgets:
+            *row_btns,
+        ):
             widget.configure(state=state)
         self._sync_weight_widget_states()
 
+    def _apply_local_template(self, action: str, view: str, path: Path | None) -> None:
+        prev = self._templates.get(action, ActionTemplateBinding(action))
+        nf = path if view == "front" else prev.front_template
+        ns = path if view == "side" else prev.side_template
+        if nf is None and ns is None:
+            self._templates.pop(action, None)
+        else:
+            self._templates[action] = ActionTemplateBinding(action, nf, ns)
+        self._refresh_action_and_template_views()
+        self._emit_config_changed()
+
     def bind_template_path(self, action: str, view: str, path: Path | str) -> bool:
-        """校验并更新指定动作的正/侧模板绑定；失败弹错并返回 False。"""
-        if action not in ACTIONS or view not in ("front", "side"):
+        """校验并更新指定动作的正/侧模板绑定；锁定或失败返回 False。"""
+        if self._locked or action not in ACTIONS or view not in ("front", "side"):
             return False
         if "on_bind_template" in self._callbacks:
-            self._invoke("on_bind_template", action, view, Path(path))
-            return True
+            result = self._invoke("on_bind_template", action, view, Path(path))
+            return True if result is None else bool(result)
         try:
             valid = validate_template_file(path)
         except ValueError as exc:
             if self.is_open():
                 messagebox.showerror("模板无效", str(exc), parent=self.root)
             return False
-        prev = self._templates.get(action, ActionTemplateBinding(action))
-        self._templates[action] = ActionTemplateBinding(
-            action,
-            front_template=valid if view == "front" else prev.front_template,
-            side_template=valid if view == "side" else prev.side_template,
-        )
-        self._refresh_action_and_template_views()
-        self._emit_config_changed()
+        self._apply_local_template(action, view, valid)
         return True
 
     def clear_template_binding(self, action: str, view: str) -> None:
@@ -391,16 +407,7 @@ class ExamSetupSection:
         if "on_clear_template" in self._callbacks:
             self._invoke("on_clear_template", action, view)
             return
-        prev = self._templates.get(action)
-        if prev is not None:
-            nf = None if view == "front" else prev.front_template
-            ns = None if view == "side" else prev.side_template
-            if nf is None and ns is None:
-                self._templates.pop(action, None)
-            else:
-                self._templates[action] = ActionTemplateBinding(action, nf, ns)
-        self._refresh_action_and_template_views()
-        self._emit_config_changed()
+        self._apply_local_template(action, view, None)
 
     def _clear_actions(self) -> None:
         if self._locked:
@@ -421,7 +428,10 @@ class ExamSetupSection:
     def _sync_weight_vars(self, sim_pct: float) -> None:
         self._updating_weights = True
         try:
-            clamped = max(0.0, min(100.0, float(sim_pct)))
+            numeric = _parse_finite_float(sim_pct)
+            if numeric is None:
+                numeric = float(self._config.similarity_weight) * 100.0
+            clamped = max(0.0, min(100.0, numeric))
             self.sim_pct_var.set(_format_num(clamped))
             self.rule_pct_var.set(_format_num(100.0 - clamped))
             self.weight_scale_var.set(clamped)
@@ -447,36 +457,33 @@ class ExamSetupSection:
             widget.configure(state=state)
         self._refresh_weight_summary()
 
+    def _apply_weight_pct(self, raw: object, *, is_sim: bool) -> None:
+        numeric = _parse_finite_float(raw)
+        if numeric is None:
+            self._sync_weight_vars(self.weight_scale_var.get())
+            return
+        pct = numeric if is_sim else (100.0 - max(0.0, min(100.0, numeric)))
+        self._sync_weight_vars(pct)
+        self._emit_config_changed()
+
     def set_similarity_percent(self, sim_pct: float) -> None:
         """程序/滑块更新相似度百分比并联动规则占比保持和为 100%。"""
-        self._sync_weight_vars(sim_pct)
-        self._emit_config_changed()
+        self._apply_weight_pct(sim_pct, is_sim=True)
 
     def set_rule_percent(self, rule_pct: float) -> None:
         """程序/输入框更新规则百分比并联动相似度占比保持和为 100%。"""
-        self._sync_weight_vars(100.0 - max(0.0, min(100.0, float(rule_pct))))
-        self._emit_config_changed()
+        self._apply_weight_pct(rule_pct, is_sim=False)
 
     def _on_weight_scale(self, value: str) -> None:
-        if not self._updating_weights and not self._locked:
-            try:
-                self.set_similarity_percent(round(float(value)))
-            except (TypeError, ValueError):
-                return
+        numeric = _parse_finite_float(value)
+        if not self._updating_weights and not self._locked and numeric is not None:
+            self.set_similarity_percent(round(numeric))
 
     def _apply_weight_entry(self, *, is_sim: bool) -> None:
         if self._updating_weights or self._locked:
             return
         raw = (self.sim_pct_var if is_sim else self.rule_pct_var).get().strip()
-        try:
-            pct = float(raw)
-        except ValueError:
-            self._sync_weight_vars(self.weight_scale_var.get())
-            return
-        if is_sim:
-            self.set_similarity_percent(pct)
-        else:
-            self.set_rule_percent(pct)
+        self._apply_weight_pct(raw, is_sim=is_sim)
 
     def _refresh_action_and_template_views(self) -> None:
         actions = self.selected_actions()
@@ -506,40 +513,48 @@ class ExamSetupSection:
         btn_state = "disabled" if self._locked else "normal"
         for act in actions:
             binding = self._templates.get(act, ActionTemplateBinding(act))
-            row = ttk.Frame(self.bindings_container)
-            row.pack(fill="x", pady=2)
-            self._binding_widgets.append(row)
-            ttk.Label(row, text=ACTIONS.get(act, act), width=16, anchor="w").pack(side="left")
+            card = ttk.Frame(self.bindings_container)
+            card.pack(fill="x", pady=(2, 4))
+            self._binding_widgets.append(card)
+            ttk.Label(card, text=ACTIONS.get(act, act), foreground="#1E293B", anchor="w").pack(
+                fill="x"
+            )
+            row = ttk.Frame(card)
+            row.pack(fill="x", pady=(1, 0))
+            row.columnconfigure(0, weight=1)
+            row.columnconfigure(3, weight=1)
             info: dict[str, Any] = {}
-            for view, prefix, btn_lbl, path_val in (
+            views = (
                 ("front", "正", "正面…", binding.front_template),
                 ("side", "侧", "侧面…", binding.side_template),
-            ):
+            )
+            for col_offset, (view, prefix, btn_lbl, path_val) in enumerate(views):
+                base = col_offset * 3
                 var = StringVar(
                     self.root, value=f"{prefix}:{path_val.name if path_val else '未绑定'}"
                 )
-                ttk.Label(row, textvariable=var, width=12, foreground="#334155").pack(
-                    side="left", padx=(4, 2)
+                ttk.Label(row, textvariable=var, width=8, anchor="w", foreground="#334155").grid(
+                    row=0, column=base, sticky="ew", padx=(0 if col_offset == 0 else 4, 2)
                 )
                 pick_btn = ttk.Button(
                     row,
                     text=btn_lbl,
-                    width=6,
+                    width=5,
                     state=btn_state,
                     command=lambda a=act, v=view: self._pick_template(a, v),
                 )
-                pick_btn.pack(side="left", padx=1)
+                pick_btn.grid(row=0, column=base + 1, padx=1)
                 clr_btn = ttk.Button(
                     row,
                     text="清",
-                    width=3,
+                    width=2,
                     state=btn_state,
                     command=lambda a=act, v=view: self.clear_template_binding(a, v),
                 )
-                clr_btn.pack(side="left", padx=(0, 4))
-                info[f"{view}_var"] = var
-                info[f"{view}_btn"] = pick_btn
-                info[f"{view}_clear_btn"] = clr_btn
+                clr_btn.grid(row=0, column=base + 2)
+                info.update(
+                    {f"{view}_var": var, f"{view}_btn": pick_btn, f"{view}_clear_btn": clr_btn}
+                )
             self.binding_rows[act] = info
 
     def _pick_template(self, action: str, view: str) -> None:
@@ -551,7 +566,7 @@ class ExamSetupSection:
             filetypes=[("模板文件", "*.npz"), ("所有文件", "*.*")],
             parent=self.root,
         )
-        if chosen and self.is_open():
+        if chosen and self.is_open() and not self._locked:
             self.bind_template_path(action, view, chosen)
 
     def _handle_apply_advanced(self) -> None:

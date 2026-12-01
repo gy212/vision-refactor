@@ -120,14 +120,16 @@ def build_recording_plan(
         )
     else:
         context = segment.ref.meta.context
+        is_exam = isinstance(context, SegmentIntent) and context.exam is not None
         intent_cfg = context.exam_config if isinstance(context, SegmentIntent) else None
-        frozen_cfg = intent_cfg if intent_cfg is not None else exam_config
-        use_frozen = frozen_cfg is not None
+        frozen_cfg: ExamScoringConfig | None = None
+        if is_exam and auto_compare:
+            frozen_cfg = intent_cfg if intent_cfg is not None else exam_config
         settings = PlanSettings(
             record_skeleton=flags.record_skeleton,
             auto_compare=bool(auto_compare),
-            front_templates=() if use_frozen else tuple(front_templates),
-            side_templates=() if use_frozen else tuple(side_templates),
+            front_templates=tuple(front_templates),
+            side_templates=tuple(side_templates),
             pose_variant=flags.pose_variant,
             enable_hands=flags.enable_hands,
             exam_config=frozen_cfg,

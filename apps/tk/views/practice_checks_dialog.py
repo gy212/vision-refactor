@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import inspect
+import logging
 from collections.abc import Callable, Collection, Iterable, Mapping
 from tkinter import BooleanVar, Canvas, StringVar, Toplevel, messagebox, ttk
 from typing import Any
@@ -26,6 +27,7 @@ from apps.tk.controllers.practice_checks import (
 )
 from apps.tk.views.widgets import focus_window, window_exists
 
+_logger = logging.getLogger(__name__)
 DeductionSaveCallback = Callable[[tuple[str, ...], float, dict[str, float]], None]
 
 
@@ -262,11 +264,19 @@ class PracticeChecksDialog:
         for var in self.deduction_vars.values():
             var.set("")
 
-    def _rollback_disabled_checks(self, prev_disabled: tuple[str, ...]) -> None:
+    def _rollback_disabled_checks(self, prev_disabled: tuple[str, ...]) -> bool:
         try:
             save_practice_disabled_checks(prev_disabled)
-        except OSError:
-            pass
+            return True
+        except OSError as exc:
+            _logger.warning("回滚共享检查项禁用列表失败：%s", exc, exc_info=True)
+            if self.is_open():
+                messagebox.showerror(
+                    "检查项设置",
+                    f"保存失败且回滚检查项设置失败，请检查偏好文件权限：{exc}",
+                    parent=self._win,
+                )
+            return False
 
     def save(self) -> bool:
         """先全量校验再保存；回调失败自动回滚关闭项并提示，保持窗口打开。"""
@@ -305,16 +315,6 @@ class PracticeChecksDialog:
                 )
             return False
 
-        zero_actions = zero_enabled_actions(saved)
-        if zero_actions:
-            messagebox.showinfo(
-                "检查项设置",
-                "设置已保存。\n注意：以下动作当前未开启任何检查项，使用前请至少开启 1 项："
-                + "、".join(zero_actions),
-                parent=self._win,
-            )
-            if not self.is_open():
-                return False
         try:
             self._notify_saved(saved, default_val, rule_deds)
         except ValueError as exc:
@@ -331,6 +331,15 @@ class PracticeChecksDialog:
                     parent=self._win,
                 )
             return False
+
+        zero_actions = zero_enabled_actions(saved)
+        if zero_actions and self.is_open():
+            messagebox.showinfo(
+                "检查项设置",
+                "设置已保存。\n注意：以下动作当前未开启任何检查项，使用前请至少开启 1 项："
+                + "、".join(zero_actions),
+                parent=self._win,
+            )
         self.close()
         return True
 

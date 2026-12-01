@@ -4,7 +4,6 @@
 from __future__ import annotations
 
 import math
-from types import SimpleNamespace
 
 import pytest
 
@@ -221,4 +220,64 @@ def test_practice_checks_dialog_practice_vs_exam_deductions_headless(monkeypatch
         assert load_practice_disabled_checks() == (cid0,)
         assert dlg_val_err.is_open()
         dlg_val_err.close()
-        _ = SimpleNamespace(errors=errors, infos=infos)
+
+        # 5) [P1-27] 零开启+扣分回调 OSError：先回调失败并回滚再不弹「已保存」；弹窗期关窗一致落盘；回滚失败弹告警；取消零落盘
+        monkeypatch.setattr(dlg_mod, "zero_enabled_actions", lambda _s: ["实战式"])
+        infos.clear()
+        errors.clear()
+        dlg_zero_err = dlg_mod.PracticeChecksDialog(
+            headless_tk.widget(tcl_error=tcl_error),
+            show_deductions=True,
+            on_save_config=_raise_os_err,
+        )
+        dlg_zero_err.vars[cid1].set(False)
+        assert dlg_zero_err.save() is False
+        assert infos == [] and any("磁盘已满" in msg for msg in errors)
+        assert load_practice_disabled_checks() == (cid0,)
+        dlg_zero_err.close()
+
+        # showinfo 期间关窗：保存与扣分回调均已完成、不丢不抛 TclError
+        after_close_saved: list[tuple] = []
+        dlg_close_info = dlg_mod.PracticeChecksDialog(
+            headless_tk.widget(tcl_error=tcl_error),
+            show_deductions=True,
+            on_save_config=lambda d, dd, rm: after_close_saved.append((d, dd, rm)),
+        )
+        dlg_close_info.vars[cid1].set(False)
+        monkeypatch.setattr(
+            dlg_mod.messagebox, "showinfo", lambda *_a, **_k: dlg_close_info.close()
+        )
+        assert dlg_close_info.save() is True
+        assert len(after_close_saved) == 1 and not dlg_close_info.is_open()
+        assert load_practice_disabled_checks() == (cid0, cid1)
+
+        # 回滚本身抛 OSError 时明确弹错而非静默吞错
+        errors.clear()
+        save_practice_disabled_checks((cid0,))
+        dlg_rb_err = dlg_mod.PracticeChecksDialog(
+            headless_tk.widget(tcl_error=tcl_error),
+            show_deductions=True,
+            on_save_config=_raise_os_err,
+        )
+        orig_save = dlg_mod.save_practice_disabled_checks
+
+        def _fail_rollback(_ids):
+            raise OSError("只读介质")
+
+        monkeypatch.setattr(dlg_mod, "save_practice_disabled_checks", _fail_rollback)
+        dlg_rb_err.vars[cid1].set(False)
+        assert dlg_rb_err.save() is False
+        assert any("只读介质" in msg for msg in errors)
+        dlg_rb_err.close()
+
+        # 取消/直接关窗不写盘
+        monkeypatch.setattr(dlg_mod, "save_practice_disabled_checks", orig_save)
+        orig_save((cid0,))
+        dlg_cancel = dlg_mod.PracticeChecksDialog(
+            headless_tk.widget(tcl_error=tcl_error),
+            show_deductions=True,
+            on_save_config=lambda *_a: pytest.fail("取消不应触发保存回调"),
+        )
+        dlg_cancel.vars[cid2].set(False)
+        dlg_cancel.close()
+        assert load_practice_disabled_checks() == (cid0,)

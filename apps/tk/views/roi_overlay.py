@@ -334,10 +334,17 @@ class RoiOverlay:
             self._canvas.tag_lower(bg_id, text_id)
         self._canvas.tag_raise(_OVERLAY_TAG)
 
+    def _viewport_ready(self) -> bool:
+        return self._viewport.width > 1.0 and self._viewport.height > 1.0
+
     def on_press(self, x: float, y: float) -> bool:
         """处理画布左键按下；编辑开启时返回 True 并拦截旋转点击。"""
         if not self._editable:
             return False
+        if not self._viewport_ready():
+            self._drag_mode = None
+            self._did_drag = False
+            return True
         rect_px = roi_norm_to_canvas(self._roi_norm, self._viewport)
         self._drag_mode = hit_test_roi_handle(x, y, rect_px)
         self._drag_start_px = (float(x), float(y))
@@ -349,11 +356,10 @@ class RoiOverlay:
 
     def on_drag(self, x: float, y: float) -> None:
         """处理画布拖拽移动，实时刷新黄框预览。"""
-        if not self._editable or self._drag_mode is None:
+        if not self._editable or self._drag_mode is None or not self._viewport_ready():
             return
         if (
-            self._drag_mode == "create"
-            and not self._did_drag
+            not self._did_drag
             and math.hypot(x - self._drag_start_px[0], y - self._drag_start_px[1])
             < _CREATE_DRAG_MIN_PX
         ):
@@ -373,8 +379,15 @@ class RoiOverlay:
         """处理鼠标释放：完成编辑并在框体有效更新后触发 ``on_change``。"""
         if not self._editable or self._drag_mode is None:
             return False
-        self.on_drag(x, y)
-        changed = self._did_drag
+        if self._viewport_ready() and (
+            self._did_drag
+            or math.hypot(x - self._drag_start_px[0], y - self._drag_start_px[1])
+            >= _CREATE_DRAG_MIN_PX
+        ):
+            self.on_drag(x, y)
+        changed = self._did_drag and any(
+            abs(a - b) > 1e-9 for a, b in zip(self._roi_norm, self._drag_anchor_roi)
+        )
         self._drag_mode = None
         self._did_drag = False
         self.on_motion(x, y)
@@ -384,7 +397,7 @@ class RoiOverlay:
 
     def on_motion(self, x: float, y: float) -> None:
         """编辑模式下随悬停位置切换光标提示。"""
-        if not self._editable:
+        if not self._editable or not self._viewport_ready():
             return
         rect_px = roi_norm_to_canvas(self._roi_norm, self._viewport)
         mode = hit_test_roi_handle(x, y, rect_px)

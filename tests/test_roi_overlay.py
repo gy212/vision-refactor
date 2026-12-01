@@ -311,3 +311,70 @@ def test_preview_surface_roi_edit_vs_click_rotation_in_headless_tk(monkeypatch, 
         surface.set_roi_editable(False)
         canvas.bindings["<ButtonPress-1>"](SimpleNamespace(x=400, y=300))
         assert rotations == ["primary", "primary"]
+
+
+def test_p1_28_roi_zero_viewport_tap_guard_and_paused_frame_resize_redraw(monkeypatch, headless_tk):
+    with headless_tk.modules("apps.tk.views.roi_overlay", "apps.tk.views.preview_surface") as (
+        (roi_mod, prev_mod),
+        tcl_error,
+    ):
+        headless_tk.patch_widgets(prev_mod, tcl_error=tcl_error)
+        canvases: list[_FakeCanvas] = []
+        photos: list[tuple[int, int]] = []
+
+        def make_canvas(parent=None, **_kw):
+            c = _FakeCanvas(width=0, height=0)
+            canvases.append(c)
+            return c
+
+        monkeypatch.setattr(prev_mod, "Canvas", make_canvas)
+        monkeypatch.setattr(
+            prev_mod.ImageTk,
+            "PhotoImage",
+            lambda img, **_kw: photos.append((img.width, img.height))
+            or SimpleNamespace(width=img.width, height=img.height),
+        )
+
+        # 1) 零视口（未完成首次 <Configure>）拖拽完全拦截，绝不覆毁为 (0, 0, 0.05, 0.05)
+        changes: list[tuple[float, float, float, float]] = []
+        zero_canvas = _FakeCanvas(width=0, height=0)
+        ov0 = roi_mod.RoiOverlay(zero_canvas)
+        ov0.update_viewport((0, 0))
+        init_roi = (0.2, 0.2, 0.8, 0.8)
+        ov0.set_editable(True, init_roi, on_change=changes.append)
+        assert ov0.on_press(5, 5) is True  # 编辑态消费旋转点击，但禁止零视口拖拽改坐标
+        ov0.on_drag(40, 40)
+        ov0.on_release(40, 40)
+        assert ov0.roi_norm == init_roi and changes == []
+
+        # 2) 有效视口下：边角 (168, 128) / 框内 (400, 300) 原地轻点（移动 <4px）零坐标跳变、零回调
+        live_canvas = _FakeCanvas(width=800, height=600)
+        ov = roi_mod.RoiOverlay(live_canvas)
+        ov.update_viewport((800, 600), image_size=(800, 600))
+        ov.set_editable(True, (0.21, 0.2133, 0.8, 0.8), on_change=changes.append)
+        ov.on_press(168, 128)  # 对准 nw 角点附近原地松手
+        ov.on_drag(169, 128)
+        ov.on_release(169, 128)
+        ov.on_press(400, 300)  # 框内原地轻点
+        ov.on_release(400, 300)
+        assert ov.roi_norm == (0.21, 0.2133, 0.8, 0.8) and changes == []
+
+        # 3) PreviewSurface 停帧不再投喂新帧时，窗口缩窗 (<Configure>) 自动重缩放重绘缓存帧并对齐黄框
+        root = headless_tk.widget(tcl_error=tcl_error)
+        surface = prev_mod.PreviewSurface(root)
+        p_canvas = canvases[0]
+        p_canvas.width, p_canvas.height = 800, 600
+        p_canvas.bindings["<Configure>"](SimpleNamespace(width=800, height=600))
+        surface.show({"primary": np.zeros((450, 800, 3), dtype=np.uint8)}, {"primary": (800, 450)})
+        surface.set_roi_editable(True, (0.2, 0.2, 0.8, 0.8), show_readonly=True)
+        photos.clear()
+        p_canvas.width, p_canvas.height = 400, 300
+        p_canvas.bindings["<Configure>"](SimpleNamespace(width=400, height=300))
+        assert photos == [(400, 225)]
+        rect = next(
+            v
+            for v in p_canvas.items.values()
+            if v["kind"] == "rect" and v.get("tags") == "roi_overlay"
+        )
+        # 新视口：offset=(0, 37.5), w=400, h=225 -> y0 = 37.5 + 0.2*225 = 82.5, x0 = 80.0
+        assert rect["coords"] == pytest.approx((80.0, 82.5, 320.0, 217.5))

@@ -11,7 +11,7 @@ from typing import Any
 import numpy as np
 import pytest
 
-from core.evaluation import ACTIONS, ActionTemplateBinding, ExamScoringConfig
+from core.evaluation import ACTIONS, ExamScoringConfig
 from core.workflows import ExamCandidate, ExamResultRow, ExamSession
 
 from apps.tk.controllers.exam_rules import (
@@ -598,3 +598,194 @@ def test_recording_panel_manual_lock_disables_pool_buttons_and_record_dir(
         with pytest.raises(HeadlessTclError if tcl_error is HeadlessTclError else Exception):
             root.destroy()
             panel.record_dir_btn.delete(0)
+
+
+def test_p1_6_starting_state_persists_across_row_select_and_reset_workspace_clears_vars(
+    headless_tk: Any,
+) -> None:
+    assert exam_button_states(
+        "ready",
+        has_roster=True,
+        has_scorebook=False,
+        has_selected_row=False,
+        can_resume=False,
+        starting=True,
+    ) == {
+        "start": False,
+        "pause": False,
+        "resume": False,
+        "skip": False,
+        "force_finish": False,
+        "retest": False,
+        "abort": True,
+        "import_roster": False,
+        "edit_config": False,
+        "edit_roi": False,
+        "open_history": False,
+        "open_detail": False,
+        "export_excel": False,
+        "export_html": False,
+        "export_batch_html": False,
+    }
+    mod_names = (
+        "apps.tk.views.widgets",
+        "apps.tk.views.exam_workspace.setup_section",
+        "apps.tk.views.exam_workspace.run_section",
+        "apps.tk.views.exam_workspace.history_dialog",
+        "apps.tk.views.exam_workspace.panel",
+    )
+    with headless_tk.modules(*mod_names) as (loaded, tcl_error):
+        _w, _s, _r, _h, panel_mod = loaded
+        tree_cls = lambda master=None, **kw: _StatefulTreeview(master, tcl_error=tcl_error, **kw)
+        headless_tk.patch_widgets(
+            *loaded, tcl_error=tcl_error, ttk_overrides={"Treeview": tree_cls}
+        )
+        root = headless_tk.widget(tcl_error=tcl_error)
+        panel = panel_mod.ExamWorkspacePanel(root, root=root)
+        panel.set_rows(
+            [
+                ExamResultRow(
+                    candidate=ExamCandidate(1, "S1", "张三"),
+                    status="completed",
+                    is_scoring_row=True,
+                )
+            ]
+        )
+        panel.set_session_banner("场次：进行中")
+        panel.setup.validation_var.set("配置待完善：测试提示")
+        panel.set_phase("ready", has_scorebook=False, starting=True)
+        assert str(panel.run.buttons["abort"].cget("state")) == "normal"
+        assert str(panel.run.buttons["start"].cget("state")) == "disabled"
+        # 启动等待期选中任意行触发 refresh_buttons() 不得解锁互斥按钮
+        panel.select_row("S1#1@1")
+        assert str(panel.run.buttons["abort"].cget("state")) == "normal"
+        assert str(panel.run.buttons["start"].cget("state")) == "disabled"
+        assert str(panel.run.buttons["import_roster"].cget("state")) == "disabled"
+        # reset_workspace() 全量清零旧场次横幅/阶段/校验文案并退出 starting
+        panel.reset_workspace()
+        assert panel.session_banner_var.get() == "场次：未开始（可先配置考题并导入名单）"
+        assert panel.setup.validation_var.get() == ""
+        assert panel.run.phase_var.get() == "阶段：未开始"
+        assert panel.run.current_var.get() == "当前考生：—"
+        assert "—" in panel.run.next_var.get()
+        assert str(panel.run.buttons["abort"].cget("state")) == "disabled"
+
+
+def test_p1_7_history_dialog_ssot_bom_superseded_aborted_and_xlsx_only(
+    headless_tk: Any, tmp_path: Path
+) -> None:
+    from core.workflows import list_exam_sessions
+
+    bom_dir = tmp_path / "exam_20261201_bom"
+    bom_dir.mkdir()
+    (bom_dir / "exam_session.json").write_text(
+        json.dumps(
+            {
+                "schemaVersion": 1,
+                "run_id": "exam_20261201_bom",
+                "updated_at": "2026-12-01 12:00",
+                "phase": "aborted",
+                "exam_config": {"scoring_mode": "rules_only"},
+                "rows": [
+                    {
+                        "row_id": "S1#1@1",
+                        "candidate": {"order": 1, "student_id": "S1", "name": "张三"},
+                        "status": "superseded",
+                    },
+                    {
+                        "row_id": "S1#1@2",
+                        "candidate": {"order": 1, "student_id": "S1", "name": "张三"},
+                        "status": "completed",
+                    },
+                ],
+                "pending_queue": [],
+            }
+        ),
+        encoding="utf-8-sig",
+    )
+    xlsx_dir = tmp_path / "exam_20261201_xlsx"
+    xlsx_dir.mkdir()
+    (xlsx_dir / "成绩汇总.xlsx").write_bytes(b"placeholder")
+    l5_entries = {str(e.run_dir): e for e in list_exam_sessions(tmp_path)}
+    with headless_tk.modules(
+        "apps.tk.views.widgets", "apps.tk.views.exam_workspace.history_dialog"
+    ) as (
+        loaded,
+        _tcl_error,
+    ):
+        hist_mod = loaded[1]
+        for run_dir in (bom_dir, xlsx_dir):
+            view_entry = hist_mod.inspect_session_dir(run_dir)
+            l5_entry = hist_mod.coerce_history_entry(l5_entries[str(run_dir)])
+            assert view_entry is not None
+            assert (
+                view_entry.run_id,
+                view_entry.status_text,
+                view_entry.progress_text,
+                view_entry.can_resume,
+            ) == (
+                l5_entry.run_id,
+                l5_entry.status_text,
+                l5_entry.progress_text,
+                l5_entry.can_resume,
+            )
+        bom_entry = hist_mod.inspect_session_dir(bom_dir)
+        assert bom_entry is not None
+        assert (bom_entry.progress_text, bom_entry.can_resume) == ("1/1", False)
+
+
+def test_p1_28_setup_section_nan_weights_locked_binding_and_compact_rows(
+    monkeypatch: pytest.MonkeyPatch, headless_tk: Any, tmp_path: Path
+) -> None:
+    tpl = tmp_path / "ok.npz"
+    np.savez_compressed(
+        tpl,
+        features=np.zeros((6, 22, 2), np.float32),
+        meta=np.array({"pose_variant": "heavy", "feature_layout": "pose33_v3"}, dtype=object),
+    )
+    with headless_tk.modules(
+        "apps.tk.views.widgets", "apps.tk.views.exam_workspace.setup_section"
+    ) as (
+        loaded,
+        tcl_error,
+    ):
+        headless_tk.patch_widgets(*loaded, tcl_error=tcl_error)
+        setup_mod = loaded[1]
+        root = headless_tk.widget(tcl_error=tcl_error)
+        sec = setup_mod.ExamSetupSection(root, root=root)
+        sec.set_config(
+            ExamScoringConfig(
+                actions=("stance",), scoring_mode="hybrid", similarity_weight=0.4, rule_weight=0.6
+            )
+        )
+
+        # 1) nan / inf 权重保持原值，绝不跳成 100% / 0%
+        sec.set_similarity_percent(float("nan"))
+        sec.set_rule_percent(float("inf"))
+        cfg = sec.get_config()
+        assert (cfg.similarity_weight, cfg.rule_weight) == pytest.approx((0.4, 0.6))
+
+        # 2) bind_template_path 透传回调结果并守卫锁态
+        assert sec.bind_template_path("stance", "front", tpl) is True
+        sec.connect(on_bind_template=lambda *_a: False)
+        assert sec.bind_template_path("stance", "front", tpl) is False
+        sec.connect(on_bind_template=lambda *_a: True)
+        sec.set_config_locked(True)
+        assert sec.bind_template_path("stance", "front", tpl) is False
+        sec.set_config_locked(False)
+        monkeypatch.setattr(
+            setup_mod.filedialog,
+            "askopenfilename",
+            lambda **_k: sec.set_config_locked(True) or str(tpl),
+        )
+        called: list[str] = []
+        sec.connect(on_bind_template=lambda a, _v, _p: called.append(a) or True)
+        sec.binding_rows["stance"]["front_btn"].command()
+        assert called == []
+
+        # 3) 两行紧凑模板行结构（标题行 + 控件行，且每视图宽度 <= 8/5/2 字符）
+        row_info = sec.binding_rows["stance"]
+        assert (
+            int(row_info["front_btn"].cget("width")) <= 6
+            and int(row_info["side_clear_btn"].cget("width")) <= 3
+        )

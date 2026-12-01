@@ -5,10 +5,11 @@ from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
-import json
 from pathlib import Path
 from tkinter import StringVar, Toplevel, filedialog, messagebox, ttk
 from typing import Any
+
+from core.workflows import list_exam_sessions, summarize_exam_session
 
 from apps.tk.controllers.exam_rules import phase_label, scoring_mode_label
 from apps.tk.views.widgets import focus_window, window_exists
@@ -104,67 +105,19 @@ def format_history_session_row(item: Any) -> tuple[str, str, str, str, str, str]
     )
 
 
-def inspect_session_dir(directory: Path | str) -> HistorySessionEntry:
-    """从手动选择的场次目录读取 ``exam_session.json`` 或成绩表元数据以构建条目。"""
-    run_dir = Path(directory)
-    session_file = run_dir / "exam_session.json"
-    if session_file.is_file():
-        try:
-            data = json.loads(session_file.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            data = {}
-        if isinstance(data, Mapping):
-            rows = data.get("rows") if isinstance(data.get("rows"), list) else []
-            pending = (
-                data.get("pending_queue") if isinstance(data.get("pending_queue"), list) else []
-            )
-            done = sum(
-                1
-                for r in rows
-                if isinstance(r, Mapping)
-                and r.get("status") in {"completed", "skipped", "failed", "superseded"}
-            )
-            cfg = data.get("exam_config") if isinstance(data.get("exam_config"), Mapping) else {}
-            phase = str(data.get("phase") or "")
-            can_resume = (
-                bool(data.get("can_resume"))
-                or bool(pending)
-                or phase in {"aborted", "paused", "ready"}
-            )
-            return coerce_history_entry(
-                {
-                    "run_dir": str(run_dir),
-                    "run_id": str(data.get("run_id") or run_dir.name),
-                    "updated_at": str(
-                        data.get("updated_at") or data.get("created_at") or run_dir.name
-                    ),
-                    "scoring_mode": str(cfg.get("scoring_mode") or ""),
-                    "completed_count": done,
-                    "total_count": len(rows),
-                    "phase": phase,
-                    "can_resume": can_resume,
-                }
-            )
-    return HistorySessionEntry(
-        run_dir=run_dir,
-        run_id=run_dir.name,
-        timestamp_text=run_dir.name,
-        scoring_mode_label="—",
-        progress_text="—",
-        status_text="历史场次",
-        can_resume=False,
-    )
+def inspect_session_dir(
+    directory: Path | str,
+    *,
+    summarizer: Callable[[Path | str], Any] = summarize_exam_session,
+) -> HistorySessionEntry:
+    """复用 L5 单源摘要函数读取历史场次目录并适配为弹窗条目。"""
+    return coerce_history_entry(summarizer(Path(directory)))
 
 
 def _default_session_fetcher(record_dir: Path | None) -> list[Any]:
     if record_dir is None:
         return []
-    import core.workflows as workflows_pkg
-
-    list_fn = getattr(workflows_pkg, "list_exam_sessions", None)
-    if callable(list_fn):
-        return list(list_fn(record_dir))
-    return []
+    return list(list_exam_sessions(record_dir))
 
 
 class ExamHistoryDialog:
@@ -178,6 +131,7 @@ class ExamHistoryDialog:
         record_dir: Path | None = None,
         on_open_review: Callable[[Path], None] | None = None,
         on_resume: Callable[[Path], None] | None = None,
+        summarize_session: Callable[[Path | str], Any] | None = None,
     ) -> None:
         self._win = Toplevel(parent)
         self._win.title("打开历史考试场次")
@@ -187,6 +141,7 @@ class ExamHistoryDialog:
         self._record_dir = Path(record_dir) if record_dir is not None else None
         self._on_open_review = on_open_review
         self._on_resume = on_resume
+        self._summarize_session = summarize_session or summarize_exam_session
         self._entries: list[HistorySessionEntry] = []
         self._entry_by_iid: dict[str, HistorySessionEntry] = {}
 
@@ -340,7 +295,7 @@ class ExamHistoryDialog:
                 parent=self._win,
             )
             return None
-        entry = inspect_session_dir(target)
+        entry = inspect_session_dir(target, summarizer=self._summarize_session)
         self._entries = [entry, *[e for e in self._entries if e.run_dir != entry.run_dir]]
         self._render_entries()
         self.tree.selection_set("session_0")

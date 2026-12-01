@@ -111,9 +111,12 @@ class RecordingController:
     def start_segment(
         self, payload: dict, on_confirm: Callable[[SegmentRef, str | None], None]
     ) -> Any:
-        exam_cfg = payload.get("exam_config") or self.exam_config
+        exam_meta = payload.get("exam")
+        exam_cfg = (
+            (payload.get("exam_config") or self.exam_config) if exam_meta is not None else None
+        )
         return self.begin(
-            SegmentIntent(exam=payload.get("exam"), exam_config=exam_cfg), on_confirm=on_confirm
+            SegmentIntent(exam=exam_meta, exam_config=exam_cfg), on_confirm=on_confirm
         )
 
     def pause_segment(self) -> None:

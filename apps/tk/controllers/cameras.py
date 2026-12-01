@@ -176,11 +176,17 @@ class CameraController:
         return "" if label == NO_SECOND_CAMERA else label
 
     def dual_selection_problem(self, role_label: str = "学生练习") -> str | None:
-        """练习或考试需要正/侧双摄；返回缺少的选择，齐全返回 None。"""
-        if not self.secondary_label():
+        """练习或考试需要正/侧双摄；返回缺少或冲突的选择，齐全返回 None。"""
+        sec = self.secondary_label()
+        if not sec:
             return f"{role_label}需要正/侧双摄像头，请选择第二摄像头（侧面）。"
-        if not (self.view.camera_choice.get() or "").strip():
+        pri = (self.view.camera_choice.get() or "").strip()
+        if not pri:
             return "请选择第一摄像头（正面）。"
+        pri_idx = self.index_for(pri)
+        sec_idx = self.index_for(sec)
+        if pri == sec or (pri_idx is not None and pri_idx == sec_idx):
+            return f"{role_label}需要两个不同的摄像头，第一与第二摄像头不能同选「{pri}」。"
         return None
 
     def selected_indices(self) -> tuple[int | None, int | None]:
