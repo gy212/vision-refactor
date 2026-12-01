@@ -497,9 +497,12 @@ def test_p1_19_registry_replaces_and_unregisters_old_detached_book(tmp_path) -> 
 
     reg = ScorebookRegistry()
     reg.mount(b1, run_id="r1")
+    assert reg.has_run_id("r1") is True
+    assert reg.has_run_id("missing") is False
     reg.detach(b1)
     assert reg.has_detached is True
     assert reg.has_processing is True
+    assert reg.has_run_id("r1") is True
 
     b2 = ExamScorebook(path=tmp_path / "b2" / "成绩汇总.xlsx")
     b2.restore_rows([ExamResultRow(candidate=c2, status="completed", segment_id="s2")], run_id="r1")
@@ -510,6 +513,7 @@ def test_p1_19_registry_replaces_and_unregisters_old_detached_book(tmp_path) -> 
     )  # type: ignore[method-assign]
 
     reg.register("r1", b2)
+    assert reg.has_run_id("r1") is True
     assert closed_books == ["b1:False"]
     assert reg.has_detached is False
     assert reg.has_processing is False
@@ -522,6 +526,7 @@ def test_p1_19_registry_replaces_and_unregisters_old_detached_book(tmp_path) -> 
 
     removed = reg.unregister("r1")
     assert removed is b2
+    assert reg.has_run_id("r1") is False
     assert "b2:True" in closed_books
     assert (
         reg.apply(

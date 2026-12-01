@@ -231,6 +231,11 @@ class ScorebookRegistry:
         with self._lock:
             return bool(self._detached)
 
+    def has_run_id(self, run_id: str) -> bool:
+        """判断指定 ``run_id`` 是否已登记在台账注册表中（线程安全）。"""
+        with self._lock:
+            return str(run_id) in self._by_run
+
     @property
     def has_processing(self) -> bool:
         with self._lock:

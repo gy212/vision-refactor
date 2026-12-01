@@ -9,7 +9,6 @@ import logging
 from pathlib import Path
 import time
 from typing import Any, Protocol
-from weakref import WeakKeyDictionary
 
 from core.foundation import EXAM_ROI, EXAM_ROI_ROTATE, PreferenceStore
 from core.workflows import (
@@ -32,7 +31,6 @@ from apps.tk.controllers.exam_rules import (
 from apps.tk.controllers.session_config import load_aligned_shared_roi
 
 _logger = logging.getLogger(__name__)
-_KNOWN_RUN_IDS: WeakKeyDictionary[Any, set[str]] = WeakKeyDictionary()
 
 
 class ExamHost(Protocol):
@@ -117,42 +115,24 @@ def persist_exam_snapshot(
         )
     except Exception:
         _logger.warning("保存考试场次快照失败：%s", run_dir, exc_info=True)
+        return last_sig
     return sig
 
 
-def _tracked_ids(host: Any) -> set[str]:
-    registry = getattr(host, "exam_scorebooks", None)
-    if registry is None:
-        return set()
-    try:
-        return _KNOWN_RUN_IDS.setdefault(registry, set())
-    except TypeError:
-        return set()
-
-
-def remember_run_id(host: Any, run_id: str) -> None:
-    """记录已在宿主台账登记表中出现过的 ``run_id``，避免同秒开新场碰撞。"""
-    if run_id:
-        _tracked_ids(host).add(str(run_id))
-
-
 def allocate_unique_run_id(host: Any, *, preferred: str = "") -> str:
-    """生成不与 ``record_dir`` 既有目录及已知台账冲突的新 ``run_id``。"""
-    registry = getattr(host, "exam_scorebooks", None)
-    has_fn = getattr(registry, "has_run_id", None)
-    record_dir = Path(host.exam_record_dir()) if hasattr(host, "exam_record_dir") else Path(".")
+    """生成不与 ``record_dir`` 既有目录及台账登记表冲突的新 ``run_id``。"""
+    registry = host.exam_scorebooks
+    record_dir = Path(host.exam_record_dir())
     return next_available_run_id(
         record_dir,
         preferred=preferred,
-        taken_ids=_tracked_ids(host),
-        is_taken=has_fn if callable(has_fn) else None,
+        is_taken=lambda candidate: bool(registry.has_run_id(candidate)),
     )
 
 
 def mount_loaded_scorebook(host: Any, loaded: Any) -> None:
     """纯内存挂载历史场次台账并登记其 ``run_id``，零隐式写盘。"""
     host.exam_scorebooks.mount(loaded.scorebook, run_id=loaded.run_id)
-    remember_run_id(host, str(loaded.run_id or _scorebook_run_id(loaded.scorebook)))
 
 
 def ensure_exam_scorebook(
@@ -189,7 +169,6 @@ def ensure_exam_scorebook(
             scorebook.exam_config = exam_config_to_dict(exam_config)
     session.rows = scorebook.rows
     host.exam_scorebooks.register(resolved_id, scorebook)
-    remember_run_id(host, resolved_id)
     return scorebook, run_dir, resolved_id
 
 
@@ -214,7 +193,6 @@ def hand_over_scorebook(host: Any, scorebook: Any) -> None:
     """有后台评分行时冲刷并移交托管；否则由 ``close(flush=True)`` 按脏终刷并注销。"""
     rid = _scorebook_run_id(scorebook)
     if any(row.status == "processing" for row in scorebook.rows):
-        remember_run_id(host, rid)
         run_cleanup("scorebook_flush", scorebook.flush)
         host.exam_scorebooks.detach(scorebook)
         return

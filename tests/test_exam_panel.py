@@ -204,7 +204,8 @@ def test_replacing_roster_hands_processing_scorebook_to_registry() -> None:
     registered = []
     lifecycle: list = []
     controller = _controller(
-        lifecycle=lifecycle, exam_scorebooks=SimpleNamespace(detach=registered.append)
+        lifecycle=lifecycle,
+        exam_scorebooks=SimpleNamespace(detach=registered.append, has_run_id=lambda _rid: False),
     )
     controller.scorebook = book
     controller.run_dir = Path("old-run")

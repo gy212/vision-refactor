@@ -21,6 +21,7 @@ from core.live import LiveControls
 from core.workflows import (
     ExamCandidate,
     ExamScorebook,
+    ExamSession,
     ExamSessionConfig,
     ModeManager,
     ScorebookRegistry,
@@ -484,3 +485,236 @@ def test_mounted_history_locks_setup_and_import_roster_restores_global_draft(
         ep.replace_roster([ExamCandidate(1, "N1", "新甲")])
         assert env.ws_panel.setup.selected_actions() == ("front_straight",)
         assert ep.session.config.min_record_s == pytest.approx(3.0)
+
+
+def test_registry_has_run_id_prevents_collision_without_local_dir(tmp_path: Path) -> None:
+    """[R3 P1-1] ScorebookRegistry 已登记但当前 record_dir 无同名目录时，新场分配避开并保持旧台账存活回填。"""
+    from apps.tk.controllers.exam_snapshot import allocate_unique_run_id, ensure_exam_scorebook
+
+    cfg = ExamScoringConfig(actions=("stance",), scoring_mode="rules_only")
+    record_dir = tmp_path / "recordings"
+    record_dir.mkdir(parents=True, exist_ok=True)
+    archived_dir = tmp_path / "archived_elsewhere" / "exam_20261201_120000"
+    archived_dir.mkdir(parents=True, exist_ok=True)
+
+    existing_book = ExamScorebook(
+        path=archived_dir / "成绩汇总.xlsx",
+        run_dir=archived_dir,
+        exam_config=cfg,
+        run_id="20261201_120000",
+    )
+    existing_book.load_candidates([ExamCandidate(1, "OLD1", "旧生甲")])
+    existing_book.bind_segment(
+        existing_book.rows[0], segment_id="seg_old", segment_dir=str(archived_dir)
+    )
+    existing_book.update_row(existing_book.rows[0], status="processing")
+
+    close_calls: list[bool] = []
+    orig_close = existing_book.close
+
+    def _spy_close(*, flush: bool = True) -> None:
+        close_calls.append(bool(flush))
+        orig_close(flush=flush)
+
+    existing_book.close = _spy_close  # type: ignore[method-assign]
+
+    reg = ScorebookRegistry()
+    reg.register("20261201_120000", existing_book)
+    reg.detach(existing_book)
+    assert reg.has_run_id("20261201_120000") is True
+    assert reg.has_run_id("20261201_120000_2") is False
+    assert not (record_dir / "exam_20261201_120000").exists()
+
+    # 负向契约：缺失 has_run_id 公开契约的伪登记表立即快速失败，不再静默绕过
+    bad_host = SimpleNamespace(
+        exam_scorebooks=SimpleNamespace(detach=lambda _b: None),
+        exam_record_dir=lambda: record_dir,
+    )
+    with pytest.raises(AttributeError):
+        allocate_unique_run_id(bad_host, preferred="20261201_120000")
+
+    host = SimpleNamespace(exam_scorebooks=reg, exam_record_dir=lambda: record_dir)
+    allocated = allocate_unique_run_id(host, preferred="20261201_120000")
+    assert allocated == "20261201_120000_2"
+
+    new_session = ExamSession()
+    new_session.load_roster([ExamCandidate(1, "NEW1", "新生乙")])
+    new_book, new_dir, resolved_id = ensure_exam_scorebook(
+        host,
+        new_session,
+        None,
+        None,
+        cfg,
+        run_id="20261201_120000",
+    )
+    assert resolved_id == "20261201_120000_2"
+    assert new_dir == record_dir / "exam_20261201_120000_2"
+    assert new_book is not existing_book
+    assert close_calls == []
+    assert reg.has_detached is True
+    assert reg.has_run_id("20261201_120000") is True
+    assert reg.has_run_id("20261201_120000_2") is True
+
+    applied = reg.apply(
+        SimpleNamespace(
+            segment_id="seg_old",
+            exam_run_id="20261201_120000",
+            status="completed",
+            combined_percent=91,
+            front_score=None,
+            side_score=None,
+            exam_scoring={
+                "scoring_mode": "rules_only",
+                "combined_score": 0.91,
+                "combined_percent": 91,
+                "actions": [],
+            },
+            action_scores=(),
+        )
+    )
+    assert applied == (existing_book, existing_book.rows[0])
+    assert existing_book.rows[0].status == "completed"
+    assert existing_book.rows[0].combined_percent == 91
+    assert existing_book.write_error is None
+
+    reg.close_all()
+    assert reg.has_run_id("20261201_120000") is False
+
+
+def test_mid_exam_abort_and_window_close_persist_aborted_phase_with_force_false(
+    monkeypatch: pytest.MonkeyPatch, headless_tk: Any, tmp_path: Path
+) -> None:
+    """[R3 P1-2] 正常考中中止退出与主窗关闭在 is_dirty=False 且 force=False 下均成功落盘 phase='aborted'。"""
+    with _lifecycle_stack(monkeypatch, headless_tk, tmp_path) as env:
+        cfg = ExamScoringConfig(actions=("stance",), scoring_mode="rules_only")
+
+        # 1) 考中退出工作台：_teardown(abort_running=True) + persist_session(force=False)
+        env.host.open()
+        ep1 = env.host.exam_panel
+        ep1.replace_roster([ExamCandidate(1, "A1", "甲")])
+        env.ws_panel.setup.set_config(cfg)
+        ep1.view.on_start(override_config=cfg)
+        assert ep1.session.phase == "calling"
+        book1, run_dir1 = ep1.scorebook, ep1.run_dir
+        book1.flush()
+        assert book1.is_dirty is False
+        assert (
+            json.loads((run_dir1 / "exam_session.json").read_text(encoding="utf-8"))["phase"]
+            == "calling"
+        )
+
+        ep1.close()
+        assert (
+            json.loads((run_dir1 / "exam_session.json").read_text(encoding="utf-8"))["phase"]
+            == "aborted"
+        )
+
+        # 2) 考中主窗关窗：prepare_for_app_close() -> _teardown(abort_running=False) + force=False
+        env.host.open()
+        ep2 = env.host.exam_panel
+        ep2.replace_roster([ExamCandidate(1, "B1", "乙")])
+        env.ws_panel.setup.set_config(cfg)
+        ep2.view.on_start(override_config=cfg)
+        assert ep2.session.phase == "calling"
+        book2, run_dir2 = ep2.scorebook, ep2.run_dir
+        book2.flush()
+        assert book2.is_dirty is False
+
+        env.host.prepare_for_app_close()
+        env.host.exam_scorebooks.close_all()
+        assert (
+            json.loads((run_dir2 / "exam_session.json").read_text(encoding="utf-8"))["phase"]
+            == "aborted"
+        )
+
+
+def test_persist_exam_snapshot_keeps_last_sig_on_write_error_and_recovers_on_teardown(
+    monkeypatch: pytest.MonkeyPatch, headless_tk: Any, tmp_path: Path
+) -> None:
+    """[R3 P1-2] 写盘瞬时 PermissionError 时保留 last_sig，锁解除后退场重试成功落盘 phase='aborted'。"""
+    import core.workflows.exam.records as records_mod
+    from apps.tk.controllers.exam_snapshot import persist_exam_snapshot
+
+    cfg = ExamScoringConfig(actions=("stance",), scoring_mode="rules_only")
+    orig_atomic_write = records_mod.atomic_write_json
+    locked = [False]
+
+    def _flaky_write(path: Path, payload: Any, **kw: Any) -> Path:
+        if locked[0] and Path(path).name == "exam_session.json":
+            raise PermissionError("antivirus lock")
+        return orig_atomic_write(path, payload, **kw)
+
+    monkeypatch.setattr(records_mod, "atomic_write_json", _flaky_write)
+
+    # 1) 快照与签名契约验证：calling 落盘后（is_dirty=False），aborted 遇锁返回 last_sig，解锁后 force=False+close(flush=True) 更新磁盘
+    snap_dir = tmp_path / "exam_direct_retry"
+    snap_dir.mkdir(parents=True, exist_ok=True)
+    cands = [ExamCandidate(1, "S1", "甲"), ExamCandidate(2, "S2", "乙")]
+    book = ExamScorebook(
+        path=snap_dir / "成绩汇总.xlsx",
+        run_dir=snap_dir,
+        exam_config=cfg,
+        roster=cands,
+        run_id="direct_retry",
+    )
+    book.load_candidates(cands)
+    sess = ExamSession()
+    sess.load_roster(cands)
+    sess.rows = book.rows
+    sess.run_id = "direct_retry"
+    sess.phase = "calling"
+
+    sig_calling = persist_exam_snapshot(snap_dir, book, sess, exam_config=cfg, force=True)
+    assert sig_calling is not None and sig_calling[0] == "calling"
+    book.flush()
+    assert book.is_dirty is False
+
+    sess.phase = "aborted"
+    locked[0] = True
+    sig_after_err = persist_exam_snapshot(
+        snap_dir, book, sess, exam_config=cfg, last_sig=sig_calling, force=False
+    )
+    assert sig_after_err == sig_calling and sig_after_err[0] == "calling"
+    assert (
+        json.loads((snap_dir / "exam_session.json").read_text(encoding="utf-8"))["phase"]
+        == "calling"
+    )
+
+    locked[0] = False
+    sig_final = persist_exam_snapshot(
+        snap_dir, book, sess, exam_config=cfg, last_sig=sig_after_err, force=False
+    )
+    book.close(flush=True)
+    assert sig_final is not None and sig_final[0] == "aborted"
+    assert (
+        json.loads((snap_dir / "exam_session.json").read_text(encoding="utf-8"))["phase"]
+        == "aborted"
+    )
+
+    # 2) 控制器全生命周期验证：abort_exam 遇瞬时锁失败后，后续 close() 退场仍能重试落盘 aborted
+    with _lifecycle_stack(monkeypatch, headless_tk, tmp_path / "ctrl") as env:
+        env.host.open()
+        ep = env.host.exam_panel
+        ep.replace_roster([ExamCandidate(1, "C1", "丙")])
+        env.ws_panel.setup.set_config(cfg)
+        ep.view.on_start(override_config=cfg)
+        ctrl_book, ctrl_dir = ep.scorebook, ep.run_dir
+        assert ep.session.phase == "calling"
+        ctrl_book.flush()
+        assert ctrl_book.is_dirty is False
+
+        locked[0] = True
+        ep.event("abort_exam")
+        assert ep.session.phase == "aborted"
+        assert ctrl_book.is_dirty is False
+        assert (
+            json.loads((ctrl_dir / "exam_session.json").read_text(encoding="utf-8"))["phase"]
+            == "calling"
+        )
+
+        locked[0] = False
+        ep.close()
+        assert (
+            json.loads((ctrl_dir / "exam_session.json").read_text(encoding="utf-8"))["phase"]
+            == "aborted"
+        )
