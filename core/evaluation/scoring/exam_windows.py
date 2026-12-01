@@ -3,12 +3,15 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
+import math
 from pathlib import Path
 from threading import Event
 from typing import Any
 
 from core.evaluation.scoring.exam_targets import call_compare
+from core.media import DEFAULT_FPS, VideoOpenError, probe_video
+from core.pose.extract import current_pose_cache, file_cache_key
 from core.pose.raw_series import Pose33RawSeries, slice_pose_raw_series
 
 
@@ -26,24 +29,37 @@ def _partition_view_subwindows(
     anchors: list[tuple[int, int] | None],
     n_frames: int,
 ) -> tuple[dict[str, tuple[int, int]], bool]:
-    """按模板定位锚点或顺序等分区间，返回互不重叠的动作帧子窗及是否发生重叠碰撞。"""
+    """按真实时间序模板锚点或顺序等分区间，返回互不重叠的动作帧子窗及是否发生重叠碰撞。"""
     if n_frames <= 0 or not actions:
         return {}, False
     last = n_frames - 1
     k = len(actions)
-    ordered = all(a is not None for a in anchors) and all(
-        anchors[i - 1][1] < anchors[i][0]  # type: ignore[index]
-        for i in range(1, k)
-    )
-    if ordered:
-        resolved: list[tuple[int, int]] = [a for a in anchors if a is not None]
-        mids = [(resolved[i - 1][1] + resolved[i][0]) // 2 for i in range(1, k)]
-        bounds: dict[str, tuple[int, int]] = {}
-        for i, act in enumerate(actions):
-            lo = 0 if i == 0 else mids[i - 1] + 1
-            hi = last if i == k - 1 else mids[i]
-            bounds[act] = (max(0, min(lo, resolved[i][0])), min(last, max(hi, resolved[i][1])))
-        return bounds, False
+    if len(anchors) == k and all(a is not None for a in anchors):
+        timed: list[tuple[int, int, int, str]] = []
+        for idx, (act, anchor) in enumerate(zip(actions, anchors)):
+            assert anchor is not None
+            s = max(0, min(last, int(anchor[0])))
+            e = max(s, min(last, int(anchor[1])))
+            timed.append((s, e, idx, act))
+        timed.sort()
+        if all(prev[1] <= nxt[0] for prev, nxt in zip(timed, timed[1:])):
+            bounds: dict[str, tuple[int, int]] = {}
+            lo = 0
+            for j, (_s, e, _idx, act) in enumerate(timed):
+                if j == k - 1:
+                    bounds[act] = (min(lo, last), last)
+                    break
+                next_s = timed[j + 1][0]
+                split = (e + next_s + 1) // 2
+                if n_frames >= k:
+                    split = max(lo + 1, min(last - (k - 2 - j), split))
+                    hi = split - 1
+                else:
+                    split = max(lo, min(last, split))
+                    hi = min(last, max(lo, split - 1))
+                bounds[act] = (lo, hi)
+                lo = split
+            return {act: bounds[act] for act in actions}, False
     bounds = {}
     for i, act in enumerate(actions):
         lo = (i * n_frames) // k
@@ -52,25 +68,103 @@ def _partition_view_subwindows(
     return bounds, True
 
 
+def _valid_fps(value: Any) -> float | None:
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        fps = float(value)
+        if math.isfinite(fps) and fps > 0:
+            return fps
+    return None
+
+
+def _cached_view_shape(video: Path | None) -> tuple[int, float] | None:
+    if video is None:
+        return None
+    store = current_pose_cache()
+    if not store:
+        return None
+    file_key = file_cache_key(video)
+    for key, entries in store.items():
+        if not key or key[0] != file_key:
+            continue
+        for cached_end, reached_eof, seq in entries:
+            if (
+                (reached_eof or cached_end is None)
+                and hasattr(seq, "landmarks")
+                and len(seq.landmarks) > 0
+            ):
+                fps = _valid_fps(getattr(seq.meta, "fps", None)) or DEFAULT_FPS
+                return len(seq.landmarks), fps
+    return None
+
+
+def _resolve_view_shape(
+    raw: Any,
+    video: Path | None,
+    matches: Mapping[str, Any],
+) -> tuple[int, float] | None:
+    if raw is not None and hasattr(raw, "landmarks") and len(raw.landmarks) > 0:
+        fps = _valid_fps(getattr(raw, "meta", {}).get("fps")) or DEFAULT_FPS
+        return len(raw.landmarks), fps
+    fps_hint = next(
+        (fps for m in matches.values() if (fps := _valid_fps(getattr(m, "fps", None))) is not None),
+        None,
+    )
+    if video is not None:
+        try:
+            meta = probe_video(video)
+        except VideoOpenError:
+            meta = None
+        if meta is not None and meta.frame_count > 0:
+            return int(meta.frame_count), fps_hint or _valid_fps(meta.fps) or DEFAULT_FPS
+        cached = _cached_view_shape(video)
+        if cached is not None:
+            return cached[0], fps_hint or cached[1]
+    return None
+
+
+def clamp_detail_to_subwindow(
+    start_frame: int, end_frame: int, detail: Mapping[str, Any]
+) -> tuple[int, int]:
+    """多动作连打下将规则切片窗口严格钳制到动作独占子窗 ``[sub_start, sub_end]`` 内。"""
+    sub_s_raw = detail.get("sub_start")
+    sub_e_raw = detail.get("sub_end")
+    if sub_s_raw is None or sub_e_raw is None:
+        return start_frame, end_frame
+    sub_s = max(0, int(sub_s_raw))
+    sub_e = max(sub_s, int(sub_e_raw))
+    d_start, d_end = int(detail["start"]), int(detail["end"])
+    d_lo, d_hi = (d_start, d_end) if d_start <= d_end else (d_end, d_start)
+    if d_hi < sub_s or d_lo > sub_e:
+        return sub_s, sub_e
+    clamped_s = max(sub_s, min(sub_e, start_frame))
+    clamped_e = max(clamped_s, min(sub_e, end_frame))
+    return clamped_s, clamped_e
+
+
 def compute_multi_action_subwindows(
     actions: Sequence[str],
     front_matches: dict[str, Any],
     side_matches: dict[str, Any],
     front_raw: Any,
     side_raw: Any,
+    *,
+    front_video: Path | None = None,
+    side_video: Path | None = None,
 ) -> tuple[dict[str, tuple[int, int]], dict[str, tuple[int, int]], bool, bool]:
     """为多动作连打分别推导正/侧互不重叠动作子窗，供逐次切次与规则切片隔离。"""
+    front_shape = _resolve_view_shape(front_raw, front_video, front_matches)
+    side_shape = _resolve_view_shape(side_raw, side_video, side_matches)
 
     def _for_view(
-        primary: dict[str, Any], partner: dict[str, Any], own_raw: Any, partner_raw: Any
+        primary: dict[str, Any],
+        partner: dict[str, Any],
+        own_shape: tuple[int, float] | None,
+        partner_shape: tuple[int, float] | None,
     ) -> tuple[dict[str, tuple[int, int]], bool]:
-        if own_raw is None or not hasattr(own_raw, "landmarks") or len(own_raw.landmarks) <= 0:
+        if own_shape is None or own_shape[0] <= 0:
             return {}, False
-        n_frames = len(own_raw.landmarks)
-        own_fps = float(own_raw.meta.get("fps") or 30.0)
-        partner_fps = (
-            float(partner_raw.meta.get("fps") or 30.0) if partner_raw is not None else None
-        )
+        n_frames, own_fps = own_shape
+        partner_fps = partner_shape[1] if partner_shape is not None else None
         anchors: list[tuple[int, int] | None] = []
         for act in actions:
             if act in primary:
@@ -100,8 +194,8 @@ def compute_multi_action_subwindows(
                 anchors.append(None)
         return _partition_view_subwindows(actions, anchors, n_frames)
 
-    side_wins, side_collided = _for_view(side_matches, front_matches, side_raw, front_raw)
-    front_wins, front_collided = _for_view(front_matches, side_matches, front_raw, side_raw)
+    side_wins, side_collided = _for_view(side_matches, front_matches, side_shape, front_shape)
+    front_wins, front_collided = _for_view(front_matches, side_matches, front_shape, side_shape)
     return side_wins, front_wins, side_collided, front_collided
 
 
@@ -258,6 +352,8 @@ def prepare_multi_action_pools(
         {side_items[i][0]: m for i, m in s_pre.items()},
         front_raw,
         side_raw,
+        front_video=front_video,
+        side_video=side_video,
     )
     if can_rematch and compare_windows is not None:
         if front_col and front_wins:

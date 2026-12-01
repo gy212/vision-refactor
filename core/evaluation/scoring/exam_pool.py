@@ -47,6 +47,7 @@ from core.evaluation.scoring.exam_targets import (
 )
 from core.evaluation.scoring.exam_windows import (
     apply_subwindows_to_details,
+    clamp_detail_to_subwindow,
     memoized_raw,
     prepare_multi_action_pools,
     slice_raw_for_action,
@@ -126,9 +127,8 @@ def rule_target(
         margin = int(round(RULE_MARGIN_SECONDS * float(series.meta.get("fps") or 30.0)))
         start_frame = max(0, int(detail["start"]) - margin)
         end_frame = int(detail["end"]) + margin
-        if is_multi_action and "sub_start" in detail and "sub_end" in detail:
-            start_frame = max(start_frame, min(int(detail["start"]), int(detail["sub_start"])))
-            end_frame = min(end_frame, max(int(detail["end"]), int(detail["sub_end"])))
+        if is_multi_action:
+            start_frame, end_frame = clamp_detail_to_subwindow(start_frame, end_frame, detail)
         if hasattr(series, "landmarks") and len(series.landmarks) > 0:
             start_frame = min(start_frame, len(series.landmarks) - 1)
         landmarks, meta = slice_pose_raw_series(
@@ -390,7 +390,8 @@ def _run_exam_config_pools(
         and _can_warm_dual(front_video, side_video, compare, raw_series, compare_windows)
     )
     cached_raw = memoized_raw(raw_series, POSE_VARIANT)
-    use_cache = stepwise or warm_dual or raw_series is extract_pose_raw_series
+    can_rematch = compare is _default_match_video() and compare_windows is _default_match_windows()
+    use_cache = is_multi or stepwise or warm_dual or raw_series is extract_pose_raw_series
     with pose_cache() if use_cache else nullcontext():
         if warm_dual:
             _warm_exam_pair(front_video, side_video, parallel=parallel, stop_evt=stop_evt)
@@ -404,9 +405,6 @@ def _run_exam_config_pools(
             cached_raw(side_video)
             if ((rule_cfg is not None or stepwise) and side_video is not None)
             else None
-        )
-        can_rematch = (
-            compare is _default_match_video() and compare_windows is _default_match_windows()
         )
         f_pre, s_pre, front_wins, side_wins = prepare_multi_action_pools(
             exam_config.actions,

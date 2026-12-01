@@ -637,6 +637,64 @@ def test_multi_action_12s_isolates_per_repetition_slicing_with_default_windows(
     assert ev_details and all(float(ev["start"]) >= 6.0 for ev in ev_details)
 
 
+def test_multi_action_reverse_order_12s_isolates_without_collision(tmp_path: Path) -> None:
+    """[R2 P0-2] 动作声明逆序但视频实际区间不重叠时，按真实时间序切分且不误判碰撞。"""
+    front_raw, side_raw = _make_combo_12s("kick", "front"), _make_combo_12s("kick", "side")
+
+    def _tpl(name: str, raw: np.ndarray, lo: int, hi: int) -> Path:
+        feats, _ = normalize_pose_xy_v3_batch(raw[lo:hi])
+        return _write_tpl(
+            tmp_path / name,
+            features=feats,
+            meta_extra={
+                "pose_variant": "heavy",
+                "feature_layout": "pose33_v3",
+                "normalizer_version": "v3",
+            },
+        )
+
+    cfg = ExamScoringConfig(
+        actions=("rear_low_kick", "front_low_kick"),
+        scoring_mode="hybrid",
+        templates={
+            "rear_low_kick": ActionTemplateBinding(
+                "rear_low_kick",
+                str(_tpl("rev_rear_f.npz", front_raw, 220, 255)),
+                str(_tpl("rev_rear_s.npz", side_raw, 220, 255)),
+            ),
+            "front_low_kick": ActionTemplateBinding(
+                "front_low_kick",
+                str(_tpl("rev_front_f.npz", front_raw, 40, 75)),
+                str(_tpl("rev_front_s.npz", side_raw, 40, 75)),
+            ),
+        },
+    )
+    H.clear_registry()
+    H.register_video("golden://rev_kick_f12.mp4", front_raw, fps=30.0, width=720, height=720)
+    H.register_video("golden://rev_kick_s12.mp4", side_raw, fps=30.0, width=720, height=720)
+    with H.replay_context():
+        res = score_exam(
+            Path("golden://rev_kick_f12.mp4"),
+            Path("golden://rev_kick_s12.mp4"),
+            cfg,
+            stop_evt=Event(),
+        )
+    H.clear_registry()
+
+    assert res.exam_scoring is not None
+    rear_act, front_act = res.exam_scoring["actions"]
+    assert rear_act["action"] == "rear_low_kick" and front_act["action"] == "front_low_kick"
+    assert front_act["front_segment"][1] <= 147 and front_act["side_segment"][1] <= 147
+    assert front_act["similarity_score"] >= 0.99
+    assert rear_act["front_segment"][0] >= 148 and rear_act["side_segment"][0] >= 148
+    assert rear_act["similarity_score"] >= 0.99
+    assert len(rear_act["repetitions"]) == 2
+    assert all(rep["start"] >= 148 for rep in rear_act["repetitions"])
+    assert "repetition_note" not in rear_act
+    ev_details = rear_act["shared_action_record"]["eventDetails"]
+    assert len(ev_details) == 2 and all(float(ev["start"]) >= 6.0 for ev in ev_details)
+
+
 def test_recalculate_exam_scores_right_stance_idempotent_confirmed_and_sim_validation() -> None:
     """[P1-8] 右式连续重算幂等、confirmed 保持原机判且拒 unable、similarity_score 严校验。"""
     pass_chk = {
@@ -700,3 +758,32 @@ def test_recalculate_exam_scores_right_stance_idempotent_confirmed_and_sim_valid
                 [{"action": "front_straight", "similarity_score": bad_sim, "checks": [pass_chk]}],
                 scoring_mode="template_only",
             )
+
+
+def test_recalculate_exam_scores_explicit_stance_override_is_consistent_and_idempotent() -> None:
+    """[R2 P1-3] 显式传入 stance 必须同步覆写子项，二次无参重算保持幂等；未传时沿用条目值。"""
+    rs1 = recalculate_exam_scores(
+        [
+            {"action": "front_straight", "stance": "left", "checks": []},
+            {"action": "front_hook", "stance": "left", "checks": []},
+        ],
+        scoring_mode="rules_only",
+        stance="right",
+    )
+    assert rs1["stance"] == "right"
+    assert [a["stance"] for a in rs1["actions"]] == ["right", "right"]
+
+    rs2 = recalculate_exam_scores(rs1["actions"], scoring_mode="rules_only")
+    assert rs2["stance"] == "right"
+    assert [a["stance"] for a in rs2["actions"]] == ["right", "right"]
+
+    rs3 = recalculate_exam_scores(rs2["actions"], scoring_mode="rules_only", stance="left")
+    rs4 = recalculate_exam_scores(rs3["actions"], scoring_mode="rules_only")
+    assert rs3["stance"] == "left" and [a["stance"] for a in rs3["actions"]] == ["left", "left"]
+    assert rs4["stance"] == "left" and [a["stance"] for a in rs4["actions"]] == ["left", "left"]
+
+    rs_keep = recalculate_exam_scores(
+        [{"action": "front_straight", "stance": "right", "checks": []}],
+        scoring_mode="rules_only",
+    )
+    assert rs_keep["stance"] == "right" and rs_keep["actions"][0]["stance"] == "right"

@@ -18,7 +18,8 @@ from core.evaluation import (
     sides_for_stance,
 )
 from core.evaluation.scoring import exam_pool
-from core.pose import normalize_pose_xy_v3_batch
+from core.evaluation.scoring.exam_windows import compute_multi_action_subwindows
+from core.pose import Pose33RawSeries, normalize_pose_xy_v3_batch
 from core.pose.landmarks import NOSE
 from tests import golden_harness as H
 
@@ -291,3 +292,212 @@ def test_score_exam_preserves_segments_reps_notes_and_collided_combo_isolation(t
     assert first_act["side_segment"][1] < 180
     assert len(second_act["repetitions"]) == 2
     assert all(rep["start"] >= 180 for rep in second_act["repetitions"])
+
+
+def test_compute_multi_action_subwindows_sorts_by_time_and_allows_touching_endpoints() -> None:
+    """[R2 P0-2][R2 P1-1] 按真实时间序排序并兼容端点轻触，template_only 可经视频元数据探针分窗。"""
+    raw_300 = Pose33RawSeries(np.zeros((300, 33, 4), dtype=np.float32), {"fps": 30.0})
+    touching_f = {
+        "a": SimpleNamespace(start_frame=10, end_frame=60, fps=30.0),
+        "b": SimpleNamespace(start_frame=60, end_frame=290, fps=30.0),
+    }
+    side_w, front_w, side_col, front_col = compute_multi_action_subwindows(
+        ("a", "b"), touching_f, touching_f, raw_300, raw_300
+    )
+    assert side_col is False and front_col is False
+    assert side_w == {"a": (0, 59), "b": (60, 299)}
+    assert front_w == {"a": (0, 59), "b": (60, 299)}
+
+    # 逆序端点轻触：配置顺序为 ("b", "a")，仍按真实时间序切在交界帧 60
+    rev_side_w, rev_front_w, rev_sc, rev_fc = compute_multi_action_subwindows(
+        ("b", "a"), touching_f, touching_f, raw_300, raw_300
+    )
+    assert rev_sc is False and rev_fc is False
+    assert rev_side_w == {"b": (60, 299), "a": (0, 59)}
+    assert rev_front_w == {"b": (60, 299), "a": (0, 59)}
+
+    # 逆序非重叠 360 帧：front_low_kick=(40,75), rear_low_kick=(220,255)
+    raw_360 = Pose33RawSeries(np.zeros((360, 33, 4), dtype=np.float32), {"fps": 30.0})
+    rev_kick_m = {
+        "front_low_kick": SimpleNamespace(start_frame=40, end_frame=75, fps=30.0),
+        "rear_low_kick": SimpleNamespace(start_frame=220, end_frame=255, fps=30.0),
+    }
+    rk_sw, rk_fw, rk_sc, rk_fc = compute_multi_action_subwindows(
+        ("rear_low_kick", "front_low_kick"), rev_kick_m, rev_kick_m, raw_360, raw_360
+    )
+    assert rk_sc is False and rk_fc is False
+    assert rk_sw == {"rear_low_kick": (148, 359), "front_low_kick": (0, 147)}
+    assert rk_fw == {"rear_low_kick": (148, 359), "front_low_kick": (0, 147)}
+
+    # 实质重叠（prev_end > next_start）与缺失锚点仍判定碰撞并均分
+    overlap_m = {
+        "a": SimpleNamespace(start_frame=10, end_frame=61, fps=30.0),
+        "b": SimpleNamespace(start_frame=60, end_frame=290, fps=30.0),
+    }
+    ov_sw, _ov_fw, ov_sc, _ov_fc = compute_multi_action_subwindows(
+        ("a", "b"), overlap_m, overlap_m, raw_300, raw_300
+    )
+    assert ov_sc is True and ov_sw == {"a": (0, 149), "b": (150, 299)}
+
+    miss_sw, _miss_fw, miss_sc, _miss_fc = compute_multi_action_subwindows(
+        ("a", "b"), {}, {"a": touching_f["a"]}, raw_300, raw_300
+    )
+    assert miss_sc is True and miss_sw == {"a": (0, 149), "b": (150, 299)}
+
+    # raw 为 None 时走轻量视频探针，无需 Pose33RawSeries
+    H.clear_registry()
+    H.register_video("golden://probe_f.mp4", np.zeros((300, 33, 4), dtype=np.float32), fps=30.0)
+    H.register_video("golden://probe_s.mp4", np.zeros((300, 33, 4), dtype=np.float32), fps=30.0)
+    with H.replay_context():
+        p_sw, p_fw, p_sc, p_fc = compute_multi_action_subwindows(
+            ("a", "b"),
+            touching_f,
+            touching_f,
+            None,
+            None,
+            front_video=Path("golden://probe_f.mp4"),
+            side_video=Path("golden://probe_s.mp4"),
+        )
+    H.clear_registry()
+    assert p_sc is False and p_fc is False
+    assert p_sw == {"a": (0, 59), "b": (60, 299)} and p_fw == {"a": (0, 59), "b": (60, 299)}
+
+
+def _save_pose33_tpl(path: Path, raw_slice: np.ndarray) -> Path:
+    feats, _ = normalize_pose_xy_v3_batch(raw_slice)
+    np.savez_compressed(
+        path,
+        features=feats,
+        meta=np.array(
+            {
+                "pose_variant": "heavy",
+                "feature_layout": "pose33_v3",
+                "normalizer_version": "v3",
+            },
+            dtype=object,
+        ),
+    )
+    return path
+
+
+def test_score_exam_template_only_isolates_collided_front_and_side_combos(tmp_path) -> None:
+    """[R2 P1-1] template_only 多动作（含纯非逐次与混合逐次）在正/侧均须完成碰撞隔离。"""
+    twelve_side = _synth_side_punch_clip((1.5, 7.5, 9.5), seconds=12.0)
+    f_tpl = _save_pose33_tpl(tmp_path / "tpl_f.npz", twelve_side[40:75])
+    s_tpl = _save_pose33_tpl(tmp_path / "tpl_s.npz", twelve_side[40:75])
+    twelve_side[40:75, 15, 0] += 0.03  # 轻微偏移前段，使无约束正/侧粗匹配同落入后段
+    twelve_front = twelve_side.copy()
+
+    H.clear_registry()
+    H.register_video("golden://t_col_f.mp4", twelve_front, fps=30.0, width=720, height=720)
+    H.register_video("golden://t_col_s.mp4", twelve_side, fps=30.0, width=720, height=720)
+    try:
+        for actions in (
+            ("front_straight", "straight_combo"),
+            ("straight_combo", "step_straight_combo"),
+        ):
+            cfg = ExamScoringConfig(
+                actions=actions,
+                scoring_mode="template_only",
+                templates={
+                    actions[0]: ActionTemplateBinding(actions[0], str(f_tpl), str(s_tpl)),
+                    actions[1]: ActionTemplateBinding(actions[1], str(f_tpl), str(s_tpl)),
+                },
+            )
+            with H.replay_context():
+                res = score_exam(
+                    Path("golden://t_col_f.mp4"),
+                    Path("golden://t_col_s.mp4"),
+                    cfg,
+                    stop_evt=Event(),
+                )
+            assert res.exam_scoring is not None
+            first_act, second_act = res.exam_scoring["actions"]
+            assert first_act["front_segment"][1] < 180
+            assert first_act["side_segment"][1] < 180
+            assert second_act["front_segment"][0] >= 180
+            assert second_act["side_segment"][0] >= 180
+            if actions[1] == "step_straight_combo":
+                assert len(second_act["repetitions"]) == 2
+                assert all(rep["start"] >= 180 for rep in second_act["repetitions"])
+    finally:
+        H.clear_registry()
+
+
+def test_rule_target_hard_clamps_to_subwindow_including_disjoint_and_no_windows(tmp_path) -> None:
+    """[R2 P1-2] rule_target 在未重匹配碰撞与无交集详情下严格钳制于 [sub_start, sub_end]。"""
+    raw_360 = Pose33RawSeries(
+        np.zeros((360, 33, 4), dtype=np.float32),
+        {"fps": 30.0, "width": 720, "height": 720},
+    )
+
+    disjoint = exam_pool.rule_target(
+        raw_360,
+        {"name": "a", "start": 220, "end": 255, "sub_start": 0, "sub_end": 179},
+        "straight_combo",
+        "side",
+        is_multi_action=True,
+    )
+    assert (disjoint["start"], disjoint["end"]) == (0, 179)
+
+    margin_bleed = exam_pool.rule_target(
+        raw_360,
+        {"name": "a", "start": 190, "end": 210, "sub_start": 0, "sub_end": 179},
+        "straight_combo",
+        "side",
+        is_multi_action=True,
+    )
+    assert (margin_bleed["start"], margin_bleed["end"]) == (0, 179)
+
+    reverse_disjoint = exam_pool.rule_target(
+        raw_360,
+        {"name": "b", "start": 40, "end": 75, "sub_start": 180, "sub_end": 359},
+        "step_straight_combo",
+        "side",
+        is_multi_action=True,
+    )
+    assert (reverse_disjoint["start"], reverse_disjoint["end"]) == (180, 359)
+
+    partial = exam_pool.rule_target(
+        raw_360,
+        {"name": "a", "start": 165, "end": 205, "sub_start": 0, "sub_end": 179},
+        "straight_combo",
+        "side",
+        is_multi_action=True,
+    )
+    assert (partial["start"], partial["end"]) == (135, 179)
+
+    # compare_windows=None 时碰撞未重匹配，score_exam 规则切片仍被硬钳制在各动作子窗内
+    twelve_side = _synth_side_punch_clip((1.5, 7.5, 9.5), seconds=12.0)
+    f_tpl = _save_pose33_tpl(tmp_path / "nw_f.npz", twelve_side[40:75])
+    s_tpl = _save_pose33_tpl(tmp_path / "nw_s.npz", twelve_side[40:75])
+    twelve_side[40:75, 15, 0] += 0.03
+    twelve_front = twelve_side.copy()
+    cfg = ExamScoringConfig(
+        actions=("straight_combo", "step_straight_combo"),
+        scoring_mode="hybrid",
+        templates={
+            "straight_combo": ActionTemplateBinding("straight_combo", str(f_tpl), str(s_tpl)),
+            "step_straight_combo": ActionTemplateBinding(
+                "step_straight_combo", str(f_tpl), str(s_tpl)
+            ),
+        },
+    )
+    H.clear_registry()
+    H.register_video("golden://nw_col_f.mp4", twelve_front, fps=30.0, width=720, height=720)
+    H.register_video("golden://nw_col_s.mp4", twelve_side, fps=30.0, width=720, height=720)
+    try:
+        with H.replay_context():
+            res = score_exam(
+                Path("golden://nw_col_f.mp4"),
+                Path("golden://nw_col_s.mp4"),
+                cfg,
+                compare_windows=None,
+                stop_evt=Event(),
+            )
+    finally:
+        H.clear_registry()
+    by_act = [r for r in res.rule_checks if r["action"] == "straight_combo"]
+    by_step = [r for r in res.rule_checks if r["action"] == "step_straight_combo"]
+    assert by_act and all(0 <= r["start"] <= r["end"] <= 179 for r in by_act)
+    assert by_step and all(180 <= r["start"] <= r["end"] <= 359 for r in by_step)

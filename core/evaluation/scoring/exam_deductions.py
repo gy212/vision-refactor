@@ -382,10 +382,11 @@ def _recalculate_action(
     deduction_map: Mapping[str, float],
     reviews: Mapping[Any, Any] | None,
     stance: str,
+    override_stance: bool = False,
 ) -> dict[str, Any]:
     action = str(act_res["action"])
     action_label = str(act_res.get("action_label") or ACTIONS.get(action, action))
-    act_stance = str(act_res.get("stance") or stance)
+    act_stance = stance if override_stance else str(act_res.get("stance") or stance)
     if act_stance not in STANCES:
         raise ValueError(f"左右式仅支持 left 或 right，当前为 {act_stance!r}")
     raw_sim = act_res.get("similarity_score")
@@ -473,7 +474,7 @@ def recalculate_exam_scores(
     if stance is not None:
         resolved_stance = stance
     elif action_results:
-        resolved_stance = str(action_results[0].get("stance", "left"))
+        resolved_stance = str(action_results[0].get("stance") or "left")
     else:
         resolved_stance = "left"
     if resolved_stance not in STANCES:
@@ -492,6 +493,7 @@ def recalculate_exam_scores(
             deduction_map=deduction_map,
             reviews=reviews,
             stance=resolved_stance,
+            override_stance=stance is not None,
         )
         for act_res in action_results
     ]
