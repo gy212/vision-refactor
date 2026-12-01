@@ -476,3 +476,51 @@ def test_p1_16_resume_sanitizes_invalid_session_config(tmp_path) -> None:
     assert resumed.config.min_record_s == defaults.min_record_s
     assert resumed.config.enter_stable_s == defaults.enter_stable_s
     assert resumed.config.empty_hold_s == 2.5
+
+
+def test_r2_p0_1_load_roster_clears_old_and_resumed_run_id(tmp_path) -> None:
+    """换名单导入时 load_roster 必须在源头清零旧 run_id（含完赛场次与恢复历史场次）。"""
+    from core.evaluation import ExamScoringConfig
+    from core.workflows import ExamScorebook, load_exam_session, save_exam_session
+
+    # 1. 完赛后换名单开新场：不得沿用上一场的 run_id
+    s = ExamSession(ExamSessionConfig(post_call_guard_s=0.0, inter_student_gap_s=0.0))
+    s.load_roster(_cands(1))
+    s.handle("start_exam", now=0.0, run_id="old_finished_run")
+    s.handle("tick", now=0.0)
+    s.handle("enter_stable", now=1.0)
+    s.handle("empty_stable", now=5.0)
+    s.handle("record_stopped", now=5.1)
+    assert s.phase == "completed"
+    assert s.run_id == "old_finished_run"
+
+    s.load_roster([ExamCandidate(1, "NEW1", "新考生甲")])
+    assert s.run_id == ""
+    assert s.phase == "ready"
+    assert s.pointer == 0
+    assert s.run_active is False
+    s.handle("start_exam", now=10.0)
+    assert s.run_id != ""
+    assert s.run_id != "old_finished_run"
+
+    # 2. 打开/恢复历史场次后换名单：必须清空历史 run_id；空名单同样清空
+    run_dir = tmp_path / "exam_20261201_090000"
+    cfg = ExamScoringConfig(actions=("front_straight",), scoring_mode="rules_only")
+    book = ExamScorebook(
+        path=run_dir / "成绩汇总.xlsx", run_dir=run_dir, exam_config=cfg, run_id="20261201_090000"
+    )
+    book.load_candidates(_cands(1))
+    book.update_row(book.rows[0], status="completed", combined_percent=90, combined_score=0.9)
+    save_exam_session(run_dir, book, phase="completed", run_id="20261201_090000")
+    book.close()
+
+    loaded = load_exam_session(run_dir)
+    resumed = ExamSession.resume(loaded)
+    assert resumed.run_id == "20261201_090000"
+    resumed.load_roster([ExamCandidate(1, "NEW2", "新考生乙")])
+    assert resumed.run_id == ""
+    assert resumed.phase == "ready"
+    resumed.load_roster([])
+    assert resumed.run_id == ""
+    assert resumed.phase == "idle"
+    loaded.scorebook.close()
