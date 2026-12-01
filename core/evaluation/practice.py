@@ -27,6 +27,7 @@ from core.evaluation.rules.sanda_v5 import (
     select_practice_checks,
 )
 from core.evaluation.rules.spec import RuleOutcome
+from core.evaluation.view_weights import fuse_weighted_support
 from core.foundation.geometry import torso_length
 from core.foundation.paths import models_dir
 from core.foundation.signal import contiguous_runs
@@ -234,13 +235,14 @@ def _fuse(
             _VIEW_LABELS[v] + "：" + problem for v, problem in c["viewProblems"].items()
         )
         return
-    total = sum(value[1] for value in outcomes.values())
-    effective = {view: value[1] / total for view, value in outcomes.items()}
-    support = sum(effective[view] * value[0] for view, value in outcomes.items())
-    c["fusion"].update(effectiveWeights=effective, support=float(support))
-    if support >= cfg.fusion_support - 1e-9:
+    fused = fuse_weighted_support(outcomes, cfg.fusion_support)
+    if fused.zero_weight:
+        c["reason"] = "正侧有效帧权重为 0，无法融合判断"
+        return
+    c["fusion"].update(effectiveWeights=fused.effective_weights, support=fused.support)
+    if fused.decision == "violation":
         c["status"] = "candidate"
-    elif support <= 1 - cfg.fusion_support + 1e-9:
+    elif fused.decision == "pass":
         c["status"] = "not_observed"
     else:
         c["reason"] = "正侧加权证据接近，暂不能确定，请教师复核"

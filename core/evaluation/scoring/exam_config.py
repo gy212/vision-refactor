@@ -9,6 +9,8 @@ import math
 from pathlib import Path
 from typing import Any, Literal
 
+import numpy as np
+
 from core.evaluation.action_catalog import ACTIONS, STANCES
 from core.evaluation.rules.sanda_v5 import select_practice_checks
 from core.evaluation.templates import EXAM_POOL, TemplateError, TemplateStore, load_template
@@ -28,6 +30,52 @@ from core.foundation.prefs import (
 ExamScoringMode = Literal["rules_only", "hybrid", "template_only"]
 VALID_EXAM_SCORING_MODES: tuple[str, ...] = ("rules_only", "hybrid", "template_only")
 TEMPLATE_LAYOUT = "pose33_v3"
+DEFAULT_EXAM_DEDUCTION: float = 5.0
+
+
+def is_finite_nonneg_number(value: Any) -> bool:
+    """判断入参是否为非布尔的有限非负实数（兼容 numpy 标量）。"""
+    if isinstance(value, (bool, np.bool_)) or not isinstance(value, (int, float, np.number)):
+        return False
+    numeric = float(value)
+    return math.isfinite(numeric) and numeric >= 0.0
+
+
+def validate_finite_number(
+    value: Any,
+    label: str,
+    *,
+    min_value: float = 0.0,
+    max_value: float | None = None,
+) -> float:
+    """校验非布尔有限数值及可选闭区间 ``[min_value, max_value]``，非法抛 ``ValueError``。"""
+    if isinstance(value, (bool, np.bool_)) or not isinstance(value, (int, float, np.number)):
+        raise ValueError(f"{label} 必须为数字")
+    numeric = float(value)
+    if not math.isfinite(numeric):
+        raise ValueError(f"{label} 必须为有限数字")
+    if max_value is not None and (numeric < min_value or numeric > max_value):
+        raise ValueError(f"{label} 必须在 {min_value:g}～{max_value:g} 之间")
+    if numeric < min_value:
+        raise ValueError(f"{label} 不能小于 {min_value:g}")
+    return numeric
+
+
+def validate_deduction_value(value: Any, label: str = "扣分值") -> float:
+    """校验单条扣分值为 ``0～100`` 的有限非负数字。"""
+    return validate_finite_number(value, label, min_value=0.0, max_value=100.0)
+
+
+def validate_deduction_map(rule_deductions: Mapping[str, float] | None) -> dict[str, float]:
+    """校验并规范化检查项扣分覆盖映射。"""
+    if not rule_deductions:
+        return {}
+    out: dict[str, float] = {}
+    for check_id, points in rule_deductions.items():
+        if not isinstance(check_id, str) or not check_id.strip():
+            raise ValueError("rule_deductions 包含空的检查项 ID")
+        out[check_id.strip()] = validate_deduction_value(points, f"检查项 {check_id} 扣分值")
+    return out
 
 
 def check_template(path: Path | str) -> Path:
@@ -142,7 +190,7 @@ class ExamScoringConfig:
     scoring_mode: ExamScoringMode = "hybrid"
     similarity_weight: float = 0.4
     rule_weight: float = 0.6
-    default_deduction: float = 5.0
+    default_deduction: float = DEFAULT_EXAM_DEDUCTION
     rule_deductions: Mapping[str, float] = field(default_factory=dict)
     disabled_checks: tuple[str, ...] = ()
     templates: Mapping[str, ActionTemplateBinding] = field(default_factory=dict)
@@ -160,14 +208,8 @@ class ExamScoringConfig:
         object.__setattr__(self, "templates", _coerce_templates(self.templates))
 
 
-def _is_finite_nonneg(value: Any) -> bool:
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
-        return False
-    return math.isfinite(float(value)) and float(value) >= 0.0
-
-
 def _is_valid_deduction(value: Any) -> bool:
-    return _is_finite_nonneg(value) and float(value) <= 100.0
+    return is_finite_nonneg_number(value) and float(value) <= 100.0
 
 
 def _validate_actions_and_stance(cfg: ExamScoringConfig, errors: list[str]) -> None:
@@ -188,8 +230,8 @@ def _validate_mode_weights_and_deductions(cfg: ExamScoringConfig, errors: list[s
         errors.append(
             f"计分模式仅支持 {'/'.join(VALID_EXAM_SCORING_MODES)}，当前为 {cfg.scoring_mode!r}"
         )
-    sim_ok = _is_finite_nonneg(cfg.similarity_weight)
-    rule_ok = _is_finite_nonneg(cfg.rule_weight)
+    sim_ok = is_finite_nonneg_number(cfg.similarity_weight)
+    rule_ok = is_finite_nonneg_number(cfg.rule_weight)
     if not sim_ok:
         errors.append("相似度权重必须为非负有限数字")
     if not rule_ok:

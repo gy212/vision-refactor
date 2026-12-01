@@ -5,7 +5,6 @@ from __future__ import annotations
 
 from collections.abc import Iterable, Mapping, Sequence
 from copy import deepcopy
-import math
 from typing import Any
 
 from core.evaluation.action_catalog import ACTIONS, STANCES
@@ -15,41 +14,19 @@ from core.evaluation.rules.sanda_v5 import (
     check_view_weights,
     select_practice_checks,
 )
-from core.evaluation.scoring.exam_config import ExamScoringMode, VALID_EXAM_SCORING_MODES
+from core.evaluation.scoring.exam_config import (
+    DEFAULT_EXAM_DEDUCTION,
+    ExamScoringMode,
+    VALID_EXAM_SCORING_MODES,
+    validate_deduction_map,
+    validate_deduction_value,
+    validate_finite_number,
+)
+from core.evaluation.view_weights import fuse_weighted_support
 from core.foundation.jsonable import to_jsonable
 from core.media.segment_layout import VIEW_LABELS
 
-DEFAULT_EXAM_DEDUCTION = 5.0
 _MISSING = object()
-
-
-def _validate_deduction_value(value: Any, label: str) -> float:
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
-        raise ValueError(f"{label} 必须为数字")
-    numeric = float(value)
-    if not math.isfinite(numeric) or numeric < 0.0 or numeric > 100.0:
-        raise ValueError(f"{label} 必须在 0～100 之间")
-    return numeric
-
-
-def _validate_deduction_map(rule_deductions: Mapping[str, float] | None) -> dict[str, float]:
-    if not rule_deductions:
-        return {}
-    out: dict[str, float] = {}
-    for check_id, points in rule_deductions.items():
-        if not isinstance(check_id, str) or not check_id.strip():
-            raise ValueError("rule_deductions 包含空的检查项 ID")
-        out[check_id.strip()] = _validate_deduction_value(points, f"检查项 {check_id} 扣分值")
-    return out
-
-
-def _validate_nonneg_weight(value: Any, label: str) -> float:
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
-        raise ValueError(f"{label} 必须为数字")
-    numeric = float(value)
-    if not math.isfinite(numeric) or numeric < 0.0:
-        raise ValueError(f"{label} 必须为非负有限数字")
-    return numeric
 
 
 def _extract_view_checks(view_reports: Mapping[str, Any]) -> dict[str, dict[str, RuleCheck]]:
@@ -175,24 +152,27 @@ def _fuse_multi_view(
         )
         return "unable", skip, reason or "正侧视角关键点或阶段不足，无法融合判断", fusion
 
-    raw_eff = {}
-    for v in required_views:
-        rc = by_view[v][cid]
-        quality = (rc.valid_frames / rc.total_frames) if rc.total_frames else 0.0
-        raw_eff[v] = float(weights[v]) * quality
-    total_w = sum(raw_eff.values())
-    if total_w <= 0.0:
+    observations = {
+        v: (
+            by_view[v][cid].state == "violation",
+            float(weights[v])
+            * (
+                (by_view[v][cid].valid_frames / by_view[v][cid].total_frames)
+                if by_view[v][cid].total_frames
+                else 0.0
+            ),
+        )
+        for v in required_views
+    }
+    fused = fuse_weighted_support(observations, cfg.fusion_support)
+    if fused.zero_weight:
         return "unable", "insufficient_valid_frames", "正侧有效帧权重为 0，无法融合判断", fusion
 
-    eff = {v: raw_eff[v] / total_w for v in required_views}
-    support = sum(
-        eff[v] * (1.0 if by_view[v][cid].state == "violation" else 0.0) for v in required_views
-    )
-    fusion["effectiveWeights"] = eff
-    fusion["support"] = float(support)
-    if support >= cfg.fusion_support - 1e-9:
+    fusion["effectiveWeights"] = fused.effective_weights
+    fusion["support"] = fused.support
+    if fused.decision == "violation":
         return "violation", None, "正侧加权融合判定违规", fusion
-    if support <= 1.0 - cfg.fusion_support + 1e-9:
+    if fused.decision == "pass":
         return "pass", None, "正侧加权融合判定通过", fusion
     return "unable", None, "正侧加权证据接近，暂不能确定，请考官复核", fusion
 
@@ -208,8 +188,8 @@ def fuse_exam_view_checks(
     disabled_checks: Iterable[str] | None = None,
 ) -> list[dict[str, Any]]:
     """将 ``judge_views`` 产出的正/侧逐视角 ``RuleCheck`` 融合为每条检查项唯一一行的考试结论。"""
-    default_ded = _validate_deduction_value(default_deduction, "default_deduction")
-    deduction_map = _validate_deduction_map(rule_deductions)
+    default_ded = validate_deduction_value(default_deduction, "default_deduction")
+    deduction_map = validate_deduction_map(rule_deductions)
     by_view = _extract_view_checks(view_reports)
     catalog, _, _ = select_practice_checks(
         action,
@@ -279,7 +259,9 @@ def fuse_exam_view_checks(
     return fused
 
 
-def _resolve_review_target(review_dict: Mapping[str, Any]) -> str | None:
+def _resolve_review_target(
+    review_dict: Mapping[str, Any], *, machine_status: str = "unable"
+) -> str | None:
     if "verdict" in review_dict:
         raw_verdict = review_dict["verdict"]
         if raw_verdict is None and not review_dict.get("status"):
@@ -293,11 +275,14 @@ def _resolve_review_target(review_dict: Mapping[str, Any]) -> str | None:
     if raw_status is None:
         return None
     status = str(raw_status).strip()
+    if status == "confirmed":
+        if machine_status in ("pass", "violation"):
+            return machine_status
+        raise ValueError("unable 状态不能使用 'confirmed' 复核，必须明确裁定为 pass 或 violation")
     mapping = {
         "revoked": "pass",
         "adjudicated_pass": "pass",
         "pass": "pass",
-        "confirmed": "violation",
         "adjudicated_violation": "violation",
         "violation": "violation",
     }
@@ -314,12 +299,16 @@ def apply_review_override(
     machine_status = str(updated.get("machine_status") or "unable")
     if machine_status not in ("violation", "pass", "unable"):
         raise ValueError(f"非法机判状态：{machine_status!r}")
-    deduction_points = _validate_deduction_value(
+    deduction_points = validate_deduction_value(
         updated.get("deduction_points", 0.0), "deduction_points"
     )
     updated["deduction_points"] = deduction_points
 
-    target = _resolve_review_target(review_dict) if review_dict is not None else None
+    target = (
+        _resolve_review_target(review_dict, machine_status=machine_status)
+        if review_dict is not None
+        else None
+    )
     if target is None or review_dict is None:
         updated["effective_status"] = machine_status
         updated["applied_deduction"] = deduction_points if machine_status == "violation" else 0.0
@@ -356,8 +345,8 @@ def _normalized_weights(
 ) -> tuple[float, float]:
     if scoring_mode not in VALID_EXAM_SCORING_MODES:
         raise ValueError(f"不支持的计分模式：{scoring_mode!r}")
-    sim_w = _validate_nonneg_weight(similarity_weight, "similarity_weight")
-    rul_w = _validate_nonneg_weight(rule_weight, "rule_weight")
+    sim_w = validate_finite_number(similarity_weight, "similarity_weight", min_value=0.0)
+    rul_w = validate_finite_number(rule_weight, "rule_weight", min_value=0.0)
     if scoring_mode == "rules_only":
         return 0.0, 1.0
     if scoring_mode == "template_only":
@@ -392,11 +381,19 @@ def _recalculate_action(
     default_deduction: float,
     deduction_map: Mapping[str, float],
     reviews: Mapping[Any, Any] | None,
+    stance: str,
 ) -> dict[str, Any]:
     action = str(act_res["action"])
     action_label = str(act_res.get("action_label") or ACTIONS.get(action, action))
+    act_stance = str(act_res.get("stance") or stance)
+    if act_stance not in STANCES:
+        raise ValueError(f"左右式仅支持 left 或 right，当前为 {act_stance!r}")
     raw_sim = act_res.get("similarity_score")
-    sim_score = float(raw_sim) if raw_sim is not None else None
+    sim_score = (
+        validate_finite_number(raw_sim, "similarity_score", min_value=0.0, max_value=1.0)
+        if raw_sim is not None
+        else None
+    )
 
     recalc_checks: list[dict[str, Any]] = []
     for raw_chk in act_res.get("checks", ()):
@@ -434,6 +431,7 @@ def _recalculate_action(
     out: dict[str, Any] = {
         "action": action,
         "action_label": action_label,
+        "stance": act_stance,
         "similarity_score": sim_score,
         "rule_score": rule_score,
         "final_score": final_score,
@@ -481,8 +479,8 @@ def recalculate_exam_scores(
     if resolved_stance not in STANCES:
         raise ValueError(f"左右式仅支持 left 或 right，当前为 {resolved_stance!r}")
     norm_sim_w, norm_rule_w = _normalized_weights(scoring_mode, similarity_weight, rule_weight)
-    default_ded = _validate_deduction_value(default_deduction, "default_deduction")
-    deduction_map = _validate_deduction_map(rule_deductions)
+    default_ded = validate_deduction_value(default_deduction, "default_deduction")
+    deduction_map = validate_deduction_map(rule_deductions)
 
     recalc_actions = [
         _recalculate_action(
@@ -493,6 +491,7 @@ def recalculate_exam_scores(
             default_deduction=default_ded,
             deduction_map=deduction_map,
             reviews=reviews,
+            stance=resolved_stance,
         )
         for act_res in action_results
     ]

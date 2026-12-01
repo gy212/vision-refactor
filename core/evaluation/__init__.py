@@ -170,6 +170,7 @@ from core.evaluation.templates import (
     split_view_suffix,
 )
 from core.evaluation.templates import EXAM_POOL as EXAM_POOL_TEMPLATES
+from core.evaluation.view_weights import WeightedSupportResult, fuse_weighted_support
 
 __all__ = [
     "BODY_CORE_CALIBRATION_NOTE",
@@ -226,6 +227,7 @@ __all__ = [
     "VIEW_FRONT_SUFFIX",
     "VIEW_SIDE_SUFFIX",
     "VIEW_SUFFIXES",
+    "WeightedSupportResult",
     "WRIST_REQUIRED_INDICES",
     "active_window",
     "analyze_practice",
@@ -273,6 +275,7 @@ __all__ = [
     "facing_direction",
     "foot_edges_x",
     "fuse_exam_view_checks",
+    "fuse_weighted_support",
     "infer_front_leg",
     "infer_kick_leg",
     "load_feedback_config",
