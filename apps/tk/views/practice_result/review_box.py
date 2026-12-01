@@ -3,7 +3,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 import tkinter as tk
 from tkinter import StringVar, ttk
 
@@ -12,7 +12,7 @@ from core.reporting import REVIEW_LABELS, NormalizedCheck
 from apps.tk.views.practice_result.exam_view_types import (
     EXAM_REVIEW_LABELS,
     ExamCheckViewInfo,
-    exam_review_buttons_for_check,
+    exam_review_buttons_for_info,
     format_points,
 )
 from apps.tk.views.practice_result.style import FONT, STYLE_A, card, label
@@ -161,12 +161,21 @@ class ReviewBox:
         else:
             ded = " · 不扣分"
         self.status_var.set(f"考官复核：{rev_text}{ded}")
+        if self.exam_note_entry is not None:
+            own_note = ""
+            if check.audit_logs:
+                last = check.audit_logs[-1]
+                if isinstance(last, Mapping):
+                    own_note = str(last.get("reason") or "")
+            self.exam_note_entry.delete(0, "end")
+            if own_note:
+                self.exam_note_entry.insert(0, own_note)
         if self._exam_btn_row is None:
             return
         for child in self._exam_btn_row.winfo_children():
             child.destroy()
         self.exam_buttons.clear()
-        for btn_text, verdict, kind in exam_review_buttons_for_check(check):
+        for btn_text, verdict, kind in exam_review_buttons_for_info(info):
             palette = _BUTTON_STYLES.get(
                 kind, {"bg": STYLE_A["bg_card"], "fg": STYLE_A["text_primary"]}
             )

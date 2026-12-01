@@ -115,8 +115,8 @@ class PracticeController:
         """切换到练习界面；骨架、手部、自动比对、在线识别由模式要求在会话配置里锁定为关，不改写用户勾选（V-5）。"""
         if self.flags.closing or self.modes.is_active("practice"):
             return
-        if self.modes.is_active("exam") or self.flags.exam_locked:
-            self._info("考试进行中，无法进入学生练习。")
+        if self.modes.is_active("exam") or self.flags.exam_locked or self._exam() is not None:
+            self._info("请先退出考试模式，再进入学生练习。")
             return
         if self.session.active():
             self._info("请先停止当前识别会话，再进入学生练习。")
@@ -148,7 +148,7 @@ class PracticeController:
         self.cameras.sync_warmup()
 
     def exit(self) -> None:
-        """退出练习并恢复教师控件；考试窗口仍开着时把站位与 tick 交还考试流程。"""
+        """退出练习并恢复教师控件与预热状态。"""
         practice = self.practice
         if practice is None:
             return
@@ -165,9 +165,6 @@ class PracticeController:
         self.workflows.deactivate(practice)
         self.practice = None
         self.modes.leave("practice")
-        exam = self._exam()
-        if exam is not None:
-            self.workflows.activate(exam.session, exam.executor)
         self.window.result_panel.clear()
         self.show_preview_view()
         self.window.show_practice(False)

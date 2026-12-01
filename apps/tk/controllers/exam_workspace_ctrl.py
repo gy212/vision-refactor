@@ -13,16 +13,18 @@ from core.workflows import (
     IDLE_PHASES,
     ExamResultRow,
     ExamScorebook,
+    LoadedExamSession,
+    exam_config_from_dict,
     list_exam_sessions,
     load_exam_session,
     write_import_template,
 )
 
 from apps.tk.controllers.exam import ExamController
+from apps.tk.controllers.exam_display import candidate_texts, session_banner_text
 from apps.tk.controllers.exam_review import ExamReviewController
 from apps.tk.controllers.exam_rules import exam_start_guard
 from apps.tk.controllers.exam_setup import ExamSetupController
-from apps.tk.controllers.exam_snapshot import candidate_texts, session_banner_text
 from apps.tk.controllers.session_config import load_aligned_shared_roi, save_shared_roi
 
 
@@ -98,16 +100,18 @@ class ExamWorkspaceController:
 
     # ------------------------------------------------------------------ 配置、规则、ROI 与历史
     def on_config_changed(self, cfg: ExamScoringConfig) -> None:
-        self.setup.save_config(cfg, strict=False)
+        if self.exam.scorebook is None:
+            self.setup.save_config(cfg, strict=False)
 
-    def on_bind_template(self, action: str, view: str, path: Path) -> None:
+    def on_bind_template(self, action: str, view: str, path: Path) -> bool:
         try:
             updated = self.setup.bind_template(action, view, path)
         except ValueError as exc:
             self.error("模板无效", str(exc))
-            return
+            return False
         self.panel.set_config(updated)
         self.panel.set_status("动作模板已绑定并校验通过")
+        return True
 
     def on_clear_template(self, action: str, view: str) -> None:
         updated = self.setup.clear_template(action, view)
@@ -184,7 +188,11 @@ class ExamWorkspaceController:
         self.panel.set_status("已恢复默认高级节拍参数")
 
     def on_validate(self, cfg: ExamScoringConfig) -> list[str]:
-        saved = self.setup.save_config(cfg, strict=False)
+        saved = (
+            self.setup.save_config(cfg, strict=False)
+            if self.exam.scorebook is None
+            else self._resolve_session_exam_config()
+        )
         errors = exam_start_guard(
             self.exam.session, saved, can_resume=self.exam.can_resume_session()
         )
@@ -224,10 +232,23 @@ class ExamWorkspaceController:
         self.panel.set_roi(roi)
         return True
 
+    def _resolve_session_exam_config(self) -> ExamScoringConfig:
+        if self.exam.scorebook is not None:
+            raw = (
+                self.exam.exam_config
+                if self.exam.exam_config is not None
+                else self.exam.scorebook.exam_config
+            )
+            if isinstance(raw, ExamScoringConfig):
+                return raw
+            if isinstance(raw, Mapping) and raw:
+                return exam_config_from_dict(raw)
+        return self.setup.load_config()
+
     def on_start(self, *, override_config: ExamScoringConfig | None = None) -> None:
-        cfg = self.setup.load_config() if override_config is None else override_config
-        timing = self.setup.load_timing()
-        self.exam.apply_timing_config(timing)
+        cfg = self._resolve_session_exam_config() if override_config is None else override_config
+        if self.exam.scorebook is None:
+            self.exam.apply_timing_config(self.setup.load_timing())
         if self.exam.start_exam(self._save_roi_for_start, exam_config=cfg, auto_start_dual=True):
             self.panel.switch_tab("run")
             self.sync_workspace()
@@ -235,7 +256,7 @@ class ExamWorkspaceController:
     def on_retest(self) -> None:
         self.exam.retest(
             self._save_roi_for_start,
-            config_provider=self.setup.load_config,
+            config_provider=self._resolve_session_exam_config,
             auto_start_dual=True,
         )
 
@@ -250,45 +271,45 @@ class ExamWorkspaceController:
             on_resume=self.resume_history_session,
         )
 
-    def open_history_for_review(self, run_dir: Path) -> None:
+    def _mount_loaded_for_review(self, loaded: LoadedExamSession) -> None:
         self.review.close_detail()
-        loaded = load_exam_session(run_dir)
-        self.exam.load_loaded_session(loaded, timing=self.setup.load_timing())
+        self.exam.load_loaded_session(loaded, timing=None)
         if loaded.exam_config is not None:
             self.panel.set_config(loaded.exam_config)
+        self.panel.set_timing(self.exam.session.config)
         self.panel.switch_tab("run")
         self.sync_workspace()
         msg = "；".join(loaded.warnings) if loaded.warnings else f"已打开历史场次：{loaded.run_id}"
         self.panel.set_status(msg)
 
+    def open_history_for_review(self, run_dir: Path) -> None:
+        self._mount_loaded_for_review(load_exam_session(run_dir))
+
     def resume_history_session(self, run_dir: Path) -> None:
         self.review.close_detail()
         loaded = load_exam_session(run_dir)
+        self._mount_loaded_for_review(loaded)
         if not loaded.can_resume or not loaded.scorebook.pending_candidates():
-            self.open_history_for_review(run_dir)
             self.info("断点续考", "该场次暂无待考考生，已切换为历史复核模式。")
             return
-        self.exam.load_loaded_session(loaded, timing=self.setup.load_timing())
-        if loaded.exam_config is not None:
-            cfg = self.setup.save_config(loaded.exam_config, strict=False)
-            self.panel.set_config(cfg)
-        else:
-            cfg = self.setup.load_config()
-        self.panel.switch_tab("run")
-        self.sync_workspace()
+        cfg = loaded.exam_config if loaded.exam_config is not None else self.setup.load_config()
         self.on_start(override_config=cfg)
 
     def sync_workspace(self) -> None:
         if not self.is_open():
             return
         sess = self.exam.session
-        current_text, next_text = candidate_texts(self.exam)
-        can_resume = self.exam.can_resume_session()
-        self.panel.set_session_banner(session_banner_text(self.exam, self.setup))
+        current_text, next_text = candidate_texts(sess)
+        has_book = self.exam.scorebook is not None
+        banner_cfg = self._resolve_session_exam_config() if has_book else self.exam.exam_config
+        banner = session_banner_text(
+            sess, has_scorebook=has_book, run_dir=self.exam.run_dir, exam_config=banner_cfg
+        )
+        self.panel.set_session_banner(banner)
         self.panel.set_phase(
             sess.phase,
-            has_scorebook=self.exam.scorebook is not None,
-            can_resume=can_resume,
+            has_scorebook=has_book,
+            can_resume=self.exam.can_resume_session(),
             current_text=current_text,
             next_text=next_text,
             starting=self.exam.awaiting_dual_start,

@@ -491,7 +491,7 @@ def test_dialogs_abort_after_modal_close_in_compare_checks_and_benchmark(
         with pytest.raises(tcl_error):
             cmp_dlg.template_listbox.get(0, "end")
 
-        # 2) PracticeChecksDialog.save 在 showinfo 期间关窗：不调用 on_saved 也不抛 TclError
+        # 2) PracticeChecksDialog.save 先完成全量落盘与回调，再弹 zero_enabled_actions；期间关窗不抛 TclError
         saved_callbacks: list[bool] = []
         chk_dlg = chk_mod.PracticeChecksDialog(
             headless_tk.widget(tcl_error=tcl_error),
@@ -503,8 +503,8 @@ def test_dialogs_abort_after_modal_close_in_compare_checks_and_benchmark(
         monkeypatch.setattr(chk_mod, "validate_and_save_checks", lambda _all, ids: set(ids))
         monkeypatch.setattr(chk_mod, "zero_enabled_actions", lambda _s: ["实战式"])
         monkeypatch.setattr(chk_mod.messagebox, "showinfo", lambda *_a, **_k: chk_dlg.close())
-        assert chk_dlg.save() is False
-        assert saved_callbacks == [] and not chk_dlg.is_open()
+        assert chk_dlg.save() is True
+        assert saved_callbacks == [True] and not chk_dlg.is_open()
 
         # 3) BenchmarkDialog._on_close 在 askyesno 期间主窗关窗：不重复 destroy 抛 TclError
         from apps.tk.controllers.benchmark import BenchmarkContext

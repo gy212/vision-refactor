@@ -299,7 +299,7 @@ def test_aborted_retest_becomes_startable_without_skipping_remaining_roster(tmp_
         )
         is None
     )
-    assert registry._by_run["run-existing"] is book
+    assert registry.unregister("run-existing", close=False) is book
     assert any(command.kind == "ANNOUNCE" for command in commands)
     book.close()
 
@@ -401,30 +401,30 @@ def test_retest_and_start_refusal_texts() -> None:
     assert exam_mod.start_refusal(ExamSession()) == "请先导入名单"
 
 
-def test_exam_host_open_focuses_open_window_and_reopens_closed_window() -> None:
+def test_exam_host_open_reuses_workspace_and_reopens_after_exit(
+    monkeypatch, tmp_path: Path
+) -> None:
+    from apps.tk.controllers import exam_workspace_ctrl as ws_ctrl_mod
     from apps.tk.controllers.exam_host import ExamHostAdapter
+    from apps.tk.controllers.exam_setup import ExamSetupController
+    from core.foundation import PreferenceStore
     from core.live import LiveControls
     from core.workflows import ModeManager, ScorebookRegistry, WorkflowHost
 
-    opened: list[int] = []
-    lifted: list[int] = []
-    state = {"open": True}
-
-    class _FakeView:
-        def __init__(self, idx: int) -> None:
-            self._idx = idx
-
-        def is_open(self) -> bool:
-            return state["open"]
-
-        def lift(self) -> None:
-            lifted.append(self._idx)
-
-    def fake_open_window(_root, _host):
-        idx = len(opened) + 1
-        opened.append(idx)
-        return SimpleNamespace(controller=SimpleNamespace(view=_FakeView(idx)))
-
+    shown: list[bool] = []
+    built: list[object] = []
+    noop = lambda *_a, **_k: None  # noqa: E731
+    ws_names = (
+        "connect reset_workspace set_config set_timing set_roi set_phase set_present set_announce "
+        "show_rows select_row destroy set_config_locked set_session_banner set_phase_info "
+        "set_status refresh_buttons info error"
+    ).split()
+    ws_view = SimpleNamespace(
+        **dict.fromkeys(ws_names, noop),
+        selected=lambda: None,
+        is_open=lambda: True,
+        ask=lambda *_a: False,
+    )
     scorebooks = ScorebookRegistry()
     adapter = ExamHostAdapter(
         root=None,
@@ -432,21 +432,32 @@ def test_exam_host_open_focuses_open_window_and_reopens_closed_window() -> None:
         scorebooks=scorebooks,
         modes=ModeManager(),
         controls=LiveControls(),
-        flags=SimpleNamespace(auto_compare=False),
+        flags=SimpleNamespace(auto_compare=False, closing=False),
         post=lambda cb: cb(),
         session_active=lambda: False,
-        open_window=fake_open_window,
     )
-    # 1) 首次打开创建窗口
+    adapter.attach(
+        SimpleNamespace(root=None, exam_workspace=ws_view, show_exam=shown.append),
+        SimpleNamespace(active=lambda: False),
+        SimpleNamespace(sync_warmup=noop),
+        SimpleNamespace(state="idle"),
+    )
+    orig_init = ws_ctrl_mod.ExamWorkspaceController.__init__
+    pref = PreferenceStore(lambda: tmp_path / "prefs.json")
+    monkeypatch.setattr(
+        ws_ctrl_mod.ExamWorkspaceController,
+        "__init__",
+        lambda self, h, p: built.append(self)
+        or orig_init(self, h, p, setup=ExamSetupController(pref), restore=False),
+    )
+
     adapter.open()
-    assert opened == [1] and lifted == []
-    # 2) 窗口仍在（含最小化）时直接调用 lift() 恢复聚焦，不重复建窗
     adapter.open()
-    assert opened == [1] and lifted == [1]
-    # 3) 窗口已销毁（is_open() 为 False）时清掉旧引用并重新创建窗口
-    state["open"] = False
+    assert len(built) == 1 and shown == [True, True] and adapter.exam_panel is not None
+    adapter.exit()
+    assert adapter.exam_panel is None and shown[-1] is False
     adapter.open()
-    assert opened == [1, 2] and lifted == [1]
+    assert len(built) == 2 and shown[-1] is True
 
 
 def test_exam_workspace_builds_on_real_tk() -> None:
@@ -741,7 +752,6 @@ def test_exam_host_and_practice_controller_suppress_modals_when_closing(
             flags=flags,
             post=lambda cb: cb(),
             session_active=lambda: False,
-            open_window=lambda *_a: None,
         )
         adapter.open()  # closing=True 时不弹“请先退出学生练习”也不开窗
 

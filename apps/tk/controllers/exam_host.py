@@ -38,7 +38,6 @@ class ExamHostAdapter:
         flags: LiveFlags,
         post: Callable[..., Any],
         session_active: Callable[[], bool],
-        open_window: Callable[[Any, Any], Any] | None = None,
     ) -> None:
         self.root = root
         self.workflows = workflows
@@ -48,7 +47,6 @@ class ExamHostAdapter:
         self.flags = flags
         self._post = post
         self._session_active = session_active
-        self._open_window = open_window
         self.recording: Any = None
         self.session: Any = None
         self.cameras: Any = None
@@ -94,21 +92,11 @@ class ExamHostAdapter:
         if self.exam_panel is not None:
             if self.window is not None:
                 self.window.show_exam(True)
-                return
-            if self.exam_panel.view.is_open():
-                try:
-                    self.exam_panel.view.lift()
-                    return
-                except Exception:
-                    _logger.debug("置顶已有考试面板失败，重新创建窗口", exc_info=True)
-            self.exam_panel = None
+            return
         if self.window is not None:
             ctrl = ExamWorkspaceController(self, self.window.exam_workspace)
             self.exam_panel = ctrl.exam
             self.window.show_exam(True)
-            return
-        if self._open_window is not None:
-            self.exam_panel = self._open_window(self.root, self).controller
 
     def exit(self) -> None:
         """退出内嵌考试工作台返回普通模式；存在活跃录制或进行中考试时拒绝误中断。"""

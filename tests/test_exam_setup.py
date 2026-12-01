@@ -301,3 +301,55 @@ def test_timing_parameters_and_roi_validation_roundtrip(tmp_path: Path) -> None:
     ):
         with pytest.raises(ValueError):
             validate_roi_tuple(bad_roi)
+
+
+def test_p1_21_timing_upper_bound_non_hybrid_weights_and_save_config_preserves_practice_checks(
+    tmp_path: Path,
+) -> None:
+    store = _store(tmp_path)
+    ctrl = ExamSetupController(store)
+
+    # [P1-21] parse_timing_config 允许合法 min_record_s ∈ (100, 300]
+    for valid_min_s, expected in (("120", 120.0), ("300", 300.0)):
+        parsed = parse_timing_config(
+            {
+                "post_call_guard_s": "1.5",
+                "inter_student_gap_s": "1.5",
+                "enter_stable_s": "0.8",
+                "empty_hold_s": "1.5",
+                "min_record_s": valid_min_s,
+            }
+        )
+        assert parsed.min_record_s == expected
+
+    # 非 hybrid 模式下 save_config 严拦截 bool / NaN / Inf 权重
+    for bad_sim, bad_rule in (
+        (True, 0.6),
+        (0.4, False),
+        (math.nan, 0.6),
+        (0.4, math.inf),
+        (-0.1, 1.0),
+    ):
+        with pytest.raises(ValueError):
+            ctrl.save_config(
+                ExamScoringConfig(
+                    actions=("stance",),
+                    scoring_mode="rules_only",
+                    similarity_weight=bad_sim,  # type: ignore[arg-type]
+                    rule_weight=bad_rule,  # type: ignore[arg-type]
+                )
+            )
+
+    # [P0-8] ExamSetupController.save_config 不再顺带覆写全局 PRACTICE_DISABLED_CHECKS
+    cid0 = catalog_checks("left")[0]["id"]
+    ctrl.save_shared_rules_and_deductions([cid0], default_deduction=5.0, rule_deductions={})
+    saved = ctrl.save_config(
+        ExamScoringConfig(
+            actions=("stance",),
+            scoring_mode="rules_only",
+            disabled_checks=("other_should_not_override",),
+        )
+    )
+    assert store.get(PRACTICE_DISABLED_CHECKS) == (cid0,)
+    assert saved.disabled_checks == (cid0,)
+    assert ctrl.load_config().disabled_checks == (cid0,)

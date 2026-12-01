@@ -14,7 +14,6 @@ from core.workflows import (
     build_row_report_model,
     export_exam_batch_html,
     export_row_html,
-    save_exam_session,
     write_scorebook_xlsx,
 )
 
@@ -193,22 +192,25 @@ class ExamReviewController:
             return None
         book, idx, row = resolved
         raw_check_id = resolve_raw_check_id(row, action, check_id)
+        target_dir = self._host.run_dir() or book.run_dir
+        phase = self._host.session_phase()
+        if phase:
+            book.session_phase = phase
+        if target_dir is not None:
+            if book.run_dir is None:
+                book.run_dir = target_dir
+            if book.path is None:
+                book.path = target_dir / "成绩汇总.xlsx"
         try:
             updated = book.apply_review_override(idx, action, raw_check_id, verdict_or_none, note)
-            target_dir = self._host.run_dir() or book.run_dir
-            if target_dir is not None:
-                save_exam_session(
-                    target_dir,
-                    book,
-                    phase=self._host.session_phase(),
-                    pending_queue=book.pending_candidates(),
-                    exam_config=self._host.exam_config() or book.exam_config,
-                    run_id=book.run_id,
-                )
-                if book.path is None:
-                    write_scorebook_xlsx(target_dir / "成绩汇总.xlsx", book.rows)
         except Exception as exc:
-            self._host.error("复核改判失败", str(exc))
+            err_detail = str(getattr(book, "write_error", "") or exc)
+            self._report_review_failure(book, row, check_id=check_id, err_detail=err_detail)
+            return None
+
+        write_err = getattr(book, "write_error", None)
+        if write_err:
+            self._report_review_failure(book, row, check_id=check_id, err_detail=str(write_err))
             return None
 
         self._active_row_index = idx
@@ -219,6 +221,18 @@ class ExamReviewController:
             f"已更新考官复核：{updated.candidate.name} 当前综合 {updated.combined_percent} 分"
         )
         return updated
+
+    def _report_review_failure(
+        self,
+        book: ExamScorebook,
+        row: ExamResultRow,
+        *,
+        check_id: str,
+        err_detail: str,
+    ) -> None:
+        self._render_detail(row, book, select_check_id=check_id)
+        self._host.set_status(f"复核改判失败：{err_detail}")
+        self._host.error("复核改判失败", err_detail)
 
     def export_excel(self) -> Path | None:
         """导出 Excel 成绩单（含成绩汇总与扣分明细两个工作表）。"""
@@ -283,15 +297,24 @@ class ExamReviewController:
         out_dir = self._host.ask_export_batch_dir(initial_dir)
         if not out_dir or not self._host.is_alive():
             return []
+        errors: list[tuple[str, str]] = []
         try:
-            paths = export_exam_batch_html(book, out_dir)
-            if not paths:
-                self._host.info("批量导出", "当前暂无可导出的已完成考生成绩。")
-            else:
-                self._host.info(
-                    "导出成功", f"已批量导出 {len(paths)} 份考生 HTML 报告至：\n{out_dir}"
-                )
-            return paths
+            paths = export_exam_batch_html(book, out_dir, errors=errors)
         except Exception as exc:
             self._host.error("批量导出失败", str(exc))
             return []
+        if errors:
+            detail = "\n".join(f"• {who}：{msg}" for who, msg in errors[:10])
+            extra = f"\n（另有 {len(errors) - 10} 项未列出）" if len(errors) > 10 else ""
+            self._host.error(
+                "批量导出部分失败",
+                f"批量导出完成：成功 {len(paths)} 份，失败 {len(errors)} 份。\n"
+                f"目录：{out_dir}\n\n{detail}{extra}",
+            )
+            self._host.set_status(f"批量导出完成：成功 {len(paths)} / 失败 {len(errors)}")
+        elif not paths:
+            self._host.info("批量导出", "当前暂无可导出的已完成考生成绩。")
+        else:
+            self._host.info("导出成功", f"已批量导出 {len(paths)} 份考生 HTML 报告至：\n{out_dir}")
+            self._host.set_status(f"已批量导出 {len(paths)} 份考生 HTML 报告")
+        return paths

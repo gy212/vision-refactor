@@ -16,7 +16,10 @@ from core import foundation as fd
 from core.workflows import ExamSessionConfig
 
 from apps.tk.controllers.exam_rules import roi_problem
-from apps.tk.controllers.practice_checks import parse_deduction_value, validate_deduction_config
+from apps.tk.controllers.practice_checks import (
+    parse_nonneg_finite_float,
+    validate_deduction_config,
+)
 
 EXAM_SCORING_MODE_LABELS: dict[str, str] = {
     "rules_only": "纯规则扣分",
@@ -53,9 +56,11 @@ TIMING_FIELD_SPECS: tuple[TimingFieldSpec, ...] = (
 def _bounded_number(
     raw: object, *, field_name: str, min_val: float = 0.0, max_val: float = 100.0
 ) -> float:
-    parsed = parse_deduction_value(raw, allow_blank=False, field_name=field_name)
+    parsed = parse_nonneg_finite_float(
+        raw, allow_blank=False, field_name=field_name, max_val=max_val
+    )
     assert parsed is not None
-    if parsed < min_val or parsed > max_val:
+    if parsed < min_val:
         raise ValueError(f"{field_name}必须在 {min_val:g}～{max_val:g} 之间")
     return parsed
 
@@ -116,8 +121,8 @@ def weight_pair_from_similarity_percent(sim_percent: object) -> tuple[float, flo
 
 def normalize_hybrid_weights(similarity_weight: object, rule_weight: object) -> tuple[float, float]:
     """校验并归一化混合评分权重，保证非负、有限且不全为 0。"""
-    sim_w = parse_deduction_value(similarity_weight, allow_blank=False, field_name="相似度权重")
-    rule_w = parse_deduction_value(rule_weight, allow_blank=False, field_name="规则权重")
+    sim_w = parse_nonneg_finite_float(similarity_weight, allow_blank=False, field_name="相似度权重")
+    rule_w = parse_nonneg_finite_float(rule_weight, allow_blank=False, field_name="规则权重")
     assert sim_w is not None and rule_w is not None
     total = sim_w + rule_w
     if total <= 0.0:
@@ -208,14 +213,21 @@ class ExamSetupController:
     def save_config(
         self, cfg: ev.ExamScoringConfig, *, strict: bool = True
     ) -> ev.ExamScoringConfig:
-        """将考试配置与共享检查项禁用列表原子写入偏好文件。"""
+        """将考试评分配置（不含共享禁用检查项）原子写入偏好文件。"""
         mode: ev.ExamScoringMode = (
             cfg.scoring_mode if cfg.scoring_mode in ev.VALID_EXAM_SCORING_MODES else "hybrid"
         )
         if mode == "hybrid":
             sim_w, rule_w = normalize_hybrid_weights(cfg.similarity_weight, cfg.rule_weight)
         else:
-            sim_w, rule_w = max(0.0, float(cfg.similarity_weight)), max(0.0, float(cfg.rule_weight))
+            sim_parsed = parse_nonneg_finite_float(
+                cfg.similarity_weight, allow_blank=False, field_name="相似度权重"
+            )
+            rule_parsed = parse_nonneg_finite_float(
+                cfg.rule_weight, allow_blank=False, field_name="规则权重"
+            )
+            assert sim_parsed is not None and rule_parsed is not None
+            sim_w, rule_w = sim_parsed, rule_parsed
         default_ded, ded_map = _validate_deduction_map(cfg.default_deduction, cfg.rule_deductions)
         templates_dict = {
             a: b
@@ -230,7 +242,7 @@ class ExamSetupController:
             rule_weight=rule_w,
             default_deduction=default_ded,
             rule_deductions=ded_map,
-            disabled_checks=cfg.disabled_checks,
+            disabled_checks=tuple(self.store.get(fd.PRACTICE_DISABLED_CHECKS)),
             templates=templates_dict,
         )
         self.store.update(
@@ -243,7 +255,6 @@ class ExamSetupController:
                 fd.EXAM_DEFAULT_DEDUCTION: updated.default_deduction,
                 fd.EXAM_RULE_DEDUCTIONS: dict(updated.rule_deductions),
                 fd.EXAM_ACTION_TEMPLATES: _serialize_templates(updated.templates),
-                fd.PRACTICE_DISABLED_CHECKS: updated.disabled_checks,
             },
             strict=strict,
         )
@@ -327,14 +338,18 @@ class ExamSetupController:
     ) -> ev.ExamScoringConfig:
         """同步保存共享规则开关 ``PRACTICE_DISABLED_CHECKS`` 与考试扣分配置，保证练考同标。"""
         default_val, ded_map = _validate_deduction_map(default_deduction, rule_deductions)
-        return self._update(
-            persist=True,
-            disabled_checks=tuple(
-                s.strip() for s in disabled_ids if isinstance(s, str) and s.strip()
-            ),
-            default_deduction=default_val,
-            rule_deductions=ded_map,
+        cleaned_disabled = tuple(
+            dict.fromkeys(s.strip() for s in disabled_ids if isinstance(s, str) and s.strip())
         )
+        self.store.update(
+            {
+                fd.EXAM_DEFAULT_DEDUCTION: default_val,
+                fd.EXAM_RULE_DEDUCTIONS: ded_map,
+                fd.PRACTICE_DISABLED_CHECKS: cleaned_disabled,
+            },
+            strict=True,
+        )
+        return self.load_config()
 
     def load_timing(self) -> ExamSessionConfig:
         """读取 5 个高级节拍参数（非法持久化值安全回退默认）。"""

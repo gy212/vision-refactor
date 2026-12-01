@@ -150,6 +150,9 @@ class _StatefulWidget:
     """支持子类继承 (ttk.Frame)、Treeview 行管理、Text 内容、Entry 输入与 Button 触发的替身。"""
 
     _widget_kind = "widget"
+    _LAYOUT_KWARGS = frozenset(
+        {"before", "after", "side", "fill", "expand", "in_", "ipadx", "ipady"}
+    )
 
     def __init__(
         self,
@@ -160,6 +163,9 @@ class _StatefulWidget:
         command: Any = None,
         **kwargs: Any,
     ) -> None:
+        bad = sorted(k for k in kwargs if k in self._LAYOUT_KWARGS)
+        if bad:
+            raise ValueError(f'unknown option "-{bad[0]}" in {self._widget_kind} constructor')
         self.master = master
         self.kind = self._widget_kind
         self.command = command
@@ -746,20 +752,21 @@ def test_feedback_result_panel_exam_mode_full_workflow_and_practice_roundtrip(
         panel.review_box.exam_buttons["撤销扣分（改判通过）"].invoke()
         assert review_calls[-1] == ("stance", c1.id, "pass", "左肘角度达标")
 
-        panel.select_check(c2.id)  # unable -> 判为违规 / 判为通过
+        panel.select_check(c2.id)  # 切项清空备注框，绝不将 c1 备注串写入 c2
+        assert panel.review_box.exam_note_entry.get() == ""
         assert list(panel.review_box.exam_buttons) == ["判为违规（补扣分）", "判为通过（不扣分）"]
         panel.review_box.exam_buttons["判为违规（补扣分）"].invoke()
-        assert review_calls[-1] == ("front_straight", c2.id, "violation", "左肘角度达标")
+        assert review_calls[-1] == ("front_straight", c2.id, "violation", "")
 
         panel.select_check(c3.id)  # pass -> 补判违规
         assert list(panel.review_box.exam_buttons) == ["补判违规（扣分）"]
         panel.review_box.exam_buttons["补判违规（扣分）"].invoke()
-        assert review_calls[-1] == ("front_straight", c3.id, "violation", "左肘角度达标")
+        assert review_calls[-1] == ("front_straight", c3.id, "violation", "")
 
-        panel.select_check(c4.id)  # manually reviewed -> 含「恢复机判」
+        panel.select_check(c4.id)  # manually reviewed -> 含「恢复机判」且不串写无关备注
         assert "恢复机判" in panel.review_box.exam_buttons
         panel.review_box.exam_buttons["恢复机判"].invoke()
-        assert review_calls[-1] == ("stance", c4.id, None, "左肘角度达标")
+        assert review_calls[-1] == ("stance", c4.id, None, "")
 
         # 4) 单动作考试不展示多动作切换条
         panel.set_exam_result(

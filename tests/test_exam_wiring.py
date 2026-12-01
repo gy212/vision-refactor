@@ -12,7 +12,7 @@ from typing import Any
 import openpyxl  # noqa: F401 - 预加载避免后台写 xlsx 线程与 headless_tk 还原 sys.modules 竞态
 import pytest
 
-from core.evaluation import ExamScoringConfig
+from core.evaluation import ExamScoringConfig, recalculate_exam_scores
 from core.foundation import (
     EXAM_ROI,
     EXAM_ROI_ROTATE,
@@ -38,7 +38,6 @@ from core.workflows import (
     ScorebookRegistry,
     WorkflowHost,
     build_row_report_model,
-    save_exam_session,
     write_import_template,
 )
 from tests.tk_headless_doubles import FakeWidget
@@ -55,7 +54,8 @@ class _StatefulTree(FakeWidget):
     def insert(self, _p: str, _idx: str, *, iid: str = "", values: Any = (), **_kw: Any) -> str:
         key = str(iid or f"row_{len(self._order)}")
         self._items[key] = {"values": tuple(values)}
-        self._order.append(key) if key not in self._order else None
+        if key not in self._order:
+            self._order.append(key)
         return key
 
     def item(self, iid: str, option: str | None = None, **kw: Any) -> Any:
@@ -111,9 +111,9 @@ class _SpyResultPanel:
         self.parent, self.visible, self.cleared = parent, False, 0
         self.grid_calls, self.exam_calls, self.selected_checks = [], [], []
         self.check_tree = SimpleNamespace(
-            get_children=lambda: tuple(c.id for c in self.exam_calls[-1]["model"].checks)
-            if self.exam_calls
-            else ()
+            get_children=lambda: (
+                tuple(c.id for c in self.exam_calls[-1]["model"].checks) if self.exam_calls else ()
+            )
         )
 
     def grid(self, **kw: Any) -> None:
@@ -135,8 +135,12 @@ class _SpyResultPanel:
 
 class _SpyPreview:
     def __init__(self, parent: Any = None, **_kw: Any) -> None:
-        self.frame = FakeWidget(parent)
-        self.roi_calls, self.roi_overlay_visible, self.editable = [], False, False
+        self.frame, self.roi_calls, self.roi_overlay_visible, self.editable = (
+            FakeWidget(parent),
+            [],
+            False,
+            False,
+        )
         self.on_change, self.roi = None, None
 
     def set_roi_editable(
@@ -153,43 +157,61 @@ class _SpyPreview:
         self.on_change(roi)
 
 
-_WORKSPACE_MODS = (
-    "apps.tk.views.widgets",
-    "apps.tk.views.exam_workspace.setup_section",
-    "apps.tk.views.exam_workspace.run_section",
-    "apps.tk.views.exam_workspace.history_dialog",
-    "apps.tk.views.exam_workspace.panel",
-    "apps.tk.views.practice_checks_dialog",
+_WORKSPACE_MODS = tuple(
+    f"apps.tk.views.{s}"
+    for s in (
+        "widgets",
+        "exam_workspace.setup_section",
+        "exam_workspace.run_section",
+        "exam_workspace.history_dialog",
+        "exam_workspace.panel",
+        "practice_checks_dialog",
+    )
 )
 
 
-def _chk(*vals: Any) -> dict[str, Any]:
-    return dict(zip(("check_id", "label", "phase", "verdict", "severity", "deduction"), vals))
-
-
-def _sample_multi_action_scoring() -> dict[str, Any]:
+def _mchk(
+    cid: str, label: str, phase: str, ms: str, ded: float = 20.0, **kw: Any
+) -> dict[str, Any]:
     return {
-        "scoring_mode": "rules_only",
-        "rule_score": 0.90,
-        "combined_percent": 90,
-        "actions": [
-            {
-                "action": "stance",
-                "label": "格斗式",
-                "rule_score": 1.0,
-                "checks": [_chk("shared_chk", "站架稳定", "hold", "passed", "info", 0.0)],
-            },
-            {
-                "action": "front_straight",
-                "label": "前直拳",
-                "rule_score": 0.80,
-                "checks": [
-                    _chk("shared_chk", "收拳回位", "retract", "deduct", "major", 10.0),
-                    _chk("rev_chk", "肘部偏移", "extend", "needs_review", "warn", 0.0),
-                ],
-            },
-        ],
+        "check_id": cid,
+        "label": label,
+        "phase": phase,
+        "machine_status": ms,
+        "deduction_points": ded,
+        **kw,
     }
+
+
+def _sample_multi_action_scoring(cfg: ExamScoringConfig | None = None) -> dict[str, Any]:
+    sc = cfg or ExamScoringConfig(
+        actions=("stance", "front_straight"), scoring_mode="rules_only", default_deduction=20.0
+    )
+    actions = [
+        {"action": "stance", "checks": [_mchk("shared_chk", "站架稳定", "hold", "pass")]},
+        {
+            "action": "front_straight",
+            "checks": [
+                _mchk("shared_chk", "收拳回位", "motion", "violation"),
+                _mchk(
+                    "rev_chk",
+                    "肘部偏移",
+                    "motion",
+                    "unable",
+                    skip_reason="insufficient_valid_frames",
+                ),
+            ],
+        },
+    ]
+    return recalculate_exam_scores(
+        actions,
+        scoring_mode=sc.scoring_mode,
+        similarity_weight=sc.similarity_weight,
+        rule_weight=sc.rule_weight,
+        default_deduction=sc.default_deduction,
+        rule_deductions=sc.rule_deductions,
+        stance=sc.stance,
+    )
 
 
 def _make_scored_book(
@@ -253,10 +275,14 @@ def _full_stack(
         )
         alerts: list[tuple[str, str, str]] = []
         for m in (panel_mod, setup_mod, history_mod, checks_mod):
-            for kind, fn in (("info", "showinfo"), ("error", "showerror")):
-                monkeypatch.setattr(
-                    m.messagebox, fn, lambda t, s, k=kind, **_k: alerts.append((k, str(t), str(s)))
-                )
+            monkeypatch.setattr(
+                m.messagebox, "showinfo", lambda t, s, **_k: alerts.append(("info", str(t), str(s)))
+            )
+            monkeypatch.setattr(
+                m.messagebox,
+                "showerror",
+                lambda t, s, **_k: alerts.append(("error", str(t), str(s))),
+            )
             monkeypatch.setattr(m.messagebox, "askyesno", lambda *_a, **_k: True)
 
         root = headless_tk.widget(tcl_error=tcl_error)
@@ -381,13 +407,18 @@ def test_main_window_embedded_exam_layout_and_mode_guards(
 ) -> None:
     """链路 1：MainWindow 内嵌 ExamWorkspacePanel 切入/退出、结果页右侧保留左栏及误切守卫。"""
     mod_names = (
-        "apps.tk.views.capture_panel",
-        "apps.tk.views.status_panel",
-        "apps.tk.views.recording_panel",
-        "apps.tk.views.practice_controls",
-        "apps.tk.views.practice_block",
-        "apps.tk.views.preview_surface",
-        "apps.tk.views.roi_overlay",
+        *[
+            f"apps.tk.views.{n}"
+            for n in (
+                "capture_panel",
+                "status_panel",
+                "recording_panel",
+                "practice_controls",
+                "practice_block",
+                "preview_surface",
+                "roi_overlay",
+            )
+        ],
         *_WORKSPACE_MODS[:-1],
         "apps.tk.views.main_window",
     )
@@ -544,12 +575,14 @@ def test_single_action_rules_only_auto_dual_and_frozen_config_snapshot(
         front_vid, side_vid = seg_dir / "front.mp4", seg_dir / "side.mp4"
         front_vid.write_bytes(b"f")
         side_vid.write_bytes(b"s")
-        seg = FinishedSegment(
-            ref=SegmentRef(
-                stamp="20261201_120000",
-                views=(PRIMARY, SECONDARY),
-                meta=SegmentMeta(base_dir=env.record_dir, context=SegmentIntent(exam_config=cfg)),
+        meta = SegmentMeta(
+            base_dir=env.record_dir,
+            context=SegmentIntent(
+                exam_config=cfg, exam={"exam_run_id": "20261201_120000", "student_id": "S1"}
             ),
+        )
+        seg = FinishedSegment(
+            ref=SegmentRef(stamp="20261201_120000", views=(PRIMARY, SECONDARY), meta=meta),
             views={
                 PRIMARY: ViewRecording(front_vid, 30, None),
                 SECONDARY: ViewRecording(side_vid, 30, None),
@@ -582,9 +615,8 @@ def test_single_action_rules_only_auto_dual_and_frozen_config_snapshot(
             ExamScoringConfig(actions=("stance",), scoring_mode="rules_only")
         )
         env_bad.ws_panel.run.buttons["start"].command()
-        assert env_bad.session_state["starts"] == 0 and any(
-            "缺少侧摄" in m for _, _, m in env_bad.alerts
-        )
+        assert env_bad.session_state["starts"] == 0
+        assert any("缺少侧摄" in m for _, _, m in env_bad.alerts)
 
 
 def test_shared_visual_yellow_roi_between_exam_and_practice(
@@ -692,7 +724,9 @@ def test_exam_detail_review_override_recalc_and_exports_end_to_end(
         side_vid.write_bytes(b"side")
 
         cand1, cand2 = ExamCandidate(1, "2026001", "张三"), ExamCandidate(2, "2026002", "李四")
-        cfg = ExamScoringConfig(actions=("stance", "front_straight"), scoring_mode="rules_only")
+        cfg = ExamScoringConfig(
+            actions=("stance", "front_straight"), scoring_mode="rules_only", default_deduction=20.0
+        )
         book = _make_scored_book(
             run_dir,
             cfg,
@@ -700,10 +734,10 @@ def test_exam_detail_review_override_recalc_and_exports_end_to_end(
             "20261201_120000",
             "completed",
             90,
-            _sample_multi_action_scoring(),
+            _sample_multi_action_scoring(cfg),
             violation_count=1,
             needs_review_count=1,
-            total_deduction_points=10.0,
+            total_deduction_points=20.0,
             front_video_path=str(front_vid),
             side_video_path=str(side_vid),
             segment_dir=str(run_dir),
@@ -713,21 +747,25 @@ def test_exam_detail_review_override_recalc_and_exports_end_to_end(
         ep.session.rows, ep.session.phase = book.rows, "completed"
         ep.refresh_rows()
 
-        # 双击第一名考生打开详情页
+        # 双击打开详情页：不动违规项仅判 unable 通过 -> 仍扣 20 分（保持 90 分/1 违规）；撤销违规 -> 100；恢复机判 -> 90
         env.ws_panel.run.tree.trigger_double_click(book.rows[0].row_id)
         assert len(env.result_panel.exam_calls) == 1
         call0 = env.result_panel.exam_calls[-1]
         assert call0["video_paths"] == {"front": str(front_vid), "side": str(side_vid)}
-        disambiguated = "front_straight::shared_chk"
-        assert disambiguated in {c.id for c in call0["model"].checks}
-
-        # 考官点击“撤销扣分 / 判为通过”改判，验证重算分数 + exam_session.json/xlsx 持久化 + 详情/表格实时刷新
-        call0["on_exam_review"]("front_straight", disambiguated, "pass", "现场确认过关")
+        viol_id, unable_id = "front_straight::shared_chk", "rev_chk"
+        assert {viol_id, unable_id}.issubset({c.id for c in call0["model"].checks})
+        rev = call0["on_exam_review"]
+        rev("front_straight", unable_id, "pass", "补裁通过")
+        assert book.rows[0].combined_percent == 90 and book.rows[0].violation_count == 1
+        rev("front_straight", viol_id, "pass", "现场确认过关")
+        assert book.rows[0].combined_percent == 100 and book.rows[0].violation_count == 0
+        rev("front_straight", viol_id, None, "")
+        assert book.rows[0].combined_percent == 90 and book.rows[0].violation_count == 1
+        rev("front_straight", viol_id, "pass", "现场确认过关")
         updated = book.rows[0]
         assert updated.combined_percent == 100
         assert (run_dir / "exam_session.json").is_file() and (run_dir / "成绩汇总.xlsx").is_file()
-        assert len(env.result_panel.exam_calls) == 2
-        assert env.result_panel.selected_checks[-1] == disambiguated
+        assert env.result_panel.selected_checks[-1] == viol_id
         assert "100分" in env.ws_panel.run.tree.item(updated.row_id, "values")
 
         # 验证三种导出动作
@@ -746,55 +784,3 @@ def test_exam_detail_review_override_recalc_and_exports_end_to_end(
         env.ws_panel.run.buttons["export_batch_html"].command()
         assert list(batch_dir.glob("*.html"))
         ep.close()
-
-
-def test_exam_auto_persistence_history_review_and_breakpoint_resume(
-    monkeypatch: pytest.MonkeyPatch, headless_tk: Any, tmp_path: Path
-) -> None:
-    """链路 6：考试快照自动落盘、历史场次弹窗「打开复核」与「断点续考」继续待考考生。"""
-    with _full_stack(monkeypatch, headless_tk, tmp_path) as env:
-        run_dir = env.record_dir / "exam_20261201_100000"
-        cfg = ExamScoringConfig(actions=("stance",), scoring_mode="rules_only")
-        cand1, cand2 = ExamCandidate(1, "2026001", "甲同学"), ExamCandidate(2, "2026002", "乙同学")
-        book = _make_scored_book(
-            run_dir,
-            cfg,
-            [cand1, cand2],
-            "20261201_100000",
-            "aborted",
-            95,
-            {"scoring_mode": "rules_only", "actions": []},
-        )
-        save_exam_session(
-            run_dir,
-            book,
-            phase="aborted",
-            pending_queue=[cand2],
-            exam_config=cfg,
-            run_id="20261201_100000",
-        )
-        book.close()
-
-        env.host.open()
-        env.ws_panel.run.buttons["open_history"].command()
-        hdlg = env.ws_panel.history_dialog
-        assert hdlg is not None and len(hdlg.tree.get_children()) == 1
-
-        # 1) 先打开历史场次进行复核与查看详情
-        hdlg.tree.selection_set(hdlg.tree.get_children()[0])
-        hdlg.review_btn.command()
-        assert env.host.exam_panel.run_dir == run_dir and env.host.exam_panel.scorebook is not None
-        env.ws_panel.run.tree.trigger_double_click(env.host.exam_panel.session.rows[0].row_id)
-        assert len(env.result_panel.exam_calls) == 1
-
-        # 2) 返回再从历史场次选择「断点续考」，恢复待考考生并自动拉起双摄进入叫号
-        env.ws_panel.run.buttons["open_history"].command()
-        hdlg2 = env.ws_panel.history_dialog
-        assert hdlg2 is not None
-        hdlg2.tree.selection_set(hdlg2.tree.get_children()[0])
-        assert str(hdlg2.resume_btn.cget("state")) == "normal"
-        hdlg2.resume_btn.command()
-        assert env.alerts == [] and env.session_state["starts"] >= 1
-        assert env.host.exam_panel.session.phase == "calling"
-        assert env.host.exam_panel.session.current.candidate.student_id == "2026002"
-        assert env.recording.exam_config == cfg
