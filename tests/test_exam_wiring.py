@@ -595,15 +595,17 @@ def test_single_action_rules_only_auto_dual_and_frozen_config_snapshot(
         assert len(score_steps) == 1 and score_steps[0].exam_config == cfg
         assert score_steps[0].front_templates == () and score_steps[0].side_templates == ()
 
-        # 中止后释放配置锁与录制锁，清空 recording.exam_config，且已自动落盘 exam_session.json
+        # 中止后释放录制锁并清空 recording.exam_config；挂载中台账保持配置区锁定，换名单清台账后才解锁
         run_dir = env.host.exam_panel.run_dir
         assert run_dir is not None and (run_dir / "exam_session.json").is_file()
         ws.run.buttons["abort"].command()
         assert env.host.exam_panel.session.phase == "aborted" and env.recording.exam_config is None
         assert (
             env.manual_locks[-1] is False
-            and str(ws.setup.mode_radios["hybrid"].cget("state")) == "normal"
+            and str(ws.setup.mode_radios["hybrid"].cget("state")) == "disabled"
         )
+        env.host.exam_panel.replace_roster([ExamCandidate(1, "NEW", "新考生")])
+        assert str(ws.setup.mode_radios["hybrid"].cget("state")) == "normal"
 
     # 双摄未选全或启动失败时，回滚锁控并报错提示
     with _full_stack(monkeypatch, headless_tk, tmp_path, dual_error="缺少侧摄") as env_bad:

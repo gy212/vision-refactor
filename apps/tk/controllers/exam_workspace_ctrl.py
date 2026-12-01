@@ -7,25 +7,16 @@ from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
+from core import workflows as wf
 from core.evaluation import ExamScoringConfig
 from core.foundation import EXAM_ROSTER_PATH, PreferenceStore
-from core.workflows import (
-    IDLE_PHASES,
-    ExamResultRow,
-    ExamScorebook,
-    LoadedExamSession,
-    exam_config_from_dict,
-    list_exam_sessions,
-    load_exam_session,
-    write_import_template,
-)
 
+from apps.tk.controllers import exam_rules as rules
 from apps.tk.controllers.exam import ExamController
-from apps.tk.controllers.exam_display import candidate_texts, session_banner_text
 from apps.tk.controllers.exam_review import ExamReviewController
-from apps.tk.controllers.exam_rules import exam_start_guard
 from apps.tk.controllers.exam_setup import ExamSetupController
-from apps.tk.controllers.session_config import load_aligned_shared_roi, save_shared_roi
+from apps.tk.controllers.exam_snapshot import load_workspace_roi
+from apps.tk.controllers.session_config import save_shared_roi
 
 
 class ExamWorkspaceController:
@@ -46,6 +37,7 @@ class ExamWorkspaceController:
         self._exited = False
         self.exam = ExamController(host, self, announcer=announcer, restore=False)
         self.exam.on_sync = self.sync_workspace
+        self.exam.on_roster_replaced = self._restore_setup_draft
         self.review = ExamReviewController(self)
         self._bind_panel()
         self._load_initial_state(restore=restore)
@@ -76,34 +68,41 @@ class ExamWorkspaceController:
             on_export_batch_html=self.review.export_batch_html,
         )
 
-    def _load_initial_state(self, *, restore: bool) -> None:
-        self.panel.reset_workspace()
+    def _restore_setup_draft(self) -> None:
         cfg = self.setup.load_config()
         timing = self.setup.load_timing()
         self.exam.apply_timing_config(timing)
         self.panel.set_config(cfg)
         self.panel.set_timing(timing)
-        if hasattr(self.host, "window") and self.host.window is not None:
-            roi = load_aligned_shared_roi(
-                self.host.window,
-                self.host.controls,
-                session_active=self.host.is_session_active(),
-            )
-        else:
-            roi = self.setup.load_roi()
-            self.host.controls.set_roi(roi)
+
+    def _apply_roi(self, roi: tuple[float, float, float, float]) -> None:
         self.exam.roi = roi
+        self.host.controls.set_roi(roi)
         self.panel.set_roi(roi)
+
+    def _load_initial_state(self, *, restore: bool) -> None:
+        self.panel.reset_workspace()
+        self._restore_setup_draft()
+        self._apply_roi(load_workspace_roi(self.host, self.setup))
         if restore:
             self.exam.restore_roster(EXAM_ROSTER_PATH.read(PreferenceStore().raw()))
         self.sync_workspace()
 
+    def _config_editable(self) -> bool:
+        return (
+            self.exam.scorebook is None
+            and self.exam.session.phase in wf.IDLE_PHASES
+            and not self.exam.awaiting_dual_start
+        )
+
     # ------------------------------------------------------------------ 配置、规则、ROI 与历史
     def on_config_changed(self, cfg: ExamScoringConfig) -> None:
-        if self.exam.scorebook is None:
+        if self._config_editable():
             self.setup.save_config(cfg, strict=False)
 
     def on_bind_template(self, action: str, view: str, path: Path) -> bool:
+        if not self._config_editable():
+            return False
         try:
             updated = self.setup.bind_template(action, view, path)
         except ValueError as exc:
@@ -114,10 +113,14 @@ class ExamWorkspaceController:
         return True
 
     def on_clear_template(self, action: str, view: str) -> None:
+        if not self._config_editable():
+            return
         updated = self.setup.clear_template(action, view)
         self.panel.set_config(updated)
 
     def on_open_rules(self) -> None:
+        if not self._config_editable():
+            return
         cfg = self.setup.load_config()
         self.panel.open_rules_dialog(
             stance=cfg.stance,
@@ -133,6 +136,8 @@ class ExamWorkspaceController:
         default_deduction: float,
         rule_deductions: Mapping[str, float],
     ) -> None:
+        if not self._config_editable():
+            return
         updated = self.setup.save_shared_rules_and_deductions(
             disabled_ids,
             default_deduction=default_deduction,
@@ -145,6 +150,8 @@ class ExamWorkspaceController:
         self.panel.set_status("已保存共享规则开关与扣分配置")
 
     def on_toggle_roi(self, editing: bool) -> None:
+        if editing and not self._config_editable():
+            return
         roi = self.setup.load_roi()
         self.host.set_preview_roi(
             editable=bool(editing),
@@ -154,6 +161,8 @@ class ExamWorkspaceController:
         )
 
     def _on_preview_roi_changed(self, roi_norm: tuple[float, float, float, float]) -> None:
+        if not self._config_editable():
+            return
         saved = save_shared_roi(
             roi_norm,
             controls=self.host.controls,
@@ -168,6 +177,8 @@ class ExamWorkspaceController:
     def on_apply_advanced(
         self, raw_timing: Mapping[str, object], raw_roi: Sequence[object]
     ) -> None:
+        if not self._config_editable():
+            return
         try:
             timing = self.setup.save_timing(raw_timing)
             roi = self.setup.save_roi(raw_roi, rotate=self.host.exam_primary_rotation())
@@ -175,13 +186,13 @@ class ExamWorkspaceController:
             self.error("高级参数无效", str(exc))
             return
         self.exam.apply_timing_config(timing)
-        self.exam.roi = roi
-        self.host.controls.set_roi(roi)
-        self.panel.set_roi(roi)
+        self._apply_roi(roi)
         self.host.set_preview_roi(editable=False, roi=roi, show_readonly=True)
         self.panel.set_status("高级节拍与站位 ROI 参数已保存")
 
     def on_reset_timing(self) -> None:
+        if not self._config_editable():
+            return
         timing = self.setup.reset_timing()
         self.exam.apply_timing_config(timing)
         self.panel.set_timing(timing)
@@ -190,23 +201,22 @@ class ExamWorkspaceController:
     def on_validate(self, cfg: ExamScoringConfig) -> list[str]:
         saved = (
             self.setup.save_config(cfg, strict=False)
-            if self.exam.scorebook is None
+            if self._config_editable()
             else self._resolve_session_exam_config()
         )
-        errors = exam_start_guard(
-            self.exam.session, saved, can_resume=self.exam.can_resume_session()
+        return rules.collect_start_validation_errors(
+            self.host,
+            self.exam.session,
+            saved,
+            can_resume=self.exam.can_resume_session(),
         )
-        for err in self.host.exam_preflight(exam_config=saved, auto_start_dual=True):
-            if err not in errors:
-                errors.append(err)
-        return errors
 
     # ------------------------------------------------------------------ 名单、开考、重考、历史
     def on_download_template(self) -> None:
         path = self.panel.ask_save_template()
         if not path or not self.is_open():
             return
-        write_import_template(path)
+        wf.write_import_template(path)
         self.info("完成", f"已保存：{path}")
 
     def on_import_roster(self) -> None:
@@ -227,23 +237,13 @@ class ExamWorkspaceController:
         except ValueError as exc:
             self.error("ROI", str(exc))
             return False
-        self.exam.roi = roi
-        self.host.controls.set_roi(roi)
-        self.panel.set_roi(roi)
+        self._apply_roi(roi)
         return True
 
     def _resolve_session_exam_config(self) -> ExamScoringConfig:
-        if self.exam.scorebook is not None:
-            raw = (
-                self.exam.exam_config
-                if self.exam.exam_config is not None
-                else self.exam.scorebook.exam_config
-            )
-            if isinstance(raw, ExamScoringConfig):
-                return raw
-            if isinstance(raw, Mapping) and raw:
-                return exam_config_from_dict(raw)
-        return self.setup.load_config()
+        return rules.resolve_session_exam_config(
+            self.exam.scorebook, self.exam.exam_config, self.setup.load_config
+        )
 
     def on_start(self, *, override_config: ExamScoringConfig | None = None) -> None:
         cfg = self._resolve_session_exam_config() if override_config is None else override_config
@@ -261,17 +261,27 @@ class ExamWorkspaceController:
         )
 
     def on_open_history(self) -> None:
-        if self.exam.session.phase not in IDLE_PHASES or self.exam.awaiting_dual_start:
+        if not self._can_switch_history(notify=False):
             return
         rec_dir = self.host.exam_record_dir()
         self.panel.open_history_dialog(
-            sessions=lambda: list_exam_sessions(self.host.exam_record_dir()),
+            sessions=lambda: wf.list_exam_sessions(self.host.exam_record_dir()),
             record_dir=rec_dir,
             on_open_review=self.open_history_for_review,
             on_resume=self.resume_history_session,
         )
 
-    def _mount_loaded_for_review(self, loaded: LoadedExamSession) -> None:
+    def _can_switch_history(self, *, notify: bool = True) -> bool:
+        if not self.is_open():
+            return False
+        if self.exam.session.phase not in wf.IDLE_PHASES or self.exam.awaiting_dual_start:
+            if notify:
+                self.error("无法加载历史", "考试进行中或正在启动双摄，请先中止当前考试再切换历史。")
+            return False
+        return True
+
+    def _mount_loaded_for_review(self, loaded: wf.LoadedExamSession) -> None:
+        self.panel.close_dialogs()
         self.review.close_detail()
         self.exam.load_loaded_session(loaded, timing=None)
         if loaded.exam_config is not None:
@@ -283,11 +293,14 @@ class ExamWorkspaceController:
         self.panel.set_status(msg)
 
     def open_history_for_review(self, run_dir: Path) -> None:
-        self._mount_loaded_for_review(load_exam_session(run_dir))
+        if not self._can_switch_history():
+            return
+        self._mount_loaded_for_review(wf.load_exam_session(run_dir))
 
     def resume_history_session(self, run_dir: Path) -> None:
-        self.review.close_detail()
-        loaded = load_exam_session(run_dir)
+        if not self._can_switch_history():
+            return
+        loaded = wf.load_exam_session(run_dir)
         self._mount_loaded_for_review(loaded)
         if not loaded.can_resume or not loaded.scorebook.pending_candidates():
             self.info("断点续考", "该场次暂无待考考生，已切换为历史复核模式。")
@@ -298,22 +311,9 @@ class ExamWorkspaceController:
     def sync_workspace(self) -> None:
         if not self.is_open():
             return
-        sess = self.exam.session
-        current_text, next_text = candidate_texts(sess)
-        has_book = self.exam.scorebook is not None
-        banner_cfg = self._resolve_session_exam_config() if has_book else self.exam.exam_config
-        banner = session_banner_text(
-            sess, has_scorebook=has_book, run_dir=self.exam.run_dir, exam_config=banner_cfg
-        )
+        banner, phase_kw = rules.workspace_sync_payload(self.exam, self.setup.load_config)
         self.panel.set_session_banner(banner)
-        self.panel.set_phase(
-            sess.phase,
-            has_scorebook=has_book,
-            can_resume=self.exam.can_resume_session(),
-            current_text=current_text,
-            next_text=next_text,
-            starting=self.exam.awaiting_dual_start,
-        )
+        self.panel.set_phase(self.exam.session.phase, **phase_kw)
 
     # ------------------------------------------------------------------ ExamView & ExamReviewHost
     def info(self, title: str, text: str) -> None:
@@ -342,7 +342,7 @@ class ExamWorkspaceController:
     def set_roi(self, roi: tuple[float, float, float, float]) -> None:
         self.panel.set_roi(roi)
 
-    def show_rows(self, rows: Sequence[ExamResultRow]) -> None:
+    def show_rows(self, rows: Sequence[wf.ExamResultRow]) -> None:
         self.panel.set_rows(rows, has_scorebook=self.exam.scorebook is not None)
 
     def select_row(self, row_id: str) -> None:
@@ -360,7 +360,7 @@ class ExamWorkspaceController:
         self.review.close_detail()
         self.host.set_preview_roi(editable=False, show_readonly=False)
 
-    def scorebook(self) -> ExamScorebook | None:
+    def scorebook(self) -> wf.ExamScorebook | None:
         return self.exam.scorebook
 
     def run_dir(self) -> Path | None:

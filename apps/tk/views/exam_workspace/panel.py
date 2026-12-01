@@ -306,6 +306,10 @@ class ExamWorkspacePanel:
             else (not states["edit_config"])
         )
         self.setup.set_config_locked(locked)
+        if locked:
+            self._close_dialog("checks_dialog")
+        if not states["open_history"] or self._config_locked_override:
+            self._close_dialog("history_dialog")
         return states
 
     def is_open(self) -> bool:
@@ -425,10 +429,13 @@ class ExamWorkspacePanel:
             on_resume=on_resume,
         )
 
+    def _close_dialog(self, attr: str) -> None:
+        dlg = getattr(self, attr, None)
+        if dlg is not None and dlg.is_open():
+            dlg.close()
+        setattr(self, attr, None)
+
     def close_dialogs(self) -> None:
         """关闭工作台打开的所有子弹窗。"""
         for attr in ("checks_dialog", "history_dialog"):
-            dlg = getattr(self, attr, None)
-            if dlg is not None and dlg.is_open():
-                dlg.close()
-            setattr(self, attr, None)
+            self._close_dialog(attr)

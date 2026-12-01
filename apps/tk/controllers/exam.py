@@ -28,24 +28,8 @@ from core.workflows import (
     import_roster_xlsx,
 )
 
-from apps.tk.controllers.exam_rules import retest_resume_prompt, session_config
-from apps.tk.controllers.exam_snapshot import (
-    DualLaunchCoordinator,
-    ExamHost,
-    ExamView,
-    build_presence_cycle,
-    ensure_exam_scorebook,
-    hand_over_scorebook,
-    persist_exam_snapshot,
-    preflight_and_guard_start,
-    prepare_retest_row,
-    release_exam_locks,
-    resolve_retest_target,
-    run_cleanup,
-    save_validated_roi,
-    session_state_signature,
-    teardown_exam_resources,
-)
+from apps.tk.controllers import exam_rules as rules
+from apps.tk.controllers import exam_snapshot as snap
 
 
 class ExamController:
@@ -53,8 +37,8 @@ class ExamController:
 
     def __init__(
         self,
-        host: ExamHost,
-        view: ExamView,
+        host: snap.ExamHost,
+        view: snap.ExamView,
         *,
         prefs: dict | None = None,
         announcer: Any = None,
@@ -63,12 +47,13 @@ class ExamController:
         self.host = host
         self.view = view
         prefs = PreferenceStore().raw() if prefs is None else prefs
-        self.session = ExamSession(session_config(prefs))
+        self.session = ExamSession(rules.session_config(prefs))
         self.roi = EXAM_ROI.read(prefs)
         self.run_dir: Path | None = None
         self.exam_config: Any = None
         self._last_saved_sig: tuple[Any, ...] | None = None
         self.on_sync: Callable[[], None] | None = None
+        self.on_roster_replaced: Callable[[], None] | None = None
         self._announcer = (
             announcer if announcer is not None else Announcer(on_text=self._on_announce_text)
         )
@@ -77,7 +62,7 @@ class ExamController:
         self.scorebook = None
         self._closing = False
         self._row_by_id: dict[str, ExamResultRow] = {}
-        self._dual = DualLaunchCoordinator(
+        self._dual = snap.DualLaunchCoordinator(
             host=host,
             occupancy=self.executor.ports.occupancy,
             is_alive=self.is_alive,
@@ -125,7 +110,7 @@ class ExamController:
         """更新考试节拍参数；空闲阶段同步更新进退场检测门控。"""
         self.session.config = timing
         if self.session.phase in IDLE_PHASES:
-            self.session.presence = build_presence_cycle(timing)
+            self.session.presence = rules.build_presence_cycle(timing)
 
     def can_resume_session(self) -> bool:
         """存在已挂载台账且尚有待考考生时可断点续考。"""
@@ -172,13 +157,17 @@ class ExamController:
         self.view.set_status(f"已恢复上次名单：{count} 人")
 
     def replace_roster(self, candidates: list[ExamCandidate]) -> None:
-        """导入新名单等同新场次：移交旧台账并释放模式与录制锁。"""
+        """导入新名单等同新场次：移交旧台账、清零旧场次编号并释放模式与录制锁。"""
+        had_scorebook = self.scorebook is not None
         if self.scorebook is not None:
-            hand_over_scorebook(self.host, self.scorebook)
+            snap.hand_over_scorebook(self.host, self.scorebook)
             self.scorebook = None
         self.run_dir = self.exam_config = self._last_saved_sig = None
-        release_exam_locks(self.host, self.executor.ports.occupancy)
+        snap.release_exam_locks(self.host, self.executor.ports.occupancy)
         self.session.load_roster(candidates)
+        self.session.run_id = ""
+        if had_scorebook and self.on_roster_replaced is not None:
+            self.on_roster_replaced()
         self._index_rows()
         self.refresh_rows()
         self._notify_sync()
@@ -188,13 +177,13 @@ class ExamController:
     ) -> None:
         """挂载历史场次用于只读复核或断点续考（零隐式写盘）。"""
         if self.scorebook is not None and self.scorebook is not loaded.scorebook:
-            hand_over_scorebook(self.host, self.scorebook)
-        self.host.exam_scorebooks.mount(loaded.scorebook, run_id=loaded.run_id)
+            snap.hand_over_scorebook(self.host, self.scorebook)
+        snap.mount_loaded_scorebook(self.host, loaded)
         self.scorebook = loaded.scorebook
         self.run_dir = loaded.run_dir
         self.exam_config = loaded.exam_config
         self.session = ExamSession.resume(loaded, config=timing)
-        self._last_saved_sig = session_state_signature(self.session)
+        self._last_saved_sig = rules.session_state_signature(self.session)
         self.host.workflows.activate(self.session, self.executor)
         self._index_rows()
         self.refresh_rows()
@@ -204,7 +193,7 @@ class ExamController:
     def save_roi(self, values: Callable[[], Sequence[float]]) -> bool:
         if not self.is_alive():
             return False
-        roi = save_validated_roi(
+        roi = snap.save_validated_roi(
             values, host=self.host, occupancy=self.executor.ports.occupancy, view=self.view
         )
         if roi is None:
@@ -221,7 +210,7 @@ class ExamController:
     ) -> bool:
         if not self.is_alive() or self._dual.awaiting:
             return False
-        err = preflight_and_guard_start(
+        err = snap.preflight_and_guard_start(
             self.host,
             self.session,
             exam_config=exam_config,
@@ -234,7 +223,8 @@ class ExamController:
         if not save_roi() or not self.is_alive():
             return False
 
-        run_id = self.session.run_id or time.strftime("%Y%m%d_%H%M%S")
+        existing_id = self.session.run_id if self.scorebook is not None else ""
+        run_id = existing_id or snap.allocate_unique_run_id(self.host)
         if (
             auto_start_dual
             and hasattr(self.host, "is_dual_ready")
@@ -249,7 +239,7 @@ class ExamController:
             self.session.phase = "ready"
         self.exam_config = exam_config
         self._set_host_scoring_config(exam_config)
-        self.scorebook, self.run_dir, resolved_id = ensure_exam_scorebook(
+        self.scorebook, self.run_dir, resolved_id = snap.ensure_exam_scorebook(
             self.host,
             self.session,
             self.scorebook,
@@ -267,7 +257,7 @@ class ExamController:
         if name == "abort_exam" and self._dual.awaiting:
             self._dual.cancel()
             if hasattr(self.host, "stop_dual_session") and self.host.is_session_active():
-                run_cleanup("stop_dual_session", self.host.stop_dual_session)
+                snap.run_cleanup("stop_dual_session", self.host.stop_dual_session)
             return self.status("已取消开考")
         self.dispatch(self.session.handle(name, now=time.monotonic()))
         self.refresh_rows()
@@ -279,7 +269,7 @@ class ExamController:
 
     # ------------------------------------------------------------------ 重考
     def retest_target(self) -> ExamResultRow | None:
-        return resolve_retest_target(self.session, self._row_by_id, self.view.selected())
+        return rules.resolve_retest_target(self.session, self._row_by_id, self.view.selected())
 
     def retest(
         self,
@@ -291,7 +281,7 @@ class ExamController:
         """队尾追加同名重考行；若原场次已结束则询问是否立即继续开考。"""
         if not self.is_alive():
             return
-        row, refusal, summary, phase_before = prepare_retest_row(
+        row, refusal, summary, phase_before = rules.prepare_retest_row(
             self.scorebook, self.session, self.retest_target()
         )
         if refusal is not None or row is None:
@@ -305,7 +295,7 @@ class ExamController:
         self.view.set_status(summary)
         self.persist_session(force=True)
         if self.session.phase == "ready" and phase_before in {"completed", "aborted"}:
-            if self.view.ask("重考已入队", retest_resume_prompt(summary, phase_before)):
+            if self.view.ask("重考已入队", rules.retest_resume_prompt(summary, phase_before)):
                 if self.is_alive() and self.scorebook is not None:
                     cfg = config_provider() if config_provider is not None else self.exam_config
                     self.start_exam(save_roi, exam_config=cfg, auto_start_dual=auto_start_dual)
@@ -318,7 +308,7 @@ class ExamController:
 
     # ------------------------------------------------------------------ 持久化与 WorkflowUi
     def persist_session(self, *, force: bool = False) -> None:
-        self._last_saved_sig = persist_exam_snapshot(
+        self._last_saved_sig = snap.persist_exam_snapshot(
             self.run_dir,
             self.scorebook,
             self.session,
@@ -368,20 +358,20 @@ class ExamController:
     # ------------------------------------------------------------------ 退出与销毁
     def _teardown(self, *, abort_running: bool) -> None:
         self._dual.clear()
-        teardown_exam_resources(
+        snap.teardown_exam_resources(
             host=self.host,
             session=self.session,
             executor=self.executor,
             scorebook=self.scorebook,
             announcer=self._announcer,
-            persist_fn=lambda: self.persist_session(force=True),
+            persist_fn=lambda: self.persist_session(force=False),
             abort_running=abort_running,
         )
         self.scorebook = None
         self._closing = True
         self.host.workflows.deactivate(self.session)
         self.host.exam_closed(self)
-        run_cleanup("destroy_exam_view", self.view.destroy)
+        snap.run_cleanup("destroy_exam_view", self.view.destroy)
 
     def prepare_for_app_close(self) -> None:
         """主窗口关闭前：中止进行中考试、停播报、落盘并无条件移交台账。"""
