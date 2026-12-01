@@ -24,10 +24,12 @@ from core.evaluation import (  # noqa: E402
     compare_dual_streams,
     compare_dual_templates,
     score_exam,
+    sides_for_stance,
 )
 from core.evaluation.scoring import exam_pool  # noqa: E402
 from core.pose import extract as extract_mod  # noqa: E402
-from core.pose import extract_pose_raw_series, pose_cache  # noqa: E402
+from core.pose import extract_pose_raw_series, normalize_pose_xy_v3_batch, pose_cache  # noqa: E402
+from core.pose.landmarks import NOSE  # noqa: E402
 from core.services.analyze import match_video  # noqa: E402
 from tests import golden_harness as H  # noqa: E402
 
@@ -246,3 +248,80 @@ def test_score_exam_template_only_single_side_has_zero_redundant_infer(infer_cal
     )
     score_exam(Path(FRONT_SRC), Path(SIDE_SRC), both_cfg, stop_evt=Event())
     assert infer_calls[0] == 180
+
+
+def _collided_12s_punch_clip() -> np.ndarray:
+    fps, n = 30.0, 360
+    lm = np.zeros((n, 33, 4), dtype=np.float32)
+    lm[:, :, 3] = 0.96
+    f_sh, f_el, f_wr, f_hp, f_kn, f_ak, _hl, _to = sides_for_stance("front", "left")
+    r_sh, r_el, r_wr, r_hp, r_kn, r_ak, _rhl, _rto = sides_for_stance("rear", "left")
+    pts = {
+        NOSE: (0.54, 0.14),
+        f_sh: (0.50, 0.28),
+        r_sh: (0.50, 0.28),
+        f_hp: (0.50, 0.58),
+        r_hp: (0.50, 0.58),
+        f_el: (0.54, 0.36),
+        f_wr: (0.58, 0.22),
+        r_el: (0.53, 0.36),
+        r_wr: (0.56, 0.22),
+        f_kn: (0.58, 0.74),
+        f_ak: (0.62, 0.90),
+        r_kn: (0.43, 0.74),
+        r_ak: (0.41, 0.90),
+    }
+    for idx, xy in pts.items():
+        lm[:, idx, :2] = xy
+    times = np.arange(n) / fps
+    for t0 in (1.5, 7.5, 9.5):
+        for wrist, elbow, ps, pe in ((f_wr, f_el, t0, t0 + 0.3), (r_wr, r_el, t0 + 0.4, t0 + 0.7)):
+            inside = (times >= ps) & (times <= pe)
+            reach = 0.22 * (1.0 - np.abs(2.0 * (times[inside] - ps) / (pe - ps) - 1.0))
+            lm[inside, wrist, 0] += reach
+            lm[inside, elbow, 0] += 0.5 * reach
+    return lm
+
+
+def test_score_exam_multi_action_template_only_collided_zero_redundant_infer(infer_calls, tmp_path):
+    """[R2 P1-1] 多动作 template_only 碰撞隔离（纯非逐次与混合逐次）在正/侧均须零冗余推理。"""
+    twelve_side = _collided_12s_punch_clip()
+    feats, _ = normalize_pose_xy_v3_batch(twelve_side[40:75])
+    tpl = tmp_path / "punch_heavy.npz"
+    np.savez_compressed(
+        tpl,
+        features=feats,
+        meta=np.array(
+            {"pose_variant": "heavy", "feature_layout": "pose33_v3", "normalizer_version": "v3"},
+            dtype=object,
+        ),
+    )
+    twelve_side[40:75, 15, 0] += 0.03
+    twelve_front = twelve_side.copy()
+    H.register_video("golden://r2_p11_f.mp4", twelve_front, fps=FPS)
+    H.register_video("golden://r2_p11_s.mp4", twelve_side, fps=FPS)
+
+    for actions in (
+        ("front_straight", "straight_combo"),
+        ("straight_combo", "step_straight_combo"),
+    ):
+        infer_calls[0] = 0
+        cfg = ExamScoringConfig(
+            actions=actions,
+            scoring_mode="template_only",
+            templates={
+                actions[0]: ActionTemplateBinding(actions[0], str(tpl), str(tpl)),
+                actions[1]: ActionTemplateBinding(actions[1], str(tpl), str(tpl)),
+            },
+        )
+        res = score_exam(
+            Path("golden://r2_p11_f.mp4"), Path("golden://r2_p11_s.mp4"), cfg, stop_evt=Event()
+        )
+        assert infer_calls[0] == 360 + 360
+        assert res.exam_scoring is not None
+        first_act, second_act = res.exam_scoring["actions"]
+        assert first_act["front_segment"][1] < 180 and first_act["side_segment"][1] < 180
+        assert second_act["front_segment"][0] >= 180 and second_act["side_segment"][0] >= 180
+        if actions[1] == "step_straight_combo":
+            assert len(second_act["repetitions"]) == 2
+            assert all(rep["start"] >= 180 for rep in second_act["repetitions"])
