@@ -246,9 +246,7 @@ def test_html_report_strictly_zero_external_links():
             super().__init__()
             self.urls: list[str] = []
 
-        def handle_starttag(
-            self, tag: str, attrs: list[tuple[str, str | None]]
-        ) -> None:
+        def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
             for attr, val in attrs:
                 if attr in {"src", "href"} and val:
                     self.urls.append(val)
@@ -310,9 +308,7 @@ def test_html_report_check_reasons_and_standards_escaped():
     record = make_html_test_record()
     # 注入特殊字符到检查项
     record["result"]["checks"][0]["standard"] = "<b>严格肩平</b> & 击打高度 < 180cm"
-    record["result"]["checks"][0]["reason"] = (
-        "<a href='javascript:alert(1)'>点击查看</a>"
-    )
+    record["result"]["checks"][0]["reason"] = "<a href='javascript:alert(1)'>点击查看</a>"
     html_content = render_html_report(record)
 
     assert "<a href='javascript:alert" not in html_content
@@ -363,9 +359,7 @@ def test_html_report_images_as_base64_data_uri(tmp_path):
 
     # 写入小型测试视频
     vid_file = rec_dir / "front.mp4"
-    writer = cv2.VideoWriter(
-        str(vid_file), cv2.VideoWriter_fourcc(*"MJPG"), 10, (120, 90)
-    )
+    writer = cv2.VideoWriter(str(vid_file), cv2.VideoWriter_fourcc(*"MJPG"), 10, (120, 90))
     for i in range(15):
         writer.write(np.full((90, 120, 3), i * 15, dtype=np.uint8))
     writer.release()
@@ -377,10 +371,7 @@ def test_html_report_images_as_base64_data_uri(tmp_path):
     html_content = render_html_report(record, history_root=history_root)
 
     # 验证 Base64 嵌入标记
-    assert (
-        "data:image/jpeg;base64," in html_content
-        or "data:image/png;base64," in html_content
-    )
+    assert "data:image/jpeg;base64," in html_content or "data:image/png;base64," in html_content
 
     # 严禁出现本地 file:// 或本地裸路径图片 src
     assert 'src="file://' not in html_content
@@ -424,9 +415,7 @@ def test_html_report_a4_print_styles():
     assert ("size: A4" in html_content) or ("size:a4" in html_content)
 
     # 分页防截断规则
-    assert ("page-break-inside: avoid" in html_content) or (
-        "break-inside: avoid" in html_content
-    )
+    assert ("page-break-inside: avoid" in html_content) or ("break-inside: avoid" in html_content)
 
     # 不打印元素隐藏 (如操作按钮)
     assert (".no-print" in html_content) or ("display: none" in html_content)
@@ -456,3 +445,177 @@ def test_html_report_data_consistency():
     # 验证内嵌 SVG 时序流图存在
     assert "<svg" in html_content
     assert "</svg>" in html_content
+
+
+def test_diagnostics_frame_fields_xss_escaped_and_missing_frames_omitted():
+    """诊断区 bodyValidFrames/totalFrames 严防 XSS；缺省时省略帧比而不伪造 0/0 帧。"""
+    from core.reporting import render_exam_html
+
+    payload = {
+        "scoring_mode": "rules_only",
+        "stance": "left",
+        "combined_percent": 100,
+        "diagnostics": {
+            "front": {
+                "bodyValidFrames": "<script>alert(1)</script>",
+                "totalFrames": "<img src=x onerror=alert(2)>",
+                "reason": "<b>正常</b>",
+            },
+            "side": {
+                "bodyValidFrames": 12,
+                "reason": "仅记录有效帧数",
+            },
+        },
+        "actions": [
+            {
+                "action": "stance",
+                "action_label": "实战式",
+                "final_score": 1.0,
+                "checks": [],
+            }
+        ],
+    }
+    html_out = render_exam_html(payload)
+
+    assert "<script" not in html_out
+    assert "<img" not in html_out
+    assert "&lt;script&gt;alert(1)&lt;/script&gt;/&lt;img src=x onerror=alert(2)&gt;" in html_out
+    assert "0/0 帧" not in html_out
+    assert "可见躯干链 12/" not in html_out
+    assert "仅记录有效帧数" in html_out
+
+    class _TagAudit(HTMLParser):
+        def __init__(self) -> None:
+            super().__init__()
+            self.bad: list[str] = []
+
+        def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+            if tag.lower() in {"script", "iframe", "img"}:
+                self.bad.append(tag)
+            for k, _ in attrs:
+                if k.lower().startswith("on"):
+                    self.bad.append(k)
+
+    audit = _TagAudit()
+    audit.feed(html_out)
+    assert audit.bad == []
+
+
+def test_pending_review_label_unknown_audit_fallback_and_unable_skip_reason():
+    """pending 带备注显示待复核、未知码兜底已记录（非已撤销），且 unable 保留 skip_reason 死因。"""
+    from dataclasses import replace
+    from core.reporting import build_exam_report_model, render_exam_html, render_report_text
+
+    std_text = "前手大小臂夹角应保持 90°～135°"
+
+    def _chk(
+        cid: str, status: str, review: dict[str, Any], skip_reason: str = ""
+    ) -> dict[str, Any]:
+        return {
+            "check_id": cid,
+            "action": "front_straight",
+            "action_label": "前手直拳",
+            "phase": "start" if "start" in cid else "motion",
+            "name": "护肘检查",
+            "body_part": "前侧臂肘",
+            "standard": std_text,
+            "description": std_text,
+            "view": "front",
+            "machine_status": status,
+            "effective_status": status,
+            "deduction_points": 5.0,
+            "applied_deduction": 5.0 if status == "violation" else 0.0,
+            "needs_review": status == "unable",
+            "skip_reason": skip_reason,
+            "review": review,
+        }
+
+    model = build_exam_report_model(
+        {
+            "scoring_mode": "rules_only",
+            "combined_percent": 95,
+            "actions": [
+                {
+                    "action": "front_straight",
+                    "action_label": "前手直拳",
+                    "final_score": 0.95,
+                    "checks": [
+                        _chk(
+                            "stance:start:front:a",
+                            "violation",
+                            {"status": "pending", "note": "待复核录像"},
+                        ),
+                        _chk(
+                            "front_straight:motion:side:b",
+                            "unable",
+                            {"status": "pending", "note": "疑似关键点遮挡"},
+                            skip_reason="missing_landmarks",
+                        ),
+                        _chk(
+                            "front_straight:finish:side:c",
+                            "pass",
+                            {"status": "pending", "note": "待抽检核对"},
+                        ),
+                    ],
+                }
+            ],
+        }
+    )
+    assert model.unable_checks[0].reason == "后端缺少所需关键点，暂无法判断"
+    html_out = render_exam_html(model)
+    text_out = render_report_text(model)
+    assert "已撤销" not in html_out and "已撤销" not in text_out
+    for expected in (
+        "待复核",
+        "待复核录像",
+        "疑似关键点遮挡",
+        "待抽检核对",
+        "后端缺少所需关键点，暂无法判断",
+    ):
+        assert expected in html_out and expected in text_out
+
+    # 未知审计状态兜底“已记录”，不得回退“已撤销”
+    unknown_check = replace(
+        model.candidate_checks[0],
+        audit_logs=[
+            {"after": "custom_unknown", "teacher": "李考官", "reason": "备查留痕", "at": ""}
+        ],
+    )
+    unknown_model = replace(
+        model,
+        candidate_checks=[unknown_check],
+        all_checks=[unknown_check, *model.unable_checks, *model.not_observed_checks],
+        action_sections=(
+            replace(
+                model.action_sections[0],
+                checks=(unknown_check, *model.unable_checks, *model.not_observed_checks),
+            ),
+        ),
+    )
+    unk_html = render_exam_html(unknown_model)
+    unk_text = render_report_text(unknown_model)
+    assert "复核为「已记录」" in unk_html and "复核为「已记录」" in unk_text
+    assert "已撤销" not in unk_html and "已撤销" not in unk_text
+
+
+@pytest.mark.parametrize(("sim_w", "rule_w"), [(40.0, 60.0), (2.0, 3.0)])
+def test_hybrid_non_unit_weights_rendered_as_normalized_percent(sim_w: float, rule_w: float):
+    """非单位混合计分权重经 recalculate_exam_scores -> render_exam_html 必须显示归一化百分比。"""
+    from core.evaluation import recalculate_exam_scores
+    from core.reporting import render_exam_html
+
+    scoring = recalculate_exam_scores(
+        [{"action": "stance", "stance": "left", "similarity_score": 0.8, "checks": []}],
+        scoring_mode="hybrid",
+        similarity_weight=sim_w,
+        rule_weight=rule_w,
+    )
+    html_out = render_exam_html(scoring)
+    assert "权重 相似度 40% / 规则 60%" in html_out
+    assert "4000%" not in html_out and "6000%" not in html_out
+    no_eff = {
+        k: v
+        for k, v in scoring.items()
+        if k not in {"effective_similarity_weight", "effective_rule_weight"}
+    }
+    assert "权重 相似度 40% / 规则 60%" in render_exam_html(no_eff)

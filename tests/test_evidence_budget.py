@@ -301,3 +301,98 @@ def test_max_images_preserves_prior_failure_reasons(
     assert f"第{front_frame}帧（{expected_front_reason}）" in rendered
     assert f"第{front_frame}帧（图片数量已达上限" not in rendered
     assert "第6帧（图片数量已达上限，本阶段此机位图片已省略）" in rendered
+
+
+def test_multi_action_shared_check_id_keeps_all_primary_violations_above_observations(
+    tmp_path: Path,
+):
+    from core.reporting import build_exam_report_model, render_exam_html
+
+    front_vid = tmp_path / "front.mp4"
+    side_vid = tmp_path / "side.mp4"
+    _write_solid_video(front_vid, 12)
+    _write_solid_video(side_vid, 12)
+
+    def _shared_id_check(action: str, label: str, frame: int) -> dict:
+        f_ref, s_ref = f"front:{frame}", f"side:{frame}"
+        return {
+            "check_id": "stance:start:front:stance_elbow",
+            "action": action,
+            "action_label": label,
+            "phase": "start",
+            "name": "前手大小臂夹角过小",
+            "body_part": "前侧臂肘（左）",
+            "description": "夹角过小",
+            "view": "front",
+            "machine_status": "violation",
+            "effective_status": "violation",
+            "deduction_points": 5.0,
+            "applied_deduction": 5.0,
+            "evidence_details": [
+                {
+                    "ref": f_ref,
+                    "checkId": "stance:start:front:stance_elbow",
+                    "phaseLabel": "开始实战式",
+                    "view": "front",
+                    "highlightJoints": [11, 13, 15],
+                    "purpose": "violation",
+                    "weight": 1.0,
+                },
+                {
+                    "ref": s_ref,
+                    "checkId": "stance:start:front:stance_elbow",
+                    "phaseLabel": "开始实战式",
+                    "view": "side",
+                    "highlightJoints": [],
+                    "purpose": "observation",
+                    "referenceFor": f_ref,
+                    "weight": 0.0,
+                },
+            ],
+            "evidence_catalog": [
+                {"id": f_ref, "view": "front", "frame": frame, "timeSeconds": frame / 10.0},
+                {"id": s_ref, "view": "side", "frame": frame, "timeSeconds": frame / 10.0},
+            ],
+        }
+
+    payload = {
+        "scoring_mode": "rules_only",
+        "stance": "left",
+        "similarity_weight": 0.0,
+        "rule_weight": 1.0,
+        "combined_percent": 90,
+        "actions": [
+            {
+                "action": "front_straight",
+                "action_label": "前手直拳",
+                "similarity_score": None,
+                "rule_score": 0.95,
+                "final_score": 0.95,
+                "checks": [_shared_id_check("front_straight", "前手直拳", 1)],
+            },
+            {
+                "action": "step_straight_combo",
+                "action_label": "上步前后手直拳组合",
+                "similarity_score": None,
+                "rule_score": 0.95,
+                "final_score": 0.95,
+                "checks": [_shared_id_check("step_straight_combo", "上步前后手直拳组合", 4)],
+            },
+        ],
+    }
+    model = build_exam_report_model(payload)
+    assert model.all_checks[0].id != model.all_checks[1].id
+    assert model.all_checks[0].evidence_details[0]["checkId"] == model.all_checks[0].id
+    assert model.all_checks[1].evidence_details[0]["checkId"] == model.all_checks[1].id
+
+    html_out = render_exam_html(
+        model,
+        video_paths={"front": front_vid, "side": side_vid},
+        max_images=2,
+        max_image_edge=160,
+    )
+    assert html_out.count("data:image/jpeg;base64,") == 2
+    assert "第1帧" in html_out and "第4帧" in html_out
+    assert "正面问题依据 · 0.100s · 第1帧（图片数量已达上限" not in html_out
+    assert "正面问题依据 · 0.400s · 第4帧（图片数量已达上限" not in html_out
+    assert "图片数量已达上限，本阶段此机位图片已省略" in html_out

@@ -182,11 +182,13 @@ def _make_shared_record(action: str = "front_straight") -> dict[str, Any]:
             {"segment": action, "start": 0.4, "peak": 0.6, "end": 0.8, "ending": "returned"}
         ],
         "phaseInstances": [
-            {"segment": "stance", "phase": "start", "repetition": None, "start": 0.0, "end": 0.3},
             {"segment": action, "phase": "motion", "repetition": 1, "start": 0.4, "end": 0.8},
-            {"segment": "stance", "phase": "end", "repetition": None, "start": 0.9, "end": 1.2},
         ],
-        "phases": {},
+        "phases": {
+            "stance:start": {"ranges": {"front": [[0.0, 0.3]], "side": [[0.0, 0.3]]}},
+            f"{action}:motion": {"ranges": {"front": [[0.4, 0.8]], "side": [[0.4, 0.8]]}},
+            "stance:end": {"ranges": {"front": [[0.9, 1.2]], "side": [[0.9, 1.2]]}},
+        },
         "views": {
             "front": {
                 "phaseSource": "side_synchronized_timing",
@@ -497,7 +499,11 @@ def test_review_overrides_and_unable_death_reason_preserved():
             effective_status="pass",
             deduction_points=5.0,
             applied_deduction=0.0,
-            review={"status": "revoked", "note": "镜头视角偏斜造成误判", "reviewer": "王考官"},
+            review={
+                "status": "revoked",
+                "note": "镜头视角偏斜造成误判 <script>alert(1)</script>",
+                "reviewer": "王考官",
+            },
             evidence_frame=1,
         ),
         _make_exam_check(
@@ -552,23 +558,53 @@ def test_review_overrides_and_unable_death_reason_preserved():
     assert model.counts.unable_count == 1
     assert model.exam_score_summary is not None
     assert model.exam_score_summary.total_deduction_points == 7.0
+    # 纯撤销阶段在考试时间线中应计入通过（✓）而非空态（—）
+    assert model.phases[0].segment == "stance" and model.phases[0].phase == "start"
+    assert model.phases[0].not_observed_count == 1
+    assert model.phases[0].candidate_count == 0 and model.phases[0].unable_count == 0
 
     html_out = render_exam_html(model)
+    assert "<!-- Stage 01: 开始实战式 -->" in html_out
+    stage1_chunk = html_out.split("<!-- Stage 01: 开始实战式 -->", 1)[1].split("<!-- Stage 02:", 1)[
+        0
+    ]
+    assert ">✓<" in stage1_chunk and ">—<" not in stage1_chunk
     text_out = render_report_text(model)
     for expected in (
+        "违规扣分：<strong>1</strong>项",
+        "通过：<strong>1</strong>项",
+        "暂无法判断：<strong>1</strong>项",
+        "已撤销违规：<strong>1</strong>项",
+        "检查项总计：<strong>4</strong>项 (守恒)",
         "扣 7 分",
         "考官判违规",
         "考官判通过",
         "已撤销（原扣 -5分 → 0分）",
         "待复核",
         "结束实战式左膝关键点被遮挡（有效帧 1/15），需人工核对",
+        "王考官",
+        "镜头视角偏斜造成误判",
+        "&lt;script&gt;alert(1)&lt;/script&gt;",
+        "视频可见明显外展",
+        "人工核实高度达标",
+        "前手肘角：中位72.00，范围68.00～76.00 °",
     ):
         assert expected in html_out
+    assert "通过：<strong>2</strong>项" not in html_out
+    assert "<script" not in html_out
     assert "扣 -7分" in text_out or "-7分" in text_out
-    assert "考官判违规" in text_out
-    assert "考官判通过" in text_out
-    assert "已撤销" in text_out
-    assert "结束实战式左膝关键点被遮挡（有效帧 1/15），需人工核对" in text_out
+    for expected_txt in (
+        "考官判违规",
+        "考官判通过",
+        "已撤销",
+        "结束实战式左膝关键点被遮挡（有效帧 1/15），需人工核对",
+        "王考官",
+        "镜头视角偏斜造成误判",
+        "视频可见明显外展",
+        "人工核实高度达标",
+        "前手肘角：中位72.00，范围68.00～76.00 °",
+    ):
+        assert expected_txt in text_out
 
 
 def test_explicit_video_paths_embeds_images_and_atomic_export(tmp_path: Path):
@@ -683,3 +719,70 @@ def test_exam_html_xss_path_desensitization_and_practice_regression():
     assert "散打动作问题说明（不打分）" in render_report_text(practice_model)
     with pytest.raises(TypeError):
         render_report_text("not_a_model")  # type: ignore[arg-type]
+
+
+def test_score_exam_to_report_model_preserves_event_times_and_real_l3_html():
+    """真实 score_exam -> build_exam_report_model 保留共用事件时间戳，且 HTML 无 0/0 帧或未知规格误报。"""
+    from threading import Event
+    from core.evaluation import ExamScoringConfig, score_exam
+    from core.pose import Pose33RawSeries
+    from tests.test_rule_evidence_entries import _paired_views
+
+    views = _paired_views()
+    cfg = ExamScoringConfig(
+        actions=("step_straight_combo",), stance="left", scoring_mode="rules_only"
+    )
+    res = score_exam(
+        Path("front.mp4"),
+        Path("side.mp4"),
+        cfg,
+        raw_series=lambda v, **_k: Pose33RawSeries(
+            views[Path(v).stem]["landmarks"],
+            {
+                "fps": 30.0,
+                "width": 720,
+                "height": 720,
+                "frame_count": len(views[Path(v).stem]["frames"]),
+                "start_frame": 0,
+            },
+        ),
+        stop_evt=Event(),
+    )
+    model = build_exam_report_model(res.exam_scoring)
+    joined = "\n".join(model.action_sections[0].timing_diagnostics)
+    assert "共用事件1：" in joined and "共用事件2：" in joined
+    assert "未保存逐次动作时间" not in joined
+    html_single = render_exam_html(model)
+    assert "0/0" not in html_single and "未知规格" not in html_single
+
+    # 兼容仅含 views/timingSource 的 timing_diagnostics 形状
+    td_only = build_exam_report_model(
+        {
+            "scoring_mode": "rules_only",
+            "combined_percent": 100,
+            "actions": [
+                {
+                    "action": "front_straight",
+                    "final_score": 1.0,
+                    "checks": [],
+                    "timing_diagnostics": {
+                        "timingSource": "side",
+                        "views": {
+                            "side": {
+                                "timingSource": "own_view",
+                                "eventDetails": [
+                                    {
+                                        "segment": "front_straight",
+                                        "start": 0.4,
+                                        "peak": 0.6,
+                                        "end": 0.8,
+                                    }
+                                ],
+                            }
+                        },
+                    },
+                }
+            ],
+        }
+    )
+    assert any("事件1：" in line for line in td_only.action_sections[0].timing_diagnostics)

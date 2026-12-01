@@ -147,12 +147,44 @@ def timing_payload_from_shared_record(
             if isinstance(value, Mapping):
                 diagnostics[str(key)] = dict(value)
     source = shared_record.get("timingSource")
-    if isinstance(source, str) and source in diagnostics:
-        if "eventDetails" not in diagnostics[source] and "eventDetails" in shared_record:
-            diagnostics[source]["eventDetails"] = shared_record["eventDetails"]
-        if "events" not in diagnostics[source] and "events" in shared_record:
-            diagnostics[source]["events"] = shared_record["events"]
+    if isinstance(source, str) and source in VIEW_LABELS:
+        if source not in diagnostics and (
+            "eventDetails" in shared_record or "events" in shared_record
+        ):
+            diagnostics[source] = {}
+        if source in diagnostics:
+            if "eventDetails" not in diagnostics[source] and "eventDetails" in shared_record:
+                diagnostics[source]["eventDetails"] = shared_record["eventDetails"]
+            if "events" not in diagnostics[source] and "events" in shared_record:
+                diagnostics[source]["events"] = shared_record["events"]
     return diagnostics, dict(shared_record)
+
+
+def _valid_time_pairs(raw_ranges: Any) -> list[list[float]]:
+    pairs: list[list[float]] = []
+    if not isinstance(raw_ranges, (list, tuple)):
+        return pairs
+    for span in raw_ranges:
+        if isinstance(span, (list, tuple)) and len(span) >= 2:
+            lo = finite_float(span[0], allow_str=True)
+            hi = finite_float(span[1], allow_str=True)
+            if lo is not None and hi is not None:
+                pairs.append([lo, hi])
+    return pairs
+
+
+def _append_phase_span(
+    by_view: dict[str, dict[tuple[str, str], list[list[float]]]],
+    view: str,
+    segment: str,
+    phase: str,
+    span: list[float],
+) -> None:
+    if not segment or not phase:
+        return
+    bucket = by_view.setdefault(view, {}).setdefault((segment, phase), [])
+    if span not in bucket:
+        bucket.append(span)
 
 
 def phase_windows_from_shared_record(
@@ -161,26 +193,49 @@ def phase_windows_from_shared_record(
     """从 ``sharedActionRecord`` 提取可供 ``build_phase_timeline`` 消费的 ``phaseWindows`` 结构。"""
     if not isinstance(shared_record, Mapping):
         return {}
-    source = str(shared_record.get("timingSource") or "front")
+    raw_source = shared_record.get("timingSource")
+    source = raw_source if isinstance(raw_source, str) and raw_source else "front"
+    by_view: dict[str, dict[tuple[str, str], list[list[float]]]] = {}
+
+    raw_phases = shared_record.get("phases")
+    if isinstance(raw_phases, Mapping):
+        for scope, entry in raw_phases.items():
+            if not isinstance(entry, Mapping) or ":" not in str(scope):
+                continue
+            segment, _, phase = str(scope).partition(":")
+            ranges = entry.get("ranges")
+            if isinstance(ranges, Mapping):
+                for view_name, view_ranges in ranges.items():
+                    for pair in _valid_time_pairs(view_ranges):
+                        _append_phase_span(by_view, str(view_name), segment, phase, pair)
+            else:
+                for pair in _valid_time_pairs(ranges):
+                    _append_phase_span(by_view, source, segment, phase, pair)
+
     instances = shared_record.get("phaseInstances")
-    if isinstance(instances, (list, tuple)) and instances:
-        items: list[dict[str, Any]] = []
+    if isinstance(instances, (list, tuple)):
         for inst in instances:
             if not isinstance(inst, Mapping):
                 continue
             lo = finite_float(inst.get("start"), allow_str=True)
             hi = finite_float(inst.get("end"), allow_str=True)
             if lo is not None and hi is not None:
-                items.append(
-                    {
-                        "segment": str(inst.get("segment") or ""),
-                        "phase": str(inst.get("phase") or ""),
-                        "ranges": [[lo, hi]],
-                    }
+                _append_phase_span(
+                    by_view,
+                    source,
+                    str(inst.get("segment") or ""),
+                    str(inst.get("phase") or ""),
+                    [lo, hi],
                 )
-        if items:
-            return {source: items}
-    return {}
+
+    return {
+        view: [
+            {"segment": seg, "phase": phase, "ranges": pairs}
+            for (seg, phase), pairs in entries.items()
+        ]
+        for view, entries in by_view.items()
+        if entries
+    }
 
 
 def _ordered_stages(action: str) -> list[tuple[str, str, str]]:
@@ -258,7 +313,9 @@ def build_phase_timeline(
                 ),
                 unable_count=sum(1 for c in stage_checks if c.status == "unable"),
                 not_observed_count=sum(
-                    1 for c in stage_checks if c.status in pass_set and c.review != "revoked"
+                    1
+                    for c in stage_checks
+                    if c.status in pass_set and ("pass" in pass_set or c.review != "revoked")
                 ),
                 checks=stage_checks,
             )
