@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 from collections.abc import Iterable, Mapping
+import logging
 from pathlib import Path
 import re
 from typing import TYPE_CHECKING, Any
@@ -18,7 +19,11 @@ from core.reporting import (
     build_exam_report_model,
     export_exam_html,
 )
+from core.workflows.exam.boundary import relocate_exam_video_path
 from core.workflows.exam.records import ExamResultRow
+
+_logger = logging.getLogger(__name__)
+_FORMULA_PREFIXES = ("=", "+", "-", "@")
 
 if TYPE_CHECKING:
     from core.workflows.exam.scorebook import ExamScorebook
@@ -145,9 +150,11 @@ def row_to_export_values(
     include_rule_summary: bool = False,
 ) -> list[Any]:
     """将单条考生台账行转为 Excel 导出行（严格保持前 17 列及 ``<动作>分`` 列序向下兼容）。"""
-    err = ""
-    if row.error_code or row.error_message:
-        err = f"{row.error_code or ''}: {row.error_message or ''}".strip(": ")
+    err = (
+        f"{row.error_code}: {row.error_message}"
+        if row.error_code and row.error_message
+        else str(row.error_code or row.error_message or "")
+    )
     values: list[Any] = [
         row.candidate.order,
         row.candidate.student_id,
@@ -175,8 +182,20 @@ def row_to_export_values(
     return values
 
 
-def _sanitize_xlsx_row(values: Iterable[Any], illegal_re: Any) -> list[Any]:
-    return [illegal_re.sub("", v) if isinstance(v, str) else v for v in values]
+def _is_formula_like_text(value: str) -> bool:
+    stripped = value.lstrip()
+    return bool(stripped) and stripped.startswith(_FORMULA_PREFIXES)
+
+
+def _write_xlsx_row(ws: Any, row_idx: int, values: Iterable[Any], illegal_re: Any) -> None:
+    for col_idx, raw in enumerate(values, start=1):
+        val = illegal_re.sub("", raw) if isinstance(raw, str) else raw
+        cell = ws.cell(row=row_idx, column=col_idx)
+        cell.value = val
+        if isinstance(val, str) and _is_formula_like_text(val):
+            cell.data_type = "s"
+            cell.number_format = "@"
+            cell.quotePrefix = True
 
 
 def _collect_deduction_detail_rows(rows: Iterable[ExamResultRow]) -> list[list[Any]]:
@@ -221,11 +240,12 @@ def _collect_deduction_detail_rows(rows: Iterable[ExamResultRow]) -> list[list[A
                     )
                     rev_note = ""
                 skip_code = str(chk.get("skip_reason") or "")
-                raw_reason = str(
-                    chk.get("reason") or chk.get("detail") or chk.get("description") or ""
-                )
+                raw_reason = str(chk.get("reason") or chk.get("detail") or "").strip()
+                raw_desc = str(chk.get("description") or "").strip()
+                raw_standard = str(chk.get("standard") or "").strip()
+                desc_reason = raw_desc if (raw_desc and raw_desc != raw_standard) else ""
                 unable_reason = (
-                    (raw_reason or _SKIP_REASON_LABELS.get(skip_code, skip_code))
+                    (raw_reason or desc_reason or _SKIP_REASON_LABELS.get(skip_code, skip_code))
                     if ("unable" in {machine, effective} or skip_code)
                     else ""
                 )
@@ -261,29 +281,37 @@ def write_scorebook_xlsx(path: Path | str, rows: Iterable[ExamResultRow]) -> Non
     action_names = collect_action_names(row_list)
 
     wb = Workbook()
-    ws_summary = wb.active
-    ws_summary.title = "成绩汇总"
-    summary_headers = (
-        list(EXPORT_HEADERS) + [f"{n}分" for n in action_names] + list(RULE_SUMMARY_HEADERS)
-    )
-    ws_summary.append(_sanitize_xlsx_row(summary_headers, ILLEGAL_CHARACTERS_RE))
-    for row in row_list:
-        ws_summary.append(
-            _sanitize_xlsx_row(
+    closed = False
+    try:
+        ws_summary = wb.active
+        ws_summary.title = "成绩汇总"
+        summary_headers = (
+            list(EXPORT_HEADERS) + [f"{n}分" for n in action_names] + list(RULE_SUMMARY_HEADERS)
+        )
+        _write_xlsx_row(ws_summary, 1, summary_headers, ILLEGAL_CHARACTERS_RE)
+        for row_idx, row in enumerate(row_list, start=2):
+            _write_xlsx_row(
+                ws_summary,
+                row_idx,
                 row_to_export_values(row, action_names, include_rule_summary=True),
                 ILLEGAL_CHARACTERS_RE,
             )
-        )
 
-    ws_detail = wb.create_sheet(title="扣分明细")
-    ws_detail.append(_sanitize_xlsx_row(DEDUCTION_DETAIL_HEADERS, ILLEGAL_CHARACTERS_RE))
-    for detail in _collect_deduction_detail_rows(row_list):
-        ws_detail.append(_sanitize_xlsx_row(detail, ILLEGAL_CHARACTERS_RE))
+        ws_detail = wb.create_sheet(title="扣分明细")
+        _write_xlsx_row(ws_detail, 1, DEDUCTION_DETAIL_HEADERS, ILLEGAL_CHARACTERS_RE)
+        for detail_idx, detail in enumerate(_collect_deduction_detail_rows(row_list), start=2):
+            _write_xlsx_row(ws_detail, detail_idx, detail, ILLEGAL_CHARACTERS_RE)
 
-    # 临时文件用 ASCII 名，避免部分环境下中文文件名 + 前导点的怪异行为
-    with atomic_target(path) as tmp:
-        wb.save(tmp)
-        wb.close()
+        # 临时文件用 ASCII 名，避免部分环境下中文文件名 + 前导点的怪异行为
+        with atomic_target(path) as tmp:
+            try:
+                wb.save(tmp)
+            finally:
+                wb.close()
+                closed = True
+    finally:
+        if not closed:
+            wb.close()
 
 
 def _fallback_exam_scoring(row: ExamResultRow) -> dict[str, Any]:
@@ -368,10 +396,23 @@ def export_row_html(
 ) -> Path:
     """导出单名考生的离线 HTML 图文报告（显式传入正侧视频路径用于取帧）。"""
     model = build_row_report_model(row, scorebook=scorebook)
+    run_dir = getattr(scorebook, "run_dir", None) if scorebook is not None else None
+    front_vp = relocate_exam_video_path(
+        row.front_video_path,
+        run_dir=run_dir,
+        segment_dir=row.segment_dir,
+        segment_id=row.segment_id,
+    )
+    side_vp = relocate_exam_video_path(
+        row.side_video_path,
+        run_dir=run_dir,
+        segment_dir=row.segment_dir,
+        segment_id=row.segment_id,
+    )
     return export_exam_html(
         model,
         Path(out_path),
-        video_paths={"front": row.front_video_path, "side": row.side_video_path},
+        video_paths={"front": front_vp, "side": side_vp},
         max_image_edge=max_image_edge,
         max_images=max_images,
     )
@@ -389,8 +430,9 @@ def export_exam_batch_html(
     *,
     max_image_edge: int = 480,
     max_images: int | None = None,
+    errors: list[tuple[str, str]] | None = None,
 ) -> list[Path]:
-    """为所有已计分/含规则结果的考生批量导出离线 HTML 报告，文件名含序号、学号与姓名。"""
+    """为所有已计分/含规则结果的考生批量导出离线 HTML 报告，单人失败隔离继续导出其余考生。"""
     target_dir = Path(out_dir)
     target_dir.mkdir(parents=True, exist_ok=True)
     if hasattr(scorebook, "scoring_rows"):
@@ -412,24 +454,30 @@ def export_exam_batch_html(
         )
         if not has_result:
             continue
-        sid = _safe_filename_part(row.candidate.student_id, "student")
-        name = _safe_filename_part(row.candidate.name, "candidate")
-        stem = f"{int(row.candidate.order):03d}_{sid}_{name}"
-        if row.attempt_index > 1:
-            stem = f"{stem}_第{row.attempt_index}次"
-        candidate_name = f"{stem}.html"
-        suffix = 2
-        while candidate_name.lower() in used_names:
-            candidate_name = f"{stem}_{suffix}.html"
-            suffix += 1
-        used_names.add(candidate_name.lower())
-        exported.append(
-            export_row_html(
-                row,
-                target_dir / candidate_name,
-                scorebook=book_arg,
-                max_image_edge=max_image_edge,
-                max_images=max_images,
+        try:
+            sid = _safe_filename_part(row.candidate.student_id, "student")
+            name = _safe_filename_part(row.candidate.name, "candidate")
+            stem = f"{int(row.candidate.order):03d}_{sid}_{name}"
+            if row.attempt_index > 1:
+                stem = f"{stem}_第{row.attempt_index}次"
+            candidate_name = f"{stem}.html"
+            suffix = 2
+            while candidate_name.lower() in used_names:
+                candidate_name = f"{stem}_{suffix}.html"
+                suffix += 1
+            used_names.add(candidate_name.lower())
+            exported.append(
+                export_row_html(
+                    row,
+                    target_dir / candidate_name,
+                    scorebook=book_arg,
+                    max_image_edge=max_image_edge,
+                    max_images=max_images,
+                )
             )
-        )
+        except (ValueError, TypeError, OSError) as exc:
+            label = f"{row.candidate.student_id} {row.candidate.name}".strip() or row.row_id
+            _logger.warning("批量导出考生 %s HTML 失败：%s", label, exc, exc_info=True)
+            if errors is not None:
+                errors.append((label, str(exc)))
     return exported

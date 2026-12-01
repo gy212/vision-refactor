@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Iterable, Mapping, Sequence
+from copy import deepcopy
 import logging
 from pathlib import Path
 import threading
@@ -72,6 +73,9 @@ class ExamScorebook:
         run_dir: Path | None = None,
         run_id: str = "",
         session_phase: str = "",
+        created_at: str = "",
+        session_config: Mapping[str, Any] | None = None,
+        degraded_snapshot: bool = False,
     ) -> None:
         self.path = Path(path) if path else None
         self.run_dir: Path | None = _infer_run_dir(self.path, run_dir, exam_config)
@@ -79,12 +83,16 @@ class ExamScorebook:
         self.roster: list[ExamCandidate] = list(roster) if roster is not None else []
         self.run_id: str = str(run_id or "")
         self.session_phase: str = str(session_phase or "")
-        self._created_at: str = local_timestamp()
+        self.created_at: str = str(created_at or local_timestamp())
+        self.session_config: dict[str, Any] = (
+            dict(session_config) if isinstance(session_config, Mapping) else {}
+        )
+        self.degraded_snapshot: bool = bool(degraded_snapshot)
         self._write_fn = write_fn or write_scorebook_xlsx
         self._throttle_s = float(throttle_s)
         self._lock = threading.RLock()
-        # 串行化落盘，配合 generation 防止旧快照覆盖新快照
-        self._write_lock = threading.Lock()
+        # 串行化落盘（RLock 支持 _persist_latest 内调用 save_session），配合 generation 防止旧快照覆盖新快照
+        self._write_lock = threading.RLock()
         self._rows: list[ExamResultRow] = []
         self._by_segment: dict[str, ExamResultRow] = {}
         self._dirty = False
@@ -120,6 +128,7 @@ class ExamScorebook:
                 ExamResultRow(candidate=c, attempt_index=1, is_scoring_row=True) for c in candidates
             ]
             self._by_segment.clear()
+            self.degraded_snapshot = False
             self._mark_dirty_unlocked()
 
     def restore_rows(
@@ -131,6 +140,8 @@ class ExamScorebook:
         run_id: str = "",
         session_phase: str = "",
         created_at: str = "",
+        session_config: Mapping[str, Any] | None = None,
+        degraded_snapshot: bool | None = None,
     ) -> None:
         """从持久化快照恢复台账内容，不立即触发脏写。"""
         with self._lock:
@@ -153,13 +164,32 @@ class ExamScorebook:
             if session_phase:
                 self.session_phase = str(session_phase)
             if created_at:
-                self._created_at = str(created_at)
+                self.created_at = str(created_at)
+            if isinstance(session_config, Mapping):
+                self.session_config = dict(session_config)
+            if degraded_snapshot is not None:
+                self.degraded_snapshot = bool(degraded_snapshot)
             seen_sids: set[str] = set()
             for r in self._rows:
                 sid = r.candidate.student_id
                 if sid not in seen_sids:
                     seen_sids.add(sid)
                     self._apply_scoring_policy_unlocked(sid)
+
+    def reset_interrupted_row(self, row: ExamResultRow) -> None:
+        """跨进程续考时重置中断在 ``recording`` / ``processing`` 的行并清理过期片段绑定。"""
+        with self._lock:
+            if row.status not in {"recording", "processing"}:
+                return
+            old_seg_id = row.segment_id
+            if old_seg_id and self._by_segment.get(old_seg_id) is row:
+                self._by_segment.pop(old_seg_id, None)
+            row.status = "pending"
+            row.segment_id = None
+            row.segment_dir = None
+            row.error_code = None
+            row.error_message = None
+            self._apply_scoring_policy_unlocked(row.candidate.student_id)
 
     def pending_candidates(self) -> list[ExamCandidate]:
         """返回尚未完成计分的考生队列（用于断点续考）。"""
@@ -246,21 +276,48 @@ class ExamScorebook:
         verdict: str | None,
         note: str = "",
     ) -> ExamResultRow:
-        """更新考官复核改判，调用 ``recalculate_exam_scores``（SSOT）重算分数并自动落盘。"""
-        with self._lock:
-            if not (0 <= row_index < len(self._rows)):
-                raise IndexError(f"row_index 越界：{row_index}")
-            row = apply_row_review_override(
-                self._rows[row_index],
-                action,
-                check_id,
-                verdict,
-                note,
-                exam_config=self.exam_config,
-            )
-            self._mark_dirty_unlocked(force=True)
-        self.flush()
-        return row
+        """更新考官复核改判，调用 ``recalculate_exam_scores``（SSOT）重算分数并事务性落盘。"""
+        with self._write_lock:
+            with self._lock:
+                if not (0 <= row_index < len(self._rows)):
+                    raise IndexError(f"row_index 越界：{row_index}")
+                target = self._rows[row_index]
+                backup = deepcopy(target)
+                prev_dirty = self._dirty
+                prev_gen = self._generation
+                row = apply_row_review_override(
+                    target,
+                    action,
+                    check_id,
+                    verdict,
+                    note,
+                    exam_config=self.exam_config,
+                )
+                self._mark_dirty_unlocked(force=True)
+            try:
+                self.flush(raise_on_error=True)
+            except Exception:
+                with self._lock:
+                    for field_name, field_val in backup.__dict__.items():
+                        setattr(target, field_name, field_val)
+                    self._apply_scoring_policy_unlocked(target.candidate.student_id)
+                    if self._generation == prev_gen + 1:
+                        self._dirty = prev_dirty
+                        self._generation = prev_gen
+                    restore_path = self.path
+                    restore_rows = [deepcopy(r) for r in self._rows] if restore_path else None
+                    err_text = self._write_error or ""
+                if (
+                    restore_path is not None
+                    and restore_rows is not None
+                    and "scorebook_" not in err_text
+                ):
+                    try:
+                        self._write_fn(restore_path, restore_rows)
+                    except Exception:
+                        _logger.warning("复核回滚恢复 Excel 失败：%s", restore_path, exc_info=True)
+                raise
+            return row
 
     def _apply_scoring_policy_unlocked(self, student_id: str) -> None:
         """同学号计分行策略：最后成功为唯一计分行，无成功时仅最后一次尝试计分。"""
@@ -317,48 +374,87 @@ class ExamScorebook:
         phase: str = "",
         pending_queue: Iterable[ExamCandidate] = (),
         exam_config: ExamScoringConfig | Mapping[str, Any] | None = None,
+        session_config: Mapping[str, Any] | None = None,
+        run_id: str = "",
         run_dir: Path | str | None = None,
+        overwrite_degraded: bool = False,
     ) -> Path | None:
-        """原子保存当前场次快照 ``exam_session.json``（供随时续考与重开复核）。"""
+        """原子保存当前场次快照 ``exam_session.json``（自动保留 ``created_at`` 与 ``session_config``）。"""
         target_dir = Path(run_dir) if run_dir is not None else self.run_dir
         if target_dir is None:
             return None
-        with self._lock:
-            if exam_config is not None:
-                self.exam_config = exam_config_to_dict(exam_config)
-            if phase:
-                self.session_phase = str(phase)
-            payload = build_session_snapshot(
-                target_dir,
-                list(self._rows),
-                roster=list(self.roster),
-                exam_config=self.exam_config,
-                phase=phase or self.session_phase,
-                pending_queue=list(pending_queue),
-                run_id=self.run_id,
-                created_at=self._created_at,
-            )
-        return write_session_snapshot(target_dir, payload)
+        try:
+            with self._write_lock:
+                with self._lock:
+                    if self.degraded_snapshot and not overwrite_degraded:
+                        _logger.warning("场次快照处于降级保护状态，跳过隐式覆写：%s", target_dir)
+                        return None
+                    if exam_config is not None:
+                        self.exam_config = exam_config_to_dict(exam_config)
+                    if isinstance(session_config, Mapping):
+                        self.session_config = dict(session_config)
+                    if run_id:
+                        self.run_id = str(run_id)
+                    if phase:
+                        self.session_phase = str(phase)
+                    payload = build_session_snapshot(
+                        target_dir,
+                        [deepcopy(r) for r in self._rows],
+                        roster=list(self.roster),
+                        exam_config=self.exam_config,
+                        phase=phase or self.session_phase,
+                        pending_queue=list(pending_queue),
+                        run_id=self.run_id,
+                        created_at=self.created_at,
+                        session_config=self.session_config,
+                    )
+                written = write_session_snapshot(target_dir, payload)
+                with self._lock:
+                    if overwrite_degraded:
+                        self.degraded_snapshot = False
+                    if self._write_error and self._write_error.startswith("session_write_failed:"):
+                        self._write_error = None
+                return written
+        except Exception as exc:
+            with self._lock:
+                self._write_error = f"session_write_failed: {exc}"
+            raise
 
-    def flush(self, *, timeout: float = 5.0) -> None:
-        """请求立即写盘并等待；同步落盘且不让旧快照覆盖更新代。"""
+    def flush(self, *, timeout: float = 5.0, raise_on_error: bool = False) -> None:
+        """请求立即写盘并等待；``raise_on_error=True`` 时透传 Excel 或场次快照落盘异常。"""
         with self._lock:
+            if (
+                self.degraded_snapshot
+                and not self._dirty
+                and self._generation == self._written_generation
+            ):
+                return
             self._dirty = True
             self._last_write = 0.0
             has_target = self.path is not None or self.run_dir is not None
         self._wake.set()
         if not has_target:
             return
-        self._persist_latest(force=True)
+        self._persist_latest(force=True, raise_on_error=raise_on_error)
         _ = timeout  # API 兼容
 
-    def close(self) -> None:
-        """关闭台账：有限次终刷后停止后台 writer（文件被锁时不永久重试）。"""
+    def strict_flush(self, *, timeout: float = 5.0) -> None:
+        """同步写盘；若 Excel 或 ``exam_session.json`` 写入失败则抛出原始异常。"""
+        self.flush(timeout=timeout, raise_on_error=True)
+
+    def close(self, *, flush: bool = True) -> None:
+        """关闭台账：仅在存在未落盘变更时执行终刷，再停止后台 writer。"""
         with self._lock:
             self._closed = True
-            self._dirty = True
+            should_flush = (
+                flush
+                and not self.degraded_snapshot
+                and (self._dirty or self._generation != self._written_generation)
+            )
+            if not should_flush:
+                self._dirty = False
         self._wake.set()
-        if self.path is not None or self.run_dir is not None:
+        if should_flush and (self.path is not None or self.run_dir is not None):
             for _ in range(2):
                 self._persist_latest(force=True)
                 with self._lock:
@@ -377,16 +473,43 @@ class ExamScorebook:
             self._last_write = 0.0
         self._wake.set()
 
-    def _write_session_under_lock(self, target_dir: Path | None) -> None:
-        if target_dir is None:
-            return
+    def _write_session_under_lock(self, target_dir: Path | None) -> BaseException | None:
+        if target_dir is None or self.degraded_snapshot:
+            return None
         try:
             self.save_session(run_dir=target_dir)
-        except Exception:
+            return None
+        except Exception as exc:
             _logger.warning("考试场次快照写入失败：%s", target_dir, exc_info=True)
+            return exc
 
-    def _persist_latest(self, *, force: bool = False) -> None:
-        """在写锁内取最新快照写盘；仅当 generation 未前进时清 dirty。"""
+    def _commit_write_result(
+        self,
+        gen: int,
+        closed: bool,
+        write_exc: BaseException | None,
+        err_msg: str,
+        session_exc: BaseException | None,
+    ) -> None:
+        with self._lock:
+            if write_exc is None and session_exc is None:
+                if gen >= self._written_generation:
+                    self._written_generation = gen
+                if gen == self._generation:
+                    self._dirty = False
+                self._write_error = None
+            else:
+                if write_exc is not None and session_exc is not None:
+                    self._write_error = f"{err_msg}；session_write_failed: {session_exc}"
+                elif write_exc is not None:
+                    self._write_error = err_msg
+                else:
+                    self._write_error = f"session_write_failed: {session_exc}"
+                self._dirty = not closed
+            self._last_write = time.monotonic()
+
+    def _persist_latest(self, *, force: bool = False, raise_on_error: bool = False) -> None:
+        """在写锁内取深拷贝快照写盘；Excel 与场次快照失败均记录 ``write_error``。"""
         with self._write_lock:
             with self._lock:
                 if self.path is None and self.run_dir is None:
@@ -400,44 +523,35 @@ class ExamScorebook:
                     and self._dirty
                 ):
                     return
-                rows_snapshot = list(self._rows)
-                path = self.path
-                run_dir = self.run_dir
-                gen = self._generation
-                closed = self._closed
-            self._write_session_under_lock(run_dir)
-            if path is None:
-                with self._lock:
-                    if gen >= self._written_generation:
-                        self._written_generation = gen
-                    if gen == self._generation:
-                        self._dirty = False
-                    self._last_write = time.monotonic()
-                return
-            try:
-                self._write_fn(path, rows_snapshot)
-                with self._lock:
-                    if gen >= self._written_generation:
-                        self._written_generation = gen
-                    if gen == self._generation:
-                        self._dirty = False
-                    self._write_error = None
-                    self._last_write = time.monotonic()
-            except PermissionError as exc:
-                with self._lock:
-                    self._write_error = (
-                        f"scorebook_locked: 成绩文件被占用，请关闭 Excel 后重试（{exc}）"
-                    )
-                    self._dirty = not closed
-            except OSError as exc:
-                with self._lock:
-                    self._write_error = f"scorebook_write_failed: {exc}"
-                    self._dirty = not closed
-            except Exception as exc:
-                _logger.warning("成绩台账落盘异常：%s", path, exc_info=True)
-                with self._lock:
-                    self._write_error = f"scorebook_write_failed: {exc}"
-                    self._dirty = not closed
+                rows_snapshot = [deepcopy(r) for r in self._rows]
+                path, run_dir = self.path, self.run_dir
+                gen, closed = self._generation, self._closed
+            session_exc: BaseException | None = None
+            write_exc: BaseException | None = None
+            err_msg = ""
+            if not raise_on_error:
+                session_exc = self._write_session_under_lock(run_dir)
+            if path is not None:
+                try:
+                    self._write_fn(path, rows_snapshot)
+                except PermissionError as exc:
+                    write_exc = exc
+                    err_msg = f"scorebook_locked: 成绩文件被占用，请关闭 Excel 后重试（{exc}）"
+                except OSError as exc:
+                    write_exc = exc
+                    err_msg = f"scorebook_write_failed: {exc}"
+                except Exception as exc:
+                    write_exc = exc
+                    _logger.warning("成绩台账落盘异常：%s", path, exc_info=True)
+                    err_msg = f"scorebook_write_failed: {exc}"
+            if raise_on_error and write_exc is None:
+                session_exc = self._write_session_under_lock(run_dir)
+            self._commit_write_result(gen, closed, write_exc, err_msg, session_exc)
+            if raise_on_error:
+                if write_exc is not None:
+                    raise write_exc
+                if session_exc is not None:
+                    raise session_exc
 
     def _writer_loop(self, _token: CancelToken) -> None:
         while True:

@@ -131,18 +131,48 @@ class ScorebookRegistry:
         self._books: list[ExamScorebook] = []
         self._detached: list[ExamScorebook] = []
 
+    def _remove_book_unlocked(
+        self, book: ExamScorebook, *, ignore_run_id: str | None = None
+    ) -> None:
+        self._detached = [item for item in self._detached if item is not book]
+        still_referenced = any(
+            item is book for rid, item in self._by_run.items() if rid != ignore_run_id
+        )
+        if not still_referenced:
+            self._books = [item for item in self._books if item is not book]
+
+    def _close_replaced_book(self, book: ExamScorebook | None) -> None:
+        if book is None:
+            return
+        try:
+            book.close(flush=False)
+        except TypeError:
+            try:
+                book.close()
+            except Exception:
+                _logger.warning("关闭被替换旧台账失败", exc_info=True)
+        except Exception:
+            _logger.warning("关闭被替换旧台账失败", exc_info=True)
+
     def register(self, run_id: str, scorebook: ExamScorebook) -> None:
+        """纯内存登记台账；覆盖同 ``run_id`` 时移除并关闭旧台账（不写盘）。"""
+        key = str(run_id)
+        replaced: ExamScorebook | None = None
         with self._lock:
-            self._by_run[str(run_id)] = scorebook
+            existing = self._by_run.get(key)
+            if existing is not None and existing is not scorebook:
+                replaced = existing
+                self._remove_book_unlocked(existing, ignore_run_id=key)
+            self._by_run[key] = scorebook
             if not any(book is scorebook for book in self._books):
                 self._books.append(scorebook)
             self._detached = [book for book in self._detached if book is not scorebook]
         if hasattr(scorebook, "run_id") and run_id and not scorebook.run_id:
-            scorebook.run_id = str(run_id)
-        self._sync_session(scorebook)
+            scorebook.run_id = key
+        self._close_replaced_book(replaced)
 
     def mount(self, scorebook: ExamScorebook, *, run_id: str = "") -> ExamScorebook:
-        """重新挂载已加载的 ``ExamScorebook`` 并立即同步保存 ``exam_session.json``。"""
+        """纯内存挂载已加载的 ``ExamScorebook``（不触发隐式落盘）。"""
         resolved_run_id = str(run_id or getattr(scorebook, "run_id", "") or "")
         if not resolved_run_id and getattr(scorebook, "run_dir", None) is not None:
             resolved_run_id = Path(scorebook.run_dir).name.removeprefix("exam_")
@@ -153,8 +183,21 @@ class ScorebookRegistry:
                 if not any(book is scorebook for book in self._books):
                     self._books.append(scorebook)
                 self._detached = [book for book in self._detached if book is not scorebook]
-            self._sync_session(scorebook)
         return scorebook
+
+    def unregister(self, run_id: str, *, close: bool = True) -> ExamScorebook | None:
+        """移除指定 ``run_id`` 的台账并在 ``close=True`` 时关闭其后台写盘线程。"""
+        key = str(run_id)
+        with self._lock:
+            book = self._by_run.pop(key, None)
+            if book is not None:
+                self._remove_book_unlocked(book)
+        if book is not None and close:
+            try:
+                book.close()
+            except Exception:
+                _logger.warning("注销台账时关闭失败：%s", key, exc_info=True)
+        return book
 
     def detach(self, scorebook: ExamScorebook) -> None:
         """面板不再持有该台账：落盘一次，留在登记表里继续接收回填。"""

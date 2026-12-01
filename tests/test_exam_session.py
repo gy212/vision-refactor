@@ -317,3 +317,162 @@ def test_exam_session_resumes_from_loaded_session_and_resets_interrupted_recordi
     assert any("名2" in str(c.payload.get("text") or "") for c in cmds if c.kind == "ANNOUNCE")
     assert resumed.run_id == "20261201_140000"
     registry.close_all()
+
+
+def test_p0_4_resume_resets_processing_row_with_stale_segment_and_clears_index(tmp_path) -> None:
+    """跨进程恢复时，无终态结果的 processing(segment_id) 行应重置为 pending 并清理旧 segment 绑定。"""
+    import json
+    from core.recording.finalizer import SegmentUpdate
+    from core.workflows.exam import (
+        ExamResultRow,
+        ExamScorebook,
+        ScorebookRegistry,
+        load_exam_session,
+        save_exam_session,
+    )
+
+    run_dir = tmp_path / "exam_p04_a"
+    c1 = ExamCandidate(order=1, student_id="S001", name="考生一")
+    c2 = ExamCandidate(order=2, student_id="S002", name="考生二")
+    book = ExamScorebook(path=run_dir / "成绩汇总.xlsx", run_dir=run_dir, run_id="20261201_150000")
+    book.restore_rows(
+        [
+            ExamResultRow(
+                candidate=c1,
+                status="completed",
+                segment_id="seg_1",
+                combined_score=0.88,
+                combined_percent=88,
+            ),
+            ExamResultRow(
+                candidate=c2,
+                status="processing",
+                segment_id="seg_2",
+                segment_dir=str(run_dir / "seg_2"),
+            ),
+        ],
+        roster=[c1, c2],
+        run_id="20261201_150000",
+    )
+    save_exam_session(run_dir, book, phase="running", run_id="20261201_150000")
+    # 也写入残留但无终态评分的 segment_dir，确保不会被误回填成 completed
+    seg2_dir = run_dir / "seg_2"
+    seg2_dir.mkdir(parents=True, exist_ok=True)
+    (seg2_dir / "result.json").write_text(
+        json.dumps({"status": "processing", "message": "interrupted"}, ensure_ascii=False),
+        encoding="utf-8",
+    )
+
+    loaded = load_exam_session(run_dir)
+    assert loaded.can_resume is True
+    resumed = ExamSession.resume(loaded)
+    assert resumed.phase == "ready"
+    assert resumed.pointer == 1
+    assert resumed.rows[1].status == "pending"
+    assert resumed.rows[1].segment_id is None
+    assert resumed.rows[1].segment_dir is None
+    assert loaded.scorebook.get_by_segment("seg_2") is None
+
+    registry = ScorebookRegistry()
+    registry.mount(loaded.scorebook)
+    cmds = resumed.handle("start_exam", now=0.0)
+    assert any("考生二" in str(c.payload.get("text") or "") for c in cmds if c.kind == "ANNOUNCE")
+    # 旧进程迟到的 segment_id 更新必须被拒绝，不得回填到已重置行
+    late = SegmentUpdate(
+        segment_id="seg_2",
+        status="completed",
+        message="late",
+        combined_percent=77,
+        exam_run_id="20261201_150000",
+    )
+    assert registry.apply(late) is None
+    assert resumed.rows[1].status == "pending"
+    registry.close_all()
+
+
+def test_p0_4_noncontiguous_queue_never_overwrites_completed_or_skipped_rows() -> None:
+    """非连续队列下跳过或录完后，指针必须跳向下一条 pending 行，绝不覆写已完成或已跳过行。"""
+    from core.workflows.exam import ExamResultRow, ExamScorebook
+
+    c1 = ExamCandidate(order=1, student_id="S001", name="考生一")
+    c2 = ExamCandidate(order=2, student_id="S002", name="考生二")
+    c3 = ExamCandidate(order=3, student_id="S003", name="考生三")
+    c4 = ExamCandidate(order=4, student_id="S004", name="考生四")
+
+    # 场景 B1：[processing(None), completed(88), pending] -> skip_current 直接落到 S3
+    book1 = ExamScorebook()
+    book1.restore_rows(
+        [
+            ExamResultRow(candidate=c1, status="processing"),
+            ExamResultRow(
+                candidate=c2, status="completed", combined_score=0.88, combined_percent=88
+            ),
+            ExamResultRow(candidate=c3, status="pending"),
+        ],
+        roster=[c1, c2, c3],
+    )
+    session1 = ExamSession(phase="wait_enter", rows=book1.rows, pointer=0)
+    session1.handle("skip_current", now=10.0)
+    assert session1.pointer == 2
+    assert session1.phase == "calling"
+    cmds1 = session1.handle("tick", now=12.5)
+    assert any("考生三" in str(c.payload.get("text") or "") for c in cmds1 if c.kind == "ANNOUNCE")
+    session1.handle("tick", now=14.5)
+    assert session1.phase == "wait_enter"
+    session1.handle("enter_stable", now=15.0)
+    assert session1.rows[1].status == "completed"
+    assert session1.rows[1].combined_percent == 88
+    assert session1.rows[2].status == "recording"
+
+    # 场景 B2：[recording, skipped, completed(91), pending] -> record_stopped 跨过 skipped 与 completed 直达 S4
+    book2 = ExamScorebook()
+    book2.restore_rows(
+        [
+            ExamResultRow(candidate=c1, status="recording"),
+            ExamResultRow(candidate=c2, status="skipped", error_message="请假"),
+            ExamResultRow(
+                candidate=c3, status="completed", combined_score=0.91, combined_percent=91
+            ),
+            ExamResultRow(candidate=c4, status="pending"),
+        ],
+        roster=[c1, c2, c3, c4],
+    )
+    session2 = ExamSession(phase="recording", rows=book2.rows, pointer=0)
+    session2.handle("force_finish_current", now=20.0)
+    assert session2.phase == "finishing"
+    session2.handle("record_stopped", now=20.5)
+    assert session2.pointer == 3
+    cmds2 = session2.handle("tick", now=23.0)
+    assert session2.rows[1].status == "skipped"
+    assert session2.rows[2].status == "completed"
+    assert session2.rows[2].combined_percent == 91
+    assert any("考生四" in str(c.payload.get("text") or "") for c in cmds2 if c.kind == "ANNOUNCE")
+
+
+def test_p1_16_resume_sanitizes_invalid_session_config(tmp_path) -> None:
+    """ExamSession.resume 应对 NaN/bool/负数的 session_config 字段回退默认并保留合法字段。"""
+    import json
+    from core.workflows.exam import ExamScorebook, ExamSessionConfig, load_exam_session
+
+    run_dir = tmp_path / "exam_p116_cfg"
+    c1 = ExamCandidate(order=1, student_id="S001", name="考生一")
+    book = ExamScorebook(path=run_dir / "成绩汇总.xlsx", run_dir=run_dir, run_id="20261201_151000")
+    book.load_candidates([c1])
+    snap_path = book.save_session(phase="paused", run_id="20261201_151000")
+    assert snap_path is not None
+    raw = json.loads(snap_path.read_text(encoding="utf-8"))
+    raw["session_config"] = {
+        "post_call_guard_s": "NaN",
+        "min_record_s": True,
+        "enter_stable_s": -2.0,
+        "empty_hold_s": 2.5,
+    }
+    snap_path.write_text(json.dumps(raw, ensure_ascii=False), encoding="utf-8")
+
+    loaded = load_exam_session(run_dir)
+    resumed = ExamSession.resume(loaded)
+    defaults = ExamSessionConfig()
+    assert resumed.config.post_call_guard_s == defaults.post_call_guard_s
+    assert resumed.config.min_record_s == defaults.min_record_s
+    assert resumed.config.enter_stable_s == defaults.enter_stable_s
+    assert resumed.config.empty_hold_s == 2.5

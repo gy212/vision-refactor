@@ -2124,3 +2124,138 @@ def test_build_segment_plan_freezes_exam_config_snapshot_and_forwards_multi_acti
     ]
     assert updates[-1].front_video_path == str(front)
     assert updates[-1].side_video_path == str(side)
+
+
+def test_p1_5_plan_and_steps_isolate_exam_config_and_call_score_exam_directly(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """build_segment_plan 仅在 exam+auto_compare 下启用 exam_config；ScoreExamPool 直调 score_exam。"""
+    import dataclasses
+    import threading
+    import core.evaluation.scoring.exam_pool as exam_pool_mod
+    from core.evaluation.scoring.exam_config import ActionTemplateBinding, ExamScoringConfig
+    from core.evaluation.scoring.exam_pool import ExamPoolResult
+    from core.foundation.tasks import CancelToken
+    from core.recording.segment_types import FinishedSegment, SegmentMeta, SegmentRef, ViewRecording
+    from core.recording.steps import CompareGate, ScoreExamPool, StepContext, Terminal
+    from core.workflows.plans import PlanSettings, SegmentIntent, build_segment_plan
+
+    manual_f = tmp_path / "manual_front.npz"
+    manual_s = tmp_path / "manual_side.npz"
+    cfg_f = tmp_path / "cfg_front.npz"
+    cfg_s = tmp_path / "cfg_side.npz"
+    for p in (manual_f, manual_s, cfg_f, cfg_s):
+        _write_template(p)
+
+    front_v = tmp_path / "front.mp4"
+    side_v = tmp_path / "side.mp4"
+    front_v.write_bytes(b"vid")
+    side_v.write_bytes(b"vid")
+
+    cfg = ExamScoringConfig(
+        actions=("front_straight",),
+        templates={"front_straight": ActionTemplateBinding("front_straight", cfg_f, cfg_s)},
+    )
+
+    def _seg(intent: SegmentIntent | None) -> FinishedSegment:
+        return FinishedSegment(
+            ref=SegmentRef(
+                stamp="seg_p15",
+                views=("front", "side"),
+                meta=SegmentMeta(base_dir=tmp_path, context=intent),
+            ),
+            views={
+                "front": ViewRecording(path=front_v, frames=30, error=None),
+                "side": ViewRecording(path=side_v, frames=30, error=None),
+            },
+            started=True,
+        )
+
+    def _ctx() -> StepContext:
+        return StepContext(
+            segment_id="seg_p15",
+            segment_dir=tmp_path,
+            views=("front", "side"),
+            sources={"front": front_v, "side": side_v},
+            frames={"front": 30, "side": 30},
+            errors={},
+            stop_evt=threading.Event(),
+            publish=lambda *_a: None,
+            videos={"front": front_v, "side": side_v},
+        )
+
+    # 1. 练习禁用自动比对（auto_compare=False, exam=None）即使传入 exam_config 也必须被 CompareGate 拦截且忽略 exam_config
+    plan_disabled = build_segment_plan(
+        _seg(SegmentIntent(auto_compare=False, exam=None)),
+        PlanSettings(
+            record_skeleton=False,
+            auto_compare=True,
+            front_templates=(manual_f,),
+            side_templates=(manual_s,),
+            exam_config=cfg,
+        ),
+    )
+    gate1 = next(s for s in plan_disabled.steps if isinstance(s, CompareGate))
+    pool1 = next(s for s in plan_disabled.steps if isinstance(s, ScoreExamPool))
+    out1 = gate1.run(_ctx(), CancelToken())
+    assert isinstance(out1, Terminal)
+    assert out1.status == "skipped" and out1.error_code == "auto_compare_disabled"
+    assert pool1.exam_config is None
+    assert pool1.front_templates == (manual_f,)
+
+    # 2. 普通双摄（auto_compare=None, exam=None）不得被 settings.exam_config 劫持
+    plan_manual = build_segment_plan(
+        _seg(SegmentIntent(auto_compare=None, exam=None)),
+        PlanSettings(
+            record_skeleton=False,
+            auto_compare=True,
+            front_templates=(manual_f,),
+            side_templates=(manual_s,),
+            exam_config=cfg,
+        ),
+    )
+    pool2 = next(s for s in plan_manual.steps if isinstance(s, ScoreExamPool))
+    assert pool2.exam_config is None
+    assert pool2.front_templates == (manual_f,)
+    assert pool2.side_templates == (manual_s,)
+
+    called: list[str] = []
+
+    def fake_pools(front_tpls, side_tpls, fv, sv, **kw):
+        called.append(f"pools:{'exam_config' in kw}")
+        return ExamPoolResult(
+            front_score=0.9, side_score=0.8, combined_score=0.85, combined_percent=85
+        )
+
+    def fake_score_exam(fv, sv, exam_config, **kw):
+        called.append(f"exam:{exam_config.actions}")
+        return ExamPoolResult(
+            front_score=0.9,
+            side_score=0.8,
+            combined_score=0.85,
+            combined_percent=85,
+            exam_scoring={"scoring_mode": "hybrid", "actions": []},
+        )
+
+    monkeypatch.setattr(exam_pool_mod, "score_exam_pools", fake_pools)
+    monkeypatch.setattr(exam_pool_mod, "score_exam", fake_score_exam)
+    dataclasses.replace(pool2, model_available=lambda: True).run(_ctx(), CancelToken())
+    assert called == ["pools:False"]
+
+    # 3. 考试片段（auto_compare=True, exam={...}）：以 exam_config.templates 为唯一真源并直调 score_exam
+    called.clear()
+    plan_exam = build_segment_plan(
+        _seg(SegmentIntent(auto_compare=True, exam={"exam_run_id": "r1"}, exam_config=cfg)),
+        PlanSettings(
+            record_skeleton=False,
+            auto_compare=False,
+            front_templates=(manual_f,),
+            side_templates=(manual_s,),
+        ),
+    )
+    pool3 = next(s for s in plan_exam.steps if isinstance(s, ScoreExamPool))
+    assert pool3.exam_config is cfg
+    assert pool3.front_templates == (cfg_f,)
+    assert pool3.side_templates == (cfg_s,)
+    dataclasses.replace(pool3, model_available=lambda: True).run(_ctx(), CancelToken())
+    assert called == ["exam:('front_straight',)"]
