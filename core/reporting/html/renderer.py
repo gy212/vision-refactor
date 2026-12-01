@@ -31,16 +31,16 @@ from core.reporting.evidence_selection import (
 )
 from core.reporting.html.exam_sections import exam_template_fields
 from core.reporting.html.icons import status_icon
-from core.reporting.html.sanitize import safe_clean, safe_float
+from core.reporting.html.sanitize import format_audit_divs, safe_clean, safe_float
 from core.reporting.html.timeline import generate_phase_timeline_svg
 from core.reporting.issue_groups import group_action_issues
 from core.reporting.timing_diagnostics import format_timing_diagnostics
 from core.reporting.practice_model import build_report_model
 from core.reporting.practice_types import (
+    AUDIT_LABELS,
     REVIEW_LABELS,
     NormalizedCheck,
     NormalizedReportModel,
-    format_local_datetime,
     parse_nonneg_int,
 )
 
@@ -301,12 +301,7 @@ def _evidence_grid(check: NormalizedCheck, embedder: _EvidenceEmbedder) -> str:
     return _fill("evidence_grid", boxes="\n".join(boxes))
 
 
-_AUDIT_LABELS = {
-    "confirmed": "已确认",
-    "revoked": "已撤销",
-    "adjudicated_violation": "考官判违规",
-    "adjudicated_pass": "考官判通过",
-}
+_AUDIT_LABELS = AUDIT_LABELS
 
 
 def _issue_details(check: NormalizedCheck, *, exam_mode: bool = False) -> str:
@@ -327,13 +322,7 @@ def _issue_details(check: NormalizedCheck, *, exam_mode: bool = False) -> str:
         )
     if check.audit_logs:
         lines.append('<div style="margin-top: 8px; font-weight: 600;">复核历史记录：</div>')
-        for audit in check.audit_logs:
-            decision = _AUDIT_LABELS.get(str(audit.get("after") or ""), "已撤销")
-            when = safe_clean(format_local_datetime(audit.get("at", "")))
-            lines.append(
-                f"<div>• {when} 由 {safe_clean(audit.get('teacher'))} 复核为「{decision}」；"
-                f"原因：{safe_clean(audit.get('reason'))}</div>"
-            )
+        lines.extend(format_audit_divs(check.audit_logs))
     return _fill("issue_details", lines="".join(f"\n            {line}" for line in lines))
 
 
@@ -382,10 +371,10 @@ def _row_names(c: NormalizedCheck) -> dict[str, str]:
 
 def _incomplete_details(check: NormalizedCheck, embedder: _EvidenceEmbedder) -> str:
     """无法判断仍展示原始取帧和已得到的测量，不冒充问题证据。"""
-    if not check.evidence_refs and not check.measurements_summary:
+    if not check.evidence_refs and not check.measurements_summary and not check.audit_logs:
         return ""
     images = _evidence_grid(check, embedder) if check.evidence_refs else ""
-    measurements = _issue_details(check) if check.measurements_summary else ""
+    measurements = _issue_details(check) if (check.measurements_summary or check.audit_logs) else ""
     return (
         "\n              "
         + '<details style="flex-basis: 100%;"><summary>查看所选画面与测量</summary>'
@@ -448,24 +437,36 @@ def _status_sections(model: NormalizedReportModel, embedder: _EvidenceEmbedder) 
 
 def _diagnostics_section(model: NormalizedReportModel) -> str:
     lines = []
+    is_multi_exam = model.report_mode == "exam" and len(model.action_sections) > 1
+    omit_empty = is_multi_exam and not model.diagnostics and not model.capture
     for view, name in VIEW_LABELS.items():
         label = f"{name}录像"
         diag = model.diagnostics.get(view)
         cap = model.capture.get(view, {})
         if not diag and not cap:
-            lines.append(f"<div>{label}：无元数据</div>")
+            if not omit_empty:
+                lines.append(f"<div>{label}：无元数据</div>")
             continue
-        diag = diag or {}
-        fps_val = safe_float(cap.get("sourceFps"), 0.0) if cap else 0.0
-        cap_str = (
-            f"录像{cap.get('width', 0)}×{cap.get('height', 0)} / {fps_val:.1f}fps"
-            if cap
-            else "未知规格"
-        )
-        lines.append(
-            f"<div>{label}：{safe_clean(cap_str)}；可见躯干链 {diag.get('bodyValidFrames', 0)}/"
-            f"{diag.get('totalFrames', 0)} 帧；分段原因：{safe_clean(diag.get('reason', '正常'))}</div>"
-        )
+        diag = diag if isinstance(diag, Mapping) else {}
+        cap = cap if isinstance(cap, Mapping) else {}
+        parts: list[str] = []
+        if cap:
+            fps_val = safe_float(cap.get("sourceFps"), 0.0)
+            parts.append(
+                safe_clean(f"录像{cap.get('width', 0)}×{cap.get('height', 0)} / {fps_val:.1f}fps")
+            )
+        elif model.report_mode != "exam":
+            parts.append("未知规格")
+        body_valid = diag.get("bodyValidFrames")
+        total_frames = diag.get("totalFrames")
+        if body_valid is not None and total_frames is not None:
+            parts.append(f"可见躯干链 {safe_clean(body_valid)}/{safe_clean(total_frames)} 帧")
+        reason = diag.get("reason", "正常")
+        if reason != "" or model.report_mode != "exam" or not parts:
+            parts.append(f"分段原因：{safe_clean(reason)}")
+        lines.append(f"<div>{label}：{'；'.join(parts)}</div>")
+    if omit_empty and any(sec.timing_diagnostics for sec in model.action_sections):
+        lines.append("<div>各动作的录像分段与时序诊断见上方对应动作分区。</div>")
     lines.extend(
         f"<div>{safe_clean(line)}</div>"
         for line in format_timing_diagnostics(model.diagnostics, model.alignment)

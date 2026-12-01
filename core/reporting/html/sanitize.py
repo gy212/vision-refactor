@@ -3,11 +3,12 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping, Sequence
 import html
 import re
 from typing import Any
 
-from core.reporting.practice_types import finite_float
+from core.reporting.practice_types import audit_log_parts, finite_float
 
 WIN_UNC_PATH_RE = re.compile(
     r"(?:[A-Za-z]:[\\/]|\\\\)(?:[^\\/\r\n\"\'<>,;，。]+[\\/])*(?:[^\\/\r\n\"\'<>,;，。]*\.[a-zA-Z0-9_]+|[^ \t\\/\r\n\"\'<>,;，。]+)"
@@ -38,3 +39,15 @@ def safe_float(val: Any, default: float = 0.0) -> float:
     """Safely coerce any value to a finite float, falling back to default on error."""
     numeric = finite_float(val, allow_str=True)
     return default if numeric is None else numeric
+
+
+def format_audit_divs(audit_logs: Sequence[Mapping[str, Any]]) -> list[str]:
+    """将复核历史记录格式化为转义脱敏后的 ``<div>`` 行列表。"""
+    lines: list[str] = []
+    for audit in audit_logs:
+        when, teacher, decision, reason = audit_log_parts(audit)
+        lines.append(
+            f"<div>• {safe_clean(when)} 由 {safe_clean(teacher)} 复核为「{safe_clean(decision)}」；"
+            f"原因：{safe_clean(reason)}</div>"
+        )
+    return lines

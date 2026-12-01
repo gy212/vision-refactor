@@ -15,6 +15,7 @@ from core.reporting.practice_types import (
     ActionReportSection,
     NormalizedCheck,
     NormalizedReportModel,
+    audit_log_parts,
 )
 from core.reporting.saved_results import (
     MISSING_CHECKS_NOTE,
@@ -214,6 +215,14 @@ def _fmt_opt_score(score: float | None, *, fallback: str) -> str:
     return fallback if score is None else f"{score:.1f} 分"
 
 
+def _append_exam_audit_lines(
+    lines: list[str], audit_logs: list[dict[str, Any]], *, indent: str = "    "
+) -> None:
+    for audit in audit_logs:
+        when, teacher, decision, reason = audit_log_parts(audit)
+        lines.append(f"{indent}复核记录：{when} 由 {teacher} 复核为「{decision}」；原因：{reason}")
+
+
 def _append_exam_action_lines(lines: list[str], index: int, sec: ActionReportSection) -> None:
     sim_str = _fmt_opt_score(sec.similarity_percent, fallback="免模板")
     rule_str = _fmt_opt_score(sec.rule_percent, fallback="—")
@@ -238,27 +247,34 @@ def _append_exam_action_lines(lines: list[str], index: int, sec: ActionReportSec
         )
         if c.measurements_summary:
             lines.extend(f"    {m}" for m in c.measurements_summary.split("\n"))
+        _append_exam_audit_lines(lines, c.audit_logs)
     for c in unable:
         review_tag = " · 待复核" if c.needs_review else ""
         lines.append(
             f"  - [暂无法判断{review_tag}] "
             f"{c.segment_label} / {c.phase_label} / {c.body_part}：{c.name}；原因：{c.reason}"
         )
+        if c.measurements_summary:
+            lines.extend(f"    {m}" for m in c.measurements_summary.split("\n"))
+        _append_exam_audit_lines(lines, c.audit_logs)
     for c in revoked:
         lines.append(
             f"  - [已撤销（原扣 -{_fmt_pts(c.deduction_points)}分 → 0分）] "
             f"{c.segment_label} / {c.phase_label}：{c.name}"
         )
+        _append_exam_audit_lines(lines, c.audit_logs)
     if passed:
         adjudicated = [c for c in passed if c.review_display]
         lines.append(
             f"  - [通过] 共 {len(passed)} 项"
             + (f"（含考官判通过 {len(adjudicated)} 项）" if adjudicated else "")
         )
-        for c in adjudicated:
-            lines.append(
-                f"    · {c.segment_label} / {c.phase_label}：{c.name}（{c.review_display}）"
-            )
+        for c in passed:
+            if not c.review_display and not c.audit_logs:
+                continue
+            tag = f"（{c.review_display}）" if c.review_display else ""
+            lines.append(f"    · {c.segment_label} / {c.phase_label}：{c.name}{tag}")
+            _append_exam_audit_lines(lines, c.audit_logs, indent="      ")
     if sec.timing_diagnostics:
         lines.append("  动作时序诊断：")
         lines.extend(f"    {line}" for line in sec.timing_diagnostics)

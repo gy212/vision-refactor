@@ -179,10 +179,12 @@ def normalize_exam_check(
     skip_reason = str(check.get("skip_reason") or "")
     raw_reason = str(check.get("reason") or check.get("detail") or "")
     raw_desc = str(check.get("description") or "")
+    raw_standard = str(check.get("standard") or "")
+    desc_reason = raw_desc if raw_desc and raw_desc.strip() != raw_standard.strip() else ""
     default_reason = _default_exam_reason(eff, skip_reason)
 
     evidence_details = [
-        dict(d)
+        {**d, "checkId": scoped_id}
         for d in (check.get("evidence_details") or check.get("evidenceDetails") or ())
         if isinstance(d, Mapping)
     ]
@@ -206,13 +208,13 @@ def normalize_exam_check(
         phase_label=str(
             check.get("phase_label") or check.get("phaseLabel") or PHASES.get(phase, phase)
         ),
-        standard=str(check.get("standard") or (raw_desc if raw_reason else "") or ""),
+        standard=raw_standard or (raw_desc if raw_reason else ""),
         source=str(check.get("source") or (VIEW_LABELS.get(view, view) if view else "")),
         status=eff,
         status_display=STATUS_LABELS[eff],
         review=review_code,
         review_display=review_display,
-        reason=raw_reason or raw_desc or default_reason,
+        reason=raw_reason or desc_reason or default_reason,
         evidence_refs=_extract_evidence_refs(check, evidence_details, catalog_refs),
         measurements_summary=format_exam_measurements(measurements),
         measurements=measurements,

@@ -30,6 +30,16 @@ REVIEW_LABELS: Mapping[str, str] = MappingProxyType(
     }
 )
 
+AUDIT_LABELS: Mapping[str, str] = MappingProxyType(
+    {
+        "pending": "待复核",
+        "confirmed": "已确认",
+        "revoked": "已撤销",
+        "adjudicated_violation": "考官判违规",
+        "adjudicated_pass": "考官判通过",
+    }
+)
+
 SCORING_MODE_LABELS: Mapping[str, str] = MappingProxyType(
     {
         "rules_only": "纯规则扣分",
@@ -357,3 +367,12 @@ def format_local_datetime(iso_str: str) -> str:
         return local_dt.strftime("%Y-%m-%d %H:%M:%S") + f" ({tz_str})"
     except (TypeError, ValueError, OverflowError, OSError):
         return str(iso_str)
+
+
+def audit_log_parts(audit: Mapping[str, Any]) -> tuple[str, str, str, str]:
+    """提取单条复核记录的 ``(时间, 复核人, 裁定标签, 备注原因)``。"""
+    decision = AUDIT_LABELS.get(str(audit.get("after") or ""), "已记录")
+    when = format_local_datetime(str(audit.get("at") or ""))
+    teacher = str(audit.get("teacher") or "")
+    reason = str(audit.get("reason") or "")
+    return when, teacher, decision, reason

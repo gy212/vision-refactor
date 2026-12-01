@@ -192,3 +192,68 @@ def test_tk_uses_the_same_timing_description_and_no_invented_visibility():
     old_text = "\n".join(diagnostics_lines(old_model))
     assert "未记录" in old_text
     assert "98%" not in old_text and "95%" not in old_text and "正常" not in old_text
+
+
+def test_phase_windows_from_shared_record_merges_phases_and_real_judge_views():
+    from core.evaluation import (
+        FeedbackConfig,
+        fuse_exam_view_checks,
+        judge_views,
+        recalculate_exam_scores,
+    )
+    from core.reporting import build_exam_report_model
+    from core.reporting.timing_diagnostics import (
+        build_phase_timeline,
+        phase_windows_from_shared_record,
+    )
+    from tests.test_step_straight_combo import _series
+
+    # 真实 L3：stance 与 front_straight 均经 judge_views -> build_exam_report_model
+    seq = _series(0, seconds=4)
+    seq["landmarks"][30:40, 15, 0] += 0.20
+    seq["landmarks"][30:40, 13, 0] += 0.10
+    multi_inputs = []
+    for action in ("stance", "front_straight"):
+        judged = judge_views({"front": seq, "side": seq}, action, "left", FeedbackConfig())
+        sar = judged["front"][1]["sharedActionRecord"]
+        assert not any(inst.get("segment") == "stance" for inst in sar.get("phaseInstances", ()))
+        fused = fuse_exam_view_checks(judged, action, "left", FeedbackConfig())
+        action_input = {
+            "action": action,
+            "stance": "left",
+            "similarity_score": None,
+            "checks": fused,
+            "shared_action_record": sar,
+        }
+        multi_inputs.append(action_input)
+        scoring = recalculate_exam_scores([action_input], scoring_mode="rules_only")
+        model = build_exam_report_model(scoring)
+        assert model.phases[0].segment == "stance"
+        assert model.phases[0].phase == "start"
+        assert model.phases[0].time_range_text != "时间段未记录"
+        assert model.phases[-1].segment == "stance"
+        assert model.phases[-1].phase == "end"
+        assert model.phases[-1].time_range_text != "时间段未记录"
+        if action == "front_straight":
+            punch_stage = next(p for p in model.phases if p.segment == "front_straight")
+            assert punch_stage.time_range_text != "时间段未记录"
+
+    from core.reporting import render_exam_html
+
+    multi_html = render_exam_html(recalculate_exam_scores(multi_inputs, scoring_mode="rules_only"))
+    assert "无元数据" not in multi_html and "0/0" not in multi_html
+    assert "时序与分段诊断" in multi_html
+
+    # 同时兼容仅含 phaseInstances 或混合 phases + phaseInstances 的旧/手工记录
+    merged = phase_windows_from_shared_record(
+        {
+            "timingSource": "side",
+            "phases": {"stance:start": {"ranges": {"side": [[0.0, 0.3]], "front": [[0.0, 0.35]]}}},
+            "phaseInstances": [
+                {"segment": "front_straight", "phase": "motion", "start": 0.4, "end": 0.8}
+            ],
+        }
+    )
+    assert any(item["segment"] == "stance" for item in merged["side"])
+    assert any(item["segment"] == "front_straight" for item in merged["side"])
+    assert build_phase_timeline("front_straight", [], merged)[0].time_range_text == "0.00s ～ 0.35s"

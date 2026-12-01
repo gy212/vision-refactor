@@ -65,7 +65,10 @@ def _resolve_timing_lines(
         lines = tuple(str(line) for line in raw_td if line is not None and str(line).strip())
         if lines:
             return lines
-    elif isinstance(raw_td, Mapping):
+    if shared_record:
+        diag_p, align_p = timing_payload_from_shared_record(shared_record)
+        return tuple(format_timing_diagnostics(diag_p, align_p))
+    if isinstance(raw_td, Mapping):
         if "diagnostics" in raw_td or "alignment" in raw_td:
             diag = raw_td.get("diagnostics")
             align = raw_td.get("alignment")
@@ -75,10 +78,12 @@ def _resolve_timing_lines(
                     dict(align) if isinstance(align, Mapping) else {},
                 )
             )
-        return tuple(format_timing_diagnostics(dict(raw_td), dict(shared_record or {})))
-    if shared_record is not None:
-        diag_p, align_p = timing_payload_from_shared_record(shared_record)
-        return tuple(format_timing_diagnostics(diag_p, align_p))
+        if "views" in raw_td or (
+            "timingSource" in raw_td and "front" not in raw_td and "side" not in raw_td
+        ):
+            diag_p, align_p = timing_payload_from_shared_record(raw_td)
+            return tuple(format_timing_diagnostics(diag_p, align_p))
+        return tuple(format_timing_diagnostics(dict(raw_td), {}))
     return ()
 
 
@@ -301,6 +306,28 @@ def _build_action_section(
     return section, timeline
 
 
+def _resolve_exam_weights(
+    exam_scoring: Mapping[str, Any], scoring_mode: str
+) -> tuple[float, float]:
+    eff_sim = finite_float(exam_scoring.get("effective_similarity_weight"), allow_str=True)
+    eff_rule = finite_float(exam_scoring.get("effective_rule_weight"), allow_str=True)
+    if eff_sim is not None and eff_rule is not None and eff_sim >= 0.0 and eff_rule >= 0.0:
+        total = eff_sim + eff_rule
+        if total > 0.0:
+            return eff_sim / total, eff_rule / total
+        return 0.0, 0.0
+    if scoring_mode == "rules_only":
+        return 0.0, 1.0
+    if scoring_mode == "template_only":
+        return 1.0, 0.0
+    raw_sim = max(0.0, _float_or(exam_scoring.get("similarity_weight"), 0.0))
+    raw_rule = max(0.0, _float_or(exam_scoring.get("rule_weight"), 0.0))
+    total = raw_sim + raw_rule
+    if total > 0.0:
+        return raw_sim / total, raw_rule / total
+    return 0.0, 0.0
+
+
 def _build_exam_summary(
     exam_scoring: Mapping[str, Any],
     all_checks: Sequence[NormalizedCheck],
@@ -314,6 +341,7 @@ def _build_exam_summary(
     else:
         combined_score = finite_float(exam_scoring.get("combined_score"), allow_str=True)
         combined_percent = int(round(combined_score * 100.0)) if combined_score is not None else 0
+    sim_weight, rule_weight = _resolve_exam_weights(exam_scoring, scoring_mode)
 
     return ExamScoreSummary(
         scoring_mode=scoring_mode,
@@ -338,8 +366,8 @@ def _build_exam_summary(
         needs_review_count=_int_or(
             exam_scoring.get("needs_review_count"), sum(1 for c in all_checks if c.needs_review)
         ),
-        similarity_weight=_float_or(exam_scoring.get("similarity_weight"), 0.0),
-        rule_weight=_float_or(exam_scoring.get("rule_weight"), 0.0),
+        similarity_weight=sim_weight,
+        rule_weight=rule_weight,
     )
 
 

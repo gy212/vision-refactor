@@ -4,10 +4,11 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+import math
 from string import Template
 
 from core.reporting.html.icons import status_icon
-from core.reporting.html.sanitize import safe_clean
+from core.reporting.html.sanitize import format_audit_divs, safe_clean
 from core.reporting.html.timeline import generate_phase_timeline_svg
 from core.reporting.issue_groups import group_action_issues
 from core.reporting.practice_types import (
@@ -64,9 +65,12 @@ def render_exam_score_card(summary: ExamScoreSummary) -> str:
     rule_str = _opt_score(summary.rule_percent, fallback="—")
     weight_tag = ""
     if summary.scoring_mode == "hybrid":
+        sim_w, rule_w = summary.similarity_weight, summary.rule_weight
+        total_w = sim_w + rule_w
+        if total_w > 0.0 and not math.isclose(total_w, 1.0, rel_tol=0.0, abs_tol=1e-6):
+            sim_w, rule_w = sim_w / total_w, rule_w / total_w
         weight_tag = (
-            f' <span class="exam-mode-tag">权重 相似度 {summary.similarity_weight:.0%}'
-            f" / 规则 {summary.rule_weight:.0%}</span>"
+            f' <span class="exam-mode-tag">权重 相似度 {sim_w:.0%} / 规则 {rule_w:.0%}</span>'
         )
     return (
         '    <section class="exam-score-card">\n'
@@ -88,7 +92,6 @@ def render_exam_score_card(summary: ExamScoreSummary) -> str:
 def render_exam_count_pills(model: NormalizedReportModel, fill_fn: Callable[..., str]) -> str:
     """渲染考试三态与复核数量统计徽章。"""
     counts = model.counts
-    pass_total = counts.not_observed_count + counts.revoked_count
     pills = [
         (
             "count-pill pill-violation",
@@ -96,7 +99,7 @@ def render_exam_count_pills(model: NormalizedReportModel, fill_fn: Callable[...,
         ),
         (
             "count-pill pill-pass",
-            f"{status_icon('pass', 16)} 通过：<strong>{pass_total}</strong>项",
+            f"{status_icon('pass', 16)} 通过：<strong>{counts.not_observed_count}</strong>项",
         ),
         (
             "count-pill pill-unable",
@@ -211,18 +214,30 @@ def _unable_section(
     return fill_fn("incomplete_section", open="open", count=len(unable), rows="\n".join(rows))
 
 
+def _audit_notes_html(audit_logs: list[dict]) -> str:
+    if not audit_logs:
+        return ""
+    return (
+        '\n              <div style="flex-basis: 100%; margin-top: 6px; font-size: 12px; color: var(--color-muted);">'
+        + "".join(format_audit_divs(audit_logs))
+        + "</div>"
+    )
+
+
 def _passed_section(passed: list[NormalizedCheck]) -> str:
     rows = []
     for c in passed:
         badge = (
             f'<span class="issue-tag tag-adjudicated-pass">{safe_clean(c.review_display)}</span>'
-            if c.review == "adjudicated_pass"
+            if c.review_display
             else '<div style="color: var(--color-ok);">通过</div>'
         )
+        notes_html = _audit_notes_html(c.audit_logs)
+        row_style = ' style="flex-wrap: wrap;"' if notes_html else ""
         rows.append(
-            '            <li class="item-row">\n'
+            f'            <li class="item-row"{row_style}>\n'
             f"              <div>{status_icon('pass', 14)} <strong>{safe_clean(c.segment_label)}/{safe_clean(c.phase_label)}</strong> · {safe_clean(c.name)}</div>\n"
-            f"              <div>{badge}</div>\n"
+            f"              <div>{badge}</div>{notes_html}\n"
             "            </li>"
         )
     return (
@@ -239,10 +254,12 @@ def _passed_section(passed: list[NormalizedCheck]) -> str:
 def _revoked_section(revoked: list[NormalizedCheck]) -> str:
     rows = []
     for c in revoked:
+        notes_html = _audit_notes_html(c.audit_logs)
+        row_style = ' style="flex-wrap: wrap;"' if notes_html else ""
         rows.append(
-            '            <li class="item-row">\n'
+            f'            <li class="item-row"{row_style}>\n'
             f"              <div>{status_icon('revoked', 14)} <del>{safe_clean(c.segment_label)}/{safe_clean(c.phase_label)} · {safe_clean(c.name)}</del></div>\n"
-            f'              <div style="color: #6B7280;">已撤销（原扣 -{_pts(c.deduction_points)}分 → 0分）</div>\n'
+            f'              <div style="color: #6B7280;">已撤销（原扣 -{_pts(c.deduction_points)}分 → 0分）</div>{notes_html}\n'
             "            </li>"
         )
     return (
