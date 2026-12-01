@@ -18,6 +18,12 @@ from core.evaluation import (
 )
 from core.foundation.atomic_io import atomic_write_json
 from core.foundation.jsonable import to_jsonable
+from core.workflows.exam.boundary import (
+    parse_finite_float,
+    parse_finite_int,
+    portable_exam_path,
+    safe_seq,
+)
 
 EXAM_SESSION_FILENAME = "exam_session.json"
 EXAM_SESSION_SCHEMA_VERSION = 1
@@ -99,15 +105,11 @@ def local_timestamp() -> str:
 
 
 def _opt_float(value: Any) -> float | None:
-    if value is None or isinstance(value, bool):
-        return None
-    return float(value)
+    return parse_finite_float(value)
 
 
 def _opt_int(value: Any) -> int | None:
-    if value is None or isinstance(value, bool):
-        return None
-    return int(value)
+    return parse_finite_int(value)
 
 
 def _opt_str(value: Any) -> str | None:
@@ -115,6 +117,21 @@ def _opt_str(value: Any) -> str | None:
         return None
     text = str(value)
     return text if text else None
+
+
+def _require_nonneg_float(value: Any, label: str, *, max_val: float | None = None) -> float:
+    parsed = parse_finite_float(value, min_val=0.0, max_val=max_val)
+    if parsed is None:
+        raise ValueError(f"{label} 必须为有效的非负有限数字：{value!r}")
+    return parsed
+
+
+def _require_str_seq(raw: Any, label: str) -> list[str]:
+    if raw is None:
+        return []
+    if isinstance(raw, (str, bytes, bytearray, Mapping)) or not isinstance(raw, Iterable):
+        raise TypeError(f"{label} 必须为字符串序列")
+    return [str(item).strip() for item in raw if str(item).strip()]
 
 
 def _normalize_template_entry(raw: Any) -> dict[str, str | None]:
@@ -153,30 +170,40 @@ def exam_config_to_dict(
         }
     if not isinstance(cfg, Mapping):
         raise TypeError("exam_config 必须是 ExamScoringConfig 或 Mapping")
-    raw_templates = cfg.get("templates") or {}
+    raw_templates = cfg.get("templates")
     templates: dict[str, dict[str, str | None]] = {}
-    if isinstance(raw_templates, Mapping):
+    if raw_templates is not None:
+        if not isinstance(raw_templates, Mapping):
+            raise TypeError("exam_config.templates 必须是 Mapping")
         for act, binding in raw_templates.items():
             key = str(act).strip()
             if key:
                 templates[key] = _normalize_template_entry(binding)
-    raw_ded = cfg.get("rule_deductions") or {}
+    raw_ded = cfg.get("rule_deductions")
+    if raw_ded is not None and not isinstance(raw_ded, Mapping):
+        raise TypeError("exam_config.rule_deductions 必须是 Mapping")
     rule_deductions = (
-        {str(k): float(v) for k, v in raw_ded.items() if str(k).strip()}
+        {
+            str(k).strip(): _require_nonneg_float(v, f"rule_deductions[{k!r}]", max_val=100.0)
+            for k, v in raw_ded.items()
+            if str(k).strip()
+        }
         if isinstance(raw_ded, Mapping)
         else {}
     )
     return {
-        "actions": [str(a).strip() for a in (cfg.get("actions") or ()) if str(a).strip()],
+        "actions": _require_str_seq(cfg.get("actions"), "actions"),
         "stance": str(cfg.get("stance") or "left").strip(),
         "scoring_mode": str(cfg.get("scoring_mode") or "hybrid").strip(),
-        "similarity_weight": float(cfg.get("similarity_weight", 0.4)),
-        "rule_weight": float(cfg.get("rule_weight", 0.6)),
-        "default_deduction": float(cfg.get("default_deduction", 5.0)),
+        "similarity_weight": _require_nonneg_float(
+            cfg.get("similarity_weight", 0.4), "similarity_weight"
+        ),
+        "rule_weight": _require_nonneg_float(cfg.get("rule_weight", 0.6), "rule_weight"),
+        "default_deduction": _require_nonneg_float(
+            cfg.get("default_deduction", 5.0), "default_deduction", max_val=100.0
+        ),
         "rule_deductions": rule_deductions,
-        "disabled_checks": [
-            str(c).strip() for c in (cfg.get("disabled_checks") or ()) if str(c).strip()
-        ],
+        "disabled_checks": _require_str_seq(cfg.get("disabled_checks"), "disabled_checks"),
         "templates": templates,
     }
 
@@ -221,10 +248,9 @@ def candidate_from_dict(raw: Mapping[str, Any]) -> ExamCandidate:
     """从 JSON 字典恢复 ``ExamCandidate``；缺少必填字段抛 ``ValueError``。"""
     if not isinstance(raw, Mapping):
         raise ValueError("candidate 必须是对象")
-    order_raw = raw.get("order")
-    if isinstance(order_raw, bool) or order_raw is None:
-        raise ValueError("candidate.order 缺失")
-    order = int(order_raw)
+    order = parse_finite_int(raw.get("order"))
+    if order is None:
+        raise ValueError("candidate.order 缺失或无效")
     student_id = str(raw.get("student_id") or "").strip()
     name = str(raw.get("name") or "").strip()
     if not student_id or not name:
@@ -254,14 +280,18 @@ def _normalize_reviews(raw: Any) -> dict[str, dict[str, dict[str, Any]]]:
     return out
 
 
-def row_to_dict(row: ExamResultRow) -> dict[str, Any]:
-    """将 ``ExamResultRow`` 完整序列化为 JSON 字典。"""
+def row_to_dict(row: ExamResultRow, *, run_dir: Path | str | None = None) -> dict[str, Any]:
+    """将 ``ExamResultRow`` 完整序列化为 JSON 字典；提供 ``run_dir`` 时优先输出相对路径。"""
+    base_dir = Path(run_dir) if run_dir is not None else None
+    seg_dir = portable_exam_path(row.segment_dir, run_dir=base_dir)
+    front_vp = portable_exam_path(str(row.front_video_path or ""), run_dir=base_dir) or ""
+    side_vp = portable_exam_path(str(row.side_video_path or ""), run_dir=base_dir) or ""
     return {
         "row_id": row.row_id,
         "candidate": candidate_to_dict(row.candidate),
         "status": row.status,
         "segment_id": row.segment_id,
-        "segment_dir": row.segment_dir,
+        "segment_dir": seg_dir,
         "front_score": row.front_score,
         "side_score": row.side_score,
         "combined_score": row.combined_score,
@@ -285,8 +315,8 @@ def row_to_dict(row: ExamResultRow) -> dict[str, Any]:
         "total_deduction_points": float(row.total_deduction_points),
         "exam_scoring": to_jsonable(row.exam_scoring) if row.exam_scoring is not None else None,
         "reviews": to_jsonable(row.reviews),
-        "front_video_path": str(row.front_video_path or ""),
-        "side_video_path": str(row.side_video_path or ""),
+        "front_video_path": front_vp,
+        "side_video_path": side_vp,
     }
 
 
@@ -302,7 +332,11 @@ def row_from_dict(raw: Mapping[str, Any]) -> ExamResultRow:
     status: RowStatus = status_raw if status_raw in VALID_ROW_STATUSES else "pending"  # type: ignore[assignment]
     raw_actions = raw.get("action_scores")
     action_scores = (
-        {str(k): float(v) for k, v in raw_actions.items() if not isinstance(v, bool)}
+        {
+            str(k): parsed
+            for k, v in raw_actions.items()
+            if (parsed := parse_finite_float(v)) is not None
+        }
         if isinstance(raw_actions, Mapping)
         else {}
     )
@@ -314,8 +348,16 @@ def row_from_dict(raw: Mapping[str, Any]) -> ExamResultRow:
     rule_score = _opt_float(raw.get("rule_score", es.get("rule_score")))
     combined_score = _opt_float(raw.get("combined_score", es.get("combined_score")))
     combined_percent = _opt_int(raw.get("combined_percent", es.get("combined_percent")))
-    attempt_raw = raw.get("attempt_index", 1)
-    attempt_index = max(1, int(attempt_raw)) if not isinstance(attempt_raw, bool) else 1
+    attempt_index = parse_finite_int(raw.get("attempt_index"), min_val=1) or 1
+    viol_cnt = parse_finite_int(raw.get("violation_count", es.get("violation_count")), min_val=0)
+    pass_cnt = parse_finite_int(raw.get("pass_count", es.get("pass_count")), min_val=0)
+    unable_cnt = parse_finite_int(raw.get("unable_count", es.get("unable_count")), min_val=0)
+    review_cnt = parse_finite_int(
+        raw.get("needs_review_count", es.get("needs_review_count")), min_val=0
+    )
+    total_ded = parse_finite_float(
+        raw.get("total_deduction_points", es.get("total_deduction_points")), min_val=0.0
+    )
     return ExamResultRow(
         candidate=candidate,
         status=status,
@@ -327,7 +369,7 @@ def row_from_dict(raw: Mapping[str, Any]) -> ExamResultRow:
         combined_percent=combined_percent,
         error_code=_opt_str(raw.get("error_code")),
         error_message=_opt_str(raw.get("error_message")),
-        warnings=[str(w) for w in (raw.get("warnings") or ())],
+        warnings=[str(w) for w in safe_seq(raw.get("warnings"))],
         action_scores=action_scores,
         called_at=_opt_str(raw.get("called_at")),
         record_started_at=_opt_str(raw.get("record_started_at")),
@@ -338,13 +380,11 @@ def row_from_dict(raw: Mapping[str, Any]) -> ExamResultRow:
         scoring_mode=scoring_mode,
         similarity_score=sim_score,
         rule_score=rule_score,
-        violation_count=int(raw.get("violation_count", es.get("violation_count", 0)) or 0),
-        pass_count=int(raw.get("pass_count", es.get("pass_count", 0)) or 0),
-        unable_count=int(raw.get("unable_count", es.get("unable_count", 0)) or 0),
-        needs_review_count=int(raw.get("needs_review_count", es.get("needs_review_count", 0)) or 0),
-        total_deduction_points=float(
-            raw.get("total_deduction_points", es.get("total_deduction_points", 0.0)) or 0.0
-        ),
+        violation_count=viol_cnt or 0,
+        pass_count=pass_cnt or 0,
+        unable_count=unable_cnt or 0,
+        needs_review_count=review_cnt or 0,
+        total_deduction_points=total_ded or 0.0,
         exam_scoring=exam_scoring,
         reviews=_normalize_reviews(raw.get("reviews")),
         front_video_path=str(raw.get("front_video_path") or ""),
@@ -400,7 +440,7 @@ def build_session_snapshot(
         "session_config": dict(session_config) if isinstance(session_config, Mapping) else {},
         "roster": [candidate_to_dict(c) for c in roster_list],
         "pending_queue": [candidate_to_dict(c) for c in pending_list],
-        "rows": [row_to_dict(r) for r in row_list],
+        "rows": [row_to_dict(r, run_dir=target_dir) for r in row_list],
     }
 
 
@@ -452,17 +492,25 @@ def apply_row_review_override(
         recalc_reviews.setdefault(action, {})[check_id] = dict(entry)
 
     cfg = exam_config or {}
+
+    def _cfg_num(key: str, default: float) -> float:
+        val = parse_finite_float(old_scoring.get(key))
+        if val is None:
+            val = parse_finite_float(cfg.get(key))
+        return default if val is None else val
+
+    rule_deductions = (
+        old_scoring["rule_deductions"]
+        if "rule_deductions" in old_scoring and old_scoring["rule_deductions"] is not None
+        else cfg.get("rule_deductions")
+    )
     updated_scoring = recalculate_exam_scores(
         old_scoring["actions"],
         scoring_mode=str(old_scoring.get("scoring_mode") or cfg.get("scoring_mode") or "hybrid"),  # type: ignore[arg-type]
-        similarity_weight=float(
-            old_scoring.get("similarity_weight", cfg.get("similarity_weight", 0.4))
-        ),
-        rule_weight=float(old_scoring.get("rule_weight", cfg.get("rule_weight", 0.6))),
-        default_deduction=float(
-            old_scoring.get("default_deduction", cfg.get("default_deduction", 5.0))
-        ),
-        rule_deductions=old_scoring.get("rule_deductions") or cfg.get("rule_deductions"),
+        similarity_weight=_cfg_num("similarity_weight", 0.4),
+        rule_weight=_cfg_num("rule_weight", 0.6),
+        default_deduction=_cfg_num("default_deduction", 5.0),
+        rule_deductions=rule_deductions,
         reviews=recalc_reviews,
         stance=str(old_scoring.get("stance") or cfg.get("stance") or "left"),
     )

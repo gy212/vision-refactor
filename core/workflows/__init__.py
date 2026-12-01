@@ -41,6 +41,7 @@ from core.workflows.exam import (
     prepare_exam_pair,
     row_to_export_values,
     save_exam_session,
+    summarize_exam_session,
     write_import_template,
     write_scorebook_xlsx,
 )
@@ -129,6 +130,7 @@ __all__ = [
     "prepare_exam_pair",
     "row_to_export_values",
     "save_exam_session",
+    "summarize_exam_session",
     "write_import_template",
     "write_scorebook_xlsx",
 ]

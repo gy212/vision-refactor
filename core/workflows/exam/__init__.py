@@ -26,6 +26,7 @@ from core.workflows.exam.persistence import (
     list_exam_sessions,
     load_exam_session,
     save_exam_session,
+    summarize_exam_session,
 )
 from core.workflows.exam.records import exam_config_from_dict, exam_config_to_dict
 from core.workflows.exam.registry import ScorebookRegistry, apply_segment_update
@@ -89,6 +90,7 @@ __all__ = [
     "prepare_exam_pair",
     "row_to_export_values",
     "save_exam_session",
+    "summarize_exam_session",
     "write_import_template",
     "write_scorebook_xlsx",
 ]

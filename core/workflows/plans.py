@@ -58,9 +58,7 @@ def segment_intent(segment: FinishedSegment) -> SegmentIntent:
 def _resolve_templates(
     settings: PlanSettings, exam_config: ExamScoringConfig | None
 ) -> tuple[tuple[Path, ...], tuple[Path, ...]]:
-    front_templates = tuple(settings.front_templates)
-    side_templates = tuple(settings.side_templates)
-    if exam_config is not None and not front_templates and not side_templates:
+    if exam_config is not None:
         front_templates = tuple(
             binding.front_template
             for act in exam_config.actions
@@ -73,7 +71,8 @@ def _resolve_templates(
             if (binding := exam_config.templates.get(act)) is not None
             and binding.side_template is not None
         )
-    return front_templates, side_templates
+        return front_templates, side_templates
+    return tuple(settings.front_templates), tuple(settings.side_templates)
 
 
 def build_segment_plan(segment: FinishedSegment, settings: PlanSettings) -> ProcessingPlan:
@@ -87,8 +86,12 @@ def build_segment_plan(segment: FinishedSegment, settings: PlanSettings) -> Proc
             single_segment_steps(skeleton=skeleton), finish_on_close=skeleton is None
         )
     intent = segment_intent(segment)
-    exam_config = intent.exam_config if intent.exam_config is not None else settings.exam_config
-    auto_compare = settings.auto_compare if intent.auto_compare is None else intent.auto_compare
+    auto_compare = (
+        settings.auto_compare if intent.auto_compare is None else bool(intent.auto_compare)
+    )
+    exam_config: ExamScoringConfig | None = None
+    if intent.exam is not None and auto_compare:
+        exam_config = intent.exam_config if intent.exam_config is not None else settings.exam_config
     front_templates, side_templates = _resolve_templates(settings, exam_config)
     steps = dual_segment_steps(
         record_skeleton=settings.record_skeleton,
