@@ -16,6 +16,8 @@ STATUS_LABELS: Mapping[str, str] = MappingProxyType(
         "candidate": "发现疑似问题",
         "not_observed": "已检查未发现问题",
         "unable": "暂无法判断",
+        "violation": "违规扣分",
+        "pass": "通过",
     }
 )
 
@@ -23,6 +25,16 @@ REVIEW_LABELS: Mapping[str, str] = MappingProxyType(
     {
         "confirmed": "教师已确认",
         "revoked": "教师已撤销",
+        "adjudicated_violation": "考官判违规",
+        "adjudicated_pass": "考官判通过",
+    }
+)
+
+SCORING_MODE_LABELS: Mapping[str, str] = MappingProxyType(
+    {
+        "rules_only": "纯规则扣分",
+        "hybrid": "模板相似度 + 规则扣分",
+        "template_only": "纯模板相似度",
     }
 )
 
@@ -59,6 +71,38 @@ STATUS_STYLE: Mapping[str, Mapping[str, str]] = MappingProxyType(
                 "bg": "#F9FAFB",
                 "border": "#E5E7EB",
                 "text": REVIEW_LABELS["revoked"],
+            }
+        ),
+        "violation": MappingProxyType(
+            {
+                "fg": "#991B1B",
+                "bg": "#FEF2F2",
+                "border": "#FECACA",
+                "text": STATUS_LABELS["violation"],
+            }
+        ),
+        "pass": MappingProxyType(
+            {
+                "fg": "#166534",
+                "bg": "#F0FDF4",
+                "border": "#BBF7D0",
+                "text": STATUS_LABELS["pass"],
+            }
+        ),
+        "adjudicated_violation": MappingProxyType(
+            {
+                "fg": "#991B1B",
+                "bg": "#FEF2F2",
+                "border": "#FECACA",
+                "text": REVIEW_LABELS["adjudicated_violation"],
+            }
+        ),
+        "adjudicated_pass": MappingProxyType(
+            {
+                "fg": "#166534",
+                "bg": "#F0FDF4",
+                "border": "#BBF7D0",
+                "text": REVIEW_LABELS["adjudicated_pass"],
             }
         ),
     }
@@ -102,6 +146,9 @@ class ReportHeader:
     revision: int
     rule_version: str
     backend_description: str
+    student_class: str = ""
+    exam_run_id: str = ""
+    attempt_index: int = 1
 
 
 @dataclass
@@ -130,10 +177,12 @@ class NormalizedCheck:
     phase_label: str
     standard: str
     source: str
-    status: str  # "candidate" | "not_observed" | "unable"
+    status: str  # "candidate" | "not_observed" | "unable" | "violation" | "pass"
     status_display: str  # 判定状态中文标签
-    review: str  # "pending" | "confirmed" | "revoked"
-    review_display: str  # "" | "教师已确认" | "教师已撤销"
+    review: (
+        str  # "pending" | "confirmed" | "revoked" | "adjudicated_violation" | "adjudicated_pass"
+    )
+    review_display: str  # "" | 复核中文标签
     reason: str
     evidence_refs: list[str] = field(default_factory=list)
     measurements_summary: str = ""
@@ -142,6 +191,51 @@ class NormalizedCheck:
     audit_logs: list[dict] = field(default_factory=list)
     evidence_details: list[dict] = field(default_factory=list)
     members: tuple[NormalizedCheck, ...] = ()
+    machine_status: str = ""
+    deduction_points: float = 0.0
+    applied_deduction: float = 0.0
+    needs_review: bool = False
+    action: str = ""
+    action_label: str = ""
+    skip_reason: str = ""
+    view: str = ""
+
+
+@dataclass(frozen=True)
+class ExamScoreSummary:
+    """考试成绩摘要只读值对象。"""
+
+    scoring_mode: str
+    scoring_mode_label: str
+    combined_percent: int
+    similarity_percent: float | None
+    rule_percent: float | None
+    total_deduction_points: float
+    violation_count: int
+    pass_count: int
+    unable_count: int
+    needs_review_count: int
+    similarity_weight: float
+    rule_weight: float
+
+
+@dataclass(frozen=True)
+class ActionReportSection:
+    """单动作考试评定分区只读值对象。"""
+
+    action: str
+    action_label: str
+    similarity_percent: float | None
+    rule_percent: float | None
+    final_percent: float
+    total_deduction_points: float
+    violation_count: int
+    pass_count: int
+    unable_count: int
+    needs_review_count: int
+    checks: tuple[NormalizedCheck, ...] = ()
+    timing_diagnostics: tuple[str, ...] = ()
+    shared_action_record: dict[str, Any] | None = None
 
 
 @dataclass
@@ -190,6 +284,13 @@ class NormalizedReportModel:
     capture: dict[str, Any]
     alignment: dict[str, Any]
     needs_rerecord: bool
+    report_mode: str = "practice"
+    exam_score_summary: ExamScoreSummary | None = None
+    action_sections: tuple[ActionReportSection, ...] = ()
+
+    @property
+    def checks(self) -> list[NormalizedCheck]:
+        return self.all_checks
 
     @property
     def candidate_items(self) -> list[NormalizedCheck]:

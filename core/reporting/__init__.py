@@ -1,12 +1,20 @@
-"""报告层（L4）的公共 API：练习报告模型、证据帧、文本报告与历史导出渲染器、图文报告。"""
+"""报告层（L4）的公共 API：练习与考试报告模型、证据帧、文本报告与历史导出渲染器、图文报告。"""
 
 from core.reporting.evidence import (
     extract_evidence_frame,
     frame_to_data_uri,
+    resolve_explicit_video_path,
     resolve_record_video_path,
 )
 from core.reporting.evidence_selection import EvidenceSelection, evidence_caption, select_evidence
-from core.reporting.html import desensitize_paths, render_html_report
+from core.reporting.exam_model import build_exam_report_model
+from core.reporting.html import (
+    desensitize_paths,
+    export_exam_html,
+    render_exam_html,
+    render_html_report,
+    render_model_html,
+)
 from core.reporting.issue_groups import group_action_issues
 from core.reporting.practice_model import (
     build_report_model,
@@ -15,8 +23,11 @@ from core.reporting.practice_model import (
 )
 from core.reporting.practice_types import (
     REVIEW_LABELS,
+    SCORING_MODE_LABELS,
     STATUS_LABELS,
     STATUS_STYLE,
+    ActionReportSection,
+    ExamScoreSummary,
     GroupedReason,
     HeadlineSummary,
     NormalizedCheck,
@@ -27,10 +38,12 @@ from core.reporting.practice_types import (
     format_local_datetime,
 )
 from core.reporting.renderers import ReportRenderer, practice_report_renderers
-from core.reporting.text import format_fusion, format_report
+from core.reporting.text import format_fusion, format_report, render_report_text
 from core.reporting.timing_diagnostics import format_timing_diagnostics
 
 __all__ = [
+    "ActionReportSection",
+    "ExamScoreSummary",
     "GroupedReason",
     "HeadlineSummary",
     "NormalizedCheck",
@@ -40,11 +53,14 @@ __all__ = [
     "REVIEW_LABELS",
     "ReportHeader",
     "ReportRenderer",
+    "SCORING_MODE_LABELS",
     "STATUS_LABELS",
     "STATUS_STYLE",
     "StatusCounts",
+    "build_exam_report_model",
     "build_report_model",
     "desensitize_paths",
+    "export_exam_html",
     "extract_evidence_frame",
     "evidence_caption",
     "format_fusion",
@@ -56,7 +72,11 @@ __all__ = [
     "group_action_issues",
     "group_checks_by_reason",
     "practice_report_renderers",
+    "render_exam_html",
     "render_html_report",
+    "render_model_html",
+    "render_report_text",
+    "resolve_explicit_video_path",
     "resolve_record_video_path",
     "select_evidence",
 ]

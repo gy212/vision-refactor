@@ -17,6 +17,10 @@ COLOR_UNABLE_BORDER = STATUS_STYLE["unable"]["border"]
 COLOR_REVOKED = STATUS_STYLE["revoked"]["fg"]  # Gray
 COLOR_REVOKED_BG = STATUS_STYLE["revoked"]["bg"]
 COLOR_REVOKED_BORDER = STATUS_STYLE["revoked"]["border"]
+COLOR_VIOLATION = STATUS_STYLE["violation"]["fg"]
+COLOR_VIOLATION_BG = STATUS_STYLE["violation"]["bg"]
+COLOR_PASS = STATUS_STYLE["pass"]["fg"]
+COLOR_PASS_BG = STATUS_STYLE["pass"]["bg"]
 
 _ICON_BODIES = {
     "candidate": (
@@ -25,10 +29,21 @@ _ICON_BODIES = {
         f'<line x1="12" y1="9" x2="12" y2="13.5" stroke="{COLOR_CANDIDATE}" stroke-width="2" stroke-linecap="round"/>'
         f'<circle cx="12" cy="16.5" r="1" fill="{COLOR_CANDIDATE}"/>',
     ),
+    "violation": (
+        "违规扣分",
+        f'<circle cx="12" cy="12" r="9.5" stroke="{COLOR_VIOLATION}" stroke-width="2" fill="{COLOR_VIOLATION_BG}"/>'
+        f'<line x1="8.5" y1="8.5" x2="15.5" y2="15.5" stroke="{COLOR_VIOLATION}" stroke-width="2" stroke-linecap="round"/>'
+        f'<line x1="15.5" y1="8.5" x2="8.5" y2="15.5" stroke="{COLOR_VIOLATION}" stroke-width="2" stroke-linecap="round"/>',
+    ),
     "not_observed": (
         "未发现问题",
         f'<circle cx="12" cy="12" r="9.5" stroke="{COLOR_NOT_OBSERVED}" stroke-width="2" fill="{COLOR_NOT_OBSERVED_BG}"/>'
         f'<path d="M7 12L10.5 15.5L17 9" stroke="{COLOR_NOT_OBSERVED}" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>',
+    ),
+    "pass": (
+        "通过",
+        f'<circle cx="12" cy="12" r="9.5" stroke="{COLOR_PASS}" stroke-width="2" fill="{COLOR_PASS_BG}"/>'
+        f'<path d="M7 12L10.5 15.5L17 9" stroke="{COLOR_PASS}" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>',
     ),
     "unable": (
         "暂无法判断",

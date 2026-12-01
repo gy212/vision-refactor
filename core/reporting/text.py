@@ -1,18 +1,27 @@
 # -*- coding: utf-8 -*-
-"""学生练习结果的纯文本报告：问题说明全文与单项正侧融合说明（原 ``action_feedback.format_report``/``format_fusion``）。"""
+"""学生练习与考试评定结果的纯文本报告：问题说明全文、单项正侧融合说明及考试纯文本摘要。"""
 
 from __future__ import annotations
+
+from collections.abc import Mapping
+from typing import Any
 
 from core.evaluation.action_catalog import SEGMENT_LABELS
 from core.evaluation.rules.sanda_v5 import ACTIONS, PHASES, STANCES, STATE_LABELS
 from core.media import VIEW_LABELS
-from core.reporting.practice_types import REVIEW_LABELS
-from core.reporting.timing_diagnostics import format_timing_diagnostics
+from core.reporting.exam_model import build_exam_report_model
+from core.reporting.practice_types import (
+    REVIEW_LABELS,
+    ActionReportSection,
+    NormalizedCheck,
+    NormalizedReportModel,
+)
 from core.reporting.saved_results import (
     MISSING_CHECKS_NOTE,
     saved_checks,
     skipped_checks_note,
 )
+from core.reporting.timing_diagnostics import format_timing_diagnostics
 
 
 def format_fusion(check: dict) -> str:
@@ -195,3 +204,159 @@ def format_report(record: dict) -> str:
                     format_fusion(c),
                 ]
     return "\n".join(lines) + "\n"
+
+
+def _fmt_pts(points: float) -> str:
+    return f"{points:.1f}".rstrip("0").rstrip(".")
+
+
+def _fmt_opt_score(score: float | None, *, fallback: str) -> str:
+    return fallback if score is None else f"{score:.1f} 分"
+
+
+def _append_exam_action_lines(lines: list[str], index: int, sec: ActionReportSection) -> None:
+    sim_str = _fmt_opt_score(sec.similarity_percent, fallback="免模板")
+    rule_str = _fmt_opt_score(sec.rule_percent, fallback="—")
+    lines.append(
+        f"\n【动作 {index}】{sec.action_label} | 综合 {sec.final_percent:.1f} 分 | "
+        f"相似度 {sim_str} | 规则 {rule_str} | 扣分 -{_fmt_pts(sec.total_deduction_points)} 分"
+    )
+    lines.append(
+        f"  检查统计：违规 {sec.violation_count} 项；通过 {sec.pass_count} 项；"
+        f"暂无法判断 {sec.unable_count} 项；待复核 {sec.needs_review_count} 项"
+    )
+    violations = [c for c in sec.checks if c.status == "violation"]
+    unable = [c for c in sec.checks if c.status == "unable"]
+    revoked = [c for c in sec.checks if c.status == "pass" and c.review == "revoked"]
+    passed = [c for c in sec.checks if c.status == "pass" and c.review != "revoked"]
+
+    for c in violations:
+        rev_note = f"；{c.review_display}" if c.review_display else ""
+        lines.append(
+            f"  - [违规 -{_fmt_pts(c.applied_deduction)}分{rev_note}] "
+            f"{c.segment_label} / {c.phase_label} / {c.body_part}：{c.name}；依据：{c.reason}"
+        )
+        if c.measurements_summary:
+            lines.extend(f"    {m}" for m in c.measurements_summary.split("\n"))
+    for c in unable:
+        review_tag = " · 待复核" if c.needs_review else ""
+        lines.append(
+            f"  - [暂无法判断{review_tag}] "
+            f"{c.segment_label} / {c.phase_label} / {c.body_part}：{c.name}；原因：{c.reason}"
+        )
+    for c in revoked:
+        lines.append(
+            f"  - [已撤销（原扣 -{_fmt_pts(c.deduction_points)}分 → 0分）] "
+            f"{c.segment_label} / {c.phase_label}：{c.name}"
+        )
+    if passed:
+        adjudicated = [c for c in passed if c.review_display]
+        lines.append(
+            f"  - [通过] 共 {len(passed)} 项"
+            + (f"（含考官判通过 {len(adjudicated)} 项）" if adjudicated else "")
+        )
+        for c in adjudicated:
+            lines.append(
+                f"    · {c.segment_label} / {c.phase_label}：{c.name}（{c.review_display}）"
+            )
+    if sec.timing_diagnostics:
+        lines.append("  动作时序诊断：")
+        lines.extend(f"    {line}" for line in sec.timing_diagnostics)
+
+
+def _format_exam_model_text(model: NormalizedReportModel) -> str:
+    h = model.header
+    student_line = f"考生：{h.student_id}" + (f" {h.student_name}" if h.student_name else "")
+    if h.student_class:
+        student_line += f"（{h.student_class}）"
+    time_line = f"考试时间：{h.created_at_local}；第 {h.attempt_index} 次"
+    if h.exam_run_id:
+        time_line += f"；场次：{h.exam_run_id}"
+
+    lines = [
+        "武术散打考试评定报告",
+        student_line,
+        f"考项动作：{h.action_label}；{h.stance_label}",
+        time_line,
+        f"规则版本：{h.rule_version}",
+        h.backend_description,
+    ]
+    summary = model.exam_score_summary
+    if summary is not None:
+        sim_str = _fmt_opt_score(summary.similarity_percent, fallback="免模板（不计）")
+        rule_str = _fmt_opt_score(summary.rule_percent, fallback="—")
+        lines.extend(
+            [
+                "",
+                f"计分模式：{summary.scoring_mode_label}",
+                f"综合得分：{summary.combined_percent} 分",
+                f"相似度分：{sim_str}；规则规范分：{rule_str}；规则总扣分：-{_fmt_pts(summary.total_deduction_points)} 分",
+                f"统计汇总：违规扣分 {summary.violation_count} 项；通过 {summary.pass_count} 项；"
+                f"暂无法判断 {summary.unable_count} 项；待复核 {summary.needs_review_count} 项",
+            ]
+        )
+    lines.extend(["", f"评定结论：{model.headline.title}", model.headline.subtitle])
+
+    if model.action_sections:
+        for idx, sec in enumerate(model.action_sections, 1):
+            _append_exam_action_lines(lines, idx, sec)
+    elif model.all_checks:
+        _append_synthetic_exam_checks(lines, model.all_checks)
+    return "\n".join(lines) + "\n"
+
+
+def _append_synthetic_exam_checks(lines: list[str], checks: list[NormalizedCheck]) -> None:
+    lines.append("")
+    for c in checks:
+        lines.append(
+            f"- [{c.status_display}] {c.segment_label} / {c.phase_label}：{c.name}；{c.reason}"
+        )
+
+
+def _format_practice_model_text(model: NormalizedReportModel) -> str:
+    h = model.header
+    c = model.counts
+    lines = [
+        "散打动作问题说明（不打分）",
+        f"学生：{h.student_id} {h.student_name}".strip(),
+        f"动作：{h.action_label}；{h.stance_label}",
+        f"记录时间：{h.created_at_local}；记录版本：Rev {h.revision}",
+        f"规则版本：{h.rule_version}",
+        h.backend_description,
+        "",
+        model.headline.title,
+        model.headline.subtitle,
+        f"统计：疑似问题 {c.candidate_count} 项；未见异常 {c.not_observed_count} 项；"
+        f"暂无法判断 {c.unable_count} 项；已撤销 {c.revoked_count} 项",
+    ]
+    if model.candidate_checks:
+        lines += ["", "动作问题："]
+        for i, item in enumerate(model.candidate_checks, 1):
+            state = item.review_display or "待教师确认"
+            lines.append(
+                f"{i}. {item.segment_label} / {item.phase_label} / {item.body_part}：{item.name}（{state}）"
+            )
+            if item.measurements_summary:
+                lines.append(item.measurements_summary)
+    if model.unable_checks:
+        lines += ["", "未完成判断的项目："]
+        for item in model.unable_checks:
+            lines.append(
+                f"- {item.segment_label} / {item.phase_label} / {item.body_part}：{item.name}；{item.reason}"
+            )
+    return "\n".join(lines) + "\n"
+
+
+def render_report_text(source: NormalizedReportModel | Mapping[str, Any]) -> str:
+    """统一纯文本报告入口：支持练习记录字典、考试评分字典或共享 ``NormalizedReportModel``。"""
+    if isinstance(source, NormalizedReportModel):
+        return (
+            _format_exam_model_text(source)
+            if source.report_mode == "exam"
+            else _format_practice_model_text(source)
+        )
+    if isinstance(source, Mapping):
+        if "actions" in source or "scoring_mode" in source:
+            return _format_exam_model_text(build_exam_report_model(source))
+        return format_report(dict(source))
+    raise TypeError("source 必须是 NormalizedReportModel 或 Mapping 类型")
