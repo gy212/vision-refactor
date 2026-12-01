@@ -256,7 +256,7 @@ class SessionController:
         self.flags.dual_active = True
         self.flags.auto_compare = self.recording.current_auto_compare()
         self.flags.recording_ready = True
-        if not self.modes.is_active("practice"):
+        if not self.modes.is_active("practice") and not self.flags.exam_locked:
             self.view.recording.record_btn.configure(state="normal")
             self.view.recording.set_record_text("idle")
         self.workflows.session_ready(self.live.token, time.monotonic())

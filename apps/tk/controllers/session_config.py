@@ -6,9 +6,12 @@
 
 from __future__ import annotations
 
-import os
+from collections.abc import Sequence
 from dataclasses import dataclass
+import os
+from typing import Any
 
+from core.foundation import EXAM_ROI, EXAM_ROI_ROTATE, PreferenceStore
 from core.live import LiveControls, SessionConfig, camera_session, video_session
 from core.media import PRIMARY, SECONDARY, CaptureSpec
 from core.workflows import NORMAL
@@ -102,3 +105,79 @@ class OccupancyPort:
 
     def set_roi(self, roi) -> None:
         self._controls.set_roi(roi)
+
+
+def save_shared_roi(
+    roi: Sequence[float],
+    *,
+    controls: LiveControls,
+    rotate: int | None = None,
+    store: PreferenceStore | None = None,
+) -> tuple[float, float, float, float]:
+    """校验并保存练考共用的站位黄框 ROI 与主摄旋转角度，并同步到 ``LiveControls``。"""
+    coords = tuple(float(v) for v in roi)
+    if len(coords) != 4 or not (
+        0.0 <= coords[0] < coords[2] <= 1.0 and 0.0 <= coords[1] < coords[3] <= 1.0
+    ):
+        raise ValueError("站位 ROI 无效：须满足 0≤x0<x1≤1 且 0≤y0<y1≤1")
+    target = PreferenceStore() if store is None else store
+    resolved_rotate = int(controls.rotation_of(PRIMARY) if rotate is None else rotate)
+    target.update({EXAM_ROI: coords, EXAM_ROI_ROTATE: resolved_rotate})
+    controls.set_roi(coords)  # type: ignore[arg-type]
+    return coords  # type: ignore[return-value]
+
+
+def align_primary_rotation_from_prefs(
+    controls: LiveControls,
+    *,
+    session_active: bool,
+    store: PreferenceStore | None = None,
+) -> int:
+    """会话未运行时，若主摄尚未手动旋转且偏好保存了 ROI 旋转角，则自动对齐。"""
+    current = int(controls.rotation_of(PRIMARY))
+    if session_active or current != 0:
+        return current
+    saved = int((PreferenceStore() if store is None else store).get(EXAM_ROI_ROTATE))
+    if saved in ROTATIONS and saved != 0:
+        controls.rotation[PRIMARY].set(saved)
+        return saved
+    return current
+
+
+def update_preview_roi_overlay(
+    window: Any,
+    *,
+    editable: bool,
+    roi: Sequence[float] | None = None,
+    on_change: Any = None,
+    show_readonly: bool = False,
+    store: PreferenceStore | None = None,
+) -> tuple[float, float, float, float]:
+    """练考共用：按编辑/只读/关闭状态刷新主窗预览画布上的站位黄框。"""
+    target = PreferenceStore() if store is None else store
+    resolved = tuple(float(v) for v in (target.get(EXAM_ROI) if roi is None else roi))
+    if hasattr(window, "preview"):
+        window.preview.set_roi_editable(
+            bool(editable),
+            resolved,
+            on_change=on_change if editable else None,
+            show_readonly=show_readonly,
+        )
+    return resolved  # type: ignore[return-value]
+
+
+def load_aligned_shared_roi(
+    window: Any,
+    controls: LiveControls,
+    *,
+    session_active: bool,
+    show_readonly: bool = True,
+    store: PreferenceStore | None = None,
+) -> tuple[float, float, float, float]:
+    """进入练考模式时对齐主摄旋转、读取共享 ``EXAM_ROI`` 并同步到控件与只读黄框。"""
+    align_primary_rotation_from_prefs(controls, session_active=session_active, store=store)
+    roi = update_preview_roi_overlay(
+        window, editable=False, show_readonly=show_readonly, store=store
+    )
+    controls.set_roi(roi)
+    return roi

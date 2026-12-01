@@ -53,6 +53,8 @@ class PracticeBlock:
         self.end_btn.pack(side="left", fill="x", expand=True, padx=(8, 0))
         self.judge_btn = ttk.Button(block, text="动作评判", state="disabled")
         self.judge_btn.pack(fill="x", pady=(8, 0))
+        self.roi_btn = ttk.Button(block, text="调整站位黄框")
+        self.roi_btn.pack(fill="x", pady=(6, 0))
         ttk.Label(block, textvariable=self.status_var, wraplength=320).pack(anchor="w", pady=(8, 0))
         ttk.Label(block, text="点评结果：").pack(anchor="w", pady=(8, 0))
         frame = ttk.Frame(block)
@@ -76,15 +78,21 @@ class PracticeBlock:
         can_analyze: Callable[[], bool],
         identity_changed: Callable[[], None],
         cancelled: Callable[[], None],
+        toggle_roi: Callable[[], None] | None = None,
     ) -> None:
         self.exit_btn.configure(command=exit)
         self.start_btn.configure(command=start)
         self.end_btn.configure(command=end)
         self.judge_btn.configure(command=judge)
+        if toggle_roi is not None:
+            self.roi_btn.configure(command=toggle_roi)
         self._hooks.set_busy = set_busy
         self._hooks.can_analyze = can_analyze
         self.controls.on_identity_changed = identity_changed
         self.controls.on_cancelled = cancelled
+
+    def set_roi_editing(self, editing: bool) -> None:
+        self.roi_btn.configure(text="完成黄框框选" if editing else "调整站位黄框")
 
     def set_result_text(self, text: str) -> None:
         self.result_text.configure(state="normal")
@@ -98,5 +106,6 @@ class PracticeBlock:
             (self.end_btn, end),
             (self.judge_btn, judge),
             (self.exit_btn, exit),
+            (self.roi_btn, start),
         ):
             button.configure(state="normal" if enabled else "disabled")
