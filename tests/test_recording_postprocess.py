@@ -1958,10 +1958,10 @@ def test_single_action_rules_only_passes_compare_gate_and_populates_segment_upda
         model_available=lambda: True,
         raw_series=lambda video, **_k: front_s if "front" in Path(video).name else side_s,
     )
-    # auto_compare=False 但带 exam_config 时 CompareGate 仍放行规则评分
+    # 单动作 rules_only 免模板在 auto_compare=True 下穿过 CompareGate 与 ScoreExamPool
     steps = dual_segment_steps(
         record_skeleton=False,
-        auto_compare=False,
+        auto_compare=True,
         deps=deps,
         exam_config=cfg,
     )
@@ -2259,3 +2259,130 @@ def test_p1_5_plan_and_steps_isolate_exam_config_and_call_score_exam_directly(
     assert pool3.side_templates == (cfg_s,)
     dataclasses.replace(pool3, model_available=lambda: True).run(_ctx(), CancelToken())
     assert called == ["exam:('front_straight',)"]
+
+
+def test_p1_5_compare_gate_and_dual_steps_enforce_direct_guards(tmp_path: Path) -> None:
+    """CompareGate(auto_compare=False) 即使带 exam_config 也必须跳过；dual_segment_steps 以 exam_config.templates 为唯一源。"""
+    from core.evaluation.scoring.exam_config import ActionTemplateBinding, ExamScoringConfig
+    from core.evaluation.scoring.exam_pool import score_exam_pools
+    from core.evaluation.scoring.exam_targets import call_compare
+    from core.foundation.tasks import CancelToken
+    from core.recording.steps import CompareGate, ScoreExamPool, StepContext, Terminal
+
+    manual_f = tmp_path / "manual_front.npz"
+    manual_s = tmp_path / "manual_side.npz"
+    cfg_f = tmp_path / "cfg_front.npz"
+    cfg_s = tmp_path / "cfg_side.npz"
+    for path in (manual_f, manual_s, cfg_f, cfg_s):
+        _write_template(path)
+
+    front_v = tmp_path / "front.mp4"
+    side_v = tmp_path / "side.mp4"
+    front_v.write_bytes(b"vid")
+    side_v.write_bytes(b"vid")
+
+    cfg = ExamScoringConfig(
+        actions=("front_straight",),
+        templates={"front_straight": ActionTemplateBinding("front_straight", cfg_f, cfg_s)},
+    )
+    ctx = StepContext(
+        segment_id="seg_direct",
+        segment_dir=tmp_path,
+        views=("front", "side"),
+        sources={"front": front_v, "side": side_v},
+        frames={"front": 30, "side": 30},
+        errors={},
+        stop_evt=threading.Event(),
+        publish=lambda *_a: None,
+        videos={"front": front_v, "side": side_v},
+    )
+
+    gate = CompareGate(record_skeleton=False, auto_compare=False, exam_config=cfg)
+    gated = gate.run(ctx, CancelToken())
+    assert isinstance(gated, Terminal)
+    assert gated.status == "skipped"
+    assert gated.error_code == "auto_compare_disabled"
+
+    steps_disabled = dual_segment_steps(
+        record_skeleton=False,
+        auto_compare=False,
+        front_templates=(manual_f,),
+        side_templates=(manual_s,),
+        exam_config=cfg,
+    )
+    gate_step = next(s for s in steps_disabled if isinstance(s, CompareGate))
+    gated_from_steps = gate_step.run(ctx, CancelToken())
+    assert isinstance(gated_from_steps, Terminal)
+    assert gated_from_steps.status == "skipped"
+    assert gated_from_steps.error_code == "auto_compare_disabled"
+
+    steps_enabled = dual_segment_steps(
+        record_skeleton=False,
+        auto_compare=True,
+        front_templates=(manual_f,),
+        side_templates=(manual_s,),
+        exam_config=cfg,
+    )
+    pool_step = next(s for s in steps_enabled if isinstance(s, ScoreExamPool))
+    assert pool_step.front_templates == (cfg_f,)
+    assert pool_step.side_templates == (cfg_s,)
+
+    # 旧双池路径（target_stance=None）不向自定义 compare / compare_windows 传 view 或 target_stance
+    from core.evaluation.action_catalog import ACTIONS
+    from core.evaluation.scoring.exam_targets import stepwise_pool_matches
+
+    step_tpl = tmp_path / f"{ACTIONS['step_straight_combo']}.npz"
+    _write_template(step_tpl)
+    seen_legacy_kwargs: list[dict] = []
+    seen_win_kwargs: list[dict] = []
+
+    def legacy_compare(tpls, _vid, **kwargs):
+        seen_legacy_kwargs.append(dict(kwargs))
+        return _pool_result(tpls)
+
+    def legacy_compare_windows(tpls, _vid, _wins, **kwargs):
+        seen_win_kwargs.append(dict(kwargs))
+        return [_pool_result(tpls) for _ in tpls]
+
+    raw_side = _synth_raw_series("step_straight_combo", "left", "side")
+    score_exam_pools(
+        [manual_f],
+        [step_tpl],
+        front_v,
+        side_v,
+        compare=legacy_compare,
+        compare_windows=legacy_compare_windows,
+        raw_series=lambda *_a, **_k: raw_side,
+    )
+    assert len(seen_legacy_kwargs) >= 1
+    assert all("view" not in kw and "target_stance" not in kw for kw in seen_legacy_kwargs)
+
+    stepwise_pool_matches(
+        [step_tpl],
+        side_v,
+        [0],
+        ["step_straight_combo"],
+        [(0.2, 0.8)],
+        None,
+        legacy_compare_windows,
+        lambda *_a, **_k: raw_side,
+        threading.Event(),
+        pose_variant="heavy",
+        target_stance=None,
+        view="side",
+    )
+    assert len(seen_win_kwargs) == 1
+    assert "view" not in seen_win_kwargs[0] and "target_stance" not in seen_win_kwargs[0]
+
+    call_compare(
+        legacy_compare_windows,
+        [manual_s],
+        side_v,
+        [(0, 10)],
+        target_stance="right",
+        view="side",
+        pose_variant="heavy",
+        workers=1,
+    )
+    assert seen_win_kwargs[-1]["view"] == "side"
+    assert seen_win_kwargs[-1]["target_stance"] == "right"
