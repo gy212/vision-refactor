@@ -558,6 +558,84 @@ def test_p0_8_and_p1_23_frozen_config_isolation_zero_readonly_writes_and_single_
         assert env.host.exam_panel.scorebook is created_books[0]
 
 
+def test_replace_roster_resets_run_id_isolates_dirs_and_preserves_detached_scorebook(
+    monkeypatch: pytest.MonkeyPatch, headless_tk: Any, tmp_path: Path
+) -> None:
+    """[R2 P0-1] 换名单清零 run_id、同秒目录不碰撞且不踢出/关闭上一场托管台账。"""
+    with _history_stack(monkeypatch, headless_tk, tmp_path) as env:
+        old_dir = env.record_dir / "exam_20261201_090000"
+        cfg = ExamScoringConfig(actions=("stance",), scoring_mode="rules_only")
+        old_cands = [ExamCandidate(1, "OLD1", "旧生甲"), ExamCandidate(2, "OLD2", "旧生乙")]
+        old_book = _seed_history_book(old_dir, cfg, old_cands, "20261201_090000", "completed", [])
+        s2 = _real_scoring(cfg, violation=False)
+        old_book.update_row(
+            old_book.rows[1],
+            status="completed",
+            combined_percent=92,
+            combined_score=0.92,
+            is_scoring_row=True,
+            exam_scoring=s2,
+        )
+        old_book.close()
+        old_snap_bytes = (old_dir / "exam_session.json").read_bytes()
+        old_xlsx_bytes = (old_dir / "成绩汇总.xlsx").read_bytes()
+
+        env.host.open()
+        ep = env.host.exam_panel
+        ws_ctrl = ep.view
+        ws_ctrl.open_history_for_review(old_dir)
+        assert ep.session.run_id == "20261201_090000"
+
+        ep.replace_roster([ExamCandidate(1, "NEW1", "新考生丙")])
+        assert ep.session.run_id == "" and ep.scorebook is None and ep.run_dir is None
+
+        monkeypatch.setattr("time.strftime", lambda *_a: "20261201_090000")
+        env.ws_panel.setup.set_config(cfg)
+        ws_ctrl.on_start(override_config=cfg)
+        assert ep.session.run_id == "20261201_090000_2"
+        assert ep.run_dir == env.record_dir / "exam_20261201_090000_2"
+        assert (old_dir / "exam_session.json").read_bytes() == old_snap_bytes
+        assert (old_dir / "成绩汇总.xlsx").read_bytes() == old_xlsx_bytes
+
+        # 2) 上一场有 processing 行移交托管给 ScorebookRegistry，同秒换名单开新场不得踢出或关闭旧台账
+        first_book = ep.scorebook
+        first_run_id = ep.session.run_id
+        first_book.bind_segment(
+            first_book.rows[0], segment_id="seg_tail", segment_dir=str(ep.run_dir)
+        )
+        first_book.update_row(first_book.rows[0], status="processing")
+        ep.event("abort_exam")
+        ep.replace_roster([ExamCandidate(1, "NEW2", "新考生丁")])
+        assert env.host.exam_scorebooks.has_detached and env.host.exam_scorebooks.has_processing
+
+        ws_ctrl.on_start(override_config=cfg)
+        assert ep.session.run_id == "20261201_090000_3"
+        assert ep.scorebook is not first_book
+        env.workflows.segment_update(
+            SimpleNamespace(
+                segment_id="seg_tail",
+                exam_run_id=first_run_id,
+                status="completed",
+                combined_percent=95,
+                front_score=None,
+                side_score=None,
+                exam_scoring={
+                    "scoring_mode": "rules_only",
+                    "combined_score": 0.95,
+                    "combined_percent": 95,
+                    "actions": [],
+                },
+                action_scores=(),
+            ),
+            route=False,
+        )
+        assert (
+            first_book.rows[0].status == "completed" and first_book.rows[0].combined_percent == 95
+        )
+        assert first_book.write_error is None
+        env.host.exam_scorebooks.close_all()
+
+
 def test_p1_5_p1_22_p1_23_p1_24_manual_isolation_dual_rollback_close_discard_and_practice_mutex(
     monkeypatch: pytest.MonkeyPatch, headless_tk: Any, tmp_path: Path
 ) -> None:

@@ -3,12 +3,13 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import asdict
 import logging
 from pathlib import Path
 import time
 from typing import Any, Protocol
+from weakref import WeakKeyDictionary
 
 from core.foundation import EXAM_ROI, EXAM_ROI_ROTATE, PreferenceStore
 from core.workflows import (
@@ -16,24 +17,22 @@ from core.workflows import (
     ExamResultRow,
     ExamScorebook,
     ExamSession,
-    ExamSessionConfig,
-    PresenceGateConfig,
-    PresenceRecordingCycle,
     WorkflowPorts,
     exam_config_to_dict,
     save_exam_session,
 )
 
 from apps.tk.controllers.exam_rules import (
-    NO_SCOREBOOK_TEXT,
-    NO_SELECTION_TEXT,
     exam_start_guard,
-    retest_refusal,
+    next_available_run_id,
     roi_problem,
+    session_state_signature,
     start_refusal,
 )
+from apps.tk.controllers.session_config import load_aligned_shared_roi
 
 _logger = logging.getLogger(__name__)
+_KNOWN_RUN_IDS: WeakKeyDictionary[Any, set[str]] = WeakKeyDictionary()
 
 
 class ExamHost(Protocol):
@@ -90,23 +89,6 @@ def release_exam_locks(host: Any, occupancy: Any) -> None:
         run_cleanup(label, release)
 
 
-def build_presence_cycle(timing: ExamSessionConfig) -> PresenceRecordingCycle:
-    """按最新节拍配置构造进退场检测门控。"""
-    return PresenceRecordingCycle(
-        PresenceGateConfig(
-            enter_stable_s=timing.enter_stable_s,
-            empty_hold_s=timing.empty_hold_s,
-            min_record_s=timing.min_record_s,
-        )
-    )
-
-
-def session_state_signature(session: ExamSession) -> tuple[Any, ...]:
-    """生成用于增量节流保存的场次状态签名。"""
-    rows_sig = tuple((r.row_id, r.status, r.combined_percent, len(r.reviews)) for r in session.rows)
-    return (session.phase, session.pointer, session.run_id, rows_sig)
-
-
 def persist_exam_snapshot(
     run_dir: Path | None,
     scorebook: Any,
@@ -138,6 +120,41 @@ def persist_exam_snapshot(
     return sig
 
 
+def _tracked_ids(host: Any) -> set[str]:
+    registry = getattr(host, "exam_scorebooks", None)
+    if registry is None:
+        return set()
+    try:
+        return _KNOWN_RUN_IDS.setdefault(registry, set())
+    except TypeError:
+        return set()
+
+
+def remember_run_id(host: Any, run_id: str) -> None:
+    """记录已在宿主台账登记表中出现过的 ``run_id``，避免同秒开新场碰撞。"""
+    if run_id:
+        _tracked_ids(host).add(str(run_id))
+
+
+def allocate_unique_run_id(host: Any, *, preferred: str = "") -> str:
+    """生成不与 ``record_dir`` 既有目录及已知台账冲突的新 ``run_id``。"""
+    registry = getattr(host, "exam_scorebooks", None)
+    has_fn = getattr(registry, "has_run_id", None)
+    record_dir = Path(host.exam_record_dir()) if hasattr(host, "exam_record_dir") else Path(".")
+    return next_available_run_id(
+        record_dir,
+        preferred=preferred,
+        taken_ids=_tracked_ids(host),
+        is_taken=has_fn if callable(has_fn) else None,
+    )
+
+
+def mount_loaded_scorebook(host: Any, loaded: Any) -> None:
+    """纯内存挂载历史场次台账并登记其 ``run_id``，零隐式写盘。"""
+    host.exam_scorebooks.mount(loaded.scorebook, run_id=loaded.run_id)
+    remember_run_id(host, str(loaded.run_id or _scorebook_run_id(loaded.scorebook)))
+
+
 def ensure_exam_scorebook(
     host: Any,
     session: ExamSession,
@@ -149,7 +166,7 @@ def ensure_exam_scorebook(
 ) -> tuple[Any, Path | None, str]:
     """确保当前场次已创建或挂载台账，并同步注册到全局台账表。"""
     if scorebook is None:
-        resolved_id = run_id or time.strftime("%Y%m%d_%H%M%S")
+        resolved_id = allocate_unique_run_id(host, preferred=run_id)
         run_dir = Path(host.exam_record_dir()) / f"exam_{resolved_id}"
         run_dir.mkdir(parents=True, exist_ok=True)
         scorebook = ExamScorebook(
@@ -163,7 +180,7 @@ def ensure_exam_scorebook(
         )
         scorebook.load_candidates([r.candidate for r in session.rows])
     else:
-        resolved_id = session.run_id or run_id or time.strftime("%Y%m%d_%H%M%S")
+        resolved_id = session.run_id or allocate_unique_run_id(host, preferred=run_id)
         if (
             isinstance(scorebook, ExamScorebook)
             and exam_config is not None
@@ -172,16 +189,51 @@ def ensure_exam_scorebook(
             scorebook.exam_config = exam_config_to_dict(exam_config)
     session.rows = scorebook.rows
     host.exam_scorebooks.register(resolved_id, scorebook)
+    remember_run_id(host, resolved_id)
     return scorebook, run_dir, resolved_id
 
 
+def _scorebook_run_id(scorebook: Any) -> str:
+    rid = str(getattr(scorebook, "run_id", "") or "")
+    if not rid and getattr(scorebook, "run_dir", None) is not None:
+        rid = Path(scorebook.run_dir).name.removeprefix("exam_")
+    return rid
+
+
+def _close_scorebook(scorebook: Any) -> None:
+    try:
+        scorebook.close(flush=True)
+    except TypeError:
+        run_cleanup("scorebook_flush", scorebook.flush)
+        run_cleanup("scorebook_close", scorebook.close)
+    except Exception:
+        _logger.warning("考试控制器清理步骤失败：scorebook_close", exc_info=True)
+
+
 def hand_over_scorebook(host: Any, scorebook: Any) -> None:
-    """将退出考试时的台账冲刷落盘；仍有后台评分行时转交独立宿主托管。"""
-    run_cleanup("scorebook_flush", scorebook.flush)
+    """有后台评分行时冲刷并移交托管；否则由 ``close(flush=True)`` 按脏终刷并注销。"""
+    rid = _scorebook_run_id(scorebook)
     if any(row.status == "processing" for row in scorebook.rows):
+        remember_run_id(host, rid)
+        run_cleanup("scorebook_flush", scorebook.flush)
         host.exam_scorebooks.detach(scorebook)
         return
-    run_cleanup("scorebook_close", scorebook.close)
+    if rid and hasattr(host.exam_scorebooks, "unregister"):
+        host.exam_scorebooks.unregister(rid, close=False)
+    _close_scorebook(scorebook)
+
+
+def load_workspace_roi(host: Any, setup: Any) -> tuple[float, float, float, float]:
+    """加载并与主摄旋转对齐共享黄框 ROI。"""
+    if hasattr(host, "window") and host.window is not None:
+        return load_aligned_shared_roi(
+            host.window,
+            host.controls,
+            session_active=host.is_session_active(),
+        )
+    roi = setup.load_roi()
+    host.controls.set_roi(roi)
+    return roi
 
 
 def save_validated_roi(
@@ -234,46 +286,6 @@ def preflight_and_guard_start(
     return problems[0] if problems else None
 
 
-def resolve_retest_target(
-    session: ExamSession,
-    row_by_id: Mapping[str, ExamResultRow],
-    selected: tuple[str, str] | None,
-) -> ExamResultRow | None:
-    """解析重考操作目标行：优先当前表格选中行，其次当前进行中考生。"""
-    if selected is not None:
-        row_id, student_id = selected
-        row = row_by_id.get(row_id)
-        if row is not None or not student_id:
-            return row
-        return next((r for r in session.rows if r.candidate.student_id == student_id), None)
-    if session.current is not None and session.phase not in IDLE_PHASES:
-        return session.current
-    return None
-
-
-def prepare_retest_row(
-    scorebook: Any,
-    session: ExamSession,
-    selected: ExamResultRow | None,
-) -> tuple[ExamResultRow | None, tuple[str, bool] | None, str, str]:
-    """校验重考资格并向台账与状态机队尾追加重考行；返回 ``(row, (msg, is_error), summary, phase_before)``。"""
-    if selected is None:
-        return None, (NO_SELECTION_TEXT, False), "", ""
-    if scorebook is None:
-        return None, (NO_SCOREBOOK_TEXT, True), "", ""
-    cand = selected.candidate
-    same = [r for r in session.rows if r.candidate.student_id == cand.student_id]
-    refusal = retest_refusal(selected, same)
-    if refusal:
-        return None, (refusal, False), "", ""
-    phase_before = session.phase
-    row = scorebook.append_retest(cand)
-    session.rows = scorebook.rows
-    session.queue_retest_row(row)
-    summary = f"已追加重考：{cand.name} 第{row.attempt_index}次（队尾，学号 {cand.student_id}）"
-    return row, None, summary, phase_before
-
-
 def teardown_exam_resources(
     *,
     host: Any,
@@ -284,7 +296,7 @@ def teardown_exam_resources(
     persist_fn: Callable[[], None],
     abort_running: bool,
 ) -> None:
-    """退出工作台或关闭主窗口时，按模式中止/停会、兜底丢弃录制、停播报、落盘并移交台账。"""
+    """退出工作台或关闭主窗口时，按模式中止/停会、兜底丢弃录制、停播报、按需落盘并移交台账。"""
     try:
         if abort_running:
             if session.phase not in IDLE_PHASES:
@@ -305,11 +317,7 @@ def teardown_exam_resources(
     run_cleanup("close_announcer", announcer.close)
     if scorebook is not None:
         persist_fn()
-        if abort_running:
-            hand_over_scorebook(host, scorebook)
-        else:
-            run_cleanup("scorebook_flush", scorebook.flush)
-            host.exam_scorebooks.detach(scorebook)
+        hand_over_scorebook(host, scorebook)
 
 
 class DualLaunchCoordinator:
