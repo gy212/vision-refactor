@@ -284,7 +284,7 @@ class ValidateVideos:
 
 @dataclass(frozen=True)
 class CompareGate:
-    """带骨架的录像、或未配置考试评分且关闭自动比对时，片段到此以 ``skipped`` 结束。"""
+    """带骨架或关闭自动比对时，片段到此以 ``skipped`` 结束。"""
 
     record_skeleton: bool
     auto_compare: bool
@@ -299,7 +299,7 @@ class CompareGate:
                 "带骨架录像未自动比对，请关闭骨架后重新录制",
                 "annotated_recording",
             )
-        if not self.auto_compare and self.exam_config is None:
+        if not self.auto_compare:
             return Terminal("skipped", "仅录制模式，已保存视频未自动比对", "auto_compare_disabled")
         return None
 
@@ -443,6 +443,22 @@ class StepDeps:
     raw_series: exam_pool.RawSeriesFn = extract_pose_raw_series
 
 
+def _exam_config_templates(
+    exam_config: ExamScoringConfig,
+) -> tuple[tuple[Path, ...], tuple[Path, ...]]:
+    front: list[Path] = []
+    side: list[Path] = []
+    for act in exam_config.actions:
+        binding = exam_config.templates.get(act)
+        if binding is None:
+            continue
+        if binding.front_template is not None:
+            front.append(binding.front_template)
+        if binding.side_template is not None:
+            side.append(binding.side_template)
+    return tuple(front), tuple(side)
+
+
 def dual_segment_steps(
     *,
     record_skeleton: bool,
@@ -454,12 +470,16 @@ def dual_segment_steps(
     foreground_recording: RecordingActiveFn | bool | None = None,
     exam_config: ExamScoringConfig | None = None,
 ) -> tuple[Step, ...]:
-    """双路片段：检查 → 转码 → 校验 →（``skeleton`` 给出时）骨架成片 →（自动比对开或带 ``exam_config`` 时）考试评分。
-    考试计划在前面加裁剪步骤；带骨架的片段由 ``CompareGate`` 跳过比对。"""
+    """双路片段：检查 → 转码 → 校验 →（``skeleton`` 给出时）骨架成片 →（自动比对开启时）考试评分。
+    考试计划在前面加裁剪步骤；带骨架或关闭自动比对的片段由 ``CompareGate`` 跳过比对。"""
     rendered = () if skeleton is None else (skeleton,)
     recording_flag = (
         deps.foreground_recording if foreground_recording is None else foreground_recording
     )
+    resolved_front = tuple(front_templates)
+    resolved_side = tuple(side_templates)
+    if exam_config is not None:
+        resolved_front, resolved_side = _exam_config_templates(exam_config)
     return (
         CheckRecording(),
         Transcode(deps.transcode),
@@ -471,8 +491,8 @@ def dual_segment_steps(
             exam_config=exam_config,
         ),
         ScoreExamPool(
-            tuple(front_templates),
-            tuple(side_templates),
+            resolved_front,
+            resolved_side,
             compare=deps.compare,
             compare_windows=deps.compare_windows,
             model_available=deps.model_available,

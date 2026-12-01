@@ -165,11 +165,12 @@ def call_compare(
     builtin_fns: tuple[Callable[..., Any], ...] = (),
     **kwargs: Any,
 ) -> Any:
-    """透传 ``target_stance`` 与 ``view`` 到内置引擎或支持对应关键字参数的自定义比对回调。"""
-    if target_stance is not None and (fn in builtin_fns or _accepts_kwarg(fn, "target_stance")):
-        kwargs["target_stance"] = target_stance
-    if view is not None and (fn in builtin_fns or _accepts_kwarg(fn, "view")):
-        kwargs["view"] = view
+    """仅当 ``target_stance`` 非空（考试 v2 路径）时透传 ``target_stance`` 与 ``view``。"""
+    if target_stance is not None:
+        if fn in builtin_fns or _accepts_kwarg(fn, "target_stance"):
+            kwargs["target_stance"] = target_stance
+        if view is not None and (fn in builtin_fns or _accepts_kwarg(fn, "view")):
+            kwargs["view"] = view
     return fn(*args, **kwargs)
 
 
