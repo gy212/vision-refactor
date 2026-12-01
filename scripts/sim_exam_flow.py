@@ -20,6 +20,7 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
+from core.evaluation import ExamScoringConfig
 from core.workflows import (
     ExamCandidate,
     ExamResultRow,
@@ -29,8 +30,11 @@ from core.workflows import (
     PresenceGate,
     PresenceGateConfig,
     align_frame_counts,
+    export_exam_batch_html,
     import_roster_xlsx,
+    load_exam_session,
     prepare_exam_pair,
+    save_exam_session,
     write_import_template,
     write_scorebook_xlsx,
 )
@@ -408,6 +412,92 @@ def scenario_6(reporter: SimReporter) -> None:
     reporter.check("empty at min_record+hold", any(e.kind == "empty_stable" for e in ev2), str(ev2))
 
 
+def scenario_7(reporter: SimReporter) -> None:
+    reporter.log("\n=== SCENARIO 7: v2 持久化续考 + 复核重算 + Excel/HTML 导出 ===")
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        run_dir = root / "exam_sim_v2"
+        cfg = ExamScoringConfig(actions=("front_straight",), scoring_mode="rules_only")
+        cands = [
+            ExamCandidate(1, "V2_01", "赵一", "一班"),
+            ExamCandidate(2, "V2_02", "钱二", "一班"),
+        ]
+        book = ExamScorebook(
+            path=run_dir / "成绩汇总.xlsx", run_dir=run_dir, exam_config=cfg, run_id="sim_v2"
+        )
+        book.load_candidates(cands)
+        book.update_row(
+            book.rows[0],
+            status="completed",
+            combined_score=0.95,
+            combined_percent=95,
+            scoring_mode="rules_only",
+            rule_score=0.95,
+            violation_count=1,
+            pass_count=2,
+            total_deduction_points=5.0,
+            action_scores={"前手直拳": 0.95},
+            exam_scoring={
+                "scoring_mode": "rules_only",
+                "stance": "left",
+                "similarity_weight": 0.0,
+                "rule_weight": 1.0,
+                "similarity_score": None,
+                "rule_score": 0.95,
+                "combined_score": 0.95,
+                "combined_percent": 95,
+                "violation_count": 1,
+                "pass_count": 2,
+                "unable_count": 0,
+                "needs_review_count": 0,
+                "total_deduction_points": 5.0,
+                "actions": [
+                    {
+                        "action": "front_straight",
+                        "action_label": "前手直拳",
+                        "similarity_score": None,
+                        "rule_score": 0.95,
+                        "final_score": 0.95,
+                        "total_deduction_points": 5.0,
+                        "violation_count": 1,
+                        "pass_count": 2,
+                        "unable_count": 0,
+                        "needs_review_count": 0,
+                        "checks": [
+                            {
+                                "check_id": "stance:start:front:stance_elbow",
+                                "phase": "start",
+                                "name": "前手肘角",
+                                "machine_status": "violation",
+                                "effective_status": "violation",
+                                "deduction_points": 5.0,
+                                "applied_deduction": 5.0,
+                            }
+                        ],
+                    }
+                ],
+            },
+        )
+        book.apply_review_override(
+            0, "front_straight", "stance:start:front:stance_elbow", "pass", "撤销"
+        )
+        save_exam_session(run_dir, book, phase="aborted")
+        book.close()
+
+        loaded = load_exam_session(run_dir)
+        reporter.check("v2 loaded resumable", loaded.can_resume and len(loaded.pending_queue) == 1)
+        reporter.check(
+            "v2 review score persisted", loaded.scorebook.rows[0].combined_percent == 100
+        )
+        resumed = ExamSession.resume(loaded)
+        reporter.check(
+            "v2 resumed at candidate 2", resumed.pointer == 1 and resumed.phase == "ready"
+        )
+        html_files = export_exam_batch_html(loaded.scorebook, run_dir / "html")
+        reporter.check("v2 batch html exported", len(html_files) == 1 and html_files[0].is_file())
+        loaded.scorebook.close()
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="考试流程无摄像头模拟")
     parser.add_argument("--students", type=int, default=50, help="场景5压力测试人数（默认 50）")
@@ -423,6 +513,7 @@ def main(argv: list[str] | None = None) -> int:
     scenario_5(reporter, n_students=max(1, int(args.students)))
     if not args.only_stress:
         scenario_6(reporter)
+        scenario_7(reporter)
     reporter.log("\n" + "=" * 50)
     reporter.log(f"RESULT: {reporter.passed} passed, {reporter.failed} failed")
     if reporter.failed:

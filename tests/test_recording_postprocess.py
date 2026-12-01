@@ -4,6 +4,7 @@ P4 前这些用例针对 ``apps.recording_postprocess.DualRecordingPostProcessor
 ``DualRecordingJob`` / ``DualRecordingPostProcessor`` 测试替身保留原任务形状（片段 + 模板 + 开关），
 内部换成片段替身 + ``ProcessingPlan`` 提交给 ``SegmentFinalizer``，断言不变（D-13）。
 """
+
 from __future__ import annotations
 
 import json
@@ -38,7 +39,6 @@ from core.evaluation.matching.engine import match_video
 from tests.segment_doubles import dual_segment
 
 
-
 @dataclass(frozen=True)
 class DualRecordingJob:
     segment_id: str
@@ -56,32 +56,57 @@ class DualRecordingJob:
 
     def segment(self):
         return dual_segment(
-            self.segment_id, self.segment_dir, self.front_source, self.side_source,
-            front_frames=self.front_frames, side_frames=self.side_frames,
-            front_error=self.front_error, side_error=self.side_error,
+            self.segment_id,
+            self.segment_dir,
+            self.front_source,
+            self.side_source,
+            front_frames=self.front_frames,
+            side_frames=self.side_frames,
+            front_error=self.front_error,
+            side_error=self.side_error,
         )
 
     def plan(self, deps: StepDeps) -> ProcessingPlan:
         steps = dual_segment_steps(
-            record_skeleton=self.record_skeleton, auto_compare=self.auto_compare,
-            front_templates=(self.front_template,), side_templates=(self.side_template,), deps=deps,
+            record_skeleton=self.record_skeleton,
+            auto_compare=self.auto_compare,
+            front_templates=(self.front_template,),
+            side_templates=(self.side_template,),
+            deps=deps,
         )
-        return ProcessingPlan(steps, result=ResultSpec(
-            record_skeleton=self.record_skeleton, auto_compare=self.auto_compare,
-            front_template=self.front_template, side_template=self.side_template,
-        ))
+        return ProcessingPlan(
+            steps,
+            result=ResultSpec(
+                record_skeleton=self.record_skeleton,
+                auto_compare=self.auto_compare,
+                front_template=self.front_template,
+                side_template=self.side_template,
+            ),
+        )
 
 
 class DualRecordingPostProcessor:
     """把旧任务形状提交给 ``SegmentFinalizer``；``write_result_json`` 可在构造后替换。"""
 
-    def __init__(self, *, on_update=None, transcode=default_transcode, compare=match_video,
-                 video_validator=default_video_validator, model_available=default_model_available) -> None:
-        self.deps = StepDeps(transcode=transcode, video_validator=video_validator,
-                             compare=compare, model_available=model_available)
+    def __init__(
+        self,
+        *,
+        on_update=None,
+        transcode=default_transcode,
+        compare=match_video,
+        video_validator=default_video_validator,
+        model_available=default_model_available,
+    ) -> None:
+        self.deps = StepDeps(
+            transcode=transcode,
+            video_validator=video_validator,
+            compare=compare,
+            model_available=model_available,
+        )
         self.write_result_json = write_result_json
         self.finalizer = SegmentFinalizer(
-            on_update=on_update, write_result=lambda path, payload: self.write_result_json(path, payload)
+            on_update=on_update,
+            write_result=lambda path, payload: self.write_result_json(path, payload),
         )
 
     def submit(self, job: DualRecordingJob) -> bool:
@@ -103,7 +128,9 @@ class DualRecordingPostProcessor:
     def publish_cancelled(self, job: DualRecordingJob) -> None:
         """模拟另一处先发布了取消终态（如关窗路径）。"""
         finalizer = self.finalizer
-        finalizer._publish_terminal_safely(finalizer._jobs[job.segment_id], "cancelled", "后台比对已取消", "cancelled")
+        finalizer._publish_terminal_safely(
+            finalizer._jobs[job.segment_id], "cancelled", "后台比对已取消", "cancelled"
+        )
 
 
 _IO_THREAD = "finalizer/segment-finalizer/io"
@@ -169,9 +196,7 @@ def test_fixed_templates_default_paths_and_auto_compare_contract(tmp_path: Path)
     assert side.name == "standard_side_heavy.npz"
     # 两侧都缺 → 报错
     with pytest.raises(PostprocessError) as both_missing:
-        validate_auto_compare_templates(
-            tmp_path / "no_front.npz", tmp_path / "no_side.npz"
-        )
+        validate_auto_compare_templates(tmp_path / "no_front.npz", tmp_path / "no_side.npz")
     assert both_missing.value.code == "template_missing"
     # 仅一侧可用 → 通过
     only = tmp_path / "only_side.npz"
@@ -591,9 +616,7 @@ def test_submit_returns_before_blocking_queued_callback_runs(tmp_path: Path) -> 
         elapsed = time.monotonic() - started_at
         assert elapsed < 0.1
         _wait(queued_callback_started)
-        payload = json.loads(
-            (job.segment_dir / "result.json").read_text(encoding="utf-8")
-        )
+        payload = json.loads((job.segment_dir / "result.json").read_text(encoding="utf-8"))
         assert payload["status"] == "queued"
         assert callback_threads == [_IO_THREAD]
         cancel_started_at = time.monotonic()
@@ -631,10 +654,7 @@ def test_submit_returns_while_another_result_write_is_blocked(tmp_path: Path) ->
     original_write = processor.write_result_json
 
     def blocking_write(path: Path, payload: dict) -> None:
-        if (
-            payload["segment_id"] == first.segment_id
-            and payload["status"] == "queued"
-        ):
+        if payload["segment_id"] == first.segment_id and payload["status"] == "queued":
             write_started.set()
             assert release_write.wait(2.0)
         original_write(path, payload)
@@ -661,9 +681,7 @@ def test_submit_returns_while_another_result_write_is_blocked(tmp_path: Path) ->
 
     assert completed_ids == [first.segment_id, second.segment_id]
     for job in (first, second):
-        payload = json.loads(
-            (job.segment_dir / "result.json").read_text(encoding="utf-8")
-        )
+        payload = json.loads((job.segment_dir / "result.json").read_text(encoding="utf-8"))
         assert payload["status"] == "completed"
 
 
@@ -779,7 +797,9 @@ def test_cancel_all_cannot_slip_between_final_check_and_terminal_commit(tmp_path
         processor.close(1.0)
 
     payload = json.loads((job.segment_dir / "result.json").read_text(encoding="utf-8"))
-    terminal_updates = [u.status for u in updates if u.status in {"completed", "failed", "skipped", "cancelled"}]
+    terminal_updates = [
+        u.status for u in updates if u.status in {"completed", "failed", "skipped", "cancelled"}
+    ]
     if job.segment_id in finalizer._closing_cancelled:
         assert finalizer._terminal[job.segment_id] == "cancelled"
         assert payload["status"] == "cancelled"
@@ -832,9 +852,7 @@ def test_auto_compare_disabled_is_transcoded_then_skipped(tmp_path: Path) -> Non
     processor = DualRecordingPostProcessor(
         on_update=on_update,
         transcode=lambda path, _stop: calls.append(path) or path,
-        compare=lambda *_args, **_kwargs: pytest.fail(
-            "record-only mode must not be compared"
-        ),
+        compare=lambda *_args, **_kwargs: pytest.fail("record-only mode must not be compared"),
         video_validator=lambda _path: True,
         model_available=lambda: pytest.fail("record-only job must not require a model"),
     )
@@ -1109,9 +1127,7 @@ def test_missing_model_fails_without_calling_compare(tmp_path: Path) -> None:
 
 
 @pytest.mark.parametrize("validator_mode", ["false", "raises"])
-def test_unreadable_video_has_stable_failure_code(
-    tmp_path: Path, validator_mode: str
-) -> None:
+def test_unreadable_video_has_stable_failure_code(tmp_path: Path, validator_mode: str) -> None:
     terminal = threading.Event()
 
     def validate(_path: Path) -> bool:
@@ -1149,8 +1165,7 @@ def test_compare_exception_fails_one_job_and_fifo_continues(tmp_path: Path) -> N
 
     processor = DualRecordingPostProcessor(
         on_update=lambda update: terminal.set()
-        if update.segment_id == "record_after_compare_failure"
-        and update.status == "completed"
+        if update.segment_id == "record_after_compare_failure" and update.status == "completed"
         else None,
         transcode=lambda path, _stop: path,
         compare=compare,
@@ -1166,9 +1181,7 @@ def test_compare_exception_fails_one_job_and_fifo_continues(tmp_path: Path) -> N
     finally:
         processor.close(1.0)
 
-    failed_payload = json.loads(
-        (failed.segment_dir / "result.json").read_text(encoding="utf-8")
-    )
+    failed_payload = json.loads((failed.segment_dir / "result.json").read_text(encoding="utf-8"))
     following_payload = json.loads(
         (following.segment_dir / "result.json").read_text(encoding="utf-8")
     )
@@ -1374,9 +1387,7 @@ def test_cancel_all_defers_terminal_until_worker_finalizes_transcode_path(
     _wait(output_ready)
 
     processor.cancel_all()
-    immediate = json.loads(
-        (job.segment_dir / "result.json").read_text(encoding="utf-8")
-    )
+    immediate = json.loads((job.segment_dir / "result.json").read_text(encoding="utf-8"))
     assert immediate["status"] == "transcoding"
 
     allow_return.set()
@@ -1505,10 +1516,7 @@ def test_cancelled_enrichment_write_failure_preserves_original_terminal(
     original_write = processor.write_result_json
 
     def fail_enrichment(path: Path, payload: dict) -> None:
-        if (
-            payload["status"] == "cancelled"
-            and payload["front_video_path"].endswith("front.mp4")
-        ):
+        if payload["status"] == "cancelled" and payload["front_video_path"].endswith("front.mp4"):
             original_result.append(path.read_text(encoding="utf-8"))
             enrichment_attempted.set()
             raise OSError("disk unavailable during enrichment")
@@ -1715,10 +1723,7 @@ def test_auto_compare_runs_with_only_side_template(tmp_path: Path, monkeypatch) 
     def fake_pool(template_paths, video_path, **kwargs):
         for tp in template_paths:
             single_calls.append((str(tp), str(video_path)))
-        return [
-            SimpleNamespace(score=0.77, start_frame=1, end_frame=10)
-            for _ in template_paths
-        ]
+        return [SimpleNamespace(score=0.77, start_frame=1, end_frame=10) for _ in template_paths]
 
     processor = DualRecordingPostProcessor(
         on_update=on_update,
@@ -1895,3 +1900,227 @@ def test_repeated_close_keeps_exit_sentinel(tmp_path: Path) -> None:
     release.set()
     processor.close(2.0)
     assert not processor.busy
+
+
+def _synth_raw_series(action: str, stance: str, view: str, seed: int = 7):
+    from core.pose import Pose33RawSeries
+    from tests.eval_diff import synth_practice as sp
+
+    lm, detected = sp.landmarks(action, stance, view, seed)
+    lm = lm.astype(np.float32)
+    lm[~detected, :, 3] = 0.0
+    return Pose33RawSeries(
+        landmarks=lm,
+        meta={
+            "video": f"{action}_{stance}_{view}.mp4",
+            "fps": sp.FPS,
+            "frame_count": len(lm),
+            "width": sp.W,
+            "height": sp.H,
+            "start_frame": 0,
+            "valid_conf_thr": 0.5,
+        },
+    )
+
+
+def test_single_action_rules_only_passes_compare_gate_and_populates_segment_update(
+    tmp_path: Path,
+) -> None:
+    """单动作 rules_only 免模板穿过 CompareGate 与 ScoreExamPool，写出 exam_scoring 并透传到 SegmentUpdate。"""
+    from core.evaluation import ExamScoringConfig
+
+    seg_dir = tmp_path / "record_rules_only"
+    seg_dir.mkdir(parents=True)
+    front_avi = seg_dir / "front.avi"
+    side_avi = seg_dir / "side.avi"
+    front_avi.write_bytes(b"front-avi")
+    side_avi.write_bytes(b"side-avi")
+    front_mp4 = seg_dir / "front.mp4"
+    side_mp4 = seg_dir / "side.mp4"
+
+    def fake_transcode(path: Path, _stop: threading.Event) -> Path:
+        out = path.with_suffix(".mp4")
+        out.write_bytes(b"h264")
+        return out
+
+    front_s = _synth_raw_series("front_straight", "left", "front")
+    side_s = _synth_raw_series("front_straight", "left", "side")
+    cfg = ExamScoringConfig(
+        actions=("front_straight",),
+        stance="left",
+        scoring_mode="rules_only",
+        default_deduction=5.0,
+    )
+    deps = StepDeps(
+        transcode=fake_transcode,
+        video_validator=lambda _p: True,
+        compare=lambda *_a, **_k: pytest.fail("rules_only 免模板不应触发模板比对"),
+        model_available=lambda: True,
+        raw_series=lambda video, **_k: front_s if "front" in Path(video).name else side_s,
+    )
+    # auto_compare=False 但带 exam_config 时 CompareGate 仍放行规则评分
+    steps = dual_segment_steps(
+        record_skeleton=False,
+        auto_compare=False,
+        deps=deps,
+        exam_config=cfg,
+    )
+    plan = ProcessingPlan(
+        steps,
+        result=ResultSpec(
+            record_skeleton=False,
+            auto_compare=True,
+            exam={"exam_run_id": "run_rules_1", "student_id": "S1", "student_name": "甲"},
+            exam_config={"actions": ["front_straight"], "scoring_mode": "rules_only"},
+        ),
+    )
+
+    updates: list[PostprocessUpdate] = []
+    done = threading.Event()
+
+    def on_update(u: PostprocessUpdate) -> None:
+        updates.append(u)
+        if u.status in {"completed", "failed", "skipped", "cancelled"}:
+            done.set()
+
+    finalizer = SegmentFinalizer(on_update=on_update)
+    try:
+        seg = dual_segment(
+            "record_rules_only",
+            seg_dir,
+            front_avi,
+            side_avi,
+            front_frames=12,
+            side_frames=12,
+        )
+        assert finalizer.submit(seg, plan)
+        _wait(done)
+    finally:
+        finalizer.close(1.0)
+
+    terminal_update = updates[-1]
+    assert terminal_update.status == "completed"
+    assert terminal_update.front_score is None
+    assert terminal_update.side_score is None
+    assert terminal_update.exam_run_id == "run_rules_1"
+    assert terminal_update.front_video_path == str(front_mp4)
+    assert terminal_update.side_video_path == str(side_mp4)
+    assert terminal_update.rule_checks is not None
+    assert terminal_update.rule_error is None
+    assert isinstance(terminal_update.exam_scoring, dict)
+    assert terminal_update.exam_scoring["scoring_mode"] == "rules_only"
+    assert terminal_update.exam_scoring["actions"][0]["action"] == "front_straight"
+
+    payload = json.loads((seg_dir / "result.json").read_text(encoding="utf-8"))
+    res = payload["result"]
+    assert res["combined_score"] == pytest.approx(terminal_update.exam_scoring["combined_score"])
+    assert res["front_score"] is None
+    assert res["side_score"] is None
+    assert res["front_video_path"] == str(front_mp4)
+    assert res["side_video_path"] == str(side_mp4)
+    assert res["exam_scoring"]["combined_percent"] == terminal_update.combined_percent
+    assert len(res["rule_checks"]) == 2
+
+
+def test_build_segment_plan_freezes_exam_config_snapshot_and_forwards_multi_action(
+    tmp_path: Path,
+) -> None:
+    """SegmentIntent 冻结开考 exam_config 快照；多动作 hybrid 透传给 ResultSpec 与 SegmentUpdate。"""
+    from core.evaluation import ActionTemplateBinding, ExamScoringConfig
+    from core.workflows import PlanSettings, SegmentIntent, build_segment_plan
+
+    t1 = tmp_path / "t1.npz"
+    t2 = tmp_path / "t2.npz"
+    _write_template(t1)
+    _write_template(t2)
+    frozen_cfg = ExamScoringConfig(
+        actions=("front_straight", "front_low_kick"),
+        stance="left",
+        scoring_mode="hybrid",
+        similarity_weight=0.5,
+        rule_weight=0.5,
+        templates={
+            "front_straight": ActionTemplateBinding("front_straight", front_template=t1),
+            "front_low_kick": ActionTemplateBinding("front_low_kick", side_template=t2),
+        },
+    )
+    later_cfg = ExamScoringConfig(actions=("stance",), scoring_mode="rules_only")
+
+    seg_dir = tmp_path / "record_multi"
+    seg_dir.mkdir(parents=True)
+    front = seg_dir / "front.mp4"
+    side = seg_dir / "side.mp4"
+    front.write_bytes(b"f")
+    side.write_bytes(b"s")
+    seg = dual_segment(
+        "record_multi",
+        seg_dir,
+        front,
+        side,
+        front_frames=12,
+        side_frames=12,
+    )
+    seg_with_intent = SimpleNamespace(
+        multi=True,
+        ref=SimpleNamespace(
+            meta=SimpleNamespace(
+                context=SegmentIntent(
+                    auto_compare=True,
+                    exam={"exam_run_id": "run_m", "student_id": "S2", "student_name": "乙"},
+                    exam_config=frozen_cfg,
+                )
+            )
+        ),
+    )
+    plan = build_segment_plan(
+        seg_with_intent,
+        PlanSettings(record_skeleton=False, auto_compare=False, exam_config=later_cfg),
+    )
+    assert plan.result is not None
+    assert plan.result.exam_config is not None
+    assert plan.result.exam_config["actions"] == ["front_straight", "front_low_kick"]
+    assert plan.result.front_templates == (t1,)
+    assert plan.result.side_templates == (t2,)
+
+    front_s = _synth_raw_series("front_straight", "left", "front")
+    side_s = _synth_raw_series("front_straight", "left", "side")
+    score_step = next(s for s in plan.steps if type(s).__name__ == "ScoreExamPool")
+    assert score_step.exam_config == frozen_cfg
+
+    custom_steps = dual_segment_steps(
+        record_skeleton=False,
+        auto_compare=True,
+        deps=StepDeps(
+            transcode=lambda p, _e: p,
+            video_validator=lambda _p: True,
+            compare=lambda tpls, *_a, **_k: [
+                _result(0.88 if i == 0 else 0.76) for i, _ in enumerate(tpls)
+            ],
+            compare_windows=None,
+            model_available=lambda: True,
+            raw_series=lambda video, **_k: front_s if "front" in Path(video).name else side_s,
+        ),
+        exam_config=frozen_cfg,
+    )
+    updates: list[PostprocessUpdate] = []
+    done = threading.Event()
+    finalizer = SegmentFinalizer(
+        on_update=lambda u: (
+            updates.append(u),
+            done.set() if u.status in {"completed", "failed"} else None,
+        )
+    )
+    try:
+        assert finalizer.submit(seg, ProcessingPlan(custom_steps, result=plan.result))
+        _wait(done)
+    finally:
+        finalizer.close(1.0)
+
+    assert updates[-1].status == "completed"
+    assert updates[-1].exam_scoring is not None
+    assert [a["action"] for a in updates[-1].exam_scoring["actions"]] == [
+        "front_straight",
+        "front_low_kick",
+    ]
+    assert updates[-1].front_video_path == str(front)
+    assert updates[-1].side_video_path == str(side)

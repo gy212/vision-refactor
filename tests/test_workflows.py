@@ -1,4 +1,5 @@
 """P7 工作流层的纯状态机测试：PresenceRecordingCycle、PracticeSession、CommandExecutor、WorkflowHost、ModeManager。"""
+
 from dataclasses import dataclass
 from pathlib import Path
 from types import SimpleNamespace
@@ -25,7 +26,9 @@ def _kinds(events):
 
 
 def test_cycle_enter_stable_then_leave_ends_after_hold():
-    cycle = PresenceRecordingCycle(PresenceGateConfig(enter_stable_s=0.8, empty_hold_s=2.0, min_record_s=0.0))
+    cycle = PresenceRecordingCycle(
+        PresenceGateConfig(enter_stable_s=0.8, empty_hold_s=2.0, min_record_s=0.0)
+    )
     assert cycle.update(True, 0.0) == []  # 未武装不出事件
     cycle.arm_enter()
     assert _kinds(cycle.update(True, 1.0)) == []
@@ -41,7 +44,9 @@ def test_cycle_enter_stable_then_leave_ends_after_hold():
 
 
 def test_cycle_min_record_blocks_early_leave_but_not_disarm():
-    cycle = PresenceRecordingCycle(PresenceGateConfig(enter_stable_s=0.8, empty_hold_s=2.0, min_record_s=3.0))
+    cycle = PresenceRecordingCycle(
+        PresenceGateConfig(enter_stable_s=0.8, empty_hold_s=2.0, min_record_s=3.0)
+    )
     cycle.arm_enter()
     cycle.update(True, 0.0)
     cycle.update(True, 0.8)
@@ -78,12 +83,19 @@ def _record(session, now=0.0):
     session.handle("presence", present=True, now=now)
     cmds = session.handle("presence", present=True, now=now + 0.8)
     assert _kinds_of(cmds) == ["BEGIN_SEGMENT"]
-    return session.handle("record_started", now=now + 0.8, segment=SimpleNamespace(segment_id="seg", directory=Path("seg")))
+    return session.handle(
+        "record_started",
+        now=now + 0.8,
+        segment=SimpleNamespace(segment_id="seg", directory=Path("seg")),
+    )
 
 
 def test_practice_start_waits_for_session_then_arms():
     s = _practice()
-    assert s.handle("start", now=0.0, session_ready=False, launching=True)[0].payload["text"] == "正在启动双摄预览…"
+    assert (
+        s.handle("start", now=0.0, session_ready=False, launching=True)[0].payload["text"]
+        == "正在启动双摄预览…"
+    )
     assert s.phase == "waiting_session" and s.waiting
     cmds = s.handle("session_ready", now=1.0)
     assert _kinds_of(cmds) == ["ARM_OCCUPANCY", "STATUS"]
@@ -108,18 +120,28 @@ def test_practice_record_end_postprocess_judge_result(tmp_path):
     assert s.phase == "waiting_postprocess"
     # 其它片段的更新与处理中更新都不放行评判
     s.handle("segment_update", update=SimpleNamespace(segment_id="other", status="completed"))
-    s.handle("segment_update", update=SimpleNamespace(segment_id="seg", status="transcoding", message="转码"))
+    s.handle(
+        "segment_update",
+        update=SimpleNamespace(segment_id="seg", status="transcoding", message="转码"),
+    )
     assert not s.can_judge
     front = tmp_path / "front.mp4"
     front.write_bytes(b"x")
-    s.handle("segment_update", update=SimpleNamespace(segment_id="seg", status="completed", front_video=front, side_video=None))
+    s.handle(
+        "segment_update",
+        update=SimpleNamespace(
+            segment_id="seg", status="completed", front_video=front, side_video=None
+        ),
+    )
     assert s.phase == "ready_to_judge" and s.can_judge
     cmds = s.handle("judge")
     assert _kinds_of(cmds) == ["START_ANALYSIS"]
     assert cmds[0].payload["token"] == 1 and cmds[0].payload["student_id"] == "001"
     assert s.phase == "analyzing"
     record = {"id": "rec1"}
-    assert _kinds_of(s.handle("analysis_saved", token=1, student_id="001", record=record)) == ["SHOW_RESULT"]
+    assert _kinds_of(s.handle("analysis_saved", token=1, student_id="001", record=record)) == [
+        "SHOW_RESULT"
+    ]
     assert s.current_record is record and s.record_id == "rec1" and s.phase == "showing_result"
 
 
@@ -127,7 +149,10 @@ def test_practice_failed_postprocess_without_video_blocks_judge():
     s = _practice()
     _record(s)
     s.handle("end")
-    s.handle("segment_update", update=SimpleNamespace(segment_id="seg", status="failed", error_code="E", message=""))
+    s.handle(
+        "segment_update",
+        update=SimpleNamespace(segment_id="seg", status="failed", error_code="E", message=""),
+    )
     assert s.phase == "idle" and not s.can_judge
     assert s.handle("judge")[0].payload["alert"] == "请先结束练习，并等待录像转码落盘。"
 
@@ -140,11 +165,14 @@ def test_practice_invalid_identity_or_begin_failure_disarm():
     s.handle("start", now=0.0, session_ready=True)
     s.handle("presence", present=True, now=0.0)
     cmds = s.handle("presence", present=True, now=0.8)
-    assert _kinds_of(cmds) == ["DISARM_OCCUPANCY", "STATUS"] and cmds[1].payload["text"] == "请先填写学号"
+    assert (
+        _kinds_of(cmds) == ["DISARM_OCCUPANCY", "STATUS"]
+        and cmds[1].payload["text"] == "请先填写学号"
+    )
     assert s.phase == "idle" and s.presence.phase == "idle"
     s = _practice()
     s.handle("start", now=0.0, session_ready=True)
-    assert s.handle("begin_failed") == []                 # 还没开录：不是这次尝试的失败
+    assert s.handle("begin_failed") == []  # 还没开录：不是这次尝试的失败
     s.handle("presence", present=True, now=0.0)
     assert _kinds_of(s.handle("presence", present=True, now=0.8)) == ["BEGIN_SEGMENT"]
     cmds = s.handle("begin_failed")
@@ -166,7 +194,16 @@ def test_practice_cancellation_and_stale_results_dropped():
     assert s.handle("analysis_saved", token=2, student_id="001", record={"id": "r"}) == []
     s.handle("judge")
     # 学号已变：代次相符也拦截
-    assert s.handle("analysis_saved", token=3, student_id="001", record={"id": "r"}, current_student_id="002") == []
+    assert (
+        s.handle(
+            "analysis_saved",
+            token=3,
+            student_id="001",
+            record={"id": "r"},
+            current_student_id="002",
+        )
+        == []
+    )
     # 记录落盘与上屏无关：重评时覆盖同一条记录
     s.handle("record_saved", record_id="r3")
     assert s.record_id == "r3" and s.current_record is None
@@ -196,7 +233,11 @@ def test_practice_session_stop_end_and_exit():
     s = _practice()
     s.handle("start", now=0.0, session_ready=True)
     cmds = s.handle("session_ended", now=1.0, status="")
-    assert _kinds_of(cmds) == ["DISARM_OCCUPANCY", "STATUS"] and not s.session_ready and s.phase == "idle"
+    assert (
+        _kinds_of(cmds) == ["DISARM_OCCUPANCY", "STATUS"]
+        and not s.session_ready
+        and s.phase == "idle"
+    )
     s = _practice()
     _record(s)
     assert _kinds_of(s.handle("exit")) == ["DISARM_OCCUPANCY", "END_SEGMENT"]
@@ -264,7 +305,13 @@ def _ports(segment=None, **kw):
 
 def test_executor_feeds_results_back_as_events():
     ports = _ports(segment=SimpleNamespace(segment_id="s1"))
-    flow = _Flow([Command("ARM_OCCUPANCY"), Command("BEGIN_SEGMENT", {"x": 1}), Command("ANNOUNCE", {"text": "开始"})])
+    flow = _Flow(
+        [
+            Command("ARM_OCCUPANCY"),
+            Command("BEGIN_SEGMENT", {"x": 1}),
+            Command("ANNOUNCE", {"text": "开始"}),
+        ]
+    )
     CommandExecutor(ports, clock=lambda: 7.0).dispatch(flow, "go")
     assert ports.occupancy.calls == [True]
     assert ports.recorder.calls == [("start", {"x": 1})]
@@ -304,14 +351,18 @@ def test_executor_rows_export_and_analysis():
     analysis = SimpleNamespace(requests=[])
     analysis.start_practice_analysis = lambda request: analysis.requests.append(request) or True
     ports = _ports(scorebook=book, analysis=analysis)
-    flow = _Flow([
-        Command("UPDATE_ROW", {"row_id": "r1", "status": "recording"}),
-        Command("BIND_SEGMENT_PENDING", {"row_id": "r1", "segment_id": "s1", "segment_dir": "d"}),
-        Command("EXPORT"),
-        Command("START_ANALYSIS", {"token": 1}),
-        Command("SHOW_RESULT", {"record": {"id": "r"}}),
-        Command("UI_LOCK_MANUAL_RECORD"),
-    ])
+    flow = _Flow(
+        [
+            Command("UPDATE_ROW", {"row_id": "r1", "status": "recording"}),
+            Command(
+                "BIND_SEGMENT_PENDING", {"row_id": "r1", "segment_id": "s1", "segment_dir": "d"}
+            ),
+            Command("EXPORT"),
+            Command("START_ANALYSIS", {"token": 1}),
+            Command("SHOW_RESULT", {"record": {"id": "r"}}),
+            Command("UI_LOCK_MANUAL_RECORD"),
+        ]
+    )
     CommandExecutor(ports).run(flow, flow.handle("go"))
     assert book.calls == [
         ("update", {"id": "r1"}, {"status": "recording"}),
@@ -431,11 +482,15 @@ class _Snapshot:
 def test_mode_manager_overrides_session_settings_without_touching_user_snapshot():
     modes = ModeManager()
     user = _Snapshot()
-    assert modes.session_settings(user) == _Snapshot(capture_size=(1920, 1080), capture_policy="require")
+    assert modes.session_settings(user) == _Snapshot(
+        capture_size=(1920, 1080), capture_policy="require"
+    )
     assert modes.segment_auto_compare is None
     modes.enter(PRACTICE)
     # V-5：只锁会话参数，用户勾选的快照本身不变
-    assert modes.session_settings(user) == _Snapshot(False, False, False, False, (1920, 1080), "require")
+    assert modes.session_settings(user) == _Snapshot(
+        False, False, False, False, (1920, 1080), "require"
+    )
     assert user == _Snapshot()
     assert modes.segment_auto_compare is False
     modes.leave("exam")  # 名字不符不退出
@@ -456,10 +511,67 @@ def test_exam_and_practice_preflight_order():
     assert ModeManager().preflight(EXAM, ctx) == ["请先选择双摄像头并点击「开始」进入双摄会话。"]
     ctx = PreflightContext(dual_active=True)
     assert ModeManager().preflight(EXAM, ctx) == ["双摄尚未就绪，请稍候再试。"]
-    ctx = PreflightContext(identity_error="学号无效", cameras_error="未选双摄", model_installed=lambda key: False)
+    ctx = PreflightContext(
+        identity_error="学号无效", cameras_error="未选双摄", model_installed=lambda key: False
+    )
     problems = ModeManager().preflight(PRACTICE, ctx)
     assert problems[:2] == ["学号无效", "未选双摄"] and len(problems) == 3
     assert ModeManager().preflight(PRACTICE, PreflightContext()) == []
+
+
+def test_exam_preflight_supports_auto_start_dual_and_exam_config(tmp_path: Path):
+    import numpy as np
+    from core.evaluation import ActionTemplateBinding, ExamScoringConfig
+
+    tpl = tmp_path / "tpl.npz"
+    np.savez_compressed(
+        tpl,
+        features=np.zeros((5, 22, 2), np.float32),
+        meta=np.array({"pose_variant": "heavy", "feature_layout": "pose33_v3"}, dtype=object),
+    )
+
+    single_rules = ExamScoringConfig(actions=("front_straight",), scoring_mode="rules_only")
+    # auto_start_dual=False 时保留旧行为（未启动双摄被拒绝）
+    assert ModeManager().preflight(EXAM, PreflightContext(exam_config=single_rules)) == [
+        "请先选择双摄像头并点击「开始」进入双摄会话。"
+    ]
+    # auto_start_dual=True 时允许双摄未启动，改为校验 cameras_error 与 exam_config
+    assert (
+        ModeManager().preflight(
+            EXAM,
+            PreflightContext(auto_start_dual=True, cameras_error=None, exam_config=single_rules),
+        )
+        == []
+    )
+    cam_err = ModeManager().preflight(
+        EXAM,
+        PreflightContext(
+            auto_start_dual=True, cameras_error="请先选择正/侧双摄像头", exam_config=single_rules
+        ),
+    )
+    assert cam_err == ["请先选择正/侧双摄像头"]
+
+    # 多动作或 hybrid 无模板时必须拒绝
+    multi_no_tpl = ExamScoringConfig(
+        actions=("front_straight", "front_low_kick"), scoring_mode="rules_only"
+    )
+    assert any(
+        "模板" in msg
+        for msg in ModeManager().preflight(
+            EXAM, PreflightContext(auto_start_dual=True, exam_config=multi_no_tpl)
+        )
+    )
+    hybrid_with_tpl = ExamScoringConfig(
+        actions=("front_straight",),
+        scoring_mode="hybrid",
+        templates={"front_straight": ActionTemplateBinding("front_straight", front_template=tpl)},
+    )
+    assert (
+        ModeManager().preflight(
+            EXAM, PreflightContext(auto_start_dual=True, exam_config=hybrid_with_tpl)
+        )
+        == []
+    )
 
 
 # ---------------------------------------------------------------- D-18 第 8 层：开录确认与录制失败（D-27）
@@ -485,7 +597,12 @@ def test_practice_end_or_exit_before_confirmation_discards_the_segment():
     cmds = s.handle("end")
     assert _kinds_of(cmds) == ["DISARM_OCCUPANCY", "DISCARD_SEGMENT", "STATUS"]
     assert not s.starting and s.phase == "idle"
-    assert s.handle("record_started", now=2.0, segment=SimpleNamespace(segment_id="seg", directory=None)) == []
+    assert (
+        s.handle(
+            "record_started", now=2.0, segment=SimpleNamespace(segment_id="seg", directory=None)
+        )
+        == []
+    )
     s = _practice()
     _starting(s)
     assert _kinds_of(s.handle("exit")) == ["DISARM_OCCUPANCY", "DISCARD_SEGMENT"]
@@ -499,8 +616,14 @@ def test_practice_recording_failure_is_not_judged_even_with_readable_files(tmp_p
     s = _practice()
     _record(s)
     assert s.recording
-    update = SimpleNamespace(segment_id="seg", status="failed", error_code="side_recording_failed",
-                             message="侧面录像失败：录像队列已满", front_video=front, side_video=side)
+    update = SimpleNamespace(
+        segment_id="seg",
+        status="failed",
+        error_code="side_recording_failed",
+        message="侧面录像失败：录像队列已满",
+        front_video=front,
+        side_video=side,
+    )
     cmds = s.handle("segment_update", update=update)
     assert "DISARM_OCCUPANCY" in _kinds_of(cmds)
     assert "录制失败，请重录" in cmds[-1].payload["text"] and cmds[-1].payload["error"]
@@ -509,8 +632,17 @@ def test_practice_recording_failure_is_not_judged_even_with_readable_files(tmp_p
     s = _practice()
     _record(s)
     s.handle("end")
-    s.handle("segment_update", update=SimpleNamespace(segment_id="seg", status="failed", error_code="transcode_failed",
-                                                     message="", front_video=front, side_video=side))
+    s.handle(
+        "segment_update",
+        update=SimpleNamespace(
+            segment_id="seg",
+            status="failed",
+            error_code="transcode_failed",
+            message="",
+            front_video=front,
+            side_video=side,
+        ),
+    )
     assert s.can_judge
 
 
@@ -526,14 +658,16 @@ def test_executor_start_confirmation_is_asynchronous():
     segment = SimpleNamespace(segment_id="s1")
     ports = _ports()
     ports.recorder = Pending(segment)
-    flow = _Flow([Command("BEGIN_SEGMENT", {}), Command("PAUSE_SEGMENT"), Command("RESUME_SEGMENT")])
+    flow = _Flow(
+        [Command("BEGIN_SEGMENT", {}), Command("PAUSE_SEGMENT"), Command("RESUME_SEGMENT")]
+    )
     executor = CommandExecutor(ports, clock=lambda: 3.0)
     executor.dispatch(flow, "go")
-    assert [e for e, _ in flow.events] == ["go"]           # 还没确认：不回送
+    assert [e for e, _ in flow.events] == ["go"]  # 还没确认：不回送
     assert ports.recorder.calls[1:] == [("pause",), ("resume",)]
     confirm[0](segment, None)
     assert flow.events[-1] == ("record_started", {"now": 3.0, "segment": segment})
-    confirm[0](segment, "正面：写盘失败")                    # 同一尝试只回送一次
+    confirm[0](segment, "正面：写盘失败")  # 同一尝试只回送一次
     assert len(flow.events) == 2
     flow.cmds = [Command("BEGIN_SEGMENT", {})]
     executor.dispatch(flow, "go")
@@ -556,13 +690,13 @@ def test_executor_drops_confirmations_of_superseded_start_attempts():
     flow = _Flow([Command("BEGIN_SEGMENT", {}), Command("DISCARD_SEGMENT", {})])
     executor = CommandExecutor(ports, clock=lambda: 1.0)
     executor.dispatch(flow, "go")
-    confirm[0](old, None)                                  # 已丢弃的尝试
+    confirm[0](old, None)  # 已丢弃的尝试
     assert "record_started" not in [e for e, _ in flow.events]
     flow.cmds = [Command("BEGIN_SEGMENT", {})]
     executor.dispatch(flow, "go")
     flow.cmds = [Command("BEGIN_SEGMENT", {})]
     executor.dispatch(flow, "go")
-    confirm[1](old, "正面：写盘失败")                        # 被后一次开录取代
+    confirm[1](old, "正面：写盘失败")  # 被后一次开录取代
     assert "begin_failed" not in [e for e, _ in flow.events]
     confirm[2](new, None)
     assert flow.events[-1] == ("record_started", {"now": 1.0, "segment": new})
@@ -573,7 +707,12 @@ def test_practice_ignores_confirmation_without_a_pending_start():
     s = _practice()
     s.handle("start", now=0.0, session_ready=True)
     assert s.phase == "waiting_enter" and not s.starting
-    assert s.handle("record_started", now=0.5, segment=SimpleNamespace(segment_id="stale", directory=None)) == []
+    assert (
+        s.handle(
+            "record_started", now=0.5, segment=SimpleNamespace(segment_id="stale", directory=None)
+        )
+        == []
+    )
     assert s.phase == "waiting_enter" and s.segment is None
 
 
@@ -588,4 +727,7 @@ def test_executor_immediate_begin_failure_carries_the_reason():
     ports.recorder = Refused(None)
     flow = _Flow([Command("BEGIN_SEGMENT", {})])
     CommandExecutor(ports, clock=lambda: 1.0).dispatch(flow, "go")
-    assert flow.events[-1] == ("begin_failed", {"now": 1.0, "message": BeginError("stopping").message})
+    assert flow.events[-1] == (
+        "begin_failed",
+        {"now": 1.0, "message": BeginError("stopping").message},
+    )

@@ -12,6 +12,7 @@ from dataclasses import dataclass, field
 from typing import Any, Literal
 
 from core.workflows.commands import Command, CommandKind
+from core.workflows.exam.persistence import LoadedExamSession
 from core.workflows.exam.scorebook import ExamCandidate, ExamResultRow, local_timestamp
 from core.workflows.presence import PresenceGateConfig, PresenceRecordingCycle
 
@@ -72,18 +73,64 @@ class ExamSession:
             )
         )
 
+    @classmethod
+    def resume(
+        cls,
+        loaded: LoadedExamSession,
+        *,
+        config: ExamSessionConfig | None = None,
+    ) -> "ExamSession":
+        """从已加载的场次恢复 ``ExamSession``，保留既有考生成绩、尝试序号与 ``run_id``。"""
+        if config is None:
+            raw = loaded.session_config if isinstance(loaded.session_config, dict) else {}
+            defaults = ExamSessionConfig()
+            config = ExamSessionConfig(
+                **{k: float(raw.get(k, getattr(defaults, k))) for k in vars(defaults)}
+            )
+        session = cls(config)
+        session.resume_from(loaded)
+        return session
+
+    def _reset_transient_state(self) -> None:
+        self.paused_from = None
+        self.presence.disarm()
+        self.locked = False
+        self.call_guard_deadline = None
+        self.inter_gap_deadline = None
+        self.record_started_mono = None
+
+    def resume_from(self, loaded: LoadedExamSession) -> list[ExamCommand]:
+        """将当前状态机挂载到 ``loaded`` 的既有台账行，定位首个未考考生并进入 ``ready``。"""
+        source_rows = list(loaded.scorebook.rows)
+        for row in source_rows:
+            if row.status == "recording" or (row.status == "processing" and not row.segment_id):
+                row.status = "pending"
+                row.error_code = None
+                row.error_message = None
+        self.rows = source_rows
+        self.run_id = str(loaded.run_id or "")
+        self.run_active = False
+        self._reset_transient_state()
+        first_pending = self._first_pending_index()
+        if first_pending is not None:
+            self.pointer = first_pending
+            self.phase = "ready"
+        elif loaded.phase == "aborted":
+            self.pointer = len(self.rows)
+            self.phase = "aborted"
+        else:
+            self.pointer = len(self.rows)
+            self.phase = "completed" if self.rows else "idle"
+        return []
+
     def load_roster(self, candidates: list[ExamCandidate]) -> list[ExamCommand]:
         self.rows = [
             ExamResultRow(candidate=c, attempt_index=1, is_scoring_row=True) for c in candidates
         ]
         self.pointer = 0
         self.phase = "ready" if self.rows else "idle"
-        self.paused_from = None
         self.run_active = False
-        self.presence.disarm()
-        self.call_guard_deadline = None
-        self.inter_gap_deadline = None
-        self.record_started_mono = None
+        self._reset_transient_state()
         return []
 
     @property
@@ -332,29 +379,7 @@ class ExamSession:
             return []
         self.record_started_mono = None
         self.pointer += 1
-        if self.pointer >= len(self.rows):
-            self.phase = "completed"
-            self.locked = False
-            return [
-                ExamCommand("ANNOUNCE", {"text": "本场考试已全部结束"}),
-                ExamCommand("EXPORT"),
-                ExamCommand("UI_UNLOCK_MANUAL_RECORD"),
-            ]
-        # 下一位前 inter-gap
-        self.phase = "calling"  # 先进入 calling 前的 gap：用 inter_gap_deadline 挡住 call_guard
-        # 设计：gap 结束后再 _start_call。这里用 phase 临时保持 finishing 已结束。
-        # 用 dedicated：phase 回到特殊 — 简化：直接 schedule gap，phase=ready-like internal
-        self.inter_gap_deadline = now + self.config.inter_student_gap_s
-        self.phase = "calling"
-        # 在 gap 期间 phase 用 "calling" 但 call_guard 未设；tick 到 gap 后再真正 start_call
-        # 为避免重复叫号，用 flag：call_guard_deadline is None and inter_gap set 表示 gap 中
-        self.call_guard_deadline = None
-        return [
-            ExamCommand(
-                "SCHEDULE_INTER_GAP",
-                {"deadline": self.inter_gap_deadline},
-            )
-        ]
+        return self._after_skip_or_done(now)
 
     def _on_tick(self, *, now: float, **_: Any) -> list[ExamCommand]:
         cmds: list[ExamCommand] = []
@@ -530,12 +555,7 @@ class ExamSession:
                     )
                 )
         self.phase = "aborted"
-        self.paused_from = None
-        self.presence.disarm()
-        self.locked = False
-        self.call_guard_deadline = None
-        self.inter_gap_deadline = None
-        self.record_started_mono = None
+        self._reset_transient_state()
         cmds.append(ExamCommand("UI_UNLOCK_MANUAL_RECORD"))
         return cmds
 
@@ -561,11 +581,7 @@ class ExamSession:
             return row
 
         self.phase = "ready"
-        self.paused_from = None
-        self.call_guard_deadline = None
-        self.inter_gap_deadline = None
-        self.record_started_mono = None
-        self.locked = False
+        self._reset_transient_state()
         if previous_phase == "completed":
             self.pointer = self.rows.index(row)
         # aborted 可能仍有未考名单，保留 pointer，由 _first_pending_index 按原队列续考。

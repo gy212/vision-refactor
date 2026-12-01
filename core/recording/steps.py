@@ -16,6 +16,7 @@ from typing import Any, Literal, Protocol
 
 from core.evaluation.matching.engine import match_video, match_video_windows
 from core.evaluation.scoring import exam_pool
+from core.evaluation.scoring.exam_config import ExamScoringConfig, validate_exam_scoring_config
 from core.evaluation.templates import TemplateError
 from core.foundation.jsonable import to_jsonable
 from core.foundation.paths import templates_dir
@@ -283,10 +284,11 @@ class ValidateVideos:
 
 @dataclass(frozen=True)
 class CompareGate:
-    """带骨架的录像、或关闭自动比对时，片段到此以 ``skipped`` 结束。"""
+    """带骨架的录像、或未配置考试评分且关闭自动比对时，片段到此以 ``skipped`` 结束。"""
 
     record_skeleton: bool
     auto_compare: bool
+    exam_config: ExamScoringConfig | None = None
     lane: Lane = "io"
 
     def run(self, ctx: StepContext, cancel: CancelToken) -> Terminal | None:
@@ -297,24 +299,71 @@ class CompareGate:
                 "带骨架录像未自动比对，请关闭骨架后重新录制",
                 "annotated_recording",
             )
-        if not self.auto_compare:
+        if not self.auto_compare and self.exam_config is None:
             return Terminal("skipped", "仅录制模式，已保存视频未自动比对", "auto_compare_disabled")
         return None
 
 
 @dataclass(frozen=True)
 class ScoreExamPool:
-    """正对正池、侧对侧池逐模板比对，按 ``EXAM_POOL`` 方案合并（评分直接用 evaluation.scoring）。"""
+    """正对正池、侧对侧池逐模板比对，或按 ``exam_config`` 执行考试 v2 计分与规则扣分。"""
 
-    front_templates: tuple[Path, ...]
-    side_templates: tuple[Path, ...]
+    front_templates: tuple[Path, ...] = ()
+    side_templates: tuple[Path, ...] = ()
     compare: PoolCompare = match_video
     compare_windows: PoolCompare = match_video_windows
     model_available: ModelAvailable = default_model_available
     foreground_recording: RecordingActiveFn | bool = False
+    exam_config: ExamScoringConfig | None = None
+    raw_series: exam_pool.RawSeriesFn = extract_pose_raw_series
     lane: Lane = "analysis"
 
+    def _allow_parallel(self, ctx: StepContext) -> bool:
+        step_recording = (
+            self.foreground_recording()
+            if callable(self.foreground_recording)
+            else self.foreground_recording
+        )
+        return can_parallel_pose_pair(
+            foreground_recording=bool(ctx.foreground_recording()) or bool(step_recording)
+        )
+
+    def _run_exam_config(self, ctx: StepContext, cancel: CancelToken) -> Terminal:
+        assert self.exam_config is not None
+        errors = validate_exam_scoring_config(self.exam_config)
+        if errors:
+            code = (
+                "template_missing"
+                if any("模板" in err for err in errors)
+                else "invalid_exam_config"
+            )
+            raise PostprocessError(code, "；".join(errors))
+        if not self.model_available():
+            raise PostprocessError("model_missing", missing_model_message("postprocess_heavy"))
+        _raise_if_cancelled(ctx, cancel)
+        if self.exam_config.scoring_mode == "rules_only" and len(self.exam_config.actions) == 1:
+            ctx.publish("comparing", "正在执行考试规则评定（免模板）")
+        else:
+            ctx.publish("comparing", f"正在执行考试评定（{len(self.exam_config.actions)} 个动作）")
+        result = exam_pool.score_exam(
+            ctx.video("front"),
+            ctx.video("side"),
+            self.exam_config,
+            compare=self.compare,
+            raw_series=self.raw_series,
+            stop_evt=ctx.stop_evt,
+            compare_windows=self.compare_windows,
+            parallel=lambda: self._allow_parallel(ctx),
+        )
+        _raise_if_cancelled(ctx, cancel)
+        payload = result_payload(result)
+        payload["front_video_path"] = str(ctx.video("front"))
+        payload["side_video_path"] = str(ctx.video("side"))
+        return Terminal("completed", "考试评分与规则判定完成", result=payload)
+
     def run(self, ctx: StepContext, cancel: CancelToken) -> Terminal | None:
+        if self.exam_config is not None:
+            return self._run_exam_config(ctx, cancel)
         front_tpls, side_tpls = validate_auto_compare_template_lists(
             list(self.front_templates), list(self.side_templates)
         )
@@ -331,26 +380,16 @@ class ScoreExamPool:
             ctx.warnings.append("正面模板池为空，仅比对侧面")
         ctx.publish("comparing", message)
 
-        def allow_parallel() -> bool:
-            step_recording = (
-                self.foreground_recording()
-                if callable(self.foreground_recording)
-                else self.foreground_recording
-            )
-            return can_parallel_pose_pair(
-                foreground_recording=bool(ctx.foreground_recording()) or bool(step_recording)
-            )
-
         result = exam_pool.score_exam_pools(
             front_tpls,
             side_tpls,
             ctx.video("front"),
             ctx.video("side"),
             compare=self.compare,
-            raw_series=extract_pose_raw_series,
+            raw_series=self.raw_series,
             stop_evt=ctx.stop_evt,
             compare_windows=self.compare_windows,
-            parallel=allow_parallel,
+            parallel=lambda: self._allow_parallel(ctx),
         )
         _raise_if_cancelled(ctx, cancel)
         message = "后台多模板比对完成" if front_tpls and side_tpls else "后台单侧多模板比对完成"
@@ -366,7 +405,7 @@ def result_payload(result: Any) -> dict[str, Any]:
     def _opt_float(value: Any) -> float | None:
         return None if value is None else float(value)
 
-    return {
+    payload: dict[str, Any] = {
         "front_score": _opt_float(getattr(result, "front_score", None)),
         "side_score": _opt_float(getattr(result, "side_score", None)),
         "combined_score": float(result.combined_score),
@@ -380,6 +419,10 @@ def result_payload(result: Any) -> dict[str, Any]:
         "rule_checks": to_jsonable(getattr(result, "rule_checks", ())),
         "rule_error": str(getattr(result, "rule_error", "") or ""),
     }
+    exam_scoring = getattr(result, "exam_scoring", None)
+    if exam_scoring is not None:
+        payload["exam_scoring"] = to_jsonable(exam_scoring)
+    return payload
 
 
 # --------------------------------------------------------------------------- #
@@ -397,6 +440,7 @@ class StepDeps:
     compare_windows: PoolCompare = match_video_windows
     model_available: ModelAvailable = default_model_available
     foreground_recording: RecordingActiveFn | bool = False
+    raw_series: exam_pool.RawSeriesFn = extract_pose_raw_series
 
 
 def dual_segment_steps(
@@ -408,8 +452,9 @@ def dual_segment_steps(
     deps: StepDeps = StepDeps(),
     skeleton: Step | None = None,
     foreground_recording: RecordingActiveFn | bool | None = None,
+    exam_config: ExamScoringConfig | None = None,
 ) -> tuple[Step, ...]:
-    """双路片段：检查 → 转码 → 校验 →（``skeleton`` 给出时）骨架成片 →（自动比对开时）考试池评分。
+    """双路片段：检查 → 转码 → 校验 →（``skeleton`` 给出时）骨架成片 →（自动比对开或带 ``exam_config`` 时）考试评分。
     考试计划在前面加裁剪步骤；带骨架的片段由 ``CompareGate`` 跳过比对。"""
     rendered = () if skeleton is None else (skeleton,)
     recording_flag = (
@@ -420,7 +465,11 @@ def dual_segment_steps(
         Transcode(deps.transcode),
         ValidateVideos(deps.video_validator),
         *rendered,
-        CompareGate(record_skeleton=record_skeleton, auto_compare=auto_compare),
+        CompareGate(
+            record_skeleton=record_skeleton,
+            auto_compare=auto_compare,
+            exam_config=exam_config,
+        ),
         ScoreExamPool(
             tuple(front_templates),
             tuple(side_templates),
@@ -428,6 +477,8 @@ def dual_segment_steps(
             compare_windows=deps.compare_windows,
             model_available=deps.model_available,
             foreground_recording=recording_flag,
+            exam_config=exam_config,
+            raw_series=deps.raw_series,
         ),
     )
 
