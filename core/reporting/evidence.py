@@ -7,7 +7,7 @@
 from __future__ import annotations
 
 import base64
-from collections.abc import Iterable, Iterator
+from collections.abc import Iterable, Iterator, Mapping
 import io
 import logging
 from pathlib import Path
@@ -61,13 +61,39 @@ def is_valid_point(pt: Any) -> bool:
     )
 
 
-def resolve_record_video_path(
-    history_root: Path, record_id: str, view: str, videos: dict
+def resolve_explicit_video_path(
+    video_paths: Mapping[str, Path | str] | None, view: str
 ) -> Path | None:
-    """历史记录里某一视角的受管视频：记录 id 合法，且逐级不越出历史目录、不经符号链接。"""
-    if not isinstance(record_id, str) or not re.fullmatch(r"[0-9a-f]{32}", record_id):
+    """从显式视频路径映射解析指定视角的本地视频文件（拒绝空值、非文件与符号链接）。"""
+    if not isinstance(video_paths, Mapping):
         return None
-    filename = videos.get(view)
+    raw = video_paths.get(view)
+    if not raw or not isinstance(raw, (str, Path)):
+        return None
+    path = Path(raw)
+    if not path.is_file() or path.is_symlink():
+        return None
+    return path
+
+
+def resolve_record_video_path(
+    history_root: Path | None,
+    record_id: str,
+    view: str,
+    videos: Mapping[str, Any] | None = None,
+    *,
+    video_paths: Mapping[str, Path | str] | None = None,
+) -> Path | None:
+    """解析某一视角的原录像：显式 ``video_paths`` 优先，否则按 32-hex 历史记录目录受管路径解析。"""
+    if video_paths is not None:
+        return resolve_explicit_video_path(video_paths, view)
+    if (
+        history_root is None
+        or not isinstance(record_id, str)
+        or not re.fullmatch(r"[0-9a-f]{32}", record_id)
+    ):
+        return None
+    filename = (videos or {}).get(view)
     if not filename or not isinstance(filename, str):
         return None
     return SegmentLayout.resolve_contained(history_root, record_id, filename)
