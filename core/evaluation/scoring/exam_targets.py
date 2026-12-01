@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Sequence
+from copy import deepcopy
 from dataclasses import dataclass
 import inspect
 from pathlib import Path
@@ -160,12 +161,15 @@ def call_compare(
     fn: Callable[..., Any],
     *args: Any,
     target_stance: str | None = None,
+    view: str | None = None,
     builtin_fns: tuple[Callable[..., Any], ...] = (),
     **kwargs: Any,
 ) -> Any:
-    """透传 ``target_stance`` 到内置引擎或支持该关键字参数的自定义比对回调。"""
+    """透传 ``target_stance`` 与 ``view`` 到内置引擎或支持对应关键字参数的自定义比对回调。"""
     if target_stance is not None and (fn in builtin_fns or _accepts_kwarg(fn, "target_stance")):
         kwargs["target_stance"] = target_stance
+    if view is not None and (fn in builtin_fns or _accepts_kwarg(fn, "view")):
+        kwargs["view"] = view
     return fn(*args, **kwargs)
 
 
@@ -224,6 +228,7 @@ def stepwise_pool_matches(
     *,
     pose_variant: str,
     target_stance: str | None = None,
+    view: str | None = None,
     builtin_fns: tuple[Callable[..., Any], ...] = (),
 ) -> tuple[object | None, dict[int, list]]:
     """按动作目录分组逐次匹配模板；一次也没匹配上的模板回到整段匹配。"""
@@ -248,6 +253,7 @@ def stepwise_pool_matches(
             video,
             rep_windows(act_reps, fps),
             target_stance=target_stance,
+            view=view,
             builtin_fns=builtin_fns,
             pose_variant=pose_variant,
             workers=1,
@@ -266,9 +272,18 @@ def project_partner_detail(
     fps_src = float(source_raw.meta.get("fps") or 30.0)
     fps_dst = float(target_raw.meta.get("fps") or 30.0)
     max_f = max(0, len(target_raw.landmarks) - 1) if hasattr(target_raw, "landmarks") else 0
-    s_dst = min(max_f, max(0, int(round((float(source_detail["start"]) / fps_src) * fps_dst))))
-    e_dst = min(max_f, max(s_dst, int(round((float(source_detail["end"]) / fps_src) * fps_dst))))
-    return {"name": ACTIONS.get(action, action), "start": s_dst, "end": e_dst}
+
+    def _map(frame_idx: int) -> int:
+        return min(max_f, max(0, int(round((float(frame_idx) / fps_src) * fps_dst))))
+
+    s_dst = _map(int(source_detail["start"]))
+    e_dst = max(s_dst, _map(int(source_detail["end"])))
+    out: dict[str, Any] = {"name": ACTIONS.get(action, action), "start": s_dst, "end": e_dst}
+    if "sub_start" in source_detail and "sub_end" in source_detail:
+        sub_s = _map(int(source_detail["sub_start"]))
+        out["sub_start"] = sub_s
+        out["sub_end"] = max(sub_s, _map(int(source_detail["sub_end"])))
+    return out
 
 
 def whole_clip_detail(series: Any, action: str) -> dict:
@@ -370,11 +385,6 @@ def evaluate_exam_actions(
             )
             shared_record = to_jsonable(next(iter(judged.values()))[1]["sharedActionRecord"])
             extra["shared_action_record"] = shared_record
-            extra["timing_diagnostics"] = {
-                "timingSource": shared_record.get("timingSource"),
-                "reason": shared_record.get("reason", ""),
-                "views": shared_record.get("views", {}),
-            }
         entry: dict[str, Any] = {
             "action": act,
             "action_label": ACTIONS.get(act, act),
@@ -385,8 +395,21 @@ def evaluate_exam_actions(
         }
         if f_detail is not None:
             entry["front_score"] = float(f_detail["score"])
+            entry["front_segment"] = (int(f_detail["start"]), int(f_detail["end"]))
         if s_detail is not None:
             entry["side_score"] = float(s_detail["score"])
+            entry["side_segment"] = (int(s_detail["start"]), int(s_detail["end"]))
+        rep_src = next(
+            (d for d in (s_detail, f_detail) if d is not None and "repetitions" in d),
+            None,
+        )
+        if rep_src is not None:
+            entry["repetitions"] = deepcopy(rep_src["repetitions"])
+        rep_note = (s_detail or {}).get("repetition_note") or (f_detail or {}).get(
+            "repetition_note"
+        )
+        if rep_note:
+            entry["repetition_note"] = str(rep_note)
         action_inputs.append(entry)
     return action_inputs, all_reports
 
@@ -442,5 +465,8 @@ def build_action_score_rows(
             row["front_score"] = float(front_by_action[act]["score"])
         if act in side_by_action:
             row["side_score"] = float(side_by_action[act]["score"])
+        for opt_key in ("front_segment", "side_segment", "repetitions", "repetition_note"):
+            if opt_key in act_entry:
+                row[opt_key] = deepcopy(act_entry[opt_key])
         rows.append(row)
     return rows

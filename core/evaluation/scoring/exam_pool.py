@@ -45,6 +45,12 @@ from core.evaluation.scoring.exam_targets import (
     stepwise_detail,
     stepwise_pool_matches,
 )
+from core.evaluation.scoring.exam_windows import (
+    apply_subwindows_to_details,
+    memoized_raw,
+    prepare_multi_action_pools,
+    slice_raw_for_action,
+)
 from core.foundation.tasks import Cancelled, from_stopped
 from core.pose.extract import FORMAL, formal_engine, pose_cache
 from core.pose.pair_extract import ParallelFlag, extract_pose_pair
@@ -96,8 +102,12 @@ def _default_match_windows():
 def action_side_repetitions(
     series, action: str, cfg: FeedbackConfig, stance: str = DEFAULT_STANCE
 ) -> list[tuple[float, float]]:
-    """侧面整段原始序列上按 ``action_timing`` 共享切分每一次的 ``(起, 止)``（秒）；不支持或切不出时为空列表。"""
+    """侧面整段或子窗原始序列上按 ``action_timing`` 共享切分每一次的 ``(起, 止)``（秒）；不支持或切不出时为空列表。"""
     landmarks, meta = slice_pose_raw_series(series)
+    base_start = int(getattr(series, "meta", {}).get("start_frame") or 0)
+    if base_start > 0:
+        meta["start_frame"] = base_start
+        meta["end_frame"] = base_start + len(landmarks) - 1
     return side_action_repetitions(series_from_raw(landmarks, meta), action, stance, cfg)
 
 
@@ -116,6 +126,9 @@ def rule_target(
         margin = int(round(RULE_MARGIN_SECONDS * float(series.meta.get("fps") or 30.0)))
         start_frame = max(0, int(detail["start"]) - margin)
         end_frame = int(detail["end"]) + margin
+        if is_multi_action and "sub_start" in detail and "sub_end" in detail:
+            start_frame = max(start_frame, min(int(detail["start"]), int(detail["sub_start"])))
+            end_frame = min(end_frame, max(int(detail["end"]), int(detail["sub_end"])))
         if hasattr(series, "landmarks") and len(series.landmarks) > 0:
             start_frame = min(start_frame, len(series.landmarks) - 1)
         landmarks, meta = slice_pose_raw_series(
@@ -165,16 +178,8 @@ def _check_stop(stop_evt: Event) -> None:
         raise InterruptedError("后台比对已取消")
 
 
-def _call_compare(
-    fn: Callable[..., Any], *args: Any, target_stance: str | None = None, **kwargs: Any
-) -> Any:
-    return call_compare(
-        fn,
-        *args,
-        target_stance=target_stance,
-        builtin_fns=(_default_match_video(), _default_match_windows()),
-        **kwargs,
-    )
+def _builtin_fns() -> tuple[Callable[..., Any], Callable[..., Any]]:
+    return _default_match_video(), _default_match_windows()
 
 
 @pose_cache()
@@ -193,6 +198,7 @@ def score_pool(
     action_overrides: Sequence[str | None] | None = None,
     target_stance: str | None = None,
     is_multi_action: bool = False,
+    prematched: dict[int, Any] | None = None,
 ) -> tuple[list[dict], float | None, list[dict]]:
     """一个视角的池：视频姿态只提取一次复用给池内每个模板；含规则目录动作时取原始序列生成规则输入。"""
     if not templates:
@@ -217,23 +223,28 @@ def score_pool(
         stop_evt,
         pose_variant=POSE_VARIANT,
         target_stance=target_stance,
+        view=view,
         builtin_fns=(_default_match_video(), _default_match_windows()),
     )
     plain = [i for i in range(len(templates)) if i not in stepped]
     _check_stop(stop_evt)
-    plain_results = (
-        _call_compare(
+    if not plain:
+        plain_map: dict[int, Any] = {}
+    elif prematched is not None and all(i in prematched for i in plain):
+        plain_map = {i: prematched[i] for i in plain}
+    else:
+        plain_results = call_compare(
             compare,
             [templates[i] for i in plain],
             video,
             target_stance=target_stance,
+            view=view,
+            builtin_fns=_builtin_fns(),
             pose_variant=POSE_VARIANT,
             workers=1,
             stop_evt=stop_evt,
         )
-        if plain
-        else []
-    )
+        plain_map = dict(zip(plain, plain_results))
     if series is None and any(rule_actions):
         _check_stop(stop_evt)
         series = raw_series(video, pose_variant=POSE_VARIANT)
@@ -242,7 +253,7 @@ def score_pool(
         catalog_actions,
         view,
         stepped,
-        dict(zip(plain, plain_results)),
+        plain_map,
         set(timed),
         compare_windows,
     )
@@ -276,18 +287,27 @@ def _load_rule_cfg_for_exam(*, strict: bool) -> tuple[FeedbackConfig | None, str
 
 def _reps_for_actions(
     per_rep_actions: list[str],
-    side_video: Path,
-    raw_series: RawSeriesFn,
+    side_raw: Any,
     stop_evt: Event,
     rule_cfg: FeedbackConfig | None,
     stance: str,
+    *,
+    action_windows: dict[str, tuple[int, int]] | None = None,
 ) -> dict[str, list[tuple[float, float]]]:
     _check_stop(stop_evt)
-    side_raw = raw_series(side_video, pose_variant=POSE_VARIANT)
     cfg_rep = rule_cfg or FeedbackConfig()
-    if stance == DEFAULT_STANCE:
-        return {act: action_side_repetitions(side_raw, act, cfg_rep) for act in per_rep_actions}
-    return {act: action_side_repetitions(side_raw, act, cfg_rep, stance) for act in per_rep_actions}
+    out: dict[str, list[tuple[float, float]]] = {}
+    for act in per_rep_actions:
+        src = (
+            slice_raw_for_action(side_raw, action_windows.get(act))
+            if action_windows is not None
+            else side_raw
+        )
+        if stance == DEFAULT_STANCE:
+            out[act] = action_side_repetitions(src, act, cfg_rep)
+        else:
+            out[act] = action_side_repetitions(src, act, cfg_rep, stance)
+    return out
 
 
 def _can_warm_dual(
@@ -304,6 +324,39 @@ def _can_warm_dual(
         and compare is _default_match_video()
         and (compare_windows is None or compare_windows is _default_match_windows())
     )
+
+
+def _score_exam_views(
+    front_items: list[tuple[str, Path]],
+    side_items: list[tuple[str, Path]],
+    front_video: Path,
+    side_video: Path,
+    *,
+    f_pre: dict[int, Any] | None,
+    s_pre: dict[int, Any] | None,
+    front_wins: dict[str, tuple[int, int]],
+    side_wins: dict[str, tuple[int, int]],
+    common: dict[str, Any],
+) -> tuple[list[dict], float | None, list[dict], float | None]:
+    f_details, f_score, _ = score_pool(
+        [p for _, p in front_items],
+        front_video,
+        "front",
+        action_overrides=[a for a, _ in front_items],
+        prematched=f_pre,
+        **common,
+    )
+    s_details, s_score, _ = score_pool(
+        [p for _, p in side_items],
+        side_video,
+        "side",
+        action_overrides=[a for a, _ in side_items],
+        prematched=s_pre,
+        **common,
+    )
+    apply_subwindows_to_details(f_details, front_wins)
+    apply_subwindows_to_details(s_details, side_wins)
+    return f_details, f_score, s_details, s_score
 
 
 def _run_exam_config_pools(
@@ -327,38 +380,57 @@ def _run_exam_config_pools(
             if action_definition(act).scoring == "per_repetition"
         )
     )
+    is_multi = len(exam_config.actions) >= 2
     stepwise = compare_windows is not None and bool(per_rep)
-    warm_dual = _can_warm_dual(front_video, side_video, compare, raw_series, compare_windows)
-    memo: dict[tuple[str, str], Any] = {}
-
-    def cached_raw(video: Path, *, pose_variant: str = POSE_VARIANT) -> Any:
-        key = (str(video), pose_variant)
-        if key not in memo:
-            memo[key] = raw_series(video, pose_variant=pose_variant)
-        return memo[key]
-
-    with (
-        pose_cache()
-        if (stepwise or warm_dual or raw_series is extract_pose_raw_series)
-        else nullcontext()
-    ):
+    need_front = bool(front_items) or rule_cfg is not None
+    need_side = bool(side_items) or rule_cfg is not None or stepwise
+    warm_dual = (
+        need_front
+        and need_side
+        and _can_warm_dual(front_video, side_video, compare, raw_series, compare_windows)
+    )
+    cached_raw = memoized_raw(raw_series, POSE_VARIANT)
+    use_cache = stepwise or warm_dual or raw_series is extract_pose_raw_series
+    with pose_cache() if use_cache else nullcontext():
         if warm_dual:
             _warm_exam_pair(front_video, side_video, parallel=parallel, stop_evt=stop_evt)
         rep_cfg = rule_cfg
         if stepwise and rep_cfg is None:
             rep_cfg, _ = _load_rule_cfg_for_exam(strict=False)
-        reps_by_action = (
-            _reps_for_actions(
-                per_rep, side_video, cached_raw, stop_evt, rep_cfg, exam_config.stance
-            )
-            if stepwise and side_video is not None and rep_cfg is not None
-            else None
-        )
         front_raw = (
             cached_raw(front_video) if (rule_cfg is not None and front_video is not None) else None
         )
         side_raw = (
-            cached_raw(side_video) if (rule_cfg is not None and side_video is not None) else None
+            cached_raw(side_video)
+            if ((rule_cfg is not None or stepwise) and side_video is not None)
+            else None
+        )
+        can_rematch = (
+            compare is _default_match_video() and compare_windows is _default_match_windows()
+        )
+        f_pre, s_pre, front_wins, side_wins = prepare_multi_action_pools(
+            exam_config.actions,
+            front_items,
+            side_items,
+            front_video,
+            side_video,
+            front_raw,
+            side_raw,
+            compare=compare,
+            compare_windows=compare_windows,
+            builtin_fns=_builtin_fns(),
+            pose_variant=POSE_VARIANT,
+            target_stance=exam_config.stance,
+            stop_evt=stop_evt,
+            can_rematch=can_rematch,
+        )
+        action_wins = side_wins if is_multi else None
+        reps_by_action = (
+            _reps_for_actions(
+                per_rep, side_raw, stop_evt, rep_cfg, exam_config.stance, action_windows=action_wins
+            )
+            if stepwise and side_raw is not None and rep_cfg is not None
+            else None
         )
         common = {
             "compare": compare,
@@ -367,37 +439,38 @@ def _run_exam_config_pools(
             "rule_cfg": None,
             "reps_by_action": reps_by_action,
             "compare_windows": compare_windows,
-            "target_stance": exam_config.stance if exam_config.stance == "right" else None,
-            "is_multi_action": len(exam_config.actions) >= 2,
+            "target_stance": exam_config.stance,
+            "is_multi_action": is_multi,
         }
-        f_details, f_score, _ = score_pool(
-            [p for _, p in front_items],
+        f_details, f_score, s_details, s_score = _score_exam_views(
+            front_items,
+            side_items,
             front_video,
-            "front",
-            action_overrides=[a for a, _ in front_items],
-            **common,
-        )
-        s_details, s_score, _ = score_pool(
-            [p for _, p in side_items],
             side_video,
-            "side",
-            action_overrides=[a for a, _ in side_items],
-            **common,
+            f_pre=f_pre,
+            s_pre=s_pre,
+            front_wins=front_wins,
+            side_wins=side_wins,
+            common=common,
         )
     return f_details, f_score, s_details, s_score, front_raw, side_raw
 
 
-def _score_with_exam_config(
+def score_exam(
     front_video: Path,
     side_video: Path,
-    *,
-    compare: PoolCompare,
-    raw_series: RawSeriesFn,
-    stop_evt: Event,
-    compare_windows: WindowCompare | None,
-    parallel: ParallelFlag,
     exam_config: ExamScoringConfig,
+    *,
+    compare: PoolCompare | None = None,
+    raw_series: RawSeriesFn = extract_pose_raw_series,
+    stop_evt: Event | None = None,
+    compare_windows: Any = _UNSET,
+    parallel: ParallelFlag = True,
 ) -> ExamPoolResult:
+    """考试 v2 显式入口：按 ``exam_config`` 执行单动作纯规则/混合/纯模板或多动作连打评分。"""
+    stop_evt = stop_evt or Event()
+    compare_fn = _default_match_video() if compare is None else compare
+    windows_fn = _default_match_windows() if compare_windows is _UNSET else compare_windows
     errors = validate_exam_scoring_config(exam_config)
     if errors:
         raise ValueError("；".join(errors))
@@ -414,10 +487,10 @@ def _score_with_exam_config(
             side_video,
             front_items,
             side_items,
-            compare=compare,
+            compare=compare_fn,
             raw_series=raw_series,
             stop_evt=stop_evt,
-            compare_windows=compare_windows,
+            compare_windows=windows_fn,
             parallel=parallel,
             rule_cfg=rule_cfg,
             exam_config=exam_config,
@@ -464,23 +537,10 @@ def score_exam_pools(
     stop_evt: Event | None = None,
     compare_windows: WindowCompare | None = None,
     parallel: ParallelFlag = True,
-    exam_config: ExamScoringConfig | None = None,
 ) -> ExamPoolResult:
-    """正对正池、侧对侧池逐模板评分后合并；传入 ``exam_config`` 时按考试 v2 配置显式编排动作、左右式与扣分计分。"""
+    """正对正池、侧对侧池逐模板评分后合并（录后自动比对与离线复算共用，不绑定考试 v2 配置）。"""
     stop_evt = stop_evt or Event()
     compare_fn = _default_match_video() if compare is None else compare
-    if exam_config is not None:
-        return _score_with_exam_config(
-            front_video,
-            side_video,
-            compare=compare_fn,
-            raw_series=raw_series,
-            stop_evt=stop_evt,
-            compare_windows=compare_windows,
-            parallel=parallel,
-            exam_config=exam_config,
-        )
-
     rule_cfg, rule_error = _load_rule_cfg_for_exam(strict=False)
     per_rep = list(
         dict.fromkeys(
@@ -500,8 +560,9 @@ def score_exam_pools(
         reps = None
         reps_by_action = None
         if stepwise:
+            side_raw = raw_series(side_video, pose_variant=POSE_VARIANT)
             reps_by_action = _reps_for_actions(
-                per_rep, side_video, raw_series, stop_evt, rule_cfg, DEFAULT_STANCE
+                per_rep, side_raw, stop_evt, rule_cfg, DEFAULT_STANCE
             )
             reps = reps_by_action.get("step_straight_combo")
         pool_args = {
@@ -536,31 +597,4 @@ def score_exam_pools(
         action_scores=tuple(action_scores),
         rule_checks=tuple(reports),
         rule_error=rule_error,
-    )
-
-
-def score_exam(
-    front_video: Path,
-    side_video: Path,
-    exam_config: ExamScoringConfig,
-    *,
-    compare: PoolCompare | None = None,
-    raw_series: RawSeriesFn = extract_pose_raw_series,
-    stop_evt: Event | None = None,
-    compare_windows: Any = _UNSET,
-    parallel: ParallelFlag = True,
-) -> ExamPoolResult:
-    """考试 v2 显式入口：按 ``exam_config`` 执行单动作纯规则/混合/纯模板或多动作连打评分。"""
-    windows_fn = _default_match_windows() if compare_windows is _UNSET else compare_windows
-    return score_exam_pools(
-        [],
-        [],
-        front_video,
-        side_video,
-        compare=compare,
-        raw_series=raw_series,
-        stop_evt=stop_evt,
-        compare_windows=windows_fn,
-        parallel=parallel,
-        exam_config=exam_config,
     )

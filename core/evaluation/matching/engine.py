@@ -7,8 +7,10 @@ D-9 未决：模板池混用 v2/v3 归一化时维持现状——视频特征按
 
 from __future__ import annotations
 
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
+from contextlib import nullcontext
 from dataclasses import dataclass
+from functools import lru_cache
 from pathlib import Path
 from threading import Event
 from typing import Any
@@ -28,8 +30,47 @@ from core.evaluation.templates import (
     load_template,
     normalizer_for,
 )
+from core.pose.extract import pose_cache
 from core.pose.features import ProgressCb, extract_features
 from core.pose.normalize import mirror_pose_features
+
+_RAW_BLAZE33_LR_PAIRS: tuple[tuple[int, int], ...] = (
+    (1, 4),
+    (2, 5),
+    (3, 6),
+    (7, 8),
+    (9, 10),
+    *((i, i + 1) for i in range(11, 33, 2)),
+)
+
+
+def swap_raw_landmarks_lr(pose_landmarks: Any) -> Any:
+    """在归一化前仅互换原始 BlazePose33 关键点左右索引，不翻转 x 坐标（固定侧摄跨左右式）。"""
+    if pose_landmarks is None:
+        return None
+    if isinstance(pose_landmarks, np.ndarray):
+        arr = np.asarray(pose_landmarks)
+        if arr.ndim < 2 or arr.shape[-2] < 33:
+            raise ValueError(f"期望至少 33 个关键点以互换左右索引，实际 shape={arr.shape}")
+        out = arr.copy()
+        for a, b in _RAW_BLAZE33_LR_PAIRS:
+            out[..., a, :] = arr[..., b, :]
+            out[..., b, :] = arr[..., a, :]
+        return out
+    swapped = list(pose_landmarks)
+    if len(swapped) < 33:
+        raise ValueError(f"期望至少 33 个关键点以互换左右索引，实际长度={len(swapped)}")
+    for a, b in _RAW_BLAZE33_LR_PAIRS:
+        swapped[a], swapped[b] = swapped[b], swapped[a]
+    return swapped
+
+
+@lru_cache(maxsize=8)
+def _swapped_normalizer(base_norm: Callable) -> Callable:
+    def _normalize_swapped(pose_landmarks: Any) -> Any:
+        return base_norm(swap_raw_landmarks_lr(pose_landmarks))
+
+    return _normalize_swapped
 
 
 def raise_if_cancelled(stop_evt: Event | None) -> None:
@@ -108,15 +149,19 @@ def template_features(
     compute_view: bool = False,
     progress_cb: ProgressCb | None = None,
     stop_evt: Event | None = None,
+    swap_lr_before_norm: bool = False,
 ) -> tuple[np.ndarray, float, np.ndarray | None, str, int]:
     """按模板的归一化版本与运行模式提取视频特征，返回 ``(特征, fps, 视角分数, 模型规格, 实际线程数)``。"""
     pv = pose_variant or template.meta.get("pose_variant", "full")
     workers_eff = effective_workers(workers, template.running_mode)
+    norm = normalizer_for(template.normalizer_version)
+    if swap_lr_before_norm:
+        norm = _swapped_normalizer(norm)
     seq, fps, views = extract_features(
         video_path,
         pose_variant=pv,
         workers=workers_eff,
-        normalizer=normalizer_for(template.normalizer_version),
+        normalizer=norm,
         compute_view=compute_view,
         progress_cb=progress_cb,
         stop_evt=stop_evt,
@@ -221,6 +266,33 @@ def _template_stance(template: Any) -> str:
     return "left"
 
 
+def _normalize_target_stance(target_stance: str | None) -> str | None:
+    if target_stance is None:
+        return None
+    stance = str(target_stance).strip().lower()
+    if stance not in ("left", "right"):
+        raise ValueError(f"左右式仅支持 'left' 或 'right'，当前为 {target_stance!r}")
+    return stance
+
+
+def _resolve_match_view(view: str | None, templates: Sequence[Template]) -> str:
+    if view is not None:
+        resolved = str(view).strip().lower()
+        if resolved not in ("front", "side"):
+            raise ValueError(f"比对视角仅支持 'front' 或 'side'，当前为 {view!r}")
+        return resolved
+    declared: set[str] = set()
+    for tpl in templates:
+        meta = getattr(tpl, "meta", None)
+        if isinstance(meta, Mapping):
+            raw = str(meta.get("view") or "").strip().lower()
+            if raw in ("front", "side"):
+                declared.add(raw)
+    if declared == {"side"}:
+        return "side"
+    return "front"
+
+
 def match_templates(
     seq: np.ndarray,
     templates: Sequence[Template],
@@ -230,12 +302,14 @@ def match_templates(
     stop_evt: Event | None = None,
     video_label: str = "video",
     target_stance: str | None = None,
+    view: str | None = None,
+    cross_stance_seq: np.ndarray | None = None,
 ) -> list[TemplateMatch]:
     """视频特征 ``seq`` 对每个模板做一次子序列 DTW，按 ``templates`` 顺序返回。
 
     ``stop_evt`` 为 None 时 DTW 不响应取消（单模板比对的现状）；逐个校验每个模板自身的布局、
-    归一化版本与模型档位是否与基准一致。传入 ``target_stance`` 时，若模板未标明对应左右式
-    （默认左式录制），先对 ``seq`` 做水平镜像后再比对。
+    归一化版本与模型档位是否与基准一致。传入 ``target_stance`` 时，按机位几何执行跨左右式变换：
+    正面（``front``）在归一化后水平镜像，固定侧面（``side``）须在归一化前互换原始关键点左右索引。
     """
     out: list[TemplateMatch] = []
     if not templates:
@@ -243,6 +317,8 @@ def match_templates(
     first = templates[0]
     mirrored_seq: np.ndarray | None = None
     canonical = canonical_feature_layout(layout)
+    stance_req = _normalize_target_stance(target_stance)
+    resolved_view = _resolve_match_view(view, templates)
     for template in templates:
         raise_if_cancelled(stop_evt)
         tpl_layout = template.layout if hasattr(template, "layout") else layout
@@ -256,10 +332,27 @@ def match_templates(
         )
         _assert_pool_template_compatible(first, template, video_layout=layout)
         seq_for_match = seq
-        if target_stance is not None and _template_stance(template) != target_stance:
-            if mirrored_seq is None:
-                mirrored_seq = mirror_pose_features(seq, layout=canonical)
-            seq_for_match = mirrored_seq
+        if stance_req is not None and _template_stance(template) != stance_req:
+            if cross_stance_seq is not None:
+                assert_feature_layout_match(
+                    template.features,
+                    cross_stance_seq,
+                    left_label=f"template {template.path}",
+                    right_label=f"{video_label}[cross_stance]",
+                    left_layout=tpl_layout,
+                    right_layout=layout,
+                )
+                seq_for_match = cross_stance_seq
+            elif resolved_view == "front":
+                if mirrored_seq is None:
+                    mirrored_seq = mirror_pose_features(seq, layout=canonical)
+                seq_for_match = mirrored_seq
+            else:
+                raise ValueError(
+                    "固定侧面跨左右式比对需要在归一化前互换原始关键点左右索引；"
+                    "请调用 match_video(..., view='side') / match_video_windows(..., view='side')"
+                    " 或显式传入 cross_stance_seq。"
+                )
         m = match_query(template.features, seq_for_match, stop_evt=stop_evt)
         out.append(
             TemplateMatch(
@@ -274,6 +367,61 @@ def match_templates(
     return out
 
 
+def _extract_stance_features(
+    templates: Sequence[Template],
+    video_path: Path,
+    *,
+    pose_variant: str | None,
+    workers: int,
+    progress_cb: ProgressCb | None,
+    stop_evt: Event | None,
+    target_stance: str | None,
+    view: str | None,
+) -> tuple[np.ndarray, np.ndarray | None, float, str, int, str]:
+    first = templates[0]
+    pool_workers = _pool_workers(workers, templates)
+    resolved_view = _resolve_match_view(view, templates)
+    stance_req = _normalize_target_stance(target_stance)
+    need_cross = [stance_req is not None and _template_stance(t) != stance_req for t in templates]
+    use_side_swap = resolved_view == "side" and any(need_cross)
+    need_same = not use_side_swap or not all(need_cross)
+
+    ctx = pose_cache() if (use_side_swap and need_same) else nullcontext()
+    with ctx:
+        if need_same:
+            seq, fps, _views, pv, workers_eff = template_features(
+                first,
+                video_path,
+                pose_variant=pose_variant,
+                workers=pool_workers,
+                progress_cb=progress_cb,
+                stop_evt=stop_evt,
+            )
+            if use_side_swap:
+                cross_seq, *_ = template_features(
+                    first,
+                    video_path,
+                    pose_variant=pose_variant,
+                    workers=pool_workers,
+                    stop_evt=stop_evt,
+                    swap_lr_before_norm=True,
+                )
+            else:
+                cross_seq = None
+        else:
+            cross_seq, fps, _views, pv, workers_eff = template_features(
+                first,
+                video_path,
+                pose_variant=pose_variant,
+                workers=pool_workers,
+                progress_cb=progress_cb,
+                stop_evt=stop_evt,
+                swap_lr_before_norm=True,
+            )
+            seq = cross_seq
+    return seq, cross_seq, fps, pv, workers_eff, resolved_view
+
+
 def match_video(
     template_paths: Sequence[str | Path],
     video_path: str | Path,
@@ -285,6 +433,7 @@ def match_video(
     stop_evt: Event | None = None,
     load: Callable[[Path], Template] = lambda p: load_template(p, COMPARE),
     target_stance: str | None = None,
+    view: str | None = None,
 ) -> list[CompareResult]:
     """一条视频对多个模板：视频姿态只提取一次，复用给每个模板（原 ``compare_video_to_templates``）。
 
@@ -296,14 +445,15 @@ def match_video(
         return []
     _assert_pool_compatible(templates)
     first = templates[0]
-    pool_workers = _pool_workers(workers, templates)
-    seq, fps, _views, pv, workers_eff = template_features(
-        first,
+    seq, cross_seq, fps, pv, workers_eff, resolved_view = _extract_stance_features(
+        templates,
         Path(video_path),
         pose_variant=pose_variant,
-        workers=pool_workers,
+        workers=workers,
         progress_cb=progress_cb,
         stop_evt=stop_evt,
+        target_stance=target_stance,
+        view=view,
     )
     matches = match_templates(
         seq,
@@ -313,6 +463,8 @@ def match_video(
         stop_evt=stop_evt,
         video_label=f"video {video_path}",
         target_stance=target_stance,
+        view=resolved_view,
+        cross_stance_seq=cross_seq,
     )
     return [_compare_result(m, Path(video_path), pv, fps, workers_eff) for m in matches]
 
@@ -328,6 +480,7 @@ def match_video_windows(
     stop_evt: Event | None = None,
     load: Callable[[Path], Template] = lambda p: load_template(p, COMPARE),
     target_stance: str | None = None,
+    view: str | None = None,
 ) -> list[list[CompareResult]]:
     """一条视频对多个模板，在每个帧范围 ``[起, 止]`` 内各做一次子序列 DTW（上步组合逐次评分，D-25）。
 
@@ -340,19 +493,22 @@ def match_video_windows(
         return []
     _assert_pool_compatible(templates)
     first = templates[0]
-    pool_workers = _pool_workers(workers, templates)
-    seq, fps, _views, pv, workers_eff = template_features(
-        first,
+    seq, cross_seq, fps, pv, workers_eff, resolved_view = _extract_stance_features(
+        templates,
         Path(video_path),
         pose_variant=pose_variant,
-        workers=pool_workers,
+        workers=workers,
+        progress_cb=None,
         stop_evt=stop_evt,
+        target_stance=target_stance,
+        view=view,
     )
     per_window = []
     for start, end in windows:
         start, end = max(0, int(start)), min(len(seq) - 1, int(end))
         if end <= start:
             continue
+        cross_win = None if cross_seq is None else cross_seq[start : end + 1]
         matches = match_templates(
             seq[start : end + 1],
             templates,
@@ -361,6 +517,8 @@ def match_video_windows(
             stop_evt=stop_evt,
             video_label=f"video {video_path}[{start}:{end}]",
             target_stance=target_stance,
+            view=resolved_view,
+            cross_stance_seq=cross_win,
         )
         per_window.append(
             [

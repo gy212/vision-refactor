@@ -14,8 +14,13 @@ from core.evaluation import (
     ActionTemplateBinding,
     ExamScoringConfig,
     TemplateError,
+    score_exam,
+    sides_for_stance,
 )
 from core.evaluation.scoring import exam_pool
+from core.pose import normalize_pose_xy_v3_batch
+from core.pose.landmarks import NOSE
+from tests import golden_harness as H
 
 
 def _write(path: Path, *, variant="heavy", layout="pose33_v3", shape=(5, 22, 2)) -> Path:
@@ -161,3 +166,128 @@ def test_catalog_actions_get_rule_checks_without_changing_the_score(tmp_path) ->
         c.state in {"pass", "violation", "unable"} for c in (*front["checks"], *side["checks"])
     )
     assert any(c.state in {"pass", "violation"} for c in front["checks"] if c.phase == "start")
+
+
+def test_score_exam_pools_removes_exam_config_dual_track(tmp_path) -> None:
+    """[P1-10] score_exam_pools 不再接受 exam_config 双轨参数。"""
+    tpl = _write(tmp_path / "前手直拳.npz")
+    cfg = ExamScoringConfig(actions=("front_straight",), scoring_mode="rules_only")
+    with pytest.raises(TypeError):
+        exam_pool.score_exam_pools(
+            [tpl],
+            [tpl],
+            Path("f.mp4"),
+            Path("s.mp4"),
+            exam_config=cfg,  # type: ignore[call-arg]
+        )
+
+
+def _synth_side_punch_clip(punches_s: tuple[float, ...], seconds: float = 6.0) -> np.ndarray:
+    fps = 30.0
+    n = int(seconds * fps)
+    lm = np.zeros((n, 33, 4), dtype=np.float32)
+    lm[:, :, 3] = 0.96
+    f_sh, f_el, f_wr, f_hp, f_kn, f_ak, _hl, _to = sides_for_stance("front", "left")
+    r_sh, r_el, r_wr, r_hp, r_kn, r_ak, _rhl, _rto = sides_for_stance("rear", "left")
+    pts = {
+        NOSE: (0.54, 0.14),
+        f_sh: (0.50, 0.28),
+        r_sh: (0.50, 0.28),
+        f_hp: (0.50, 0.58),
+        r_hp: (0.50, 0.58),
+        f_el: (0.54, 0.36),
+        f_wr: (0.58, 0.22),
+        r_el: (0.53, 0.36),
+        r_wr: (0.56, 0.22),
+        f_kn: (0.58, 0.74),
+        f_ak: (0.62, 0.90),
+        r_kn: (0.43, 0.74),
+        r_ak: (0.41, 0.90),
+    }
+    for idx, xy in pts.items():
+        lm[:, idx, :2] = xy
+    times = np.arange(n) / fps
+    for t0 in punches_s:
+        for wrist, elbow, ps, pe in ((f_wr, f_el, t0, t0 + 0.3), (r_wr, r_el, t0 + 0.4, t0 + 0.7)):
+            inside = (times >= ps) & (times <= pe)
+            reach = 0.22 * (1.0 - np.abs(2.0 * (times[inside] - ps) / (pe - ps) - 1.0))
+            lm[inside, wrist, 0] += reach
+            lm[inside, elbow, 0] += 0.5 * reach
+    return lm
+
+
+def test_score_exam_preserves_segments_reps_notes_and_collided_combo_isolation(tmp_path) -> None:
+    """[P1-1][P1-9][P0-3] 透传区间/逐次/漏次且删截断 timing_diagnostics；模板碰撞时顺序分窗隔离。"""
+    # 1. 仅做 1 次 step_straight_combo（应为 2 次），验证 P1-1 与 P1-9 字段透传
+    one_side = _synth_side_punch_clip((1.5,), seconds=6.0)
+    one_front = one_side.copy()
+    f_feats, _ = normalize_pose_xy_v3_batch(one_front[40:75])
+    s_feats, _ = normalize_pose_xy_v3_batch(one_side[40:75])
+    f_tpl = tmp_path / "f_step.npz"
+    s_tpl = tmp_path / "s_step.npz"
+    for p, feats in ((f_tpl, f_feats), (s_tpl, s_feats)):
+        np.savez_compressed(
+            p,
+            features=feats,
+            meta=np.array(
+                {
+                    "pose_variant": "heavy",
+                    "feature_layout": "pose33_v3",
+                    "normalizer_version": "v3",
+                },
+                dtype=object,
+            ),
+        )
+    cfg1 = ExamScoringConfig(
+        actions=("step_straight_combo",),
+        scoring_mode="hybrid",
+        templates={
+            "step_straight_combo": ActionTemplateBinding(
+                "step_straight_combo", str(f_tpl), str(s_tpl)
+            )
+        },
+    )
+    H.clear_registry()
+    H.register_video("golden://p19_f.mp4", one_front, fps=30.0, width=720, height=720)
+    H.register_video("golden://p19_s.mp4", one_side, fps=30.0, width=720, height=720)
+    with H.replay_context():
+        r1 = score_exam(
+            Path("golden://p19_f.mp4"), Path("golden://p19_s.mp4"), cfg1, stop_evt=Event()
+        )
+    assert r1.exam_scoring is not None
+    act1 = r1.exam_scoring["actions"][0]
+    assert "timing_diagnostics" not in act1
+    assert len(act1["shared_action_record"]["eventDetails"]) == 2
+    assert isinstance(act1["front_segment"], tuple) and len(act1["front_segment"]) == 2
+    assert isinstance(act1["side_segment"], tuple) and len(act1["side_segment"]) == 2
+    assert len(act1["repetitions"]) == 1
+    assert act1["repetition_note"].startswith("检测到 1 次动作")
+    assert len(r1.action_scores[0]["repetitions"]) == 1
+    assert r1.action_scores[0]["repetition_note"] == act1["repetition_note"]
+
+    # 2. 碰撞回退：前 6s（straight_combo）略带偏移导致两动作粗匹配同落入后 6s，仍须按顺序非重叠子窗隔离
+    twelve_side = _synth_side_punch_clip((1.5, 7.5, 9.5), seconds=12.0)
+    twelve_side[40:75, 15, 0] += 0.03  # 轻微偏移前段，使无约束模板匹配优先落入后段
+    twelve_front = twelve_side.copy()
+    cfg2 = ExamScoringConfig(
+        actions=("straight_combo", "step_straight_combo"),
+        scoring_mode="hybrid",
+        templates={
+            "straight_combo": ActionTemplateBinding("straight_combo", str(f_tpl), str(s_tpl)),
+            "step_straight_combo": ActionTemplateBinding(
+                "step_straight_combo", str(f_tpl), str(s_tpl)
+            ),
+        },
+    )
+    H.register_video("golden://col_f.mp4", twelve_front, fps=30.0, width=720, height=720)
+    H.register_video("golden://col_s.mp4", twelve_side, fps=30.0, width=720, height=720)
+    with H.replay_context():
+        r2 = score_exam(
+            Path("golden://col_f.mp4"), Path("golden://col_s.mp4"), cfg2, stop_evt=Event()
+        )
+    H.clear_registry()
+    assert r2.exam_scoring is not None
+    first_act, second_act = r2.exam_scoring["actions"]
+    assert first_act["side_segment"][1] < 180
+    assert len(second_act["repetitions"]) == 2
+    assert all(rep["start"] >= 180 for rep in second_act["repetitions"])

@@ -18,7 +18,13 @@ _REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
-from core.evaluation import compare_dual_streams, compare_dual_templates  # noqa: E402
+from core.evaluation import (  # noqa: E402
+    ActionTemplateBinding,
+    ExamScoringConfig,
+    compare_dual_streams,
+    compare_dual_templates,
+    score_exam,
+)
 from core.evaluation.scoring import exam_pool  # noqa: E402
 from core.pose import extract as extract_mod  # noqa: E402
 from core.pose import extract_pose_raw_series, pose_cache  # noqa: E402
@@ -194,3 +200,49 @@ def test_exam_pool_scores_match_per_consumer_extraction(infer_calls, tmp_path, m
     fresh = run()
     assert infer_calls[0] == 180  # 不走缓存时比对与踢腿几何各推理一次
     assert cached == fresh
+
+
+def test_score_exam_template_only_single_side_has_zero_redundant_infer(infer_calls, tmp_path):
+    """[P1-11] template_only 仅绑单侧模板时绝不预热或推理未用侧视频。"""
+    f_tpl = _template(tmp_path / "front_only.npz", FRONT_TPL, pose_variant="heavy")
+    s_tpl = _template(tmp_path / "side_only.npz", SIDE_TPL, pose_variant="heavy")
+
+    front_only_cfg = ExamScoringConfig(
+        actions=("front_straight",),
+        scoring_mode="template_only",
+        templates={
+            "front_straight": ActionTemplateBinding(
+                "front_straight", front_template=str(f_tpl), side_template=None
+            )
+        },
+    )
+    res_f = score_exam(Path(FRONT_SRC), Path(SIDE_SRC), front_only_cfg, stop_evt=Event())
+    assert infer_calls[0] == 90
+    assert res_f.front_score is not None and res_f.side_score is None
+
+    infer_calls[0] = 0
+    side_only_cfg = ExamScoringConfig(
+        actions=("front_straight",),
+        scoring_mode="template_only",
+        templates={
+            "front_straight": ActionTemplateBinding(
+                "front_straight", front_template=None, side_template=str(s_tpl)
+            )
+        },
+    )
+    res_s = score_exam(Path(FRONT_SRC), Path(SIDE_SRC), side_only_cfg, stop_evt=Event())
+    assert infer_calls[0] == 90
+    assert res_s.front_score is None and res_s.side_score is not None
+
+    infer_calls[0] = 0
+    both_cfg = ExamScoringConfig(
+        actions=("front_straight",),
+        scoring_mode="template_only",
+        templates={
+            "front_straight": ActionTemplateBinding(
+                "front_straight", front_template=str(f_tpl), side_template=str(s_tpl)
+            )
+        },
+    )
+    score_exam(Path(FRONT_SRC), Path(SIDE_SRC), both_cfg, stop_evt=Event())
+    assert infer_calls[0] == 180
