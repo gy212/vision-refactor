@@ -571,3 +571,149 @@ def test_p1_20_empty_rule_deductions_snapshot_preserved_during_review(tmp_path) 
     updated = book.apply_review_override(0, "front_straight", "c2", "pass")
     assert updated.total_deduction_points == 5.0
     assert updated.combined_percent == 95
+
+
+def test_r2_p1_5_readonly_restore_close_flush_true_zero_disk_writes(tmp_path: Path) -> None:
+    """只读恢复历史台账初始 is_dirty=False，close(flush=True) 零写盘；真实改写后才落盘。"""
+    import os
+    import time
+
+    run_dir = tmp_path / "exam_20261201_080000"
+    xlsx_path = run_dir / "成绩汇总.xlsx"
+    snap_path = run_dir / EXAM_SESSION_FILENAME
+    cands = [ExamCandidate(1, "S001", "甲"), ExamCandidate(2, "S002", "乙")]
+
+    seed_book = ExamScorebook(
+        path=xlsx_path,
+        run_dir=run_dir,
+        run_id="20261201_080000",
+        created_at="2020-01-01T00:00:00+08:00",
+    )
+    seed_book.load_candidates(cands)
+    seed_book.update_row(
+        seed_book.rows[0], status="completed", combined_percent=88, combined_score=0.88
+    )
+    seed_book.flush()
+    seed_book.close()
+
+    snap_payload = json.loads(snap_path.read_text(encoding="utf-8"))
+    snap_payload["updated_at"] = "2020-01-01T00:00:00+08:00"
+    snap_path.write_text(json.dumps(snap_payload, ensure_ascii=False, indent=2), encoding="utf-8")
+
+    fixed_ts = 1_577_836_800.0
+    os.utime(xlsx_path, (fixed_ts, fixed_ts))
+    os.utime(snap_path, (fixed_ts, fixed_ts))
+    xlsx_before = xlsx_path.read_bytes()
+    snap_before = snap_path.read_bytes()
+    xlsx_mtime_before = xlsx_path.stat().st_mtime_ns
+    snap_mtime_before = snap_path.stat().st_mtime_ns
+
+    # 1. load_exam_session -> 只读挂载 -> 经过一次唤醒窗口与 only_if_dirty flush -> close(flush=True) 均零改写
+    loaded = load_exam_session(run_dir)
+    assert loaded.scorebook.is_dirty is False
+    loaded.scorebook.flush(only_if_dirty=True)
+    time.sleep(0.05)
+    loaded.scorebook.close(flush=True)
+    loaded.scorebook.flush()  # 已关闭且未脏：亦不得写盘
+
+    assert xlsx_path.read_bytes() == xlsx_before
+    assert snap_path.read_bytes() == snap_before
+    assert xlsx_path.stat().st_mtime_ns == xlsx_mtime_before
+    assert snap_path.stat().st_mtime_ns == snap_mtime_before
+
+    # 2. restore_rows 即使在曾脏台账上调用也必须清零脏标记，close(flush=True) 不写盘
+    reused = ExamScorebook(path=xlsx_path, run_dir=run_dir, run_id="20261201_080000")
+    reused.load_candidates(cands)
+    assert reused.is_dirty is True
+    reused.restore_rows(loaded.scorebook.rows, roster=cands, run_id="20261201_080000")
+    assert reused.is_dirty is False
+    reused.close(flush=True)
+    assert xlsx_path.stat().st_mtime_ns == xlsx_mtime_before
+    assert snap_path.stat().st_mtime_ns == snap_mtime_before
+
+    # 3. 真实修改后 is_dirty=True，close(flush=True) 必须正常终刷落盘
+    dirty_loaded = load_exam_session(run_dir)
+    dirty_loaded.scorebook.update_row(
+        dirty_loaded.scorebook.rows[1],
+        status="completed",
+        combined_percent=93,
+        combined_score=0.93,
+    )
+    assert dirty_loaded.scorebook.is_dirty is True
+    dirty_loaded.scorebook.close(flush=True)
+    assert dirty_loaded.scorebook.is_dirty is False
+    reloaded = load_exam_session(run_dir)
+    assert reloaded.scorebook.rows[1].combined_percent == 93
+    reloaded.scorebook.close()
+
+
+def test_r2_p1_7_row_from_dict_and_session_json_reject_out_of_range_scores(tmp_path: Path) -> None:
+    """row_from_dict 与 exam_session.json 加载必须拒收越界分数并置空记告警。"""
+    from core.workflows.exam.records import row_from_dict
+
+    warnings: list[str] = []
+    bad_row = row_from_dict(
+        {
+            "candidate": {"order": 1, "student_id": "S001", "name": "甲"},
+            "status": "completed",
+            "combined_score": 5.0,
+            "combined_percent": 999,
+            "front_score": 1.5,
+            "side_score": -0.2,
+            "similarity_score": 2.0,
+            "rule_score": -1.0,
+            "action_scores": {"": 0.9, "前手直拳": 0.85, "越界": 5.0, "负数": -0.1},
+            "exam_scoring": {"combined_score": 5.0, "combined_percent": 999},
+        },
+        warnings=warnings,
+    )
+    assert bad_row.combined_score is None
+    assert bad_row.combined_percent is None
+    assert bad_row.front_score is None
+    assert bad_row.side_score is None
+    assert bad_row.similarity_score is None
+    assert bad_row.rule_score is None
+    assert bad_row.action_scores == {"前手直拳": 0.85}
+    assert bad_row.exam_scoring is not None
+    assert bad_row.exam_scoring["combined_score"] is None
+    assert bad_row.exam_scoring["combined_percent"] is None
+    assert len(warnings) >= 2 and len(bad_row.warnings) >= 2
+
+    # exam_session.json 写入越界分数 (5.0 / 999 与 -0.5 / -50) 时，load_exam_session 同样拒收置空并告警
+    run_dir = tmp_path / "exam_bad_bounds"
+    run_dir.mkdir(parents=True)
+    (run_dir / EXAM_SESSION_FILENAME).write_text(
+        json.dumps(
+            {
+                "schemaVersion": 1,
+                "run_id": "bad_bounds",
+                "phase": "completed",
+                "roster": [
+                    {"order": 1, "student_id": "S1", "name": "甲"},
+                    {"order": 2, "student_id": "S2", "name": "乙"},
+                ],
+                "rows": [
+                    {
+                        "candidate": {"order": 1, "student_id": "S1", "name": "甲"},
+                        "status": "completed",
+                        "combined_score": 5.0,
+                        "combined_percent": 999,
+                    },
+                    {
+                        "candidate": {"order": 2, "student_id": "S2", "name": "乙"},
+                        "status": "completed",
+                        "combined_score": -0.5,
+                        "combined_percent": -50,
+                    },
+                ],
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+    loaded = load_exam_session(run_dir)
+    for row in loaded.scorebook.rows:
+        assert row.combined_score is None
+        assert row.combined_percent is None
+    assert len(loaded.warnings) >= 4
+    loaded.scorebook.close()

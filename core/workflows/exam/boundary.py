@@ -89,6 +89,57 @@ def parse_finite_int(
     return num
 
 
+def parse_unit_score(value: Any) -> float | None:
+    """将外部单位制分数解析为 ``[0.0, 1.0]`` 有限浮点数。"""
+    return parse_finite_float(value, min_val=0.0, max_val=1.0)
+
+
+def parse_exam_score_pair(
+    raw_score: Any,
+    raw_percent: Any,
+    *,
+    label: str,
+    warnings: list[str] | None = None,
+) -> tuple[float | None, int | None]:
+    """按 ``[0.0, 1.0]`` 与 ``[0, 100]`` 域边界解析综合分与百分制分，越界或非法值置空并记告警。"""
+    comb = parse_unit_score(raw_score)
+    pct = parse_finite_int(raw_percent, min_val=0, max_val=100)
+    if raw_score is not None and comb is None and warnings is not None:
+        warnings.append(f"{label} combined_score 无效或越界（{raw_score!r}），已忽略")
+    if raw_percent is not None and pct is None and warnings is not None:
+        warnings.append(f"{label} combined_percent 无效或越界（{raw_percent!r}），已忽略")
+    return comb, pct
+
+
+def extract_action_scores(
+    raw_actions: Any,
+    *,
+    action_labels: Mapping[str, str] | None = None,
+    score_key: str = "score",
+) -> dict[str, float]:
+    """提取 ``[0.0, 1.0]`` 动作子分映射，过滤空动作键与无效分值。"""
+    out: dict[str, float] = {}
+    if isinstance(raw_actions, Mapping):
+        for k, v in raw_actions.items():
+            key = str(k).strip()
+            score_val = parse_unit_score(v)
+            if key and score_val is not None:
+                out[key] = score_val
+        return out
+    for item in safe_seq(raw_actions):
+        if not isinstance(item, Mapping):
+            continue
+        if action_labels is not None:
+            act_id = str(item.get("action") or "")
+            label = str(item.get("action_label") or action_labels.get(act_id, "")).strip()
+        else:
+            label = str(item.get("name") or "").strip()
+        score_val = parse_unit_score(item.get(score_key))
+        if label and score_val is not None:
+            out[label] = score_val
+    return out
+
+
 def safe_seq(value: Any) -> list[Any]:
     """仅解包真实列表/元组/非字符串序列；拒绝裸字符串、字节串、映射与标量。"""
     if isinstance(value, Sequence) and not isinstance(value, (str, bytes, bytearray, Mapping)):

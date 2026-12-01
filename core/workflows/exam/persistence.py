@@ -14,8 +14,11 @@ from typing import Any
 from core.evaluation import ACTIONS, ExamScoringConfig, recalculate_exam_scores
 from core.media.segment_layout import SegmentLayout
 from core.workflows.exam.boundary import (
+    extract_action_scores,
+    parse_exam_score_pair,
     parse_finite_float,
     parse_finite_int,
+    parse_unit_score,
     relocate_exam_segment_dir,
     relocate_exam_video_path,
     safe_seq,
@@ -139,9 +142,9 @@ def _locate_result_json(row: ExamResultRow, run_dir: Path) -> Path | None:
 
 
 def _reapply_saved_reviews(row: ExamResultRow, scoring_dict: dict[str, Any]) -> dict[str, Any]:
-    if not row.reviews:
-        return scoring_dict
     actions = safe_seq(scoring_dict.get("actions"))
+    if not row.reviews or not actions:
+        return scoring_dict
     sim_w = parse_finite_float(scoring_dict.get("similarity_weight"), min_val=0.0)
     rule_w = parse_finite_float(scoring_dict.get("rule_weight"), min_val=0.0)
     def_ded = parse_finite_float(scoring_dict.get("default_deduction"), min_val=0.0, max_val=100.0)
@@ -161,51 +164,68 @@ def _reapply_saved_reviews(row: ExamResultRow, scoring_dict: dict[str, Any]) -> 
     return updated
 
 
-def _apply_completed_result_json(row: ExamResultRow, result: Mapping[str, Any]) -> None:
+def _apply_completed_result_json(
+    row: ExamResultRow,
+    result: Mapping[str, Any],
+    *,
+    warnings: list[str] | None = None,
+) -> None:
+    tag = f"片段 {row.segment_id or row.row_id} result.json"
     raw_es = result.get("exam_scoring")
     if isinstance(raw_es, Mapping):
         scoring_dict = _reapply_saved_reviews(row, deepcopy(dict(raw_es)))
+        comb, pct = parse_exam_score_pair(
+            scoring_dict.get("combined_score"),
+            scoring_dict.get("combined_percent"),
+            label=tag,
+            warnings=warnings,
+        )
+        if comb is None and pct is None:
+            if warnings is not None:
+                warnings.append(f"{tag} 缺少有效的综合成绩，已拒绝改写为 completed")
+            return
+        comb = float(pct) / 100.0 if comb is None and pct is not None else comb
+        pct = int(round(comb * 100.0)) if pct is None and comb is not None else pct
+        scoring_dict["combined_score"] = comb
+        scoring_dict["combined_percent"] = pct
         row.exam_scoring = scoring_dict
         row.scoring_mode = str(scoring_dict.get("scoring_mode") or "")
-        row.similarity_score = parse_finite_float(scoring_dict.get("similarity_score"))
-        row.rule_score = parse_finite_float(scoring_dict.get("rule_score"))
-        row.combined_score = parse_finite_float(scoring_dict.get("combined_score")) or 0.0
-        pct = parse_finite_int(scoring_dict.get("combined_percent"), min_val=0, max_val=100)
-        row.combined_percent = pct if pct is not None else int(round(row.combined_score * 100.0))
-        row.violation_count = parse_finite_int(scoring_dict.get("violation_count"), min_val=0) or 0
-        row.pass_count = parse_finite_int(scoring_dict.get("pass_count"), min_val=0) or 0
-        row.unable_count = parse_finite_int(scoring_dict.get("unable_count"), min_val=0) or 0
-        row.needs_review_count = (
-            parse_finite_int(scoring_dict.get("needs_review_count"), min_val=0) or 0
-        )
+        row.similarity_score = parse_unit_score(scoring_dict.get("similarity_score"))
+        row.rule_score = parse_unit_score(scoring_dict.get("rule_score"))
+        row.combined_score, row.combined_percent = comb, pct
+        for attr in ("violation_count", "pass_count", "unable_count", "needs_review_count"):
+            setattr(row, attr, parse_finite_int(scoring_dict.get(attr), min_val=0) or 0)
         row.total_deduction_points = (
             parse_finite_float(scoring_dict.get("total_deduction_points"), min_val=0.0) or 0.0
         )
-        row.action_scores = {
-            str(a.get("action_label") or ACTIONS.get(str(a.get("action") or ""), "")): score_val
-            for a in safe_seq(scoring_dict.get("actions"))
-            if isinstance(a, Mapping)
-            and (score_val := parse_finite_float(a.get("final_score"))) is not None
-        }
+        row.action_scores = extract_action_scores(
+            scoring_dict.get("actions"), action_labels=ACTIONS, score_key="final_score"
+        )
     else:
-        pct = parse_finite_int(result.get("combined_percent"), min_val=0, max_val=100)
+        comb, pct = parse_exam_score_pair(
+            result.get("combined_score"),
+            result.get("combined_percent"),
+            label=tag,
+            warnings=warnings,
+        )
+        if comb is None and pct is None:
+            if warnings is not None:
+                warnings.append(f"{tag} 缺少有效的综合成绩，已拒绝改写为 completed")
+            return
         if pct is not None:
             row.combined_percent = pct
-        comb = parse_finite_float(result.get("combined_score"))
         if comb is not None:
             row.combined_score = comb
-        elif row.combined_percent is not None:
-            row.combined_score = float(row.combined_percent) / 100.0
+        elif pct is not None:
+            row.combined_score = float(pct) / 100.0
         if not row.action_scores:
-            row.action_scores = {
-                str(d["name"]): parse_finite_float(d.get("score")) or 0.0
-                for d in safe_seq(result.get("action_scores"))
-                if isinstance(d, Mapping) and d.get("name")
-            }
+            row.action_scores = extract_action_scores(
+                result.get("action_scores"), score_key="score"
+            )
     if row.front_score is None:
-        row.front_score = parse_finite_float(result.get("front_score"))
+        row.front_score = parse_unit_score(result.get("front_score"))
     if row.side_score is None:
-        row.side_score = parse_finite_float(result.get("side_score"))
+        row.side_score = parse_unit_score(result.get("side_score"))
     if row.status in {"pending", "recording", "processing"}:
         row.status = "completed"
         row.error_code = None
@@ -241,7 +261,7 @@ def _backfill_row_from_result(
                 if res_status == "completed" and (
                     row.status in {"pending", "recording", "processing"} or row.exam_scoring is None
                 ):
-                    _apply_completed_result_json(row, result)
+                    _apply_completed_result_json(row, result, warnings=warnings)
                 elif res_status in {"failed", "skipped", "cancelled"} and row.status in {
                     "pending",
                     "recording",
@@ -314,7 +334,7 @@ def _parse_roster_and_rows(
     row_parse_failed = not rows_ok
     for raw_r in raw_rows:
         try:
-            row = row_from_dict(raw_r)
+            row = row_from_dict(raw_r, warnings=warnings)
         except (TypeError, ValueError, OverflowError) as exc:
             row_parse_failed = True
             warnings.append(f"成绩行解析失败，已跳过：{exc}")

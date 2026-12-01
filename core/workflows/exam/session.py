@@ -133,6 +133,7 @@ class ExamSession:
         ]
         self.pointer = 0
         self.phase = "ready" if self.rows else "idle"
+        self.run_id = ""
         self.run_active = False
         self._reset_transient_state()
         return []

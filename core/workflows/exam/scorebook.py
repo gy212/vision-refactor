@@ -38,6 +38,9 @@ _logger = logging.getLogger(__name__)
 _WRITERS = TaskGroup("scorebook")
 
 _HARD_TERMINAL = frozenset({"completed", "skipped", "superseded", "cancelled"})
+_POLICY_STATUSES = frozenset(
+    {"completed", "failed", "skipped", "superseded", "processing", "pending"}
+)
 
 
 def _infer_run_dir(
@@ -121,6 +124,12 @@ class ExamScorebook:
         with self._lock:
             return self._write_error
 
+    @property
+    def is_dirty(self) -> bool:
+        """当前是否存在尚未落盘的台账变更。"""
+        with self._lock:
+            return self._dirty or self._generation != self._written_generation
+
     def load_candidates(self, candidates: list[ExamCandidate]) -> None:
         with self._lock:
             self.roster = list(candidates)
@@ -175,6 +184,8 @@ class ExamScorebook:
                 if sid not in seen_sids:
                     seen_sids.add(sid)
                     self._apply_scoring_policy_unlocked(sid)
+            self._dirty = False
+            self._written_generation = self._generation
 
     def reset_interrupted_row(self, row: ExamResultRow) -> None:
         """跨进程续考时重置中断在 ``recording`` / ``processing`` 的行并清理过期片段绑定。"""
@@ -255,14 +266,7 @@ class ExamScorebook:
                 if not hasattr(row, key):
                     raise AttributeError(key)
                 setattr(row, key, value)
-            if row.status in {
-                "completed",
-                "failed",
-                "skipped",
-                "superseded",
-                "processing",
-                "pending",
-            }:
+            if row.status in _POLICY_STATUSES:
                 self._apply_scoring_policy_unlocked(row.candidate.student_id)
             self._mark_dirty_unlocked(
                 force=row.status in {"completed", "failed", "skipped", "superseded", "processing"}
@@ -420,14 +424,17 @@ class ExamScorebook:
                 self._write_error = f"session_write_failed: {exc}"
             raise
 
-    def flush(self, *, timeout: float = 5.0, raise_on_error: bool = False) -> None:
-        """请求立即写盘并等待；``raise_on_error=True`` 时透传 Excel 或场次快照落盘异常。"""
+    def flush(
+        self,
+        *,
+        timeout: float = 5.0,
+        raise_on_error: bool = False,
+        only_if_dirty: bool = False,
+    ) -> None:
+        """请求立即写盘并等待；``only_if_dirty=True`` 时仅在存在未落盘变更时写盘。"""
         with self._lock:
-            if (
-                self.degraded_snapshot
-                and not self._dirty
-                and self._generation == self._written_generation
-            ):
+            has_pending = self._dirty or self._generation != self._written_generation
+            if (only_if_dirty or self.degraded_snapshot or self._closed) and not has_pending:
                 return
             self._dirty = True
             self._last_write = 0.0
@@ -558,15 +565,11 @@ class ExamScorebook:
             self._wake.wait(timeout=0.5)
             self._wake.clear()
             with self._lock:
-                if self._closed and not self._dirty:
+                has_target = self.path is not None or self.run_dir is not None
+                has_pending = self._dirty or self._generation != self._written_generation
+                if self._closed and (not self._dirty or not has_target):
                     return
-                if self.path is None and self.run_dir is None:
-                    if self._closed:
-                        return
-                    continue
-                if not self._dirty and self._generation == self._written_generation:
-                    if self._closed:
-                        return
+                if not has_target or not has_pending:
                     continue
                 now = time.monotonic()
                 if (now - self._last_write) < self._throttle_s and not self._closed and self._dirty:

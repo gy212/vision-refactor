@@ -536,3 +536,130 @@ def test_p1_17_portable_relative_paths_relocate_after_shutil_move(tmp_path) -> N
     )
     loaded_trav = load_exam_session(moved_run)
     assert loaded_trav.scorebook.rows[1].front_video_path == ""
+
+
+def test_r2_p1_7_result_json_rejects_corrupt_empty_out_of_range_and_filters_blank_action(
+    tmp_path: Path,
+) -> None:
+    """损坏/空/越界 result.json 不得伪造 completed 0/500/-50 分；缺失动作名不生成空键，合法 0/100 放行。"""
+    import pytest
+
+    bad_payloads = [
+        (
+            "seg_oops",
+            {"status": "completed", "result": {"exam_scoring": {"combined_score": "oops"}}},
+        ),
+        ("seg_empty", {"status": "completed", "result": {}}),
+        ("seg_over", {"status": "completed", "result": {"exam_scoring": {"combined_score": 5.0}}}),
+        ("seg_neg", {"status": "completed", "result": {"exam_scoring": {"combined_score": -0.5}}}),
+        (
+            "seg_plain_over",
+            {"status": "completed", "result": {"combined_score": 5.0, "combined_percent": 999}},
+        ),
+        (
+            "seg_plain_neg",
+            {"status": "completed", "result": {"combined_score": -0.5, "combined_percent": -50}},
+        ),
+    ]
+    run_dir = tmp_path / "exam_p17_result"
+    run_dir.mkdir()
+    cands = [ExamCandidate(i, f"S{i}", f"生{i}") for i in range(1, len(bad_payloads) + 4)]
+    rows = [
+        ExamResultRow(
+            candidate=cands[idx],
+            status="processing",
+            segment_id=seg_id,
+            segment_dir=str(run_dir / seg_id),
+        )
+        for idx, (seg_id, _) in enumerate(bad_payloads)
+    ]
+    # 第 7~9 项分别覆盖：未知动作/空 action_label 过滤、合法 0 分、合法 100 分
+    extra_segs = [
+        (
+            "seg_blank_act",
+            {
+                "status": "completed",
+                "result": {
+                    "exam_scoring": {
+                        "scoring_mode": "rules_only",
+                        "combined_score": 0.9,
+                        "combined_percent": 90,
+                        "actions": [
+                            {"action": "front_straight", "final_score": 0.9},
+                            {"action": "unknown_act_xyz", "final_score": 0.8},
+                            {"action": "", "action_label": "  ", "final_score": 0.7},
+                        ],
+                    }
+                },
+            },
+        ),
+        (
+            "seg_zero_ok",
+            {
+                "status": "completed",
+                "result": {"exam_scoring": {"combined_score": 0.0, "combined_percent": 0}},
+            },
+        ),
+        (
+            "seg_full_ok",
+            {
+                "status": "completed",
+                "result": {"exam_scoring": {"combined_score": 1.0, "combined_percent": 100}},
+            },
+        ),
+    ]
+    for offset, (seg_id, _) in enumerate(extra_segs):
+        rows.append(
+            ExamResultRow(
+                candidate=cands[len(bad_payloads) + offset],
+                status="processing",
+                segment_id=seg_id,
+                segment_dir=str(run_dir / seg_id),
+            )
+        )
+
+    book = ExamScorebook(path=run_dir / "成绩汇总.xlsx", run_dir=run_dir, run_id="p17_result")
+    book.restore_rows(rows, roster=cands, run_id="p17_result")
+    save_exam_session(run_dir, book, phase="finishing", run_id="p17_result")
+    book.close(flush=False)
+
+    for seg_id, payload in [*bad_payloads, *extra_segs]:
+        seg_dir = run_dir / seg_id
+        seg_dir.mkdir(parents=True)
+        (seg_dir / "result.json").write_text(
+            json.dumps(payload, ensure_ascii=False), encoding="utf-8"
+        )
+
+    loaded = load_exam_session(run_dir)
+    by_seg = {r.segment_id: r for r in loaded.scorebook.rows}
+
+    for seg_id, _ in bad_payloads:
+        r = by_seg[seg_id]
+        assert r.status == "processing"
+        assert r.combined_score is None
+        assert r.combined_percent is None
+        assert r.exam_scoring is None
+        assert any(seg_id in w for w in loaded.warnings)
+
+    r_blank = by_seg["seg_blank_act"]
+    assert r_blank.status == "completed"
+    assert r_blank.combined_score == pytest.approx(0.9)
+    assert r_blank.combined_percent == 90
+    assert "" not in r_blank.action_scores
+    assert r_blank.action_scores == {"前手直拳": pytest.approx(0.9)}
+
+    xlsx_out = tmp_path / "check_headers.xlsx"
+    write_scorebook_xlsx(xlsx_out, [r_blank])
+    wb = load_workbook(xlsx_out)
+    headers = [c.value for c in next(wb["成绩汇总"].iter_rows(min_row=1, max_row=1))]
+    wb.close()
+    assert "分" not in headers
+    assert "前手直拳分" in headers
+
+    assert by_seg["seg_zero_ok"].status == "completed"
+    assert by_seg["seg_zero_ok"].combined_score == 0.0
+    assert by_seg["seg_zero_ok"].combined_percent == 0
+    assert by_seg["seg_full_ok"].status == "completed"
+    assert by_seg["seg_full_ok"].combined_score == 1.0
+    assert by_seg["seg_full_ok"].combined_percent == 100
+    loaded.scorebook.close(flush=False)

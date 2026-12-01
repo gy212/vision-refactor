@@ -19,8 +19,11 @@ from core.evaluation import (
 from core.foundation.atomic_io import atomic_write_json
 from core.foundation.jsonable import to_jsonable
 from core.workflows.exam.boundary import (
+    extract_action_scores,
+    parse_exam_score_pair,
     parse_finite_float,
     parse_finite_int,
+    parse_unit_score,
     portable_exam_path,
     safe_seq,
 )
@@ -102,14 +105,6 @@ class ExamResultRow:
 
 def local_timestamp() -> str:
     return datetime.now().astimezone().isoformat(timespec="seconds")
-
-
-def _opt_float(value: Any) -> float | None:
-    return parse_finite_float(value)
-
-
-def _opt_int(value: Any) -> int | None:
-    return parse_finite_int(value)
 
 
 def _opt_str(value: Any) -> str | None:
@@ -320,8 +315,8 @@ def row_to_dict(row: ExamResultRow, *, run_dir: Path | str | None = None) -> dic
     }
 
 
-def row_from_dict(raw: Mapping[str, Any]) -> ExamResultRow:
-    """从 JSON 字典恢复 ``ExamResultRow``。"""
+def row_from_dict(raw: Mapping[str, Any], *, warnings: list[str] | None = None) -> ExamResultRow:
+    """从 JSON 字典恢复 ``ExamResultRow``，并按域边界校验成绩字段。"""
     if not isinstance(raw, Mapping):
         raise ValueError("row 必须是对象")
     cand_raw = raw.get("candidate")
@@ -330,24 +325,37 @@ def row_from_dict(raw: Mapping[str, Any]) -> ExamResultRow:
     candidate = candidate_from_dict(cand_raw)
     status_raw = str(raw.get("status") or "pending")
     status: RowStatus = status_raw if status_raw in VALID_ROW_STATUSES else "pending"  # type: ignore[assignment]
-    raw_actions = raw.get("action_scores")
-    action_scores = (
-        {
-            str(k): parsed
-            for k, v in raw_actions.items()
-            if (parsed := parse_finite_float(v)) is not None
-        }
-        if isinstance(raw_actions, Mapping)
-        else {}
-    )
+    action_scores = extract_action_scores(raw.get("action_scores"))
     raw_scoring = raw.get("exam_scoring")
     exam_scoring = deepcopy(dict(raw_scoring)) if isinstance(raw_scoring, Mapping) else None
     es = exam_scoring or {}
     scoring_mode = str(raw.get("scoring_mode") or es.get("scoring_mode") or "")
-    sim_score = _opt_float(raw.get("similarity_score", es.get("similarity_score")))
-    rule_score = _opt_float(raw.get("rule_score", es.get("rule_score")))
-    combined_score = _opt_float(raw.get("combined_score", es.get("combined_score")))
-    combined_percent = _opt_int(raw.get("combined_percent", es.get("combined_percent")))
+    sim_score = parse_unit_score(raw.get("similarity_score", es.get("similarity_score")))
+    rule_score = parse_unit_score(raw.get("rule_score", es.get("rule_score")))
+    row_warnings = [str(w) for w in safe_seq(raw.get("warnings"))]
+    field_warnings: list[str] = []
+    combined_score, combined_percent = parse_exam_score_pair(
+        raw.get("combined_score", es.get("combined_score")),
+        raw.get("combined_percent", es.get("combined_percent")),
+        label=f"成绩行 {candidate.student_id}",
+        warnings=field_warnings,
+    )
+    if exam_scoring is not None:
+        if (
+            "combined_score" in exam_scoring
+            and parse_unit_score(exam_scoring["combined_score"]) is None
+        ):
+            exam_scoring["combined_score"] = None
+        if (
+            "combined_percent" in exam_scoring
+            and parse_finite_int(exam_scoring["combined_percent"], min_val=0, max_val=100) is None
+        ):
+            exam_scoring["combined_percent"] = None
+    for msg in field_warnings:
+        if warnings is not None:
+            warnings.append(msg)
+        if msg not in row_warnings:
+            row_warnings.append(msg)
     attempt_index = parse_finite_int(raw.get("attempt_index"), min_val=1) or 1
     viol_cnt = parse_finite_int(raw.get("violation_count", es.get("violation_count")), min_val=0)
     pass_cnt = parse_finite_int(raw.get("pass_count", es.get("pass_count")), min_val=0)
@@ -363,13 +371,13 @@ def row_from_dict(raw: Mapping[str, Any]) -> ExamResultRow:
         status=status,
         segment_id=_opt_str(raw.get("segment_id")),
         segment_dir=_opt_str(raw.get("segment_dir")),
-        front_score=_opt_float(raw.get("front_score")),
-        side_score=_opt_float(raw.get("side_score")),
+        front_score=parse_unit_score(raw.get("front_score")),
+        side_score=parse_unit_score(raw.get("side_score")),
         combined_score=combined_score,
         combined_percent=combined_percent,
         error_code=_opt_str(raw.get("error_code")),
         error_message=_opt_str(raw.get("error_message")),
-        warnings=[str(w) for w in safe_seq(raw.get("warnings"))],
+        warnings=row_warnings,
         action_scores=action_scores,
         called_at=_opt_str(raw.get("called_at")),
         record_started_at=_opt_str(raw.get("record_started_at")),
