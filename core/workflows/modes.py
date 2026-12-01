@@ -13,6 +13,7 @@ from pathlib import Path
 from types import MappingProxyType
 from typing import Any, Literal, TypeVar
 
+from core.evaluation import ExamScoringConfig, validate_exam_scoring_config
 from core.pose import missing_model_message
 from core.recording import validate_auto_compare_template_lists
 
@@ -45,6 +46,8 @@ class PreflightContext:
     model_installed: Callable[[str], bool] = lambda _key: True
     identity_error: str | None = None
     cameras_error: str | None = None
+    exam_config: ExamScoringConfig | None = None
+    auto_start_dual: bool = False
 
 
 def _no_preflight(_ctx: PreflightContext) -> list[str]:
@@ -55,9 +58,13 @@ def _no_preflight(_ctx: PreflightContext) -> list[str]:
 class SessionRequirements:
     cameras: Literal["any", "dual"]
     fmt: CaptureFormat
-    overrides: Mapping[str, Any] = field(default_factory=lambda: MappingProxyType({}))  # 锁定的会话参数
+    overrides: Mapping[str, Any] = field(
+        default_factory=lambda: MappingProxyType({})
+    )  # 锁定的会话参数
     segment_auto_compare: bool | None = None  # None 表示跟随用户开关
-    preflight: Callable[[PreflightContext], list[str]] = _no_preflight  # 返回不满足的条件（按检查顺序）
+    preflight: Callable[[PreflightContext], list[str]] = (
+        _no_preflight  # 返回不满足的条件（按检查顺序）
+    )
 
 
 @dataclass(frozen=True)
@@ -67,24 +74,35 @@ class Mode:
 
 
 def exam_preflight(ctx: PreflightContext) -> list[str]:
-    """开考条件：双摄会话已就绪、骨架关、模板池至少一侧可用、heavy 与 lite 模型已安装。"""
-    if not ctx.dual_active:
-        return ["请先选择双摄像头并点击「开始」进入双摄会话。"]
-    if not ctx.recording_ready:
-        return ["双摄尚未就绪，请稍候再试。"]
+    """开考条件：双摄已就绪（或开启自动拉起时正侧摄像头已选）、骨架关、模板或评分配置有效、heavy 与 lite 模型已安装。"""
     problems: list[str] = []
+    if ctx.auto_start_dual:
+        if ctx.cameras_error:
+            problems.append(ctx.cameras_error)
+        if ctx.dual_active and not ctx.recording_ready:
+            problems.append("双摄尚未就绪，请稍候再试。")
+    else:
+        if not ctx.dual_active:
+            return ["请先选择双摄像头并点击「开始」进入双摄会话。"]
+        if not ctx.recording_ready:
+            return ["双摄尚未就绪，请稍候再试。"]
     # 骨架会话跳过站位检测，首位会永久卡在 wait_enter
     if ctx.skeleton_on:
         problems.append(
             "考试模式不支持「开启骨架」会话（占用检测会被跳过）。请取消骨架后重新「开始」双摄，再开考。"
         )
-    # 多模板池：正对正、侧对侧，至少一侧非空且模板可用（heavy+pose33_v3）即可开考。
-    try:
-        validate_auto_compare_template_lists(list(ctx.front_templates), list(ctx.side_templates))
-    except Exception as exc:
-        problems.append(
-            f"正/侧模板池不可用（须至少一侧含可用 heavy+pose33_v3 模板，请在主界面录制区添加）：{exc}"
-        )
+    if ctx.exam_config is not None:
+        problems.extend(validate_exam_scoring_config(ctx.exam_config))
+    else:
+        # 多模板池：正对正、侧对侧，至少一侧非空且模板可用（heavy+pose33_v3）即可开考。
+        try:
+            validate_auto_compare_template_lists(
+                list(ctx.front_templates), list(ctx.side_templates)
+            )
+        except Exception as exc:
+            problems.append(
+                f"正/侧模板池不可用（须至少一侧含可用 heavy+pose33_v3 模板，请在主界面录制区添加）：{exc}"
+            )
     if not ctx.model_installed("pose_heavy"):
         problems.append(missing_model_message("exam_heavy"))
     if not ctx.model_installed("pose_lite"):
@@ -120,7 +138,12 @@ PRACTICE = Mode(
         cameras="dual",
         fmt=CAPTURE_FORMAT,
         overrides=MappingProxyType(
-            {"record_skeleton": False, "enable_hands": False, "online_match_enabled": False, "auto_compare": False}
+            {
+                "record_skeleton": False,
+                "enable_hands": False,
+                "online_match_enabled": False,
+                "auto_compare": False,
+            }
         ),
         segment_auto_compare=False,
         preflight=practice_preflight,

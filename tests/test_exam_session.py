@@ -8,10 +8,7 @@ from core.workflows import ExamSession, ExamSessionConfig
 
 
 def _cands(n: int = 2) -> list[ExamCandidate]:
-    return [
-        ExamCandidate(i + 1, f"S{i+1}", f"名{i+1}")
-        for i in range(n)
-    ]
+    return [ExamCandidate(i + 1, f"S{i + 1}", f"名{i + 1}") for i in range(n)]
 
 
 def _kinds(cmds) -> list[str]:
@@ -34,9 +31,7 @@ def test_happy_path_two_students() -> None:
     cmds = s.handle("enter_stable", now=2.0)
     assert s.phase == "recording"
     assert "BEGIN_SEGMENT" in _kinds(cmds)
-    assert not any(
-        c.kind == "UPDATE_ROW" and c.payload.get("status") == "recording" for c in cmds
-    )
+    assert not any(c.kind == "UPDATE_ROW" and c.payload.get("status") == "recording" for c in cmds)
 
     cmds = s.handle("empty_stable", now=10.0)
     assert s.phase == "finishing"
@@ -221,14 +216,14 @@ def test_presence_samples_captured_before_arming_or_pause_are_ignored() -> None:
     s = ExamSession(ExamSessionConfig(post_call_guard_s=1.0))
     s.load_roster(_cands(1))
     s.handle("start_exam", now=0.0)
-    s.handle("tick", now=1.0)                       # 守护结束，从 1.0 起等进场
+    s.handle("tick", now=1.0)  # 守护结束，从 1.0 起等进场
     assert s.phase == "wait_enter"
-    for t in (0.2, 0.5, 0.95):                      # 守护期间采到的帧
+    for t in (0.2, 0.5, 0.95):  # 守护期间采到的帧
         assert s.handle("presence", present=True, now=t) == []
     assert s.handle("presence", present=True, now=1.1) == []
     s.handle("pause", now=1.5)
     s.handle("resume", now=3.0)
-    for t in (1.4, 2.0, 2.9):                       # 暂停前与暂停期间采到的帧
+    for t in (1.4, 2.0, 2.9):  # 暂停前与暂停期间采到的帧
         assert s.handle("presence", present=True, now=t) == []
     assert s.handle("presence", present=True, now=3.1) == []
     cmds = s.handle("presence", present=True, now=3.95)
@@ -240,7 +235,7 @@ def _to_recording(s: ExamSession) -> None:
     s.handle("start_exam", now=0.0, run_id="r1")
     s.handle("call_guard_elapsed", now=2.0)
     cmds = s.handle("enter_stable", now=3.0)
-    assert _kinds(cmds) == ["BEGIN_SEGMENT"]                  # "考试开始"等两路写出首帧后才播报（D-27）
+    assert _kinds(cmds) == ["BEGIN_SEGMENT"]  # "考试开始"等两路写出首帧后才播报（D-27）
 
 
 def test_exam_announces_start_after_confirmation_and_pause_pauses_recording() -> None:
@@ -265,8 +260,10 @@ def test_exam_announces_start_after_confirmation_and_pause_pauses_recording() ->
 def test_exam_confirmation_or_failure_arriving_while_paused() -> None:
     s = ExamSession()
     _to_recording(s)
-    s.handle("pause", now=3.1)                                # 确认到达前暂停
-    cmds = s.handle("record_started", now=3.3, segment=SimpleNamespace(segment_id="seg1", directory=None))
+    s.handle("pause", now=3.1)  # 确认到达前暂停
+    cmds = s.handle(
+        "record_started", now=3.3, segment=SimpleNamespace(segment_id="seg1", directory=None)
+    )
     assert "BIND_SEGMENT_PENDING" in _kinds(cmds) and s.phase == "paused"
     s = ExamSession()
     _to_recording(s)
@@ -276,3 +273,47 @@ def test_exam_confirmation_or_failure_arriving_while_paused() -> None:
     assert s.phase == "paused" and s.paused_from == "wait_enter"
     assert _kinds(s.handle("resume", now=6.0)) == ["ARM_OCCUPANCY"]
     assert s.phase == "wait_enter"
+
+
+def test_exam_session_resumes_from_loaded_session_and_resets_interrupted_recording(
+    tmp_path: Path,
+) -> None:
+    """断点续考：保留已完成考生成绩/尝试序号/run_id，把中断时处于 recording 的行重置为 pending 并续考。"""
+    from core.evaluation import ExamScoringConfig
+    from core.workflows import (
+        ExamScorebook,
+        ScorebookRegistry,
+        load_exam_session,
+        save_exam_session,
+    )
+
+    cfg = ExamScoringConfig(actions=("front_straight",), scoring_mode="rules_only")
+    run_dir = tmp_path / "exam_20261201_140000"
+    book = ExamScorebook(
+        path=run_dir / "成绩汇总.xlsx", run_dir=run_dir, exam_config=cfg, run_id="20261201_140000"
+    )
+    book.load_candidates(_cands(3))
+    book.update_row(book.rows[0], status="completed", combined_percent=88, combined_score=0.88)
+    book.update_row(book.rows[1], status="recording")
+    save_exam_session(run_dir, book, phase="recording")
+    book.close()
+
+    loaded = load_exam_session(run_dir)
+    assert loaded.can_resume is True
+    assert [c.student_id for c in loaded.pending_queue] == ["S2", "S3"]
+
+    resumed = ExamSession.resume(
+        loaded, config=ExamSessionConfig(post_call_guard_s=0.0, inter_student_gap_s=0.0)
+    )
+    assert resumed.phase == "ready"
+    assert resumed.run_id == "20261201_140000"
+    assert resumed.pointer == 1
+    assert resumed.rows[0].status == "completed" and resumed.rows[0].combined_percent == 88
+    assert resumed.rows[1].status == "pending"
+
+    registry = ScorebookRegistry()
+    registry.mount(loaded.scorebook)
+    cmds = resumed.handle("start_exam", now=0.0)
+    assert any("名2" in str(c.payload.get("text") or "") for c in cmds if c.kind == "ANNOUNCE")
+    assert resumed.run_id == "20261201_140000"
+    registry.close_all()

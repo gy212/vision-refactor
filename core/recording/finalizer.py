@@ -22,6 +22,7 @@ from pathlib import Path
 from typing import Any
 
 from core.foundation.atomic_io import atomic_write_json
+from core.foundation.jsonable import to_jsonable
 from core.foundation.tasks import Cancelled, CancelToken, TaskGroup
 from core.media.segment_layout import SegmentLayout
 from core.recording.segment_types import FinishedSegment
@@ -53,6 +54,9 @@ class ResultSpec:
     front_template: Path = Path("")
     side_template: Path = Path("")
     exam: Mapping[str, Any] | None = None
+    exam_config: Mapping[str, Any] | None = None
+    front_templates: tuple[Path, ...] = ()
+    side_templates: tuple[Path, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -81,6 +85,11 @@ class SegmentUpdate:
     side_video: Path | None = None
     # 考试片段所属的场次（按它回填台账）；非考试片段为 None
     exam_run_id: str | None = None
+    exam_scoring: Mapping[str, Any] | None = None
+    rule_checks: Any = None
+    rule_error: str | None = None
+    front_video_path: str = ""
+    side_video_path: str = ""
 
 
 UpdateCallback = Callable[[SegmentUpdate], None]
@@ -354,7 +363,24 @@ class SegmentFinalizer:
             if note not in warnings:
                 warnings.append(str(note))
         exam = dict(spec.exam or {})
-        has_exam = any(exam.get(key) is not None for key in _EXAM_KEYS) or bool(ctx.notes)
+        has_exam = (
+            any(exam.get(key) is not None for key in _EXAM_KEYS)
+            or bool(ctx.notes)
+            or spec.exam_config is not None
+        )
+        exam_payload: dict[str, Any] | None = None
+        if has_exam:
+            exam_payload = {key: exam.get(key) for key in _EXAM_KEYS}
+            if spec.exam_config is not None:
+                exam_payload["exam_config"] = to_jsonable(spec.exam_config)
+        front_tpl_path = _resolve_template_path(spec.front_template, spec.front_templates)
+        side_tpl_path = _resolve_template_path(spec.side_template, spec.side_templates)
+        result_out = dict(result) if result is not None else None
+        if result_out is not None and (
+            spec.exam_config is not None or "exam_scoring" in result_out
+        ):
+            result_out.setdefault("front_video_path", str(ctx.video("front")))
+            result_out.setdefault("side_video_path", str(ctx.video("side")))
         return {
             "schema_version": 1,
             "status": status,
@@ -365,12 +391,12 @@ class SegmentFinalizer:
             "auto_compare": bool(spec.auto_compare),
             "front_video_path": str(ctx.video("front")),
             "side_video_path": str(ctx.video("side")),
-            "front_template_path": str(spec.front_template),
-            "side_template_path": str(spec.side_template),
+            "front_template_path": front_tpl_path,
+            "side_template_path": side_tpl_path,
             "warnings": warnings,
-            "result": result,
+            "result": result_out,
             "error": None if error_code is None else {"code": error_code, "message": message},
-            "exam": {key: exam.get(key) for key in _EXAM_KEYS} if has_exam else None,
+            "exam": exam_payload,
         }
 
     def _publish(
@@ -465,11 +491,18 @@ class SegmentFinalizer:
             _logger.warning("录后处理进度订阅回调执行失败：%s", update.segment_id, exc_info=True)
 
 
+def _resolve_template_path(single: Path, pool: tuple[Path, ...]) -> str:
+    if pool and single == Path(""):
+        return str(pool[0])
+    return str(single)
+
+
 def _update_from_payload(payload: dict[str, Any], message: str) -> SegmentUpdate:
     result = payload.get("result") or {}
     error = payload.get("error") or {}
-    front_raw = payload.get("front_video_path")
-    side_raw = payload.get("side_video_path")
+    front_raw = result.get("front_video_path") or payload.get("front_video_path")
+    side_raw = result.get("side_video_path") or payload.get("side_video_path")
+    raw_rule_error = result.get("rule_error")
     return SegmentUpdate(
         segment_id=str(payload["segment_id"]),
         status=payload["status"],
@@ -482,4 +515,9 @@ def _update_from_payload(payload: dict[str, Any], message: str) -> SegmentUpdate
         front_video=Path(str(front_raw)) if front_raw else None,
         side_video=Path(str(side_raw)) if side_raw else None,
         exam_run_id=(payload.get("exam") or {}).get("exam_run_id"),
+        exam_scoring=result.get("exam_scoring"),
+        rule_checks=result.get("rule_checks"),
+        rule_error=str(raw_rule_error) if raw_rule_error else None,
+        front_video_path=str(front_raw or ""),
+        side_video_path=str(side_raw or ""),
     )
