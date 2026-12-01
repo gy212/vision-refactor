@@ -129,6 +129,8 @@ def parse_deduction_value(
         raise ValueError(f"{field_name}格式无效，请输入大于或等于 0 的数字") from exc
     if not math.isfinite(numeric) or numeric < 0.0:
         raise ValueError(f"{field_name}必须大于或等于 0")
+    if numeric > 100.0:
+        raise ValueError(f"{field_name}必须在 0～100 之间")
     return 0.0 if numeric == 0.0 else numeric
 
 

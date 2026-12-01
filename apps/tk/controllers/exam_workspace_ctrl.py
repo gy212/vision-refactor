@@ -75,6 +75,7 @@ class ExamWorkspaceController:
         )
 
     def _load_initial_state(self, *, restore: bool) -> None:
+        self.panel.reset_workspace()
         cfg = self.setup.load_config()
         timing = self.setup.load_timing()
         self.exam.apply_timing_config(timing)

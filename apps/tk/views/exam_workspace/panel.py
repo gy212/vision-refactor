@@ -249,6 +249,21 @@ class ExamWorkspacePanel:
     ) -> None:
         self.setup.set_rules_summary(disabled_ids, default_deduction, rule_deductions)
 
+    def reset_workspace(self) -> None:
+        """重新进入内嵌工作台时清空前次会话残留行、台账态、状态栏与编辑态。"""
+        self.close_dialogs()
+        self._phase = "idle"
+        self._has_roster = False
+        self._has_scorebook = False
+        self._can_resume = False
+        self._config_locked_override = None
+        self.set_roi_editing(False)
+        self.set_rows([], has_scorebook=False)
+        self.set_status("")
+        self.set_present("站位：—")
+        self.set_announce("播报：—")
+        self.switch_tab("setup")
+
     def get_roi_raw(self) -> tuple[str, str, str, str]:
         return self.setup.get_roi_raw()
 
