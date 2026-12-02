@@ -225,6 +225,7 @@ def compare_dual_templates(
     rule_action: str = "stance",
     rule_stance: str = DEFAULT_STANCE,
     enable_error_analysis: bool = False,
+    is_static: bool = False,
     progress_cb: ProgressCb | None = None,
     stop_evt: Event | None = None,
 ) -> DualCompareResult:
@@ -284,6 +285,7 @@ def compare_dual_templates(
             fps=fps,
             baseline=baseline,
             enable_error_analysis=enable_error_analysis,
+            is_static=is_static,
         )
 
     front = view(pair.front, front_seg)
@@ -340,6 +342,7 @@ def compare_dual_streams(
     rule_action: str = "stance",
     rule_stance: str = DEFAULT_STANCE,
     enable_error_analysis: bool = False,
+    is_static: bool = False,
     progress_cb: ProgressCb | None = None,
     stop_evt: Event | None = None,
     parallel: bool = True,
@@ -395,28 +398,18 @@ def compare_dual_streams(
         )
 
     raise_if_cancelled(stop_evt)
-    front = score_view(
-        seq_f,
-        raw_f,
-        pair.front.features,
-        pair.front.meta,
-        None,
-        fps=fps_f,
+    view_opts = dict(
         baseline=baseline,
         enable_error_analysis=enable_error_analysis,
+        is_static=is_static,
         stop_evt=stop_evt,
+    )
+    front = score_view(
+        seq_f, raw_f, pair.front.features, pair.front.meta, None, fps=fps_f, **view_opts
     )
     raise_if_cancelled(stop_evt)
     side = score_view(
-        seq_s,
-        raw_s,
-        pair.side.features,
-        pair.side.meta,
-        None,
-        fps=fps_s,
-        baseline=baseline,
-        enable_error_analysis=enable_error_analysis,
-        stop_evt=stop_evt,
+        seq_s, raw_s, pair.side.features, pair.side.meta, None, fps=fps_s, **view_opts
     )
     raise_if_cancelled(stop_evt)
     segments = ((0, int(seq_f.shape[0] - 1)), (0, int(seq_s.shape[0] - 1)))

@@ -83,7 +83,7 @@ def measure_rear_foot_overtake_rule(
     ctx: RuleContext,
     scope: str,
 ) -> tuple[np.ndarray, np.ndarray, dict]:
-    """公共后脚超越前脚判定（pad_step 用窗尾中位，step_footwork 用窗内峰值中位）。"""
+    """公共后脚超越前脚判定（pad_step 与 step_footwork 统一在落稳尾窗中位核对，避免途中错判）。"""
     n_frames = len(lm)
     facing = resolve_window_facing(lm, mask, baseline, baseline_mask)
     if facing is None:
@@ -91,8 +91,7 @@ def measure_rear_foot_overtake_rule(
         return empty_result(n_frames)
     is_pad = scope.startswith("pad_step:")
     overtake_max = ctx.params.pad_step_overtake_max if is_pad else ctx.params.step_overtake_max
-    mode = "tail_median" if is_pad else "peak_median"
-    label = "垫步末端后脚越前距离" if is_pad else "跟步后脚越前距离"
+    label = "垫步末端后脚越前距离" if is_pad else "跟步落稳后脚越前距离"
     rear_ankle = sides_for_stance("rear", ctx.stance)[5]
     front_ankle = sides_for_stance("front", ctx.stance)[5]
     bad = np.zeros(n_frames, dtype=bool)
@@ -106,7 +105,7 @@ def measure_rear_foot_overtake_rule(
             front_ankle,
             overtake_max=overtake_max,
             facing=facing,
-            mode=mode,
+            mode="tail_median",
             label=label,
         )
         valid[sub] = valid_seg

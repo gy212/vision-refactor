@@ -741,3 +741,53 @@ def test_batch_run_in_order():
     with pytest.raises(RuntimeError, match="boom-0"):
         run_in_order(list(range(8)), failing_worker, workers=2)
     assert 0 in started and len(started) < 8
+
+
+def test_dual_compare_rules_wires_is_static_for_static_action(tmp_path, monkeypatch):
+    from core.evaluation import DualCompareResult, RepetitionMatch
+
+    front, side = tmp_path / "std_front.mp4", tmp_path / "std_side.mp4"
+    sdir = tmp_path / "students"
+    sdir.mkdir()
+    for p in (front, side, sdir / "a_front.mp4", sdir / "a_side.mp4"):
+        p.write_bytes(b"fake")
+    seen: list[tuple[str, bool, str, bool]] = []
+
+    def fake_tpl(_v, *, pose_variant: str, out_path: Path):
+        Path(out_path).parent.mkdir(parents=True, exist_ok=True)
+        Path(out_path).write_bytes(b"tpl")
+        return Path(out_path)
+
+    def fake_compare(scheme, f_tpl, s_tpl, *videos, **kw):
+        seen.append((scheme.name, kw["enable_rules"], kw["rule_action"], kw["is_static"]))
+        m = (RepetitionMatch(0, 10, 0.1, 0.8),)
+        fields = (Path(f_tpl), Path(s_tpl), Path(videos[0]), "full", 30.0, 0.8, 0.8, 0.8, 80)
+        return DualCompareResult(*fields, m, m, (0, 10), (0, 10))
+
+    monkeypatch.setattr(batch_dual_compare, "create_template_from_video", fake_tpl)
+    monkeypatch.setattr(batch_dual_compare, "compare_dual", fake_compare)
+    base = [
+        "batch_dual_compare.py",
+        "--front",
+        str(front),
+        "--side",
+        str(side),
+        "--student_dir",
+        str(sdir),
+    ]
+    cases = (
+        ["--paired", "--rules", "--rule-action", "stance"],
+        ["--paired", "--rules", "--rule-action", "front_straight"],
+        ["--paired"],
+        ["--rules", "--rule-action", "stance"],
+    )
+    for idx, extra in enumerate(cases):
+        monkeypatch.setattr(sys, "argv", [*base, "--out_dir", str(tmp_path / f"o{idx}"), *extra])
+        batch_dual_compare.main()
+    assert seen == [
+        ("dual_stream", True, "stance", True),
+        ("dual_stream", True, "front_straight", False),
+        ("dual_stream", False, "stance", False),
+        ("dual_template", True, "stance", True),
+        ("dual_template", True, "stance", True),
+    ]

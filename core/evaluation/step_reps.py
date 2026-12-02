@@ -16,10 +16,11 @@ from core.evaluation.motion_events import MotionEvent
 from core.evaluation.motion_input import MotionInput, prepare_motion_input
 from core.evaluation.phase_instances import phase_instance
 from core.evaluation.punch_events import observe_straight, preceding_punch
+from core.evaluation.stance_windows import select_settled_window
 
 EXPECTED_REPETITIONS = 2  # 考试每个动作做 2 次（#32 汇总一）
-STEP_PRE_LEAD_SECONDS = 0.50
-STEP_POST_TAIL_SECONDS = 0.60
+STEP_PRE_LEAD_SECONDS = 0.35
+STEP_POST_TAIL_SECONDS = 0.50
 
 
 def _combination_records(
@@ -61,13 +62,16 @@ def step_footwork_windows(
     repetitions: list[dict],
     times: np.ndarray,
     diagnostics: dict,
+    *,
+    start_bound: int | None = None,
+    end_bound: int | None = None,
 ) -> dict[tuple[str, str], np.ndarray]:
     """为每次上步组合生成共享步法窗口，相邻两次按中点截断并保证帧区间严格不相交。"""
     if not repetitions or len(times) == 0:
         return {}
     last_idx = len(times) - 1
     spans: list[tuple[int, int]] = []
-    for rep in repetitions:
+    for rep_i, rep in enumerate(repetitions):
         start_t = max(float(times[0]), float(rep["start"]) - STEP_PRE_LEAD_SECONDS)
         end_t = min(
             float(times[-1]),
@@ -75,6 +79,10 @@ def step_footwork_windows(
         )
         lo = min(last_idx, max(0, int(np.searchsorted(times, start_t, side="left"))))
         hi = min(last_idx, max(lo, int(np.searchsorted(times, end_t, side="right")) - 1))
+        if rep_i == 0 and start_bound is not None and start_bound < hi:
+            lo = max(lo, int(start_bound))
+        if rep_i == len(repetitions) - 1 and end_bound is not None and end_bound > lo:
+            hi = min(hi, int(end_bound))
         spans.append((lo, hi))
     for idx in range(1, len(spans)):
         prev_lo, prev_hi = spans[idx - 1]
@@ -126,7 +134,9 @@ def step_combo_windows(
     if not stable:
         return {}
     baseline = stable[0]
-    windows = {("stance", "start"): baseline, ("stance", "end"): stable[-1]}
+    settled = select_settled_window(stable)
+    assert settled is not None
+    windows = {("stance", "start"): settled, ("stance", "end"): settled}
     front_seg, rear_seg = motion_segments(action)
     observer = observe_hook if front_seg.endswith("_hook") else observe_straight
     rear = observer(lm, mask, times, torso, baseline, stable, "rear", stance, cfg)
@@ -135,6 +145,19 @@ def step_combo_windows(
     front_events = [event for event in front.events if event.start > baseline[-1]]
     observed = [ActionEvent(rear_seg, event) for event in punches]
     observed += [ActionEvent(front_seg, event) for event in front_events]
+    start_bound: int | None = None
+    end_bound: int | None = None
+    if observed:
+        first_start = min(ev.motion.start for ev in observed)
+        start_win = select_settled_window([ix for ix in stable if int(ix[-1]) < first_start])
+        windows[("stance", "start")] = start_win if start_win is not None else baseline
+        start_bound = int(windows[("stance", "start")][0])
+        after = final_stance_window(observed, stable)
+        if after is not None:
+            windows[("stance", "end")] = after
+            end_bound = int(after[-1])
+        else:
+            windows.pop(("stance", "end"), None)
     windows.update(observed_phase_windows(observed, times, stable, cfg, diagnostics))
     windows.update(
         combo_transition_windows(observed, baseline, times, front_seg, rear_seg, cfg, diagnostics)
@@ -142,7 +165,15 @@ def step_combo_windows(
     diagnostics["repetitions"] = _combination_records(
         punches, front_events, baseline, times, diagnostics["eventDetails"], front_seg, rear_seg
     )
-    windows.update(step_footwork_windows(diagnostics["repetitions"], times, diagnostics))
+    windows.update(
+        step_footwork_windows(
+            diagnostics["repetitions"],
+            times,
+            diagnostics,
+            start_bound=start_bound,
+            end_bound=end_bound,
+        )
+    )
     referenced = {
         record[key]
         for record in diagnostics["repetitions"]
@@ -154,12 +185,6 @@ def step_combo_windows(
         for event in diagnostics["eventDetails"]
         if event["eventId"] not in referenced
     ]
-    if observed:
-        after = final_stance_window(observed, stable)
-        if after is not None:
-            windows[("stance", "end")] = after
-        else:
-            windows.pop(("stance", "end"), None)
     count = len(punches)
     front_label = SEGMENT_LABELS.get(front_seg, "前手拳")
     rear_label = SEGMENT_LABELS.get(rear_seg, "后手拳")

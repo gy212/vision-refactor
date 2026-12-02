@@ -105,7 +105,7 @@ def test_opt1_and_opt2_knee_179_and_guard_elbow_flare_45_shared_thresholds():
     assert PARAMS["stance_knee_max"] == 179.0
     assert KICK_PARAMS["kick_guard_elbow_flare"] == 45.0
     assert FeedbackConfig().kick_guard_elbow_flare == 45.0
-    assert len(catalog_checks("left")) == 149
+    assert len(catalog_checks("left")) == 144
 
     # 优化 ①：179° 阈值统一生效于实战式起止与全部拳法复用段
     cfg = FeedbackConfig()

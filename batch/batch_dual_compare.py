@@ -30,6 +30,7 @@ from core.evaluation import (
     DUAL_STREAM,
     DUAL_TEMPLATE,
     STANCES,
+    is_static_action,
 )
 from core.foundation import outputs_dir, to_jsonable, write_dict_csv
 from core.media import iter_videos
@@ -135,6 +136,7 @@ def _compare_pose33(
     item, paired_mode: bool, front_tpl: Path, side_tpl: Path, args, enable_error_analysis: bool
 ):
     """一个学员的 pose33_v3 正侧比对：paired 用 ``DUAL_STREAM``（正、侧两段视频），否则 ``DUAL_TEMPLATE``（单视频切分）。"""
+    static_action = bool(args.rules) and is_static_action(str(args.rule_action))
     if paired_mode:
         student_id, front_student_video, side_student_video = item
         res = compare_dual(
@@ -148,6 +150,7 @@ def _compare_pose33(
             rule_action=str(args.rule_action),
             rule_stance=str(args.rule_stance),
             enable_error_analysis=enable_error_analysis,
+            is_static=static_action,
         )
         video_label = str(student_id)
         error_video_label = str(student_id)
@@ -168,6 +171,7 @@ def _compare_pose33(
             rule_action=str(args.rule_action),
             rule_stance=str(args.rule_stance),
             enable_error_analysis=enable_error_analysis,
+            is_static=static_action,
         )
         video_label = str(v)
         error_video_label = str(v.name)

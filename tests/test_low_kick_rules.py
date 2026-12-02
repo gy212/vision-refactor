@@ -308,9 +308,9 @@ def test_kick_segment_reuse_and_strategy_isolation():
 
 def test_kick_checks_enabled_across_all_models():
     for action, expected_total in (
-        ("step_front_low_kick", 37),
-        ("front_low_kick", 34),
-        ("rear_low_kick", 35),
+        ("step_front_low_kick", 36),
+        ("front_low_kick", 33),
+        ("rear_low_kick", 34),
     ):
         full_checks = build_checks(action, "left", pose_variant="full")
         assert len(full_checks) == expected_total

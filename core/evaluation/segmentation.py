@@ -5,6 +5,7 @@
 - ``"median_always"``：双模板比对的内联切分，平滑后按中位数二分，总给出两段（可能为 None）；
 - ``"conservative"``：技术指标的切分，只有两段都够长、均值差够大且一高一低时才判"mixed"，否则整段当正面。
 """
+
 from __future__ import annotations
 
 from typing import Literal
@@ -18,7 +19,9 @@ Segment = tuple[int, int]
 SplitMode = Literal["median_always", "conservative"]
 
 
-def _halves(view_scores: np.ndarray, fps: float) -> tuple[np.ndarray, np.ndarray, Segment | None, Segment | None]:
+def _halves(
+    view_scores: np.ndarray, fps: float
+) -> tuple[np.ndarray, np.ndarray, Segment | None, Segment | None]:
     """平滑视角分数，按中位数分成高/低两半，返回 ``(平滑序列, 高半掩码, 最长高段, 最长低段)``。"""
     vs = np.nan_to_num(view_scores.astype(np.float32), nan=0.0, posinf=0.0, neginf=0.0)
     k = int(max(5, min(51, round(float(fps) * 0.5))))
@@ -185,8 +188,10 @@ def select_representative_cycle(features: np.ndarray, fps: float) -> np.ndarray:
     return features[start:end]
 
 
-def active_window(seq: np.ndarray, seg: Segment | None) -> tuple[np.ndarray, int]:
-    """学员序列的匹配窗口：先取分段（None 为整段），再收窄到运动最活跃的区间；返回 ``(窗口, 起始帧)``。"""
+def active_window(
+    seq: np.ndarray, seg: Segment | None, *, is_static: bool = False
+) -> tuple[np.ndarray, int]:
+    """学员序列的匹配窗口：先取分段（None 为整段），动态动作再收窄到运动最活跃的区间；静态定型动作保留全段避免误裁进退场调整。"""
     last = int(seq.shape[0] - 1)
     if seg is None:
         seg_s, seg_e = 0, last
@@ -196,7 +201,7 @@ def active_window(seq: np.ndarray, seg: Segment | None) -> tuple[np.ndarray, int
 
     window = seq[seg_s : seg_e + 1]
     offset = seg_s
-    if window.shape[0] >= 2:  # 静止帧会干扰匹配
+    if not is_static and window.shape[0] >= 2:  # 动态动作剔除静止帧；静态定型动作须保留低能量定型段
         energy = motion_energy(window.reshape(window.shape[0], -1))
         a_s, a_e = find_active_range(energy, pad=10)
         a_s = max(0, min(int(a_s), int(window.shape[0] - 1)))
@@ -212,6 +217,7 @@ def estimate_action_range(
     fps: float = 30.0,
     energy: np.ndarray | None = None,
     smart_crop: bool = False,
+    is_static: bool = False,
     trim_head_s: float = 0.5,
     trim_tail_s: float = 0.8,
     tail_quiet_pct: float = 40.0,
@@ -220,6 +226,7 @@ def estimate_action_range(
 
     默认（``smart_crop=False``）：进场已由 presence_gate 挡干净，头部固定掐 ``trim_head_s``，中段不裁，
     尾部按能量从末尾回扫到最后一次动作（离场后的空场被切掉，强停时尾部仍是动作则不切）。
+    ``is_static=True``（静态定型动作）：不做动态尾部能量裁切，保留低能量定型尾段交给下游姿态静默窗定位。
     ``smart_crop=True``：``find_active_range`` 活跃段 + 时间裁剪（模拟与单测显式开启）。
     """
     warnings: list[str] = []
@@ -227,6 +234,15 @@ def estimate_action_range(
     if n <= 0:
         return 0, 0, ["empty"]
     fps = float(fps or 30.0)
+
+    if is_static:
+        start = min(int(round(trim_head_s * fps)), max(0, n // 4))
+        end = n
+        warnings.append("static_keep_tail")
+        if end - start < max(15, int(0.5 * fps)):
+            start, end = 0, n
+            warnings.append("clip_too_short_use_full")
+        return start, end, warnings
 
     if smart_crop:
         if energy is not None and energy.size >= 5:
@@ -252,13 +268,19 @@ def estimate_action_range(
     start = min(int(round(trim_head_s * fps)), max(0, n // 4))
     end = n
     if energy is not None and energy.size >= 5:
-        e = smooth_1d(np.asarray(energy, dtype=np.float32), max(3, int(round(0.30 * fps))), odd=False, dtype=None)
-        thr = float(np.percentile(e, tail_quiet_pct))
-        active = np.nonzero(e > thr)[0]
-        if active.size:
-            # energy idx → 帧 +1；末动作后留 0.3s 收势余量
-            end = min(n, int(active[-1]) + 2 + int(round(0.3 * fps)))
-            warnings.append(f"tail_scan: end={end} (thr@p{tail_quiet_pct:.0f})")
+        e = smooth_1d(
+            np.asarray(energy, dtype=np.float32),
+            max(3, int(round(0.30 * fps))),
+            odd=False,
+            dtype=None,
+        )
+        if float(np.max(e)) - float(np.min(e)) > 1e-4:
+            thr = float(np.percentile(e, tail_quiet_pct))
+            active = np.nonzero(e > thr)[0]
+            if active.size:
+                # energy idx → 帧 +1；末动作后留 0.3s 收势余量
+                end = min(n, int(active[-1]) + 2 + int(round(0.3 * fps)))
+                warnings.append(f"tail_scan: end={end} (thr@p{tail_quiet_pct:.0f})")
     if end - start < max(15, int(0.5 * fps)):
         start, end = 0, n
         warnings.append("clip_too_short_use_full")
@@ -278,6 +300,10 @@ def estimate_action_range_from_features(
     seq = features.reshape(features.shape[0], -1).astype(np.float32)
     energy = motion_energy(seq)
     return estimate_action_range(
-        features.shape[0], fps=fps, energy=energy, smart_crop=True,
-        trim_head_s=trim_head_s, trim_tail_s=trim_tail_s,
+        features.shape[0],
+        fps=fps,
+        energy=energy,
+        smart_crop=True,
+        trim_head_s=trim_head_s,
+        trim_tail_s=trim_tail_s,
     )

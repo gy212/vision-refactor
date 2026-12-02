@@ -126,10 +126,10 @@ def test_grouped_phases_keep_each_members_views_and_review(monkeypatch):
     grouped = group_action_issues(model.candidate_checks, record["action"])
 
     assert [(view, frame) for view, frame, _ in requested] == [
-        ("side", 10),
         ("side", 20),
-        ("front", 10),
+        ("side", 10),
         ("front", 20),
+        ("front", 10),
     ]
     assert len(grouped[0].members) == 2
     assert [member.review for member in grouped[0].members] == ["confirmed", "pending"]
@@ -453,7 +453,7 @@ def test_four_motion_instances_keep_each_repetition_in_final_html(monkeypatch):
 
     requested, rendered = _render_requests(monkeypatch, record)
 
-    assert {30, 35, 40, 45} <= {frame for _, frame, _ in requested}
+    assert {32, 37, 42, 47} <= {frame for _, frame, _ in requested}
     for repetition in (1, 2, 3, 4):
         assert f"第{repetition}次 · 动作过程 · 正面问题依据" in rendered
     no_root = render_html_report(record)

@@ -342,7 +342,9 @@ def measure_rear_foot_overtake(
     mode: str = "tail_median",
     label: str = "后脚越前距离",
 ) -> tuple[bool, np.ndarray, dict[str, tuple[float, str]]]:
-    """公共后脚超越前脚测量：tail_median 取窗尾中位（垫步），peak_median 取窗内最高值中位（跟步）。"""
+    """公共后脚超越前脚测量：统一取步法落稳尾窗（末 10 帧有效帧尾部中位），避免迈步途中错判。"""
+    if mode != "tail_median":
+        raise ValueError(f"不支持的后脚越前聚合模式: {mode!r}")
     n = len(lm)
     invalid = np.zeros(n, dtype=bool)
     dir_x = _infer_facing(lm, mask) if facing is None else facing
@@ -350,29 +352,18 @@ def measure_rear_foot_overtake(
         return False, invalid, {label: (float("nan"), "躯干长度")}
     full_torso = chain_torso(lm, mask)
     full_ok = mask[:, rear_ankle] & mask[:, front_ankle] & (full_torso > 1e-4)
-    if mode == "tail_median":
-        lo = max(0, n - 10)
-        ok = full_ok[lo:]
-        if not ok.any():
-            return False, invalid, {label: (float("nan"), "躯干长度")}
-        torso = full_torso[lo:]
-        diff = (
-            (lm[lo:, rear_ankle, 0] - lm[lo:, front_ankle, 0])
-            * float(dir_x)
-            / np.where(torso > 1e-4, torso, 1.0)
-        )
-        vals = diff[ok]
-        metric = float(np.median(vals[-min(4, len(vals)) :]))
-    else:
-        if not full_ok.any():
-            return False, invalid, {label: (float("nan"), "躯干长度")}
-        diff = (
-            (lm[:, rear_ankle, 0] - lm[:, front_ankle, 0])
-            * float(dir_x)
-            / np.where(full_torso > 1e-4, full_torso, 1.0)
-        )
-        vals = np.sort(diff[full_ok])
-        metric = float(np.median(vals[-min(4, len(vals)) :]))
+    lo = max(0, n - 10)
+    ok = full_ok[lo:]
+    if not ok.any():
+        return False, invalid, {label: (float("nan"), "躯干长度")}
+    torso = full_torso[lo:]
+    diff = (
+        (lm[lo:, rear_ankle, 0] - lm[lo:, front_ankle, 0])
+        * float(dir_x)
+        / np.where(torso > 1e-4, torso, 1.0)
+    )
+    vals = diff[ok]
+    metric = float(np.median(vals[-min(4, len(vals)) :]))
     return bool(metric > overtake_max), full_ok, {label: (metric, "躯干长度")}
 
 

@@ -6,9 +6,10 @@ import numpy as np
 
 from core.evaluation.motion_events import MotionEvent
 from core.evaluation.phase_instances import PhaseInstance, phase_instance
+from core.evaluation.stance_windows import select_settled_window
 
 PREPARE_SECONDS = 0.4
-RECOVERY_SETTLE_SECONDS = 0.6
+RECOVERY_SETTLE_SECONDS = 0.8
 
 
 def punch_detail_windows(
@@ -19,7 +20,7 @@ def punch_detail_windows(
     segment: str,
     phase_instances: list[PhaseInstance],
 ) -> dict[tuple[str, str], np.ndarray]:
-    """每次拳法出拳前0.4秒查预摆，收回后0.6秒内取首个稳定护位。
+    """每次拳法出拳前0.4秒查预摆，收回后0.8秒内取收敛后的稳定护位中段。
 
     起点由该手前伸事件给出；有下一次出拳时不得跨入下一次准备或动作。
     没有及时稳定的护位就不生成窗口，由规则引擎报告证据不足。
@@ -44,11 +45,10 @@ def punch_detail_windows(
         candidates = [
             window for window in stable if window[0] >= end and times[window[-1]] <= deadline
         ]
-        if candidates:
-            recovered.append(candidates[0])
-            phase_instances.append(
-                phase_instance(segment, "recovered", index + 1, candidates[0], times)
-            )
+        chosen = select_settled_window(candidates)
+        if chosen is not None:
+            recovered.append(chosen)
+            phase_instances.append(phase_instance(segment, "recovered", index + 1, chosen, times))
         previous_end = end
 
     windows = {}

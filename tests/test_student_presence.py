@@ -104,14 +104,17 @@ def test_wait_enter_record_leave_and_rearm(root, monkeypatch):
     occupancy(app, False, 108.0)
     occupancy(app, True, 109.0)
     assert [c.args[0] for c in app.practice.announcer.announce.call_args_list] == ["开始", "结束"]
-    # 下一段仍需主动点开始；不会覆盖刚完成、待评判的片段。
+    # 下一段仍需主动点开始；默认 3 秒最短录制保护，防止短暂遮挡或出框提前停录。
     monkeypatch.setattr(practice_mod.time, "monotonic", lambda: 110.0)
     app.practice.start()
     occupancy(app, True, 110.0)
+    monkeypatch.setattr(practice_mod.time, "monotonic", lambda: 110.9)
     occupancy(app, True, 110.9)
     occupancy(app, False, 111.0)
     occupancy(app, False, 113.0)
-    assert app.recording.state == "idle"  # 离场2秒，不受考试最短录制3秒限制
+    assert app.recording.state == "recording"  # 满 2 秒空场但录制仅 2.1 秒，不足 3 秒保护期
+    occupancy(app, False, 113.9)
+    assert app.recording.state == "idle"
     assert app.practice.announcer.announce.call_count == 4
 
 

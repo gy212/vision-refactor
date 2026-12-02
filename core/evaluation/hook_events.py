@@ -10,6 +10,7 @@ from core.evaluation.measures.arms import segment_lengths
 from core.evaluation.measures.motion import normalized_motion
 from core.evaluation.motion_events import EventPolicy, MotionEvent, excursion_events
 from core.evaluation.punch_events import (
+    PUNCH_ONSET_MAX_SECONDS,
     ArmMotionReference,
     PunchObservation,
     arm_motion_landmarks,
@@ -148,11 +149,19 @@ def _observe_front_hook(
         cfg,
         rise=rise,
         fall=HOOK_RETURN_REACH,
-        policy=EventPolicy(max_gap_seconds=0.25, rearm_after_gap=True, allow_held=True),
+        policy=EventPolicy(
+            start_at_rest=True,
+            max_gap_seconds=0.25,
+            rearm_after_gap=True,
+            allow_held=True,
+            max_onset_seconds=PUNCH_ONSET_MAX_SECONDS,
+        ),
         forward=np.abs(displacement[:, 0]),
         downward=displacement[:, 1],
     )
-    events = settled_returns(events, distance, times, stable, cfg, rise=rise)
+    events = settled_returns(
+        events, distance, times, stable, cfg, rise=rise, fall=HOOK_RETURN_REACH
+    )
     refined = [
         _refine_hook_peak(ev, distance, times, 0.0, lm, mask, torso, role, stance, "front")
         for ev in events
@@ -195,7 +204,9 @@ def observe_hook(
         rise=initial + rise,
         fall=initial + HOOK_RETURN_REACH,
     )
-    events = settled_returns(events, reach, times, stable, cfg, rise=initial + rise)
+    events = settled_returns(
+        events, reach, times, stable, cfg, rise=initial + rise, fall=initial + HOOK_RETURN_REACH
+    )
     refined = [
         _refine_hook_peak(ev, reach, times, initial, lm, mask, torso, role, stance, "side")
         for ev in events

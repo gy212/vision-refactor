@@ -13,9 +13,10 @@ from core.evaluation.action_catalog import (
 from core.evaluation.kick_events import segment_kick_events
 from core.evaluation.motion_input import MotionInput, prepare_motion_input
 from core.evaluation.phase_instances import PhaseInstance, phase_instance
+from core.evaluation.stance_windows import select_settled_window
 
 _EXPECTED_REPETITIONS = 2
-_PAD_CONTEXT_S = 2.0
+_PAD_CONTEXT_S = 1.5
 _PAD_POST_SETTLE_S = 0.15
 _FINISH_PAD_S = 0.06
 _RETRACT_TAIL_TRIM_S = 0.03
@@ -50,11 +51,11 @@ def _select_start_stance(
     motion_in: MotionInput,
     first_start_t: float,
 ) -> np.ndarray | None:
-    """选取起腿前最早的完整稳定护位窗口，不截断滑窗、不拿垂手帧充数。"""
-    for idx in motion_in.stable:
-        if len(idx) > 0 and float(times[idx[-1]]) < first_start_t:
-            return idx
-    return None
+    """选取起腿前收敛后的最终完整稳定护位窗口，不截断滑窗、不拿垂手帧充数。"""
+    candidates = [
+        idx for idx in motion_in.stable if len(idx) > 0 and float(times[idx[-1]]) < first_start_t
+    ]
+    return select_settled_window(candidates)
 
 
 def _select_end_stance(
@@ -62,14 +63,14 @@ def _select_end_stance(
     motion_in: MotionInput,
     last_event: dict,
 ) -> np.ndarray | None:
-    """仅在末次踢腿闭合落地后选取首个完整稳定护位窗口。"""
+    """仅在末次踢腿闭合落地后选取收敛后的完整稳定护位窗口。"""
     if not last_event.get("closed"):
         return None
     last_end_t = float(last_event["t_end"])
-    for idx in motion_in.stable:
-        if len(idx) > 0 and float(times[idx[0]]) >= last_end_t:
-            return idx
-    return None
+    candidates = [
+        idx for idx in motion_in.stable if len(idx) > 0 and float(times[idx[0]]) >= last_end_t
+    ]
+    return select_settled_window(candidates)
 
 
 def _kick_segment_name(action: str) -> str:
@@ -90,6 +91,7 @@ def _append_rep_phases(
     kick_seg: str,
     has_pad: bool,
     min_frames: int,
+    start_stance_end: int | None = None,
 ) -> None:
     ev = events[rep_idx - 1]
     s_idx, b_idx = ev["start_idx"], ev["end_idx"]
@@ -110,8 +112,12 @@ def _append_rep_phases(
                 max(prev_ev["t_end"] + _PAD_POST_SETTLE_S, t_start - _PAD_CONTEXT_S),
             )
         else:
-            prev_bound = 0
-            pad_t0 = max(float(times[0]), t_start - _PAD_CONTEXT_S)
+            prev_bound = (
+                int(start_stance_end)
+                if start_stance_end is not None and start_stance_end < s_idx
+                else 0
+            )
+            pad_t0 = max(float(times[prev_bound]), t_start - _PAD_CONTEXT_S)
         pad_idx = _span_indices(times, pad_t0, t_start, prev_bound, s_idx, min_frames)
         parts.setdefault(("pad_step", "prepare"), []).append(pad_idx)
         instances.append(phase_instance("pad_step", "prepare", rep_idx, pad_idx, times))
@@ -135,6 +141,7 @@ def _collect_rep_outputs(
     has_pad: bool,
     times: np.ndarray,
     min_frames: int,
+    start_stance_end: int | None = None,
 ) -> tuple[dict[tuple[str, str], np.ndarray], dict[str, list]]:
     parts: dict[tuple[str, str], list[np.ndarray]] = {}
     instances: list[PhaseInstance] = []
@@ -145,7 +152,17 @@ def _collect_rep_outputs(
     label = SEGMENT_LABELS.get(kick_seg, kick_seg)
 
     for rep_idx, ev in enumerate(events, 1):
-        _append_rep_phases(parts, instances, times, events, rep_idx, kick_seg, has_pad, min_frames)
+        _append_rep_phases(
+            parts,
+            instances,
+            times,
+            events,
+            rep_idx,
+            kick_seg,
+            has_pad,
+            min_frames,
+            start_stance_end=start_stance_end,
+        )
         ending = "recovered" if ev["closed"] else "unrecovered"
         if not ev["closed"]:
             incomplete.append(rep_idx)
@@ -210,10 +227,12 @@ def kick_combo_windows(
         if per_rep:
             diagnostics["expectedRepetitions"] = _EXPECTED_REPETITIONS
         if motion_in.stable:
-            return {
-                ("stance", "start"): motion_in.stable[0],
-                ("stance", "end"): motion_in.stable[-1],
-            }
+            settled = select_settled_window(motion_in.stable)
+            if settled is not None:
+                return {
+                    ("stance", "start"): settled,
+                    ("stance", "end"): settled,
+                }
         return {}
 
     kick_seg = _kick_segment_name(action)
@@ -228,7 +247,10 @@ def kick_combo_windows(
     if end_win is not None:
         windows[("stance", "end")] = end_win
 
-    rep_windows, records = _collect_rep_outputs(events, kick_seg, has_pad, times, min_frames)
+    start_stance_end = int(start_win[-1]) if start_win is not None else None
+    rep_windows, records = _collect_rep_outputs(
+        events, kick_seg, has_pad, times, min_frames, start_stance_end=start_stance_end
+    )
     windows.update(rep_windows)
     incomplete = records.pop("incomplete")
     diagnostics.update(records)

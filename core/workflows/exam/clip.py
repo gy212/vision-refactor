@@ -205,10 +205,11 @@ def _aligned_range(
     trim_head_s: float,
     trim_tail_s: float,
     use_pixel_energy: bool,
+    is_static: bool = False,
     cancel: CancelToken | None = None,
 ) -> tuple[int, int, int, float, tuple[int, int], tuple[int, int]]:
     """读出两路实际可读帧数并估计动作区间；返回 (start, end, 截齐帧数, fps, 正面尺寸, 侧面尺寸)。"""
-    if use_pixel_energy:
+    if use_pixel_energy and not is_static:
         energy, front_n, fps_f, size_f = _stream_energy_first_n(front_source, n, cancel)
     else:
         front_n, fps_f, size_f = _count_frames_up_to(front_source, n, cancel)
@@ -228,6 +229,7 @@ def _aligned_range(
         n2,
         fps=fps,
         energy=energy,
+        is_static=is_static,
         trim_head_s=trim_head_s,
         trim_tail_s=trim_tail_s,
     )
@@ -377,6 +379,7 @@ def prepare_exam_pair(
     trim_head_s: float = 0.5,
     trim_tail_s: float = 0.8,
     use_pixel_energy: bool = True,
+    is_static: bool = False,
     cancel: CancelToken | None = None,
 ) -> ClipResult:
     """截齐 + 裁剪，写出 front_exam / side_exam（MJPG AVI 走无损流拷贝，其余流式写出，峰值内存 O(1 帧)）。``cancel`` 取消时抛 ``Cancelled``。"""
@@ -396,6 +399,7 @@ def prepare_exam_pair(
         trim_head_s=trim_head_s,
         trim_tail_s=trim_tail_s,
         use_pixel_energy=use_pixel_energy,
+        is_static=is_static,
         cancel=cancel,
     )
     front_out, side_out, written, stream_copied = _write_aligned_pair(
@@ -436,19 +440,25 @@ class ExamClipStep:
     """
 
     clip: Callable[..., ClipResult] = prepare_exam_pair
+    is_static: bool = False
     lane: str = "io"
 
     def run(self, ctx: StepContext, cancel: CancelToken) -> None:
         if ctx.segment_dir is None:
             return None
         try:
+            kwargs: dict[str, Any] = {
+                "front_frames": ctx.frames.get("front", 0),
+                "side_frames": ctx.frames.get("side", 0),
+                "out_dir": ctx.segment_dir,
+                "cancel": cancel,
+            }
+            if self.is_static:
+                kwargs["is_static"] = True
             result = self.clip(
                 ctx.sources["front"],
                 ctx.sources["side"],
-                front_frames=ctx.frames.get("front", 0),
-                side_frames=ctx.frames.get("side", 0),
-                out_dir=ctx.segment_dir,
-                cancel=cancel,
+                **kwargs,
             )
         except Cancelled:
             raise

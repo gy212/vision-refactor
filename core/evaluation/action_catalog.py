@@ -17,7 +17,9 @@ class ActionDefinition:
 
 
 ACTION_DEFINITIONS = {
-    "stance": ActionDefinition("实战式", (), timing_views=("front", "side")),
+    "stance": ActionDefinition(
+        "实战式", (), timing_views=("front", "side"), rule_input="whole_clip"
+    ),
     "step_straight_combo": ActionDefinition(
         "上步前后手直拳组合",
         ("front_straight", "rear_straight", "combo_transition", "step_footwork"),
@@ -109,3 +111,8 @@ def action_segments(action: str) -> tuple[str, ...]:
 def motion_segments(action: str) -> tuple[str, ...]:
     """返回需要执行独立事件识别的基础动作段，过滤步法与组合衔接等派生段。"""
     return tuple(seg for seg in action_segments(action) if seg not in DERIVED_SEGMENTS)
+
+
+def is_static_action(action: str) -> bool:
+    """无运动段的静态定型动作（如实战式）返回 True，供裁剪与窗口选取统一复用。"""
+    return not action_definition(action).segments

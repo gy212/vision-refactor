@@ -52,9 +52,12 @@ class WorkflowHost:
     def _current(self, token: Any) -> bool:
         return token is not None and token == self._token
 
-    def presence(self, token: Any, present: bool, now: float) -> None:
+    def presence(self, token: Any, present: bool, now: float, *, still: bool | None = None) -> None:
         if self._current(token):
-            self.dispatch("presence", present=bool(present), now=float(now))
+            if still is None:
+                self.dispatch("presence", present=bool(present), now=float(now))
+            else:
+                self.dispatch("presence", present=bool(present), now=float(now), still=bool(still))
 
     def session_ready(self, token: Any, now: float) -> None:
         if self._current(token):

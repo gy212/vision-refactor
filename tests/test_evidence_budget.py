@@ -45,7 +45,7 @@ def test_two_slots_keep_process_and_finish_problem_images(monkeypatch):
     record = _record_with_evidence(grouped=True)
     requested, rendered = _render_requests(monkeypatch, record, max_images=2)
 
-    assert _decoded(requested) == [("side", 10), ("side", 20)]
+    assert _decoded(requested) == [("side", 20), ("side", 10)]
     assert "动作结束瞬间 · 侧面问题依据 · 0.667s · 第20帧（图片数量" not in rendered
     assert "动作过程 · 正面观测画面 · 0.333s · 第10帧（图片数量" in rendered
 
@@ -60,10 +60,10 @@ def test_default_remaining_two_slots_keep_both_stages(monkeypatch):
     assert ("front", 20) in _decoded(default_requested)
     assert "图片数量已达上限" not in default_rendered
 
-    # 显式传入 max_images=12 时，剩余两个名额仍优先保留过程与结束两阶段主图。
+    # 显式传入 max_images=12 时，剩余两个名额仍优先保留结束与过程两阶段主图（结束优先于过程）。
     requested, rendered = _render_requests(monkeypatch, record, max_images=12)
 
-    assert _decoded(requested) == [("side", 100), ("side", 10), ("side", 20)] + [
+    assert _decoded(requested) == [("side", 100), ("side", 20), ("side", 10)] + [
         ("side", 100 + i) for i in range(1, 10)
     ]
     assert rendered.count("data:image/jpeg;base64,") == 12
@@ -76,7 +76,7 @@ def test_second_problem_view_does_not_replace_another_stages_first_image(monkeyp
             detail["purpose"] = "violation"
     requested, _ = _render_requests(monkeypatch, record, max_images=2)
 
-    assert _decoded(requested) == [("side", 10), ("side", 20)]
+    assert _decoded(requested) == [("side", 20), ("side", 10)]
 
 
 def test_prior_cards_observations_cannot_consume_later_stages_budget(monkeypatch):
@@ -84,7 +84,7 @@ def test_prior_cards_observations_cannot_consume_later_stages_budget(monkeypatch
     _add_prior_issues(record, 5, with_observation=True)
     requested, _ = _render_requests(monkeypatch, record, max_images=7)
 
-    assert _decoded(requested) == [("side", 100), ("side", 10), ("side", 20)] + [
+    assert _decoded(requested) == [("side", 100), ("side", 20), ("side", 10)] + [
         ("side", 100 + i) for i in range(1, 5)
     ]
 
@@ -104,7 +104,7 @@ def test_every_repetition_gets_support_before_observation(monkeypatch):
         for check in record["result"]["checks"]
         for repetition in (1, 2, 3)
     }
-    assert _decoded(requested) == [("side", frame) for frame in (10, 11, 12, 20, 21, 22)]
+    assert _decoded(requested) == [("side", frame) for frame in (20, 21, 22, 10, 11, 12)]
 
 
 def test_required_reference_uses_primary_sample_and_precedes_observation(monkeypatch):
@@ -119,7 +119,7 @@ def test_required_reference_uses_primary_sample_and_precedes_observation(monkeyp
             detail["referenceFor"] = detail["ref"].replace("front:", "side:")
     requested, rendered = _render_requests(monkeypatch, record, max_images=4)
 
-    assert _decoded(requested) == [("side", 10), ("side", 20), ("front", 10), ("front", 20)]
+    assert _decoded(requested) == [("side", 20), ("side", 10), ("front", 20), ("front", 10)]
     assert "正面测量参照" in rendered
     assert "正面问题依据" not in rendered
 
@@ -153,7 +153,7 @@ def test_reference_for_observation_cannot_displace_another_stages_problem(monkey
                 detail["purpose"] = "observation"
     requested, _ = _render_requests(monkeypatch, record, max_images=4)
 
-    assert _decoded(requested) == [("side", 10), ("side", 20), ("front", 10), ("front", 20)]
+    assert _decoded(requested) == [("side", 20), ("side", 10), ("front", 20), ("front", 10)]
 
 
 def test_customer_sized_report_keeps_finish_diagnostic_with_default_budget(monkeypatch):

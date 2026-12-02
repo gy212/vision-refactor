@@ -10,9 +10,38 @@ from numpy.lib.stride_tricks import sliding_window_view
 
 from core.evaluation.rules.feedback_config import FeedbackConfig
 from core.foundation.geometry import torso_length
-from core.foundation.signal import contiguous_runs
 
 _GUARD_ARMS = ((11, 15, 23), (12, 16, 24))
+_HIP_STILLNESS_RATIO = 0.08
+_BODY_STILLNESS_GROUPS: tuple[tuple[tuple[int, ...], float], ...] = (
+    ((13, 14), 0.10),  # 左右肘
+    ((25, 26), 0.12),  # 左右膝
+    ((27, 28, 29, 30, 31, 32), 0.08),  # 左右踝、脚跟与脚尖
+)
+
+
+def _apply_joint_stillness(
+    lm: np.ndarray,
+    mask: np.ndarray,
+    torso_w: np.ndarray,
+    edge: int,
+    keep: np.ndarray,
+    joints: tuple[int, ...],
+    ratio_limit: float,
+) -> None:
+    """对在整窗内均可见的关节点施加相对躯干尺度的静止约束，遮挡点不否决可见部位。"""
+    for joint in joints:
+        vis = keep & sliding_window_view(mask[:, joint], edge, axis=0).all(axis=1)
+        if not vis.any():
+            continue
+        pts_w = sliding_window_view(lm[:, joint, :2], edge, axis=0)[vis]
+        t_med = np.median(torso_w[vis], axis=1)
+        dev = np.max(
+            np.linalg.norm(pts_w - np.median(pts_w, axis=2, keepdims=True), axis=1),
+            axis=1,
+        )
+        # 严格按德摩根律保留窗口，避免 NaN 比较翻转语义。
+        keep[vis] &= ~(dev > ratio_limit * t_med)
 
 
 def stance_window_edge(times: np.ndarray, cfg: FeedbackConfig) -> int | None:
@@ -75,19 +104,55 @@ def stable_guard_windows(
             # 严格按德摩根律保留窗口，避免 NaN 比较翻转语义。
             arm_ok = ~(
                 (w_dev > cfg.return_distance / 2)
-                | (h_dev > 0.15 * t_med)
+                | (h_dev > _HIP_STILLNESS_RATIO * t_med)
                 | ~(wr_y < hip_y + 0.1 * t_w).all(axis=1)
             )
             all_arms_ok[vis] &= arm_ok
             any_raised[vis] |= arm_ok & (wr_y <= sh_y + cfg.guard_wrist_height * t_w).all(axis=1)
         # 至少一只手抬到护位：直立双手下垂不算实战式（D-3，考生先直立再摆实战式）；单手掉低仍算，交给检查项判定。
         keep = all_arms_ok & any_visible & any_raised
+        for joints, ratio_limit in _BODY_STILLNESS_GROUPS:
+            if not keep.any():
+                break
+            _apply_joint_stillness(lm, mask, torso_w, edge, keep, joints, ratio_limit)
     stable = []
     for start in np.flatnonzero(keep):
         ix = np.arange(int(start), int(start) + edge)
         ix.setflags(write=False)
         stable.append(ix)
     return tuple(stable)
+
+
+def select_settled_window(candidates: Sequence[np.ndarray]) -> np.ndarray | None:
+    """从候选稳定滑窗中选出收敛后的最终稳定段中段，不按嘴/腕可见数拉向边缘。
+
+    相邻候选窗按时间重叠关系聚成连续稳定段（容忍单帧抖动，不合并彼此分离的姿态段）；
+    若存在明显更长的定型段，过滤偶发的极短过渡停顿，再取最后一段的时间居中滑窗。
+    """
+    if not candidates:
+        return None
+    ordered = sorted(candidates, key=lambda ix: (int(ix[0]), int(ix[-1])))
+    edge = max(1, len(ordered[0]))
+    groups: list[list[np.ndarray]] = [[ordered[0]]]
+    cur_end = int(ordered[0][-1])
+    for ix in ordered[1:]:
+        if int(ix[0]) <= cur_end:
+            groups[-1].append(ix)
+            cur_end = max(cur_end, int(ix[-1]))
+        else:
+            groups.append([ix])
+            cur_end = int(ix[-1])
+    spans = [int(group[-1][-1]) - int(group[0][0]) + 1 for group in groups]
+    max_span = max(spans)
+    min_substantial = min(int(math.ceil(1.5 * edge)), max(edge, int(math.ceil(0.5 * max_span))))
+    substantial = [group for group, span in zip(groups, spans) if span >= min_substantial]
+    chosen_group = substantial[-1] if substantial else groups[-1]
+    run = np.unique(np.concatenate(chosen_group))
+    middle = float(np.median(run))
+    return min(
+        chosen_group,
+        key=lambda ix: (abs(float(np.median(ix)) - middle), -int(ix[0])),
+    )
 
 
 def settled_stance_windows(
@@ -97,10 +162,10 @@ def settled_stance_windows(
     cfg: FeedbackConfig,
     stable: Sequence[np.ndarray] | None = None,
 ) -> dict:
-    """按本路画面的稳定程度选站姿，不读取任何检查项的对错。
+    """按本路画面的收敛稳定段选站姿，不读取任何检查项的对错。
 
-    动作事件已有自己的起止时间。站姿检查取首段稳定站姿的中间，避免把刚抬手、
-    刚收手的边缘当成已站好。后面的预摆停顿不能替代最早的站姿。
+    动作事件已有自己的起止时间；站姿检查在对应区间内选取最终收敛稳定段的中段，
+    避免落入刚进框调整或刚收手时的早期过渡窗，也不按嘴/腕可见计数把窗口拉向边缘。
     """
     times = np.asarray(series["times"], dtype=float)
     if not windows or len(times) < cfg.min_valid * 2 + 1:
@@ -115,6 +180,8 @@ def settled_stance_windows(
                 lm, mask, torso_length(lm, mask, "visible_side_chain"), edge, cfg
             )
     revised = dict(windows)
+    start_times = [float(r["start"]) for r in repetitions if "start" in r]
+    end_times = [float(r["end"]) for r in repetitions if "end" in r]
     for phase in ("start", "end"):
         key = ("stance", phase)
         if key not in windows:
@@ -122,31 +189,21 @@ def settled_stance_windows(
         if not stable:
             revised.pop(key)
             continue
-        floor = int(windows[key][0])
-        ceiling = (
-            int(np.searchsorted(times, repetitions[0]["start"]))
-            if phase == "start" and repetitions
-            else len(times)
-        )
-        unpaired_end = phase == "end" and not repetitions
-        candidates = (
-            stable if unpaired_end else [ix for ix in stable if ix[0] >= floor and ix[-1] < ceiling]
-        )
-        if not candidates:
+        if phase == "start":
+            ceiling = int(np.searchsorted(times, min(start_times))) if start_times else len(times)
+            candidates = [ix for ix in stable if int(ix[-1]) < ceiling]
+        else:
+            if end_times:
+                floor = int(np.searchsorted(times, max(end_times)))
+                candidates = [ix for ix in stable if int(ix[0]) >= floor]
+            elif repetitions:
+                floor = int(windows[key][0])
+                candidates = [ix for ix in stable if int(ix[0]) >= floor]
+            else:
+                candidates = list(stable)
+        chosen = select_settled_window(candidates)
+        if chosen is None:
             revised.pop(key)
-            continue
-        runs = contiguous_runs(np.unique(np.concatenate(candidates)))
-        # 没认出完整组合时，仍检查本路最后一次站姿。不能让另一面较晚的
-        # 站姿边缘挤掉本路已看清的低手画面，也不据此补出动作次数。
-        run = runs[-1] if unpaired_end else runs[0]
-        middle = float(np.median(run))
-        inside = [ix for ix in candidates if ix[0] >= run[0] and ix[-1] <= run[-1]]
-        # 先看手腕、嘴部是否可见，再靠近稳定段中间；不按姿势对错挑帧。
-        revised[key] = min(
-            inside,
-            key=lambda ix: (
-                -int(mask[ix][:, [9, 10, 15, 16]].sum()),
-                abs(float(np.median(ix)) - middle),
-            ),
-        )
+        else:
+            revised[key] = chosen
     return revised

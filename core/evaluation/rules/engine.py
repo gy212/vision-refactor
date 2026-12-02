@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 from dataclasses import replace
+import math
 
 import numpy as np
 
@@ -87,6 +88,54 @@ def _preflight_unable(
     return None
 
 
+def _resolve_aggregation(
+    indices: np.ndarray,
+    valid: np.ndarray,
+    bad: np.ndarray,
+    instances: tuple,
+    agg: PhaseVerdict,
+    ctx: RuleContext,
+) -> tuple[bool, np.ndarray, float, bool]:
+    """按策略聚合单视角有效帧与违规结果，返回 ``(是否违规, 有效证据违规掩码, 违规比例, 是否退回 unable)``。"""
+    count = int(valid.sum())
+    total = len(indices)
+    if agg.per_instance:
+        # 按次标量规则逐次独立门控：任一次有效且违规则保留违规，无违规但任一次有效帧不足则退回 unable。
+        issue, out_bad, has_insufficient = _resolve_per_instance(
+            indices, valid, bad, instances, agg
+        )
+        if not issue and has_insufficient:
+            if instances and not ctx.measurement_issues:
+                ctx.measurement_issues.append("存在有效帧不足的动作次，无法确认全部次数均未违规")
+            return False, out_bad, 0.0, True
+        violation = float((out_bad & valid).sum() / count) if count else 0.0
+        return issue, out_bad, violation, False
+    if count < agg.min_valid or count / total < agg.valid_ratio:
+        return False, bad, float((bad & valid).sum() / count) if count else 0.0, True
+    if agg.absence:
+        # "未做某动作"按每次重复独立判定：任一次有效帧全程未出现该动作即成立；
+        # 若未发现明确违规但存在有效帧不足的次，不能伪造通过，退回 unable。
+        issue, out_bad, has_insufficient = _resolve_absence(
+            indices, valid, bad, instances, agg.min_valid
+        )
+        if not issue and has_insufficient:
+            ctx.measurement_issues.append("存在有效帧不足的动作次，无法确认全部次数均未违规")
+            return False, out_bad, 0.0, True
+        violation = float((out_bad & valid).sum() / count) if count else 0.0
+        return issue, out_bad, violation, False
+    if agg.settled_tail is not None:
+        issue, out_bad, tail_ratio, has_insufficient = _resolve_settled_tail(
+            indices, valid, bad, instances, agg
+        )
+        if not issue and has_insufficient:
+            if instances and not ctx.measurement_issues:
+                ctx.measurement_issues.append("存在有效帧不足的动作次，无法确认全部次数均未违规")
+            return False, out_bad, tail_ratio, True
+        return issue, out_bad, tail_ratio, False
+    violation = float((bad & valid).sum() / count) if count else 0.0
+    return violation >= agg.trigger_ratio, bad, violation, False
+
+
 def _evaluate_phase(
     spec: RuleSpec,
     landmarks: np.ndarray,
@@ -94,7 +143,7 @@ def _evaluate_phase(
     ctx: RuleContext,
     supported_capabilities,
 ) -> RuleOutcome:
-    """一条规则在其相位窗口里的单视角结论；证据帧为问题帧（无问题时为有效帧）的首/中/末帧。"""
+    """一条规则在其相位窗口里的单视角结论；证据帧保留首/代表/末帧并标记最典型代表帧。"""
     indices = ctx.phase_windows.get(spec.scope)
     preflight = _preflight_unable(spec, indices, ctx, supported_capabilities)
     if preflight is not None:
@@ -113,60 +162,22 @@ def _evaluate_phase(
     total = len(indices)
     measurements = _measurement_summaries(details, valid)
     instances = ctx.phase_instances.get(spec.scope, ())
-    if agg.per_instance:
-        # 按次标量规则逐次独立门控：任一次有效且违规则保留违规，无违规但任一次有效帧不足则退回 unable。
-        issue, bad, has_insufficient = _resolve_per_instance(indices, valid, bad, instances, agg)
-        if not issue and has_insufficient:
-            if instances and not ctx.measurement_issues:
-                ctx.measurement_issues.append("存在有效帧不足的动作次，无法确认全部次数均未违规")
-            return _insufficient_outcome(
-                spec,
-                valid_mask[indices],
-                indices,
-                count,
-                total,
-                bad,
-                valid,
-                measurements,
-                ctx,
-            )
-        violation = float((bad & valid).sum() / count) if count else 0.0
-    elif count < agg.min_valid or count / total < agg.valid_ratio:
+    issue, out_bad, violation, unable = _resolve_aggregation(
+        indices, valid, bad, instances, agg, ctx
+    )
+    if unable:
         return _insufficient_outcome(
             spec,
             valid_mask[indices],
             indices,
             count,
             total,
-            bad,
+            out_bad,
             valid,
             measurements,
             ctx,
         )
-    elif agg.absence:
-        # "未做某动作"按每次重复独立判定：任一次有效帧全程未出现该动作即成立；
-        # 若未发现明确违规但存在有效帧不足的次，不能伪造通过，退回 unable。
-        issue, bad, has_insufficient = _resolve_absence(
-            indices, valid, bad, instances, agg.min_valid
-        )
-        if not issue and has_insufficient:
-            ctx.measurement_issues.append("存在有效帧不足的动作次，无法确认全部次数均未违规")
-            return _insufficient_outcome(
-                spec,
-                valid_mask[indices],
-                indices,
-                count,
-                total,
-                bad,
-                valid,
-                measurements,
-                ctx,
-            )
-        violation = float((bad & valid).sum() / count) if count else 0.0
-    else:
-        violation = float((bad & valid).sum() / count) if count else 0.0
-        issue = violation >= agg.trigger_ratio
-    evidence = _phase_evidence(indices, valid, bad, issue, instances)
+    evidence = _phase_evidence(indices, valid, out_bad, issue, instances, details=details, agg=agg)
     return RuleOutcome(
         spec,
         RULE_STATE_VIOLATION if issue else RULE_STATE_PASS,
@@ -336,17 +347,130 @@ def _resolve_absence(
     return issue, out_bad, has_insufficient
 
 
-def _phase_evidence(indices, valid, bad, issue, instances) -> tuple[RuleEvidence, ...]:
-    """按已识别的每次阶段取图；连续或共用边界不改变次数，聚合判断不参与重算。"""
+def _resolve_settled_tail(
+    indices: np.ndarray,
+    valid: np.ndarray,
+    bad: np.ndarray,
+    instances: tuple,
+    agg: PhaseVerdict,
+) -> tuple[bool, np.ndarray, float, bool]:
+    """定型尾窗收敛聚合：全窗有效帧达标后仅统计尾部 settled_tail 比例（至少 min_valid 帧）。"""
+    tail_frac = float(agg.settled_tail) if agg.settled_tail is not None else 1.0
+    if not instances:
+        valid_pos = np.flatnonzero(valid)
+        tail_k = min(len(valid_pos), max(agg.min_valid, int(math.ceil(len(valid_pos) * tail_frac))))
+        tail_pos = valid_pos[-tail_k:]
+        tail_ratio = float(bad[tail_pos].mean()) if len(tail_pos) else 0.0
+        issue = tail_ratio >= agg.trigger_ratio
+        out_bad = np.zeros_like(bad)
+        if issue:
+            out_bad[tail_pos] = bad[tail_pos]
+        return issue, out_bad, tail_ratio, False
+    out_bad = np.zeros_like(bad)
+    issue = False
+    has_insufficient = False
+    tail_bad_sum = 0
+    tail_total_sum = 0
+    for _, inside in _instance_groups(indices, instances):
+        inst_total = int(inside.sum())
+        if inst_total == 0:
+            has_insufficient = True
+            continue
+        inst_valid = inside & valid
+        inst_count = int(inst_valid.sum())
+        if inst_count < agg.min_valid or inst_count / inst_total < agg.valid_ratio:
+            has_insufficient = True
+            continue
+        valid_pos = np.flatnonzero(inst_valid)
+        tail_k = min(len(valid_pos), max(agg.min_valid, int(math.ceil(len(valid_pos) * tail_frac))))
+        tail_pos = valid_pos[-tail_k:]
+        tail_bad_sum += int(bad[tail_pos].sum())
+        tail_total_sum += len(tail_pos)
+        if float(bad[tail_pos].mean()) >= agg.trigger_ratio:
+            issue = True
+            out_bad[tail_pos] = bad[tail_pos]
+    ratio = float(tail_bad_sum / tail_total_sum) if tail_total_sum else 0.0
+    return issue, out_bad, ratio, has_insufficient
+
+
+def _select_representative_pos(
+    local_pos: np.ndarray,
+    inside: np.ndarray,
+    valid: np.ndarray,
+    bad: np.ndarray,
+    has_issue: bool,
+    details: dict | None,
+    agg: PhaseVerdict | None,
+) -> int:
+    """选择最典型证据在 ``local_pos`` 中的位置：定型/标量取中段，过程违规优先取最大偏离峰值帧。"""
+    n = len(local_pos)
+    mid = n // 2
+    if not has_issue or n <= 1 or not details:
+        return mid
+    if agg is not None and (agg.settled_tail is not None or agg.per_instance):
+        return mid
+    total_len = len(valid)
+    pass_mask = inside & valid & ~bad
+    for values, _ in details.values():
+        arr = np.asarray(values, dtype=float)
+        if arr.ndim != 1 or len(arr) != total_len:
+            continue
+        obs_vals = arr[local_pos]
+        fin = np.isfinite(obs_vals)
+        if not fin.any():
+            continue
+        fin_vals = obs_vals[fin]
+        if float(fin_vals.max() - fin_vals.min()) <= 1e-6:
+            continue
+        if pass_mask.any():
+            pass_vals = arr[pass_mask]
+            pass_vals = pass_vals[np.isfinite(pass_vals)]
+            if pass_vals.size:
+                ref = float(np.median(pass_vals))
+                devs = np.where(fin, np.abs(obs_vals - ref), -1.0)
+                return int(np.argmax(devs))
+        fin_pos = np.flatnonzero(fin)
+        v0, v1 = float(obs_vals[fin_pos[0]]), float(obs_vals[fin_pos[-1]])
+        hi_edge, lo_edge = max(v0, v1), min(v0, v1)
+        peak_hi = int(fin_pos[int(np.argmax(obs_vals[fin_pos]))])
+        peak_lo = int(fin_pos[int(np.argmin(obs_vals[fin_pos]))])
+        hi_margin = float(obs_vals[peak_hi]) - hi_edge
+        lo_margin = lo_edge - float(obs_vals[peak_lo])
+        if hi_margin > 1e-6 or lo_margin > 1e-6:
+            return peak_hi if hi_margin >= lo_margin else peak_lo
+    return mid
+
+
+def _phase_evidence(
+    indices,
+    valid,
+    bad,
+    issue,
+    instances,
+    *,
+    details: dict | None = None,
+    agg: PhaseVerdict | None = None,
+) -> tuple[RuleEvidence, ...]:
+    """按已识别的每次阶段取首/代表/末帧并标记代表帧；连续或共用边界不改变次数，聚合判断不参与重算。"""
     evidence = []
     for repetition, inside in _instance_groups(indices, instances):
         has_issue = issue and bool((inside & valid & bad).any())
-        observed = indices[inside & valid & (bad if has_issue else True)]
-        if observed.size:
-            selected = observed[np.unique([0, len(observed) // 2, len(observed) - 1])]
+        local_pos = np.flatnonzero(inside & valid & (bad if has_issue else True))
+        if local_pos.size:
+            observed = indices[local_pos]
+            best_pos = _select_representative_pos(
+                local_pos, inside, valid, bad, has_issue, details, agg
+            )
+            sample_pos = np.unique([0, best_pos, len(observed) - 1])
+            purpose = "violation" if has_issue else "observation"
             evidence.extend(
-                RuleEvidence(int(i), repetition, "violation" if has_issue else "observation")
-                for i in selected
+                RuleEvidence(
+                    int(observed[pos]),
+                    repetition,
+                    purpose,
+                    representative=(int(pos) == best_pos),
+                )
+                for pos in sample_pos
             )
     return tuple(evidence)
 
