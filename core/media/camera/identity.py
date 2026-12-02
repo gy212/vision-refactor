@@ -198,6 +198,12 @@ def _build_notice(
     return None
 
 
+def _same_saved_name(preferred: CameraSelectionPref) -> bool:
+    pri_name = _clean_name(preferred.primary.name)
+    sec_name = _clean_name(preferred.secondary.name)
+    return pri_name is not None and pri_name == sec_name
+
+
 def resolve_camera_selection(
     entries: Sequence["CameraDevice"], preferred: CameraSelectionPref
 ) -> ResolvedCameraSelection:
@@ -208,9 +214,7 @@ def resolve_camera_selection(
     id_counts = Counter(e.device_id for e in entries if e.device_id is not None)
     name_counts = Counter(n for e in entries if (n := _clean_name(e.name)) is not None)
     by_index = {e.index: e for e in entries}
-    pri_name = _clean_name(preferred.primary.name)
-    sec_name = _clean_name(preferred.secondary.name)
-    same_saved_name = pri_name is not None and pri_name == sec_name
+    same_saved_name = _same_saved_name(preferred)
 
     # 第一层：全局先完成两路的精确硬件 device_id 匹配，绝不允许弱匹配抢占另一路的硬件绑定。
     claimed: set[int] = set()
@@ -296,8 +300,10 @@ def same_physical_endpoint(a: CameraEndpointPref, b: CameraEndpointPref) -> bool
     return a.index is not None and a.index == b.index
 
 
-def _same_unique_device(chosen: "CameraDevice | None", endpoint: CameraEndpointPref) -> bool:
-    if chosen is None or endpoint.empty or not chosen.name_unique:
+def _same_unique_device(
+    chosen: "CameraDevice | None", endpoint: CameraEndpointPref, *, same_saved_name: bool
+) -> bool:
+    if same_saved_name or chosen is None or endpoint.empty or not chosen.name_unique:
         return False
     if chosen.device_id is not None and endpoint.device_id is not None:
         return chosen.device_id == endpoint.device_id
@@ -313,7 +319,10 @@ def apply_primary_selection(
     """计算改选正面摄像头后的偏好并维持主/侧物理设备互斥（冲突时清空侧面持久化绑定）。"""
     primary = endpoint_from_device(chosen)
     secondary = enrich_endpoint_pref(preferred.secondary, current_secondary)
-    if same_physical_endpoint(primary, secondary) or _same_unique_device(chosen, secondary):
+    same_saved = _same_saved_name(preferred)
+    if same_physical_endpoint(primary, secondary) or _same_unique_device(
+        chosen, secondary, same_saved_name=same_saved
+    ):
         return CameraSelectionPref(primary=primary, secondary=CameraEndpointPref()), True
     return CameraSelectionPref(primary=primary, secondary=secondary), False
 
@@ -327,10 +336,11 @@ def apply_secondary_selection(
     secondary = endpoint_from_device(chosen)
     primary = enrich_endpoint_pref(preferred.primary, current_primary)
     active_primary = endpoint_from_device(current_primary)
+    same_saved = _same_saved_name(preferred)
     if not secondary.empty and (
         same_physical_endpoint(primary, secondary)
         or same_physical_endpoint(active_primary, secondary)
-        or _same_unique_device(chosen, primary)
+        or _same_unique_device(chosen, primary, same_saved_name=same_saved)
     ):
         return preferred, True
     return CameraSelectionPref(primary=primary, secondary=secondary), False
