@@ -13,7 +13,7 @@ from __future__ import annotations
 import logging
 from typing import Any, Callable, Mapping
 
-from core.foundation import diag
+from core.foundation import diag, normalize_camera_device_id
 from core.foundation.tasks import Cancelled, CancelToken, TaskGroup, TaskHandle
 from core.media.camera.devices import CatalogSnapshot, DeviceCatalog
 from core.media.camera.lease import CameraLease
@@ -206,6 +206,28 @@ class CameraStream:
     def fps(self, role: str = PRIMARY) -> float:
         lease = self._leases.get(role)
         return float(lease.get(5) or 0.0) if lease is not None else 0.0
+
+    def camera_metadata(self, role: str) -> dict[str, Any]:
+        """该路实际打开时的摄像头元数据（编号、设备友好名与规范化硬件标识），供 ``capture.json`` 记录。"""
+        spec = self._specs.get(role)
+        if spec is None:
+            return {}
+        device_name = spec.expected_name.strip() if spec.expected_name else None
+        device_id = normalize_camera_device_id(spec.device_id)
+        lease = self._leases.get(role)
+        if lease is not None:
+            cap = lease.capture
+            opened_name = getattr(cap, "device_name", None)
+            if isinstance(opened_name, str) and opened_name.strip():
+                device_name = opened_name.strip()
+            opened_id = normalize_camera_device_id(getattr(cap, "device_id", None))
+            if opened_id is not None:
+                device_id = opened_id
+        return {
+            "index": int(spec.index),
+            "device_name": device_name or None,
+            "device_id": device_id,
+        }
 
     def read(self, cancel: CancelToken | None = None) -> dict[str, CapturedFrame]:
         """等每路都有上次返回之后的新帧，返回各路此刻的最新帧；中间被覆盖的帧不返回。

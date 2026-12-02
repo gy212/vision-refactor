@@ -574,3 +574,65 @@ def test_no_thread_left_running_after_service_close(service):
             t.name.startswith("camera-warmup-") and t.is_alive() for t in threading.enumerate()
         )
     )
+
+
+def test_capture_spec_device_id_validation_and_pool_forwarding():
+    spec = CaptureSpec(0, 1920, 1080, expected_name="USB Cam", device_id=r"  \\?\USB#A  ")
+    assert spec.device_id == r"\\?\usb#a"
+    assert CaptureSpec(0, device_id="   ").device_id is None
+    with pytest.raises(ValueError, match="device_id"):
+        CaptureSpec(0, device_id=123)  # type: ignore[arg-type]
+
+    seen = []
+
+    def factory(
+        index,
+        *,
+        width,
+        height,
+        stop_event,
+        expected_name=None,
+        expected_device_id=None,
+        policy="prefer",
+    ):
+        seen.append((index, expected_name, expected_device_id, policy))
+        return StreamingCapture(index, width=width, height=height)
+
+    svc = CameraService(pool=CameraPool(factory, join_timeout=0.2))
+    try:
+        stream = svc.open_stream({PRIMARY: spec})
+        stream.wait_ready(CancelToken())
+        stream.claim(CancelToken())
+        assert stream.camera_metadata(PRIMARY) == {
+            "index": 0,
+            "device_name": "USB Cam",
+            "device_id": r"\\?\usb#a",
+        }
+        stream.close(keep_warm=True)
+        # 硬件 ID 变化时规格不等，池不得复用旧预热句柄
+        other = CaptureSpec(0, 1920, 1080, expected_name="USB Cam", device_id=r"\\?\usb#b")
+        stream2 = svc.open_stream({PRIMARY: other})
+        stream2.wait_ready(CancelToken())
+        stream2.close(keep_warm=False)
+    finally:
+        svc.close(1.0)
+
+    assert seen == [
+        (0, "USB Cam", r"\\?\usb#a", "prefer"),
+        (0, "USB Cam", r"\\?\usb#b", "prefer"),
+    ]
+
+
+def test_verify_device_id_catches_same_name_drift_and_skips_without_mf(monkeypatch):
+    monkeypatch.setattr(
+        devices,
+        "media_foundation_devices",
+        lambda: [("1080P USB", r"\\?\usb#side"), ("1080P USB", r"\\?\usb#front")],
+    )
+    devices.verify_device_id(1, r"\\?\USB#FRONT")
+    devices.verify_device_id(0, None)
+    with pytest.raises(RuntimeError, match="硬件标识已变化"):
+        devices.verify_device_id(0, r"\\?\usb#front")
+
+    monkeypatch.setattr(devices, "media_foundation_devices", lambda: None)
+    assert devices.verify_device_id(0, r"\\?\usb#front") is None

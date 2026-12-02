@@ -30,10 +30,13 @@ from core.foundation.prefs import (
     EXAM_SIMILARITY_WEIGHT,
     EXAM_STANCE,
     PRACTICE_DISABLED_CHECKS,
+    CameraEndpointPref,
+    CameraSelectionPref,
     PreferenceStore,
     PrefKey,
     load_camera_selection,
     load_template_pools,
+    normalize_camera_device_id,
     save_camera_selection,
     save_template_pools,
 )
@@ -144,18 +147,23 @@ def test_concurrent_writes_do_not_lose_keys(tmp_path):
 
 def test_unwritable_path_is_best_effort(tmp_path):
     store = PreferenceStore(lambda: tmp_path)  # 目标是目录，写不进去
-    store.set(CAMERA_SELECTION, (1, None))
-    assert store.get(CAMERA_SELECTION) == (None, None)
+    store.set(CAMERA_SELECTION, CameraSelectionPref(primary=CameraEndpointPref(index=1)))
+    assert store.get(CAMERA_SELECTION) == CameraSelectionPref()
 
 
 def test_prefs_path_is_resolved_on_every_call(tmp_path, monkeypatch):
     first, second = tmp_path / "a.json", tmp_path / "b.json"
     current = [first]
     monkeypatch.setattr(prefs, "_prefs_path", lambda: current[0])
-    save_camera_selection(1, 0)
+    save_camera_selection(
+        CameraSelectionPref(
+            primary=CameraEndpointPref(index=1, device_id=r"\\?\USB#A", name="Front Cam"),
+            secondary=CameraEndpointPref(index=0, device_id=r"\\?\USB#B", name="Side Cam"),
+        )
+    )
     current[0] = second
-    assert load_camera_selection() == (None, None)
-    save_camera_selection(2, None)
+    assert load_camera_selection() == CameraSelectionPref()
+    save_camera_selection(CameraSelectionPref(primary=CameraEndpointPref(index=2)))
     assert json.loads(first.read_text(encoding="utf-8"))["camera_selection"]["primary_index"] == 1
     assert json.loads(second.read_text(encoding="utf-8"))["camera_selection"]["primary_index"] == 2
 
@@ -165,12 +173,16 @@ def test_isolation_covers_all_keys_and_leaves_repo_prefs_untouched():
     real = paths.repo_root() / "user_prefs.json"
     before = real.read_bytes() if real.exists() else None
 
-    save_camera_selection(3, 1)
+    expected_selection = CameraSelectionPref(
+        primary=CameraEndpointPref(index=3, device_id=r"\\?\usb#front", name="USB Front"),
+        secondary=CameraEndpointPref(index=1, device_id=r"\\?\usb#side", name="USB Side"),
+    )
+    save_camera_selection(expected_selection)
     save_template_pools(front=["D:/f.npz"], side=["D:/s.npz"])
     PreferenceStore().update({EXAM_ROI: (0.1, 0.1, 0.9, 0.9), EXAM_ROSTER_PATH: "D:/r.xlsx"})
     prefs.save_record_dir("D:/rec")
 
-    assert load_camera_selection() == (3, 1)
+    assert load_camera_selection() == expected_selection
     assert load_template_pools() == ([Path("D:/f.npz")], [Path("D:/s.npz")])
     assert PreferenceStore().get(EXAM_ROI) == (0.1, 0.1, 0.9, 0.9)
     assert prefs._prefs_path() != real
@@ -259,11 +271,12 @@ def test_practice_disabled_checks_top_level_exports_are_isolated():
 def test_save_practice_disabled_checks_raises_on_unwritable_path(tmp_path):
     store = PreferenceStore(lambda: tmp_path)  # 目标是目录，写不进去
 
-    store.set(CAMERA_SELECTION, (1, None))
-    assert store.get(CAMERA_SELECTION) == (None, None)
+    selection = CameraSelectionPref(primary=CameraEndpointPref(index=1))
+    store.set(CAMERA_SELECTION, selection)
+    assert store.get(CAMERA_SELECTION) == CameraSelectionPref()
 
     with pytest.raises(OSError):
-        store.update({CAMERA_SELECTION: (1, None)}, strict=True)
+        store.update({CAMERA_SELECTION: selection}, strict=True)
     with pytest.raises(OSError):
         save_practice_disabled_checks(["stance:start:front:stance_elbow"], store=store)
 
@@ -354,3 +367,65 @@ def test_exam_v2_prefs_invalid_values_fall_back_safely(tmp_path):
 
     _write(target, {"exam_similarity_weight": float("nan") if False else "nan"})
     assert store.get(EXAM_SIMILARITY_WEIGHT) == pytest.approx(0.4)
+
+
+def test_camera_selection_backward_compatible_with_legacy_indices_and_roundtrip(tmp_path):
+    target = tmp_path / "user_prefs.json"
+    store = PreferenceStore(lambda: target)
+
+    # 1. 旧版 user_prefs.json 仅含整数索引，必须 100% 向下兼容读取
+    _write(target, {"camera_selection": {"primary_index": 2, "secondary_index": 1}})
+    legacy = store.get(CAMERA_SELECTION)
+    assert legacy == CameraSelectionPref(
+        primary=CameraEndpointPref(index=2, device_id=None, name=None),
+        secondary=CameraEndpointPref(index=1, device_id=None, name=None),
+    )
+
+    # 2. 新版持久化同时写出索引、规范化硬件 ID（统一小写去空白）与设备名
+    rich = CameraSelectionPref(
+        primary=CameraEndpointPref(
+            index=0, device_id=r"  \\?\USB#VID_046D&PID_085C#7&AAA  ", name=" 1080P USB Camera "
+        ),
+        secondary=CameraEndpointPref(
+            index=1, device_id=r"\\?\USB#VID_046D&PID_085C#7&BBB", name="1080P USB Camera"
+        ),
+    )
+    store.set(CAMERA_SELECTION, rich)
+    raw = json.loads(target.read_text(encoding="utf-8"))["camera_selection"]
+    assert raw == {
+        "primary_index": 0,
+        "secondary_index": 1,
+        "primary_device_id": r"\\?\usb#vid_046d&pid_085c#7&aaa",
+        "primary_name": "1080P USB Camera",
+        "secondary_device_id": r"\\?\usb#vid_046d&pid_085c#7&bbb",
+        "secondary_name": "1080P USB Camera",
+    }
+    assert store.get(CAMERA_SELECTION) == rich
+
+    # 3. 清空第二摄像头时清除残留 secondary_device_id / secondary_name，避免陈旧硬件绑定回魂
+    single = CameraSelectionPref(primary=rich.primary, secondary=CameraEndpointPref())
+    store.set(CAMERA_SELECTION, single)
+    raw_single = json.loads(target.read_text(encoding="utf-8"))["camera_selection"]
+    assert raw_single["secondary_index"] is None
+    assert "secondary_device_id" not in raw_single
+    assert "secondary_name" not in raw_single
+
+    # 4. 非法字段安全回退，且非 CameraSelectionPref 写入快速失败
+    _write(
+        target,
+        {
+            "camera_selection": {
+                "primary_index": True,
+                "secondary_index": -3,
+                "primary_device_id": "   ",
+                "secondary_device_id": 123,
+                "primary_name": 999,
+            }
+        },
+    )
+    assert store.get(CAMERA_SELECTION) == CameraSelectionPref()
+    assert normalize_camera_device_id("  \\?\\USB#A ") == "\\?\\usb#a"
+    assert normalize_camera_device_id("   ") is None
+    assert normalize_camera_device_id(123) is None
+    with pytest.raises(TypeError):
+        store.set(CAMERA_SELECTION, (0, 1))  # type: ignore[arg-type]

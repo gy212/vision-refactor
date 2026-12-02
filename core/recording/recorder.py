@@ -124,6 +124,7 @@ class SegmentRecorder:
         *,
         feed: FrameFeed | None = None,
         rotation_of: RotationOf | None = None,
+        camera_meta: Mapping[str, Mapping[str, Any]] | None = None,
     ) -> None:
         """登记本次会话的各路与输出帧率。摄像头会话给出 ``feed``：各路录像线程立即订阅并开始取帧，
         返回前等每路拿到首帧（最多 ``PRIME_WAIT_S``），之后开录就有边界之前的帧可用；
@@ -141,11 +142,12 @@ class SegmentRecorder:
                 self._workers = {
                     view: ViewWorker(
                         view,
-                        role_for_view(view),
+                        role := role_for_view(view),
                         feed,
                         fps=fps,
                         tasks=self._tasks,
                         writer_factory=self._writer_factory,
+                        camera_meta=_camera_meta_for_view(view, role, feed, camera_meta),
                     )
                     for view in sizes
                 }
@@ -486,6 +488,23 @@ class SegmentRecorder:
         for worker in self._workers.values():
             worker.close()
         self._controllers, self._workers = {}, {}
+
+
+def _camera_meta_for_view(
+    view: str,
+    role: str,
+    feed: FrameFeed,
+    camera_meta: Mapping[str, Mapping[str, Any]] | None,
+) -> Mapping[str, Any] | None:
+    if camera_meta is not None:
+        if view in camera_meta:
+            return camera_meta[view]
+        if role in camera_meta:
+            return camera_meta[role]
+    meta_fn = getattr(feed, "camera_metadata", None)
+    if callable(meta_fn):
+        return meta_fn(role)
+    return None
 
 
 def _write_capture(segment: SegmentRef, results: Mapping[str, ViewResult]) -> None:

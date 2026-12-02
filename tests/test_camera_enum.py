@@ -3,6 +3,7 @@
 
 probe 通过注入，不接触真实摄像头硬件，保证确定性。
 """
+
 from __future__ import annotations
 
 import sys
@@ -15,6 +16,15 @@ from hypothesis import given, settings, strategies as st
 # 确保仓库根目录在 sys.path 上（与项目其它入口一致）。
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
+from core.foundation import CameraEndpointPref, CameraSelectionPref  # noqa: E402
+from core.media import (  # noqa: E402
+    device_tag,
+    endpoint_from_device,
+    enrich_endpoint_pref,
+    media_foundation_devices,
+    pick_restored_labels,
+    resolve_camera_selection,
+)
 from core.media.camera.devices import (  # noqa: E402
     SCAN_LIMIT_MAX,
     SCAN_LIMIT_MIN,
@@ -190,6 +200,211 @@ def test_probe_camera_exception_released() -> None:
     with mock.patch("cv2.VideoCapture", return_value=cap):
         assert probe_camera(0) is False
     cap.release.assert_called_once()
+
+
+# ---- 硬件标识（MF symbolic link）、同名双摄区分与回绑优先级 ----
+
+
+def test_same_name_cameras_consume_name_unique_with_stable_device_tag() -> None:
+    id_front = r"\\?\USB#VID_046D&PID_085C&MI_00#7&11111111&0&0000#{guid}\global"
+    id_side = r"\\?\USB#VID_046D&PID_085C&MI_00#7&22222222&0&0000#{guid}\global"
+    tag_front = device_tag(id_front)
+    tag_side = device_tag(id_side)
+    assert tag_front and tag_side and tag_front != tag_side
+    # 大小写无关、跨次确定
+    assert device_tag(id_front.lower()) == tag_front
+
+    entries = enumerate_cameras(
+        5,
+        lambda _i: pytest.fail("no probe"),
+        lambda: [
+            ("1080P USB Camera", id_front),
+            ("1080P USB Camera", id_side),
+            ("Unique Cam", r"\\?\usb#3"),
+        ],
+    )
+    assert [(e.index, e.name_unique, e.device_id) for e in entries] == [
+        (0, False, id_front.lower()),
+        (1, False, id_side.lower()),
+        (2, True, r"\\?\usb#3"),
+    ]
+    assert entries[0].label == f"摄像头 0: 1080P USB Camera [ID:{tag_front}]"
+    assert entries[1].label == f"摄像头 1: 1080P USB Camera [ID:{tag_side}]"
+    # 唯一设备名不加冗余后缀
+    assert entries[2].label == "摄像头 2: Unique Cam"
+
+    # 发生 0↔1 编号漂移后，短标签仍然严格跟随物理硬件 ID
+    swapped = enumerate_cameras(
+        5,
+        lambda _i: pytest.fail("no probe"),
+        lambda: [("1080P USB Camera", id_side), ("1080P USB Camera", id_front)],
+    )
+    assert f"[ID:{tag_side}]" in swapped[0].label
+    assert f"[ID:{tag_front}]" in swapped[1].label
+
+    # 缺硬件 ID 的同名双摄（如 DSHOW 回退）同样消费 name_unique 标注（同名）
+    no_id = enumerate_cameras(
+        5, lambda _i: pytest.fail("no probe"), lambda: [("USB", None), ("USB", None)]
+    )
+    assert [e.label for e in no_id] == ["摄像头 0: USB（同名）", "摄像头 1: USB（同名）"]
+
+
+def test_media_foundation_devices_safe_on_non_windows(monkeypatch) -> None:
+    monkeypatch.setattr(sys, "platform", "linux")
+    assert media_foundation_devices() is None
+
+
+def test_resolve_camera_selection_rebinds_by_device_id_after_index_swap() -> None:
+    id_front = r"\\?\usb#vid_1#front"
+    id_side = r"\\?\usb#vid_1#side"
+    pref = CameraSelectionPref(
+        primary=CameraEndpointPref(index=0, device_id=id_front, name="1080P USB Camera"),
+        secondary=CameraEndpointPref(index=1, device_id=id_side, name="1080P USB Camera"),
+    )
+    swapped_entries = enumerate_cameras(
+        5,
+        lambda _i: False,
+        lambda: [("1080P USB Camera", id_side), ("1080P USB Camera", id_front)],
+    )
+    resolved = resolve_camera_selection(swapped_entries, pref)
+    assert resolved.primary.device is not None and resolved.primary.device.index == 1
+    assert resolved.primary.matched_by == "device_id" and resolved.primary.index_changed
+    assert resolved.secondary.device is not None and resolved.secondary.device.index == 0
+    assert resolved.secondary.matched_by == "device_id" and resolved.secondary.index_changed
+    assert resolved.notice is not None and "互换" in resolved.notice
+
+
+def test_resolve_camera_selection_unique_name_and_legacy_index_and_mismatch_guards() -> None:
+    # 1. 硬件 ID 改变（换 USB 口）但设备名唯一：按唯一设备名回绑并提示编号变化
+    pref_unique = CameraSelectionPref(
+        primary=CameraEndpointPref(index=0, device_id=r"\\?\usb#old_f", name="Logitech Front"),
+        secondary=CameraEndpointPref(index=1, device_id=r"\\?\usb#old_s", name="Sony Side"),
+    )
+    moved_entries = enumerate_cameras(
+        5,
+        lambda _i: False,
+        lambda: [
+            ("Virtual Cam", r"\\?\virt#0"),
+            ("Logitech Front", r"\\?\usb#new_f"),
+            ("Sony Side", r"\\?\usb#new_s"),
+        ],
+    )
+    res_moved = resolve_camera_selection(moved_entries, pref_unique)
+    assert res_moved.primary.device is not None and res_moved.primary.device.index == 1
+    assert res_moved.primary.matched_by == "unique_name"
+    assert res_moved.secondary.device is not None and res_moved.secondary.device.index == 2
+    assert res_moved.notice is not None and "编号变化" in res_moved.notice
+
+    # 2. 旧版仅含整数索引配置：唯一名称静默兼容，同名双摄回退并明确警告
+    pref_legacy = CameraSelectionPref(
+        primary=CameraEndpointPref(index=0),
+        secondary=CameraEndpointPref(index=1),
+    )
+    unique_entries = enumerate_cameras(5, lambda _i: False, lambda: ["Front", "Side"])
+    res_legacy_ok = resolve_camera_selection(unique_entries, pref_legacy)
+    assert (res_legacy_ok.primary.device.index, res_legacy_ok.secondary.device.index) == (0, 1)
+    assert res_legacy_ok.notice is None
+
+    dup_entries = enumerate_cameras(
+        5, lambda _i: False, lambda: [("USB", r"\\?\usb#a"), ("USB", r"\\?\usb#b")]
+    )
+    res_legacy_dup = resolve_camera_selection(dup_entries, pref_legacy)
+    assert (res_legacy_dup.primary.device.index, res_legacy_dup.secondary.device.index) == (0, 1)
+    assert res_legacy_dup.primary.ambiguous and res_legacy_dup.notice is not None
+    assert "同名" in res_legacy_dup.notice
+
+    # 3. 已保存硬件 ID 的正面摄像头被拔出，原索引 0 上现为另一台新设备：绝不静默错绑
+    pref_id = CameraSelectionPref(
+        primary=CameraEndpointPref(index=0, device_id=r"\\?\usb#front", name="USB"),
+        secondary=CameraEndpointPref(index=1, device_id=r"\\?\usb#side", name="USB"),
+    )
+    replaced_entries = enumerate_cameras(
+        5, lambda _i: False, lambda: [("USB", r"\\?\usb#side"), ("USB", r"\\?\usb#brand_new")]
+    )
+    res_replaced = resolve_camera_selection(replaced_entries, pref_id)
+    assert res_replaced.secondary.device is not None and res_replaced.secondary.device.index == 0
+    assert res_replaced.primary.device is None and res_replaced.primary.ambiguous
+    assert res_replaced.notice is not None and "核对" in res_replaced.notice
+
+    # pick_restored_labels 自动避开已被侧摄占用的索引 0，避免正/侧撞车
+    pri_lbl, sec_lbl = pick_restored_labels(
+        replaced_entries,
+        pref_id,
+        res_replaced,
+        current_primary="",
+        current_secondary="",
+        no_second_label="无（单摄像头）",
+    )
+    assert sec_lbl == replaced_entries[0].label
+    assert pri_lbl == replaced_entries[1].label
+
+    # endpoint_from_device / enrich_endpoint_pref 补全旧偏好、同步同硬件 ID 漂移索引，且不覆写未插入设备
+    enriched = enrich_endpoint_pref(CameraEndpointPref(index=0), dup_entries[0])
+    assert enriched == endpoint_from_device(dup_entries[0])
+    shifted_same_id = enrich_endpoint_pref(
+        CameraEndpointPref(index=0, device_id=r"\\?\usb#b", name="USB"), dup_entries[1]
+    )
+    assert shifted_same_id == CameraEndpointPref(index=1, device_id=r"\\?\usb#b", name="USB")
+    preserved = enrich_endpoint_pref(
+        CameraEndpointPref(index=2, device_id=r"\\?\usb#gone"), dup_entries[0]
+    )
+    assert preserved == CameraEndpointPref(index=2, device_id=r"\\?\usb#gone")
+
+
+def test_resolve_camera_selection_global_tiers_prevent_stealing_and_warn_on_dshow_fallback() -> (
+    None
+):
+    id_front = r"\\?\usb#vid_1#front"
+    id_side = r"\\?\usb#vid_1#side"
+    id_other = r"\\?\usb#vid_2#other"
+    pref = CameraSelectionPref(
+        primary=CameraEndpointPref(index=0, device_id=id_front, name="1080P USB Camera"),
+        secondary=CameraEndpointPref(index=1, device_id=id_side, name="1080P USB Camera"),
+    )
+
+    # 1. 拔掉正面摄像头，仅剩另一型号 + 原侧面摄像头：primary 不得凭 unique_name 抢占 secondary 的精确 device_id
+    with_other = enumerate_cameras(
+        5,
+        lambda _i: False,
+        lambda: [("Other Cam", id_other), ("1080P USB Camera", id_side)],
+    )
+    res_with_other = resolve_camera_selection(with_other, pref)
+    assert res_with_other.secondary.device is not None
+    assert res_with_other.secondary.device.index == 1
+    assert res_with_other.secondary.matched_by == "device_id"
+    assert res_with_other.primary.device is None
+    assert res_with_other.primary.ambiguous is True
+    assert res_with_other.notice is not None and "核对" in res_with_other.notice
+
+    # 2. 拔掉正面摄像头，全机仅剩原侧面一台：同样绝不把物理侧面当成 primary 抢占
+    only_side = enumerate_cameras(5, lambda _i: False, lambda: [("1080P USB Camera", id_side)])
+    res_only_side = resolve_camera_selection(only_side, pref)
+    assert res_only_side.secondary.device is not None
+    assert res_only_side.secondary.device.index == 0
+    assert res_only_side.secondary.matched_by == "device_id"
+    assert res_only_side.primary.device is None
+    assert res_only_side.notice is not None and "核对" in res_only_side.notice
+
+    # 3. 已存 MF 硬件 ID 的同名双摄在运行时降级为无硬件 ID（如 DSHOW 回退）：不得静默回退，必须明确提示
+    dshow_fallback = enumerate_cameras(
+        5, lambda _i: False, lambda: [("1080P USB Camera", None), ("1080P USB Camera", None)]
+    )
+    res_dshow = resolve_camera_selection(dshow_fallback, pref)
+    assert res_dshow.primary.device is not None and res_dshow.primary.matched_by == "index"
+    assert res_dshow.secondary.device is not None and res_dshow.secondary.matched_by == "index"
+    assert res_dshow.primary.ambiguous and res_dshow.secondary.ambiguous
+    assert res_dshow.notice is not None and "缺少硬件标识" in res_dshow.notice
+
+    # 4. 同名无硬件 ID 偏好中拔掉一台仅剩一台：跳过 unique_name，仍标记歧义并提示核对
+    pref_dup_no_id = CameraSelectionPref(
+        primary=CameraEndpointPref(index=0, name="1080P USB Camera"),
+        secondary=CameraEndpointPref(index=1, name="1080P USB Camera"),
+    )
+    lone_no_id = enumerate_cameras(5, lambda _i: False, lambda: [("1080P USB Camera", None)])
+    res_lone = resolve_camera_selection(lone_no_id, pref_dup_no_id)
+    assert res_lone.primary.matched_by == "index" and res_lone.primary.ambiguous
+    assert res_lone.secondary.device is None
+    assert res_lone.notice is not None and "确认" in res_lone.notice
 
 
 if __name__ == "__main__":

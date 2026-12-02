@@ -11,10 +11,14 @@ from __future__ import annotations
 
 import logging
 import sys
+from collections import Counter
+from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Callable, Iterator
 
+from core.foundation import normalize_camera_device_id
 from core.foundation.tasks import TaskGroup
+from core.media.camera.identity import device_tag
 
 _logger = logging.getLogger(__name__)
 
@@ -37,6 +41,7 @@ class CameraDevice:
     name: str | None = None  # 设备友好名；拿不到时为 None
     name_unique: bool = True  # 同名设备不止一台时为 False，此时名称不能区分正/侧
     busy: bool = False  # 兜底探测时被本程序占用而跳过（V-6）
+    device_id: str | None = None  # 规范化的硬件唯一标识（如 Windows MF 符号链接）
 
 
 @dataclass(frozen=True)
@@ -52,28 +57,50 @@ class CatalogSnapshot:
                 return device.name
         return None
 
+    def device_id_of(self, index: int) -> str | None:
+        for device in self.devices:
+            if device.index == index:
+                return device.device_id
+        return None
 
-def make_label(index: int, name: str | None = None, *, busy: bool = False) -> str:
-    """由编号（及可选设备名）生成显示文本。需求 2.2。
+
+def make_label(
+    index: int,
+    name: str | None = None,
+    *,
+    busy: bool = False,
+    device_id: str | None = None,
+    name_unique: bool = True,
+) -> str:
+    """由编号（及可选设备名、唯一性与硬件标识）生成显示文本。需求 2.2。
 
     - 提供设备名时返回如 ``"摄像头 0: 1080P USB Camera"``；
+    - 同名多摄（``name_unique=False``）且有硬件标识时追加稳定短标签 ``[ID:XXXXXX]``，
+      缺少硬件标识时追加 ``（同名）``；
     - 缺省（拿不到设备名）时回退为 ``"摄像头 0"``；
     - 兜底探测跳过的占用设备追加"（使用中）"。
     编号与文本保持一一对应（同一组枚举内编号唯一即可保证文本唯一）。
     """
-    name = (name or "").strip()
-    label = f"摄像头 {index}: {name}" if name else f"摄像头 {index}"
+    clean = (name or "").strip()
+    if clean:
+        label = f"摄像头 {index}: {clean}"
+        if not name_unique:
+            tag = device_tag(device_id)
+            label = f"{label} [ID:{tag}]" if tag else f"{label}（同名）"
+    else:
+        label = f"摄像头 {index}"
     return label + BUSY_SUFFIX if busy else label
 
 
 # --------------------------------------------------------------------------- #
-# Media Foundation 设备名
+# Media Foundation 设备名与硬件符号链接
 # --------------------------------------------------------------------------- #
 
 _MF_VERSION = 0x00020070
 _KEY_SRCTYPE = "{C60AC5FE-252A-478F-A0EF-BC8FA5F7CAD3}"
 _VAL_VIDCAP = "{8AC3587A-4AE7-42D8-99E0-0A6013EEF90F}"
 _KEY_FRIENDLY = "{60D0E559-52F8-4FA2-BBCE-ACDB34A8EC01}"
+_KEY_SYMLINK = "{58F0AAD8-22BF-4F8A-BB3D-D2C4978C6E2F}"
 
 
 class _MediaFoundation:
@@ -119,32 +146,47 @@ class _MediaFoundation:
         proto = C.WINFUNCTYPE(C.c_long, C.c_void_p, *argtypes)
         return proto(fn)(ptr, *args)
 
-    def friendly_names(self, devices, count: int) -> list[str]:
-        """逐个读取 ``IMFActivate`` 的友好名并释放接口。"""
+    def _get_allocated_string(self, activate, key) -> str | None:
+        """读取 ``IMFActivate`` 字符串属性（友好名或符号链接）并确保释放 COM 内存。"""
         C, W = self.C, self.W
-        key = self.guid(_KEY_FRIENDLY)
-        names: list[str] = []
+        buf = C.c_wchar_p()
+        length = W.UINT(0)
+        # IMFActivate::GetAllocatedString = vtable index 13
+        hr = self.vcall(
+            activate,
+            13,
+            [C.c_void_p, C.POINTER(C.c_wchar_p), C.POINTER(W.UINT)],
+            C.byref(key),
+            C.byref(buf),
+            C.byref(length),
+        )
+        try:
+            return buf.value if hr == 0 and buf.value else None
+        finally:
+            raw_ptr = C.cast(buf, C.c_void_p)
+            if raw_ptr.value:
+                self.ole32.CoTaskMemFree(raw_ptr)
+
+    def device_sources(self, devices, count: int) -> list[tuple[str, str | None]]:
+        """逐个读取 ``IMFActivate`` 的友好名与硬件符号链接并释放接口。"""
+        C = self.C
+        key_friendly = self.guid(_KEY_FRIENDLY)
+        key_symlink = self.guid(_KEY_SYMLINK)
+        sources: list[tuple[str, str | None]] = []
         for i in range(count):
             activate = C.c_void_p(devices[i])
-            buf = C.c_wchar_p()
-            length = W.UINT(0)
-            # IMFActivate::GetAllocatedString = vtable index 13
-            hr = self.vcall(
-                activate,
-                13,
-                [C.c_void_p, C.POINTER(C.c_wchar_p), C.POINTER(W.UINT)],
-                C.byref(key),
-                C.byref(buf),
-                C.byref(length),
-            )
-            names.append(buf.value if hr == 0 and buf.value else "")
-            if buf:
-                self.ole32.CoTaskMemFree(C.cast(buf, C.c_void_p))
-            # IUnknown::Release = vtable index 2
-            self.vcall(activate, 2, [])
-        return names
+            try:
+                name = self._get_allocated_string(activate, key_friendly) or ""
+                symlink = normalize_camera_device_id(
+                    self._get_allocated_string(activate, key_symlink)
+                )
+                sources.append((name, symlink))
+            finally:
+                # IUnknown::Release = vtable index 2
+                self.vcall(activate, 2, [])
+        return sources
 
-    def enumerate_video_sources(self) -> list[str] | None:
+    def enumerate_video_sources(self) -> list[tuple[str, str | None]] | None:
         """在已 ``MFStartup`` 的线程上枚举视频采集设备；任一步失败返回 None。"""
         C, W = self.C, self.W
         attrs = C.c_void_p()
@@ -168,20 +210,18 @@ class _MediaFoundation:
             if self.mf.MFEnumDeviceSources(attrs, C.byref(devices), C.byref(count)) != 0:
                 return None
             try:
-                return self.friendly_names(devices, count.value)
+                return self.device_sources(devices, count.value)
             finally:
                 self.ole32.CoTaskMemFree(C.cast(devices, C.c_void_p))
         finally:
             self.vcall(attrs, 2, [])  # IUnknown::Release
 
 
-def media_foundation_names() -> list[str] | None:
-    """用 Windows Media Foundation 枚举视频采集设备的友好名列表。
+def media_foundation_devices() -> list[tuple[str, str | None]] | None:
+    """用 Windows Media Foundation 枚举视频采集设备的 ``(友好名, 规范化硬件符号链接)`` 列表。
 
-    返回顺序与 OpenCV ``CAP_MSMF`` 的设备 index 一致——二者同走 Media
-    Foundation 的 ``MFEnumDeviceSources`` 枚举，因此与采集进程实际打开的设备一一对应。
-    仅 Windows 可用。成功时返回名字列表（可能为空列表，表示确无设备）；任何失败返回
-    ``None``，由 :func:`list_device_names` 回退到 pygrabber/DSHOW。
+    返回顺序与 OpenCV ``CAP_MSMF`` 的设备 index 一致；仅 Windows 可用。成功时返回列表
+    （可能为空，表示确无设备；单个设备缺少符号链接时第二项为 ``None``）；失败返回 ``None``。
     """
     if sys.platform != "win32":
         return None
@@ -202,8 +242,16 @@ def media_foundation_names() -> list[str] | None:
             if co_inited:
                 api.ole32.CoUninitialize()
     except Exception:
-        _logger.debug("Media Foundation 摄像头名称枚举失败", exc_info=True)
+        _logger.debug("Media Foundation 摄像头设备枚举失败", exc_info=True)
         return None
+
+
+def media_foundation_names() -> list[str] | None:
+    """用 Windows Media Foundation 枚举视频采集设备的友好名列表。"""
+    sources = media_foundation_devices()
+    if sources is None:
+        return None
+    return [name for name, _device_id in sources]
 
 
 def _directshow_names() -> list[str] | None:
@@ -216,14 +264,20 @@ def _directshow_names() -> list[str] | None:
         return None
 
 
-def list_device_names() -> list[str]:
-    """读取摄像头友好名列表，顺序与采集进程的设备 index 一致。
+def list_device_sources() -> list[tuple[str, str | None]]:
+    """读取 ``(友好名, 规范化硬件标识)`` 列表，顺序与采集进程的设备 index 一致。
 
-    优先用 Media Foundation 枚举（与 ``CAP_MSMF`` 后端同源，索引顺序一致，保证下拉名字与
-    实际打开设备对应）。仅当 MF 不可用时回退 pygrabber（DirectShow 顺序）——该降级路径下
-    DSHOW 与 MSMF 顺序可能不同、名字与设备可能重新错位，但 Win10/11 标准版 MF 始终可用，
-    极少触发。任何失败都返回空列表，由调用方回退到 "摄像头 N" 命名。
+    优先走 Windows Media Foundation（同时拿到名称与硬件符号链接）；MF 不可用时回退
+    pygrabber/DirectShow（硬件标识为 ``None``）。
     """
+    sources = media_foundation_devices()
+    if sources is not None:
+        return sources
+    return [(name, None) for name in (_directshow_names() or [])]
+
+
+def list_device_names() -> list[str]:
+    """读取摄像头友好名列表，顺序与采集进程的设备 index 一致。"""
     names = media_foundation_names()
     if names is not None:
         return names
@@ -257,6 +311,28 @@ def device_name(index: int) -> str | None:
     if names is None or index >= len(names):
         return None
     return names[index]
+
+
+def device_identity(index: int) -> tuple[str | None, str | None]:
+    """按 Media Foundation 编号顺序取 ``(设备友好名, 规范化硬件标识)``；不可用时返回 ``(None, None)``。"""
+    sources = media_foundation_devices()
+    if sources is None or index < 0 or index >= len(sources):
+        return None, None
+    name, dev_id = sources[index]
+    clean = (name or "").strip() or None
+    return clean, normalize_camera_device_id(dev_id)
+
+
+def verify_device_id(index: int, expected_device_id: str | None) -> None:
+    """硬件标识复核：防止同名双摄在枚举与打开之间发生编号漂移。"""
+    expected = normalize_camera_device_id(expected_device_id)
+    if expected is None:
+        return
+    _actual_name, actual_id = device_identity(index)
+    if actual_id is not None and actual_id != expected:
+        raise RuntimeError(
+            f"摄像头 {index} 硬件标识已变化（可能发生编号漂移），请刷新设备列表后重新选择"
+        )
 
 
 # --------------------------------------------------------------------------- #
@@ -306,16 +382,24 @@ def probe_camera(index: int, timeout_s: float = PROBE_TIMEOUT_S) -> bool:
     return bool(handle.result)
 
 
+def _normalize_device_source(item: str | tuple[str, str | None]) -> tuple[str, str | None]:
+    if isinstance(item, tuple):
+        raw_name = item[0] if len(item) >= 1 and item[0] is not None else ""
+        raw_id = item[1] if len(item) >= 2 else None
+        return str(raw_name).strip(), normalize_camera_device_id(raw_id)
+    return str(item or "").strip(), None
+
+
 def enumerate_cameras(
     scan_limit: int = DEFAULT_SCAN_LIMIT,
     probe: Callable[[int], bool] = probe_camera,
-    names: Callable[[], list[str]] = list_device_names,
+    names: Callable[[], Sequence[str | tuple[str, str | None]]] = list_device_sources,
     busy: Callable[[int], bool] | None = None,
 ) -> list[CameraDevice]:
     """枚举可用摄像头，返回按 index 升序的设备列表。需求 1.1、1.4、1.7、1.8。
 
-    1. **优先**：``names()`` 返回非空设备清单时直接据清单生成条目，不逐编号探测
-       （MSMF 逐个 open+read 既慢又波动，会误杀 1080P 等慢首帧设备）。条目数受
+    1. **优先**：``names()`` 返回非空设备清单（支持 ``str`` 或 ``(name, device_id)``）时直接据清单
+       生成条目，不逐编号探测（MSMF 逐个 open+read 既慢又波动，会误杀 1080P 等慢首帧设备）。条目数受
        ``scan_limit`` 上限钳制。
     2. **回退**：设备清单为空时，从 0 逐编号 ``probe`` 扫描至钳制后上限，用无名
        "摄像头 N" 命名兜底。``busy(index)`` 为真的编号是本程序正占用的设备，不探测，
@@ -323,21 +407,28 @@ def enumerate_cameras(
     """
     upper = clamp_scan_limit(scan_limit)
     try:
-        device_names = names()
+        raw_sources = list(names())
     except Exception:
         _logger.debug("枚举摄像头设备名称失败，回退逐编号探测", exc_info=True)
-        device_names = []
+        raw_sources = []
 
-    if device_names:
-        # 优先路径：信任设备清单（与打开后端同顺序），不做慢速逐个 probe。
+    if raw_sources:
+        parsed = [_normalize_device_source(item) for item in raw_sources]
+        name_counts = Counter(name for name, _dev_id in parsed)
         return [
             CameraDevice(
-                make_label(index, name),
+                make_label(
+                    index,
+                    name,
+                    device_id=dev_id,
+                    name_unique=name_counts[name] == 1,
+                ),
                 index,
-                name=(name or "").strip() or None,
-                name_unique=device_names.count(name) == 1,
+                name=name or None,
+                name_unique=name_counts[name] == 1,
+                device_id=dev_id,
             )
-            for index, name in enumerate(device_names)
+            for index, (name, dev_id) in enumerate(parsed)
             if index <= upper
         ]
 
@@ -358,7 +449,7 @@ class DeviceCatalog:
         *,
         scan_limit: int = DEFAULT_SCAN_LIMIT,
         probe: Callable[[int], bool] = probe_camera,
-        names: Callable[[], list[str]] = list_device_names,
+        names: Callable[[], Sequence[str | tuple[str, str | None]]] = list_device_sources,
     ) -> None:
         self._scan_limit = scan_limit
         self._probe = probe
@@ -390,10 +481,14 @@ __all__ = [
     "SCAN_LIMIT_MIN",
     "backend_candidates",
     "clamp_scan_limit",
+    "device_identity",
     "device_name",
     "enumerate_cameras",
     "list_device_names",
+    "list_device_sources",
     "make_label",
+    "media_foundation_devices",
     "media_foundation_names",
     "probe_camera",
+    "verify_device_id",
 ]

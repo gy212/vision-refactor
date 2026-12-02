@@ -365,6 +365,8 @@ def _camera_entries(setup: BenchmarkSetup, sizes: Mapping[str, tuple[int, int]])
         view_for_role(role): {
             "label": setup.labels.get(role, ""),
             "index": specs[role].index,
+            "device_name": specs[role].expected_name,
+            "device_id": specs[role].device_id,
             "requested": list(specs[role].size),
             "actual": list(size),
             "driver_fps": setup.stream.fps(role),

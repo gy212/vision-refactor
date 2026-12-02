@@ -14,11 +14,21 @@ from typing import Any
 from PIL import Image, ImageTk
 
 from core.live import DEFAULT_ROI
-from core.media import PRIMARY, SECONDARY
+from core.media import PRIMARY, SECONDARY, VIEW_LABELS, view_for_role
 
 from apps.tk.views.roi_overlay import RoiNorm, RoiOverlay
 
 LAYOUTS = ("stacked", "side_by_side")
+PREVIEW_ROLE_TITLES: dict[str, str] = {
+    PRIMARY: f"{VIEW_LABELS[view_for_role(PRIMARY)]}（主摄）",
+    SECONDARY: f"{VIEW_LABELS[view_for_role(SECONDARY)]}（侧摄）",
+}
+_HEADER_STYLES: dict[str, tuple[str, str]] = {
+    PRIMARY: ("#1E3A8A", "#FFFFFF"),
+    SECONDARY: ("#0F766E", "#FFFFFF"),
+}
+_ROTATE_HINT = "点击画面顺时针旋转 90°"
+_EMPTY_SUFFIX = " · 暂无画面"
 
 
 def choose_dual_preview_layout(size: tuple[int, int], size2: tuple[int, int]) -> str:
@@ -28,8 +38,12 @@ def choose_dual_preview_layout(size: tuple[int, int], size2: tuple[int, int]) ->
     return "side_by_side" if h > w and h2 > w2 else "stacked"
 
 
+def _empty_text(role: str) -> str:
+    return f"{PREVIEW_ROLE_TITLES[role]}{_EMPTY_SUFFIX}"
+
+
 class PreviewSurface:
-    """``frame`` 由主窗口放进网格；第二路默认隐藏，只在双摄会话显示。"""
+    """``frame`` 由主窗口放进网格；两路画布均带常驻视角标题栏，第二路默认隐藏，只在双摄会话显示。"""
 
     def __init__(self, parent: Any, *, on_click: Callable[[str], None] | None = None) -> None:
         self.on_click = on_click
@@ -45,16 +59,33 @@ class PreviewSurface:
         self._primary_image_size: tuple[int, int] | None = None
         self._primary_source_size: tuple[int, int] | None = None
 
+        self.role_headers: dict[str, Any] = {}
+        primary_pane = self._build_pane(frame, PRIMARY)
+        secondary_pane = self._build_pane(frame, SECONDARY)
+        self.panes: dict[str, Any] = {PRIMARY: primary_pane, SECONDARY: secondary_pane}
+
         primary_canvas = self.primary_canvas = Canvas(
-            frame, highlightthickness=0, borderwidth=0, bg="#111827", cursor="hand2"
+            primary_pane, highlightthickness=0, borderwidth=0, bg="#111827", cursor="hand2"
         )
         self._primary_image_id = primary_canvas.create_image(0, 0, anchor="center")
+        self._primary_empty_id = primary_canvas.create_text(
+            0,
+            0,
+            text=_empty_text(PRIMARY),
+            fill="#9CA3AF",
+            anchor="center",
+            font=("Microsoft YaHei UI", 11),
+        )
         self.roi_overlay = RoiOverlay(primary_canvas)
-        secondary_label = ttk.Label(frame, cursor="hand2")
+        secondary_label = ttk.Label(
+            secondary_pane, text=_empty_text(SECONDARY), anchor="center", cursor="hand2"
+        )
         self.labels: dict[str, Any] = {PRIMARY: primary_canvas, SECONDARY: secondary_label}
 
-        primary_canvas.grid(row=0, column=0, sticky="nsew")
+        primary_canvas.grid(row=1, column=0, sticky="nsew")
         secondary_label.grid(row=1, column=0, sticky="nsew")
+        primary_pane.grid(row=0, column=0, sticky="nsew")
+        secondary_pane.grid(row=1, column=0, sticky="nsew")
 
         primary_canvas.bind("<Configure>", lambda event: self._resized(PRIMARY, event))
         primary_canvas.bind("<ButtonPress-1>", self._on_primary_press)
@@ -68,6 +99,29 @@ class PreviewSurface:
         self.dual_visible = False
         self.layout = "stacked"
         self.set_dual_visible(False)
+
+    def _build_pane(self, parent: Any, role: str) -> Any:
+        pane = ttk.Frame(parent)
+        pane.rowconfigure(0, weight=0)
+        pane.rowconfigure(1, weight=1)
+        pane.columnconfigure(0, weight=1)
+        bar = ttk.Frame(pane)
+        bar.grid(row=0, column=0, sticky="ew", pady=(0, 4))
+        bg, fg = _HEADER_STYLES[role]
+        badge = ttk.Label(
+            bar,
+            text=PREVIEW_ROLE_TITLES[role],
+            background=bg,
+            foreground=fg,
+            padding=(8, 2),
+            font=("Microsoft YaHei UI", 9, "bold"),
+        )
+        badge.pack(side="left")
+        ttk.Label(
+            bar, text=_ROTATE_HINT, foreground="#6B7280", font=("Microsoft YaHei UI", 8)
+        ).pack(side="right")
+        self.role_headers[role] = badge
+        return pane
 
     def size_of(self, role: str) -> tuple[int, int]:
         return self._sizes[role]
@@ -110,6 +164,7 @@ class PreviewSurface:
         photo = self._photos[PRIMARY] = ImageTk.PhotoImage(pil_primary, master=self.frame)
         self._primary_image_size = pil_primary.size
         self.primary_canvas.itemconfigure(self._primary_image_id, image=photo)
+        self.primary_canvas.itemconfigure(self._primary_empty_id, text="")
         self._sync_primary_viewport()
 
     def _sync_primary_viewport(self) -> None:
@@ -117,12 +172,27 @@ class PreviewSurface:
         if cw > 1 and ch > 1:
             self.primary_canvas.coords(self._primary_image_id, cw / 2.0, ch / 2.0)
             self.primary_canvas.itemconfigure(self._primary_image_id, anchor="center")
+            self.primary_canvas.coords(self._primary_empty_id, cw / 2.0, ch / 2.0)
+            self.primary_canvas.itemconfigure(self._primary_empty_id, anchor="center")
         else:
             self.primary_canvas.coords(self._primary_image_id, 0.0, 0.0)
             self.primary_canvas.itemconfigure(self._primary_image_id, anchor="nw")
+            self.primary_canvas.coords(self._primary_empty_id, 0.0, 0.0)
+            self.primary_canvas.itemconfigure(self._primary_empty_id, anchor="nw")
         self.roi_overlay.update_viewport(
             (cw, ch), self._primary_image_size, source_size=self._primary_source_size
         )
+
+    def clear(self) -> None:
+        """停流或异常结束时清理两路预览旧帧并恢复视角占位提示。"""
+        self._last_primary_pil = None
+        self._primary_image_size = None
+        self._primary_source_size = None
+        self._photos.clear()
+        self.primary_canvas.itemconfigure(self._primary_image_id, image="")
+        self.primary_canvas.itemconfigure(self._primary_empty_id, text=_empty_text(PRIMARY))
+        self.labels[SECONDARY].configure(image="", text=_empty_text(SECONDARY))
+        self._sync_primary_viewport()
 
     def _on_primary_press(self, event: Any) -> None:
         if self.roi_overlay.on_press(event.x, event.y):
@@ -150,14 +220,14 @@ class PreviewSurface:
         """显示/隐藏第二预览，并同步清理不再使用的 grid 轨道。"""
         self.dual_visible = bool(visible)
         if visible:
-            self.labels[SECONDARY].grid()
+            self.panes[SECONDARY].grid()
             self.set_layout(self.layout)
             return
         # 仅 grid_remove() 不会释放旧行/列权重，空轨道仍会挤占主预览；坐标和四个权重一起复位。
         self.layout = "stacked"
-        self.labels[PRIMARY].grid_configure(row=0, column=0, sticky="nsew")
-        self.labels[SECONDARY].grid_configure(row=1, column=0, sticky="nsew")
-        self.labels[SECONDARY].grid_remove()
+        self.panes[PRIMARY].grid_configure(row=0, column=0, sticky="nsew", padx=0, pady=0)
+        self.panes[SECONDARY].grid_configure(row=1, column=0, sticky="nsew", padx=0, pady=0)
+        self.panes[SECONDARY].grid_remove()
         self._weights(rows=(1, 0), columns=(1, 0))
 
     def set_layout(self, layout: str) -> None:
@@ -165,14 +235,20 @@ class PreviewSurface:
         if layout not in LAYOUTS:
             raise ValueError(f"未知双摄预览布局：{layout}")
         self.layout = layout
-        self.labels[PRIMARY].grid_configure(row=0, column=0, sticky="nsew")
         if not self.dual_visible:
+            self.panes[PRIMARY].grid_configure(row=0, column=0, sticky="nsew", padx=0, pady=0)
             self._weights(rows=(1, 0), columns=(1, 0))
         elif layout == "side_by_side":
-            self.labels[SECONDARY].grid_configure(row=0, column=1, sticky="nsew")
+            self.panes[PRIMARY].grid_configure(row=0, column=0, sticky="nsew", padx=(0, 4), pady=0)
+            self.panes[SECONDARY].grid_configure(
+                row=0, column=1, sticky="nsew", padx=(4, 0), pady=0
+            )
             self._weights(rows=(1, 0), columns=(1, 1))
         else:
-            self.labels[SECONDARY].grid_configure(row=1, column=0, sticky="nsew")
+            self.panes[PRIMARY].grid_configure(row=0, column=0, sticky="nsew", padx=0, pady=(0, 4))
+            self.panes[SECONDARY].grid_configure(
+                row=1, column=0, sticky="nsew", padx=0, pady=(4, 0)
+            )
             self._weights(rows=(1, 1), columns=(1, 0))
 
     def _weights(self, *, rows: tuple[int, int], columns: tuple[int, int]) -> None:
@@ -191,7 +267,7 @@ class PreviewSurface:
             photo2 = self._photos[SECONDARY] = ImageTk.PhotoImage(
                 Image.fromarray(images[SECONDARY]), master=self.frame
             )
-            self.labels[SECONDARY].configure(image=photo2)
+            self.labels[SECONDARY].configure(image=photo2, text="")
             layout = choose_dual_preview_layout(sizes[PRIMARY], sizes[SECONDARY])
             if layout != self.layout:
                 self.set_layout(layout)

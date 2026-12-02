@@ -12,8 +12,9 @@ pytest.importorskip("tkinter")
 
 from apps.tk.controllers import cameras as cameras_mod  # noqa: E402
 from apps.tk.views.capture_panel import NO_SECOND_CAMERA  # noqa: E402
+from core.foundation import CameraEndpointPref, CameraSelectionPref
 from core.media import CameraDevice as CameraEntry
-from core.media import CameraWarmupError, CatalogSnapshot, CaptureSpec
+from core.media import CameraWarmupError, CatalogSnapshot, CaptureSpec, enumerate_cameras
 from core.workflows import EXAM, PRACTICE
 from tests.tk_app_doubles import FakeLive, SyncPool, build_app, root  # noqa: F401
 
@@ -189,11 +190,11 @@ def test_missing_preferred_cameras_fallback_without_forgetting_then_restore(root
 def test_explicit_camera_selections_are_persisted(root, monkeypatch):
     app = _selection_app(root, preferred_primary=0, preferred_secondary=None)
     app.cameras.entries = [
-        CameraEntry(label="摄像头 0", index=0),
-        CameraEntry(label="摄像头 1", index=1),
+        CameraEntry(label="摄像头 0", index=0, name="Front", device_id=r"\\?\usb#front"),
+        CameraEntry(label="摄像头 1", index=1, name="Side", device_id=r"\\?\usb#side"),
     ]
-    saved: list[tuple[int | None, int | None]] = []
-    monkeypatch.setattr(cameras_mod, "save_camera_selection", lambda p, s: saved.append((p, s)))
+    saved: list[CameraSelectionPref] = []
+    monkeypatch.setattr(cameras_mod, "save_camera_selection", saved.append)
     capture = app.window.capture
     capture.camera_choice.set("摄像头 1")
     app.cameras.primary_selected()
@@ -201,8 +202,52 @@ def test_explicit_camera_selections_are_persisted(root, monkeypatch):
     app.cameras.secondary_selected()
     capture.camera_choice_2.set(NO_SECOND_CAMERA)
     app.cameras.secondary_selected()
-    assert saved == [(1, None), (1, 0), (1, None)]
+    assert [(s.primary.index, s.secondary.index) for s in saved] == [
+        (1, None),
+        (1, 0),
+        (1, None),
+    ]
+    assert saved[1].primary.device_id == r"\\?\usb#side"
+    assert saved[1].secondary.device_id == r"\\?\usb#front"
     assert app.cameras.source.value == "1"
+
+
+def test_real_tk_device_id_rebind_swap_and_concurrent_enum_lock(root, monkeypatch):
+    app = build_app(root, live=FakeLive())
+    saved: list[CameraSelectionPref] = []
+    monkeypatch.setattr(cameras_mod, "save_camera_selection", saved.append)
+    app.cameras.preferred_selection = CameraSelectionPref(
+        primary=CameraEndpointPref(index=0, device_id=r"\\?\usb#front", name="USB Cam"),
+        secondary=CameraEndpointPref(index=1, device_id=r"\\?\usb#side", name="USB Cam"),
+    )
+    swapped = enumerate_cameras(
+        5, lambda _i: False, lambda: [("USB Cam", r"\\?\usb#side"), ("USB Cam", r"\\?\usb#front")]
+    )
+    app.cameras.apply_entries(swapped, True)
+    capture = app.window.capture
+    assert capture.camera_choice.get() == swapped[1].label
+    assert capture.camera_choice_2.get() == swapped[0].label
+    assert str(capture.swap_btn.cget("state")) == "normal"
+
+    # 一键互换同步更新下拉与持久化
+    capture.swap_btn.invoke()
+    assert capture.camera_choice.get() == swapped[0].label
+    assert capture.camera_choice_2.get() == swapped[1].label
+    assert saved[-1].primary.device_id == r"\\?\usb#side"
+
+    # 并发枚举同时禁用两路下拉并在会话运行期保持锁定
+    pending: list[object] = []
+    app.cameras.service = SimpleNamespace(
+        refresh=lambda on_done: pending.append(on_done), prepare=lambda _specs: None
+    )
+    app.cameras.start_enumeration()
+    assert str(capture.camera_combo.cget("state")) == "disabled"
+    assert str(capture.camera_combo_2.cget("state")) == "disabled"
+    app.session.live.state = "running"
+    pending[0](CatalogSnapshot(tuple(swapped), ok=True))
+    app.ui.pump()
+    assert str(capture.camera_combo.cget("state")) == "disabled"
+    assert str(capture.camera_combo_2.cget("state")) == "disabled"
 
 
 def test_failed_enumeration_keeps_previous_list(root):

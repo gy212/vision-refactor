@@ -9,11 +9,27 @@ from __future__ import annotations
 import logging
 import threading
 from collections.abc import Callable
+from dataclasses import replace
 from typing import Any
 
-from core.foundation import load_camera_selection, save_camera_selection
+from core.foundation import (
+    CameraEndpointPref,
+    CameraSelectionPref,
+    load_camera_selection,
+    save_camera_selection,
+)
 from core.live import CameraInput, FrameInput, SessionConfig, VideoFileInput
-from core.media import PRIMARY, SECONDARY, CameraService, CaptureSpec, ProcessCamera
+from core.media import (
+    PRIMARY,
+    SECONDARY,
+    CameraService,
+    CaptureSpec,
+    ProcessCamera,
+    endpoint_from_device,
+    enrich_endpoint_pref,
+    pick_restored_labels,
+    resolve_camera_selection,
+)
 from core.media import CameraDevice as CameraEntry
 from core.workflows import ModeManager
 
@@ -34,17 +50,20 @@ def open_camera_process(
     height: int,
     stop_event: threading.Event,
     expected_name: str | None = None,
+    expected_device_id: str | None = None,
     policy: str = "prefer",
 ) -> Any:
     """池的唯一打开入口：每路一个 spawn 采集进程（调用时解析模块级 ``ProcessCamera``）。"""
-    return ProcessCamera(
-        index,
-        width=width,
-        height=height,
-        stop_event=stop_event,
-        expected_name=expected_name,
-        policy=policy,
-    )
+    kwargs: dict[str, Any] = {
+        "width": width,
+        "height": height,
+        "stop_event": stop_event,
+        "expected_name": expected_name,
+        "policy": policy,
+    }
+    if expected_device_id is not None:
+        kwargs["expected_device_id"] = expected_device_id
+    return ProcessCamera(index, **kwargs)
 
 
 def make_camera_service() -> CameraService:
@@ -74,8 +93,29 @@ class CameraController:
         self._set_status = set_status
         self.entries: list[CameraEntry] = []
         self.source = InputSourceState()
-        self.preferred_primary, self.preferred_secondary = load_camera_selection()
+        self.preferred_selection: CameraSelectionPref = load_camera_selection()
+        self._deferred_snapshot: tuple[list[CameraEntry], bool] | None = None
         self.enumerating = threading.Event()
+
+    @property
+    def preferred_primary(self) -> int | None:
+        return self.preferred_selection.primary.index
+
+    @preferred_primary.setter
+    def preferred_primary(self, value: int | None) -> None:
+        self.preferred_selection = replace(
+            self.preferred_selection, primary=CameraEndpointPref(index=value)
+        )
+
+    @property
+    def preferred_secondary(self) -> int | None:
+        return self.preferred_selection.secondary.index
+
+    @preferred_secondary.setter
+    def preferred_secondary(self, value: int | None) -> None:
+        self.preferred_selection = replace(
+            self.preferred_selection, secondary=CameraEndpointPref(index=value)
+        )
 
     # ------------------------------------------------------------------ 枚举
     def start_enumeration(self) -> None:
@@ -85,6 +125,7 @@ class CameraController:
         self.enumerating.set()
         self.set_refresh_enabled()
         self.view.camera_combo.configure(state="disabled")
+        self.view.camera_combo_2.configure(state="disabled")
         self.service.refresh(
             on_done=lambda snapshot: self._post(
                 lambda: self.apply_entries(list(snapshot.devices), snapshot.ok)
@@ -98,33 +139,69 @@ class CameraController:
         self.start_enumeration()
 
     def set_refresh_enabled(self) -> None:
-        """仅当非枚举中且没有会话时启用刷新。"""
+        """仅当非枚举中且没有会话时启用刷新；双路有效且不同时启用一键互换。"""
         enabled = not self.enumerating.is_set() and not self._session_active()
         self.view.refresh_btn.configure(state="normal" if enabled else "disabled")
+        swap_btn = getattr(self.view, "swap_btn", None)
+        if swap_btn is not None:
+            primary, secondary = self.selected_indices()
+            can_swap = (
+                enabled
+                and primary is not None
+                and secondary is not None
+                and primary != secondary
+                and self.label_for(primary) is not None
+                and self.label_for(secondary) is not None
+            )
+            swap_btn.configure(state="normal" if can_swap else "disabled")
 
-    def apply_entries(self, entries: list[CameraEntry], ok: bool) -> None:
-        """重建两个下拉并恢复偏好设备；偏好设备暂时缺失只做界面回退，不覆盖持久化值。"""
+    def apply_pending_entries(self, *, rewarm: bool = True) -> bool:
+        """会话结束后补应用运行期间到达的枚举结果；无缓存或会话仍活跃时返回 False。"""
+        if self._deferred_snapshot is None or self._session_active():
+            return False
+        entries, ok = self._deferred_snapshot
+        self._deferred_snapshot = None
+        self.apply_entries(entries, ok, rewarm=rewarm)
+        return True
+
+    def apply_entries(self, entries: list[CameraEntry], ok: bool, *, rewarm: bool = True) -> None:
+        """重建两个下拉并按硬件身份优先恢复偏好；会话活跃时仅缓存，不解锁控件或篡改当前源。"""
         try:
+            if self._session_active():
+                self._deferred_snapshot = (list(entries), bool(ok))
+                return
+            self._deferred_snapshot = None
             if not ok:
                 self._set_status("刷新摄像头失败，已保留原有列表。")
                 if self.entries:
                     self.view.camera_combo.configure(state="readonly")
-                self.sync_warmup()
+                    self.view.camera_combo_2.configure(state="readonly")
+                if rewarm:
+                    self.sync_warmup()
                 return
             self.entries = list(entries)
             if not entries:
                 self._show_no_cameras()
                 return
             labels = [entry.label for entry in entries]
-            self.view.camera_combo.configure(values=labels, state="readonly")
-            current = self.label_for(self.preferred_primary) or self.view.camera_choice.get()
-            self.view.camera_choice.set(current if current in labels else labels[0])
             labels_2 = [NO_SECOND_CAMERA] + labels
+            self.view.camera_combo.configure(values=labels, state="readonly")
             self.view.camera_combo_2.configure(values=labels_2, state="readonly")
-            current_2 = self.label_for(self.preferred_secondary) or self.view.camera_choice_2.get()
-            self.view.camera_choice_2.set(current_2 if current_2 in labels_2 else NO_SECOND_CAMERA)
+            resolved = resolve_camera_selection(entries, self.preferred_selection)
+            pri_label, sec_label = pick_restored_labels(
+                entries,
+                self.preferred_selection,
+                resolved,
+                current_primary=self.view.camera_choice.get(),
+                current_secondary=self.view.camera_choice_2.get(),
+                no_second_label=NO_SECOND_CAMERA,
+            )
+            self.view.camera_choice.set(pri_label)
+            self.view.camera_choice_2.set(sec_label)
             # 两个选择都稳定后再统一同步预热，避免先按旧的第二路选择启动一次无效预热。
-            self._select(self.view.camera_choice.get())
+            self._select(pri_label, rewarm=rewarm)
+            if resolved.notice:
+                self._set_status(resolved.notice)
         finally:
             self.enumerating.clear()
             self.set_refresh_enabled()
@@ -140,35 +217,74 @@ class CameraController:
         self.view.camera_choice_2.set(NO_SECOND_CAMERA)
 
     # ------------------------------------------------------------------ 选择
+    def _entry_for_label(self, label: str) -> CameraEntry | None:
+        return next((entry for entry in self.entries if entry.label == label), None)
+
     def index_for(self, label: str) -> int | None:
         return next((entry.index for entry in self.entries if entry.label == label), None)
 
     def label_for(self, index: int | None) -> str | None:
         return next((entry.label for entry in self.entries if entry.index == index), None)
 
-    def _select(self, label: str) -> None:
+    def _select(self, label: str, *, rewarm: bool = True) -> None:
         index = self.index_for(label)
         if index is not None:
             self.source.select_camera(index)
             self.view.source_hint_var.set(self.source.hint_text())
-            self.sync_warmup()
+            if rewarm:
+                self.sync_warmup()
 
     def primary_selected(self) -> None:
-        index = self.index_for(self.view.camera_choice.get())
-        if index is None:
+        label = self.view.camera_choice.get()
+        entry = self._entry_for_label(label)
+        if entry is None:
             return
-        self.preferred_primary = index
-        self._select(self.view.camera_choice.get())
-        save_camera_selection(self.preferred_primary, self.preferred_secondary)
+        self.preferred_selection = CameraSelectionPref(
+            primary=endpoint_from_device(entry),
+            secondary=enrich_endpoint_pref(
+                self.preferred_selection.secondary, self._entry_for_label(self.secondary_label())
+            ),
+        )
+        self._select(label)
+        save_camera_selection(self.preferred_selection)
+        self.set_refresh_enabled()
 
     def secondary_selected(self) -> None:
         label = self.view.camera_choice_2.get()
-        index = self.index_for(label)
-        if label != NO_SECOND_CAMERA and index is None:
+        entry = self._entry_for_label(label)
+        if label != NO_SECOND_CAMERA and entry is None:
             return
-        self.preferred_secondary = index
-        save_camera_selection(self.preferred_primary, self.preferred_secondary)
+        secondary = (
+            CameraEndpointPref() if label == NO_SECOND_CAMERA else endpoint_from_device(entry)
+        )
+        primary_entry = self._entry_for_label((self.view.camera_choice.get() or "").strip())
+        self.preferred_selection = CameraSelectionPref(
+            primary=enrich_endpoint_pref(self.preferred_selection.primary, primary_entry),
+            secondary=secondary,
+        )
+        save_camera_selection(self.preferred_selection)
         self.sync_warmup()
+        self.set_refresh_enabled()
+
+    def swap_cameras(self) -> bool:
+        """一键互换正面（主摄）与侧面（侧摄）绑定，统一更新持久化偏好与预热。"""
+        if self._session_active() or self.enumerating.is_set():
+            return False
+        pri_entry = self._entry_for_label((self.view.camera_choice.get() or "").strip())
+        sec_entry = self._entry_for_label(self.secondary_label())
+        if pri_entry is None or sec_entry is None or pri_entry.index == sec_entry.index:
+            return False
+        self.view.camera_choice.set(sec_entry.label)
+        self.view.camera_choice_2.set(pri_entry.label)
+        self.preferred_selection = CameraSelectionPref(
+            primary=endpoint_from_device(sec_entry),
+            secondary=endpoint_from_device(pri_entry),
+        )
+        self._select(sec_entry.label)
+        save_camera_selection(self.preferred_selection)
+        self.set_refresh_enabled()
+        self._set_status(f"已互换正/侧摄像头：正面 → {sec_entry.label}，侧面 → {pri_entry.label}")
+        return True
 
     def secondary_label(self) -> str:
         """第二路下拉的当前文本；未选为空串。"""
@@ -216,14 +332,24 @@ class CameraController:
             (entry.index, entry.name) for entry in self.entries if getattr(entry, "name", None)
         )
 
+    def camera_device_ids(self) -> tuple[tuple[int, str], ...]:
+        """枚举得到的规范化硬件标识，供打开复核与 ``capture.json`` 记录。"""
+        return tuple(
+            (entry.index, entry.device_id)
+            for entry in self.entries
+            if getattr(entry, "device_id", None)
+        )
+
     def spec(self, index: int) -> CaptureSpec:
         width, height = self.capture_size()
+        idx = int(index)
         return CaptureSpec(
-            int(index),
+            idx,
             width,
             height,
-            expected_name=dict(self.camera_names()).get(int(index)),
+            expected_name=dict(self.camera_names()).get(idx),
             policy=self.capture_policy(),
+            device_id=dict(self.camera_device_ids()).get(idx),
         )
 
     def sync_warmup(self, *, allow_running: bool = False) -> None:
