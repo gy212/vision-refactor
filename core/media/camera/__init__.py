@@ -13,16 +13,20 @@ from core.media.camera.devices import (
     make_label,
     media_foundation_devices,
     probe_camera,
+    verify_camera_identity,
 )
 from core.media.camera.identity import (
     DEVICE_TAG_LENGTH,
     ResolvedCameraSelection,
     ResolvedSlot,
+    apply_primary_selection,
+    apply_secondary_selection,
     device_tag,
     endpoint_from_device,
     enrich_endpoint_pref,
     pick_restored_labels,
     resolve_camera_selection,
+    same_physical_endpoint,
 )
 from core.media.camera.lease import CameraLease
 from core.media.camera.pool import CameraPool
@@ -66,6 +70,8 @@ __all__ = [
     "ResolvedSlot",
     "RoleSpecs",
     "SECONDARY",
+    "apply_primary_selection",
+    "apply_secondary_selection",
     "device_identity",
     "device_tag",
     "endpoint_from_device",
@@ -78,4 +84,6 @@ __all__ = [
     "pick_restored_labels",
     "probe_camera",
     "resolve_camera_selection",
+    "same_physical_endpoint",
+    "verify_camera_identity",
 ]

@@ -42,6 +42,8 @@ from core.media.camera import (
     ResolvedCameraSelection,
     ResolvedSlot,
     RoleSpecs,
+    apply_primary_selection,
+    apply_secondary_selection,
     device_identity,
     device_tag,
     endpoint_from_device,
@@ -54,6 +56,8 @@ from core.media.camera import (
     pick_restored_labels,
     probe_camera,
     resolve_camera_selection,
+    same_physical_endpoint,
+    verify_camera_identity,
 )
 from core.media.frames import (
     NS_PER_S,
@@ -111,7 +115,9 @@ __all__ = [
     "CameraWarmupTimeout",
     "CapturedFrame",
     "capture_clock_ns",
+    "apply_primary_selection",
     "apply_rotation",
+    "apply_secondary_selection",
     "capture_document",
     "CaptureReader",
     "CaptureSpec",
@@ -167,6 +173,7 @@ __all__ = [
     "rotated_size",
     "ROLES",
     "RoleSpecs",
+    "same_physical_endpoint",
     "SECONDARY",
     "SegmentLayout",
     "Timeline",
@@ -183,6 +190,7 @@ __all__ = [
     "VideoSource",
     "WriterOpener",
     "role_for_view",
+    "verify_camera_identity",
     "view_for_role",
     "write_capture_record",
 ]

@@ -96,6 +96,19 @@ def _match_unique_name(
     return current
 
 
+def _has_saved_identity(endpoint: CameraEndpointPref) -> bool:
+    return endpoint.device_id is not None or _clean_name(endpoint.name) is not None
+
+
+def _recovery_basis(slots: Sequence[ResolvedSlot]) -> str:
+    methods = {slot.matched_by for slot in slots}
+    if methods == {"device_id"}:
+        return "硬件标识"
+    if methods == {"unique_name"}:
+        return "设备名"
+    return "硬件标识与设备名"
+
+
 def _match_index_fallback(
     endpoint: CameraEndpointPref,
     current: ResolvedSlot,
@@ -106,17 +119,23 @@ def _match_index_fallback(
 ) -> ResolvedSlot:
     if current.device is not None or endpoint.empty:
         return current
+    has_identity = _has_saved_identity(endpoint)
     if endpoint.index is None:
-        return ResolvedSlot(ambiguous=current.ambiguous or endpoint.device_id is not None)
+        return ResolvedSlot(ambiguous=current.ambiguous or has_identity)
     cand = by_index.get(endpoint.index)
     if cand is None or cand.index in claimed:
-        return ResolvedSlot(ambiguous=current.ambiguous or endpoint.device_id is not None)
+        return ResolvedSlot(ambiguous=current.ambiguous or has_identity)
     # 若保存了硬件 ID 且该索引上现为另一台不同硬件 ID 的设备，拒绝静默错绑。
     if (
         endpoint.device_id is not None
         and cand.device_id is not None
         and cand.device_id != endpoint.device_id
     ):
+        return ResolvedSlot(ambiguous=True)
+    # 若保存了设备名且该索引上现为另一型号设备，同样拒绝静默错绑。
+    saved_name = _clean_name(endpoint.name)
+    cand_name = _clean_name(cand.name)
+    if saved_name is not None and cand_name is not None and cand_name != saved_name:
         return ResolvedSlot(ambiguous=True)
     degraded_without_id = endpoint.device_id is not None and cand.device_id is None
     ambiguous = current.ambiguous or not cand.name_unique or degraded_without_id or same_saved_name
@@ -127,41 +146,54 @@ def _build_notice(
     preferred: CameraSelectionPref,
     primary: ResolvedSlot,
     secondary: ResolvedSlot,
-    entries: Sequence["CameraDevice"],
+    *,
+    same_saved_name: bool,
 ) -> str | None:
-    unmatched_id = (preferred.primary.device_id is not None and primary.device is None) or (
-        preferred.secondary.device_id is not None and secondary.device is None
+    unmatched_saved = (_has_saved_identity(preferred.primary) and primary.device is None) or (
+        _has_saved_identity(preferred.secondary) and secondary.device is None
     )
-    if unmatched_id:
+    if unmatched_saved:
         return "原绑定摄像头未找到或硬件标识已变化，请在预览中核对正面/侧面机位。"
+
+    ambiguous_pairs = [
+        (ep, slot)
+        for ep, slot in ((preferred.primary, primary), (preferred.secondary, secondary))
+        if slot.ambiguous
+    ]
+    if ambiguous_pairs:
+        missing_current_id = any(
+            slot.device is None or slot.device.device_id is None for _ep, slot in ambiguous_pairs
+        )
+        unsaved_id = any(ep.device_id is None for ep, _slot in ambiguous_pairs)
+        has_same_name = same_saved_name or any(
+            slot.device is not None and not slot.device.name_unique for _ep, slot in ambiguous_pairs
+        )
+        if missing_current_id:
+            prefix = "存在同名摄像头且缺少硬件标识" if has_same_name else "当前摄像头缺少硬件标识"
+            return f"{prefix}，已按编号回退，请在预览中确认正面/侧面机位。"
+        if unsaved_id:
+            return "存在同名摄像头且尚未保存硬件标识，已按编号回退，请核对正/侧画面并重新选择保存。"
+        return "摄像头匹配存在歧义，已按编号回退，请在预览中核对正面/侧面机位。"
 
     swapped = (
         primary.device is not None
         and secondary.device is not None
         and preferred.primary.index is not None
         and preferred.secondary.index is not None
+        and preferred.primary.index != preferred.secondary.index
         and primary.device.index == preferred.secondary.index
         and secondary.device.index == preferred.primary.index
         and (primary.matched_by in ("device_id", "unique_name"))
         and (secondary.matched_by in ("device_id", "unique_name"))
     )
     if swapped:
-        basis = (
-            "硬件标识" if "device_id" in (primary.matched_by, secondary.matched_by) else "设备名"
-        )
+        basis = _recovery_basis((primary, secondary))
         return f"检测到摄像头编号已互换，已按{basis}自动恢复原正/侧机位。"
 
-    if primary.index_changed or secondary.index_changed:
-        basis = (
-            "硬件标识" if "device_id" in (primary.matched_by, secondary.matched_by) else "设备名"
-        )
+    changed_slots = [slot for slot in (primary, secondary) if slot.index_changed]
+    if changed_slots:
+        basis = _recovery_basis(changed_slots)
         return f"检测到摄像头编号变化，已按{basis}自动恢复原机位。"
-
-    if primary.ambiguous or secondary.ambiguous:
-        has_hardware_ids = any(e.device_id is not None for e in entries)
-        if has_hardware_ids:
-            return "存在同名摄像头且尚未保存硬件标识，已按编号回退，请核对正/侧画面并重新选择保存。"
-        return "存在同名摄像头且缺少硬件标识，已按编号回退，请在预览中确认正面/侧面机位。"
 
     return None
 
@@ -216,7 +248,7 @@ def resolve_camera_selection(
         preferred.secondary, secondary, by_index, claimed, same_saved_name=same_saved_name
     )
 
-    notice = _build_notice(preferred, primary, secondary, entries)
+    notice = _build_notice(preferred, primary, secondary, same_saved_name=same_saved_name)
     return ResolvedCameraSelection(primary=primary, secondary=secondary, notice=notice)
 
 
@@ -230,15 +262,78 @@ def endpoint_from_device(device: "CameraDevice | None") -> CameraEndpointPref:
 def enrich_endpoint_pref(
     existing: CameraEndpointPref, current_device: "CameraDevice | None"
 ) -> CameraEndpointPref:
-    """补全空端点、升级旧版索引端点，或同步同硬件 ID 设备漂移后的最新索引，同时不覆盖未插入设备。"""
+    """补全空端点、升级旧版索引/设备名端点，或同步同硬件 ID 设备漂移后的最新索引，同时不覆盖未插入或异型号设备。"""
     if existing.empty:
         return endpoint_from_device(current_device)
-    if current_device is not None:
-        if existing.device_id is not None and current_device.device_id == existing.device_id:
+    if current_device is None:
+        return existing
+    if existing.device_id is not None:
+        if current_device.device_id == existing.device_id:
             return endpoint_from_device(current_device)
-        if existing.device_id is None and current_device.index == existing.index:
+        return existing
+    saved_name = _clean_name(existing.name)
+    if saved_name is not None:
+        if _clean_name(current_device.name) == saved_name and (
+            current_device.name_unique or current_device.index == existing.index
+        ):
             return endpoint_from_device(current_device)
+        return existing
+    if current_device.index == existing.index:
+        return endpoint_from_device(current_device)
     return existing
+
+
+def same_physical_endpoint(a: CameraEndpointPref, b: CameraEndpointPref) -> bool:
+    """判断两个摄像头端点是否指向同一物理设备（双方均有非空硬件标识时比对 device_id，否则比对编号）。"""
+    if a.empty or b.empty:
+        return False
+    if a.device_id is not None and b.device_id is not None:
+        return a.device_id == b.device_id
+    a_name = _clean_name(a.name)
+    b_name = _clean_name(b.name)
+    if a_name is not None and b_name is not None and a_name != b_name:
+        return False
+    return a.index is not None and a.index == b.index
+
+
+def _same_unique_device(chosen: "CameraDevice | None", endpoint: CameraEndpointPref) -> bool:
+    if chosen is None or endpoint.empty or not chosen.name_unique:
+        return False
+    if chosen.device_id is not None and endpoint.device_id is not None:
+        return chosen.device_id == endpoint.device_id
+    chosen_name = _clean_name(chosen.name)
+    return chosen_name is not None and chosen_name == _clean_name(endpoint.name)
+
+
+def apply_primary_selection(
+    preferred: CameraSelectionPref,
+    chosen: "CameraDevice",
+    current_secondary: "CameraDevice | None",
+) -> tuple[CameraSelectionPref, bool]:
+    """计算改选正面摄像头后的偏好并维持主/侧物理设备互斥（冲突时清空侧面持久化绑定）。"""
+    primary = endpoint_from_device(chosen)
+    secondary = enrich_endpoint_pref(preferred.secondary, current_secondary)
+    if same_physical_endpoint(primary, secondary) or _same_unique_device(chosen, secondary):
+        return CameraSelectionPref(primary=primary, secondary=CameraEndpointPref()), True
+    return CameraSelectionPref(primary=primary, secondary=secondary), False
+
+
+def apply_secondary_selection(
+    preferred: CameraSelectionPref,
+    chosen: "CameraDevice | None",
+    current_primary: "CameraDevice | None",
+) -> tuple[CameraSelectionPref, bool]:
+    """计算改选侧面摄像头后的偏好；与正面指向同一物理设备时拒绝覆盖有效持久化配置。"""
+    secondary = endpoint_from_device(chosen)
+    primary = enrich_endpoint_pref(preferred.primary, current_primary)
+    active_primary = endpoint_from_device(current_primary)
+    if not secondary.empty and (
+        same_physical_endpoint(primary, secondary)
+        or same_physical_endpoint(active_primary, secondary)
+        or _same_unique_device(chosen, primary)
+    ):
+        return preferred, True
+    return CameraSelectionPref(primary=primary, secondary=secondary), False
 
 
 def pick_restored_labels(
@@ -276,9 +371,12 @@ __all__ = [
     "DEVICE_TAG_LENGTH",
     "ResolvedCameraSelection",
     "ResolvedSlot",
+    "apply_primary_selection",
+    "apply_secondary_selection",
     "device_tag",
     "endpoint_from_device",
     "enrich_endpoint_pref",
     "pick_restored_labels",
     "resolve_camera_selection",
+    "same_physical_endpoint",
 ]

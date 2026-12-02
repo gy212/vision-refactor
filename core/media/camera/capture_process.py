@@ -2,7 +2,7 @@
 """``ProcessCamera``：每台摄像头一个 spawn 子进程执行原生 open/read/release，驱动卡死时可单独回收整个进程。
 
 子进程入口 ``_capture_worker`` 是模块顶层函数，参数都可 pickle，冻结 EXE 中由 ``freeze_support()`` 启动。
-打开时在子进程内复核设备名（V-3），``policy="require"`` 时驱动给不出请求尺寸即失败（D-6）。
+打开时在子进程内复核设备名与硬件标识（V-3），``policy="require"`` 时驱动给不出请求尺寸即失败（D-6）。
 采集时刻在子进程里 ``read()`` 返回后立即取（``capture_clock_ns``，跨进程可比），随帧元数据回传，不含管道往返与像素拷贝。
 """
 
@@ -15,7 +15,7 @@ import time
 import numpy as np
 
 from core.foundation import diag, normalize_camera_device_id
-from core.media.camera.devices import backend_candidates, device_identity, device_name
+from core.media.camera.devices import backend_candidates, verify_camera_identity
 from core.media.camera.spec import DEFAULT_CAPTURE_SIZE
 from core.media.frames import capture_clock_ns, is_valid_bgr
 
@@ -28,38 +28,6 @@ def _read_frame(capture):
             return np.ascontiguousarray(frame)
         time.sleep(0.03)
     raise RuntimeError("连续读不到有效 BGR 画面，请检查设备连接后重试")
-
-
-def _check_device_name(index: int, expected_name: str | None) -> None:
-    """V-3：编号漂移（拔插、重启后顺序变化）时不静默打开另一台设备。"""
-    if not expected_name:
-        return
-    actual = device_name(index)
-    if actual is not None and actual.strip() != expected_name.strip():
-        raise RuntimeError(
-            f"摄像头 {index} 已不是所选设备（应为「{expected_name}」，实际为「{actual}」），"
-            "请刷新设备列表后重新选择"
-        )
-
-
-def _verify_observed_identity(
-    index: int,
-    expected_name: str | None,
-    expected_device_id: str | None,
-    actual_name: str | None,
-    actual_id: str | None,
-) -> None:
-    """基于单次 MF 观测快照同时复核设备名与硬件标识，消除重复 COM 枚举与 TOCTOU。"""
-    if expected_name and actual_name is not None and actual_name.strip() != expected_name.strip():
-        raise RuntimeError(
-            f"摄像头 {index} 已不是所选设备（应为「{expected_name}」，实际为「{actual_name}」），"
-            "请刷新设备列表后重新选择"
-        )
-    expected_id = normalize_camera_device_id(expected_device_id)
-    if expected_id is not None and actual_id is not None and actual_id != expected_id:
-        raise RuntimeError(
-            f"摄像头 {index} 硬件标识已变化（可能发生编号漂移），请刷新设备列表后重新选择"
-        )
 
 
 def _check_size(frame, width: int, height: int, policy: str) -> None:
@@ -109,22 +77,21 @@ def _capture_worker(
     capture = None
     phase = "open/first-frame"
     try:
-        actual_name = (
-            expected_name.strip()
-            if isinstance(expected_name, str) and expected_name.strip()
-            else None
-        )
-        actual_device_id = normalize_camera_device_id(expected_device_id)
         if factory is None:
-            live_name, live_id = device_identity(index)
-            _verify_observed_identity(index, expected_name, expected_device_id, live_name, live_id)
-            if live_name is not None:
-                actual_name = live_name
-            if live_id is not None:
-                actual_device_id = live_id
+            actual_name, actual_device_id = verify_camera_identity(
+                index,
+                expected_name=expected_name,
+                expected_device_id=expected_device_id,
+            )
             capture, first = _open_native(index, width, height, policy)
             first_ns = capture_clock_ns()
         else:
+            actual_name = (
+                expected_name.strip()
+                if isinstance(expected_name, str) and expected_name.strip()
+                else None
+            )
+            actual_device_id = normalize_camera_device_id(expected_device_id)
             capture = factory(index, width=width, height=height)
             first = _read_frame(capture)
             first_ns = capture_clock_ns()

@@ -323,16 +323,45 @@ def device_identity(index: int) -> tuple[str | None, str | None]:
     return clean, normalize_camera_device_id(dev_id)
 
 
-def verify_device_id(index: int, expected_device_id: str | None) -> None:
-    """硬件标识复核：防止同名双摄在枚举与打开之间发生编号漂移。"""
-    expected = normalize_camera_device_id(expected_device_id)
-    if expected is None:
-        return
-    _actual_name, actual_id = device_identity(index)
-    if actual_id is not None and actual_id != expected:
+def verify_camera_identity(
+    index: int,
+    *,
+    expected_name: str | None = None,
+    expected_device_id: str | None = None,
+    observed: tuple[str | None, str | None] | None = None,
+) -> tuple[str | None, str | None]:
+    """打开前复核设备名与硬件标识，返回真实观测到的 ``(设备友好名, 规范化硬件标识)``。
+
+    - ``observed`` 为 ``None`` 时仅执行一次 ``device_identity(index)``，消除重复 COM 枚举与 TOCTOU；
+    - 任一项观测值为 ``None``（如非 Windows、MF 不可用或设备缺符号链接）时跳过该项比对并如实返回 ``None``。
+    """
+    if observed is None:
+        actual_name, actual_id = device_identity(index)
+    else:
+        raw_name, raw_id = observed
+        actual_name = raw_name.strip() if isinstance(raw_name, str) and raw_name.strip() else None
+        actual_id = normalize_camera_device_id(raw_id)
+
+    clean_expected_name = (
+        expected_name.strip() if isinstance(expected_name, str) and expected_name.strip() else None
+    )
+    if (
+        clean_expected_name is not None
+        and actual_name is not None
+        and actual_name != clean_expected_name
+    ):
+        raise RuntimeError(
+            f"摄像头 {index} 已不是所选设备（应为「{clean_expected_name}」，实际为「{actual_name}」），"
+            "请刷新设备列表后重新选择"
+        )
+
+    clean_expected_id = normalize_camera_device_id(expected_device_id)
+    if clean_expected_id is not None and actual_id is not None and actual_id != clean_expected_id:
         raise RuntimeError(
             f"摄像头 {index} 硬件标识已变化（可能发生编号漂移），请刷新设备列表后重新选择"
         )
+
+    return actual_name, actual_id
 
 
 # --------------------------------------------------------------------------- #
@@ -490,5 +519,5 @@ __all__ = [
     "media_foundation_devices",
     "media_foundation_names",
     "probe_camera",
-    "verify_device_id",
+    "verify_camera_identity",
 ]

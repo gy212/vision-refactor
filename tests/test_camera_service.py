@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import functools
 import multiprocessing as mp
+import queue
 import threading
 import time
 from pathlib import Path
@@ -207,30 +208,202 @@ def test_closed_pool_never_takes_lease_back(service):
 
 
 # --------------------------------------------------------------------------- #
-# V-3 名称复核与 D-6 严格尺寸（采集子进程内的判定）
+# V-3 身份复核（唯一原语 + 采集进程端到端）与 D-6 严格尺寸
 # --------------------------------------------------------------------------- #
 
 
-def test_device_name_mismatch_fails_with_refresh_hint(monkeypatch):
-    monkeypatch.setattr(devices, "media_foundation_names", lambda: ["Side", "Front"])
+class _InProcessConn:
+    """线程内双端队列连接：按引用计数模拟 ``mp.Pipe`` 语义，父端关闭副本不提前发 EOF。"""
 
-    capture_process._check_device_name(1, "Front")
-    capture_process._check_device_name(1, None)
-    with pytest.raises(RuntimeError, match="刷新设备列表"):
-        capture_process._check_device_name(0, "Front")
+    _EOF = object()
+
+    def __init__(self, rx: queue.Queue, tx: queue.Queue, tx_refs: list[int] | None = None) -> None:
+        self._rx, self._tx = rx, tx
+        self._tx_refs = [1] if tx_refs is None else tx_refs
+        self._closed, self._peek = False, []
+
+    def send(self, value) -> None:
+        if self._closed:
+            raise BrokenPipeError("closed")
+        self._tx.put(value)
+
+    def poll(self, timeout: float = 0.0) -> bool:
+        if self._peek:
+            return True
+        try:
+            self._peek.append(self._rx.get(timeout=max(0.0, timeout)))
+            return True
+        except queue.Empty:
+            return False
+
+    def recv(self):
+        value = self._peek.pop(0) if self._peek else self._rx.get(timeout=5.0)
+        if value is self._EOF:
+            raise EOFError
+        return value
+
+    def duplicate(self) -> "_InProcessConn":
+        self._tx_refs[0] += 1
+        return _InProcessConn(self._rx, self._tx, self._tx_refs)
+
+    def close(self) -> None:
+        if not self._closed:
+            self._closed = True
+            self._tx_refs[0] -= 1
+            if self._tx_refs[0] <= 0:
+                self._tx.put(self._EOF)
 
 
-def test_device_name_is_not_checked_without_media_foundation(monkeypatch):
-    calls: list[int] = []
+class _InProcessChild:
+    """用后台线程运行 ``_capture_worker``，令 ``monkeypatch`` 可直接覆写原生采集与 MF 探针。"""
 
-    def _unavailable():
-        calls.append(1)
+    def __init__(self, *, target, args, name, daemon) -> None:
+        self._thread = threading.Thread(
+            target=target, args=(args[0].duplicate(), *args[1:]), name=name, daemon=daemon
+        )
+        self.pid: int | None = None
+
+    def start(self) -> None:
+        self.pid = 1
+        self._thread.start()
+
+    def is_alive(self) -> bool:
+        return self._thread.is_alive()
+
+    def join(self, timeout: float | None = None) -> None:
+        self._thread.join(timeout)
+
+    def terminate(self) -> None:
         return None
 
-    monkeypatch.setattr(devices, "media_foundation_names", _unavailable)
+    kill = close = terminate
 
-    assert capture_process._check_device_name(0, "Front") is None
+
+class _InProcessSpawnContext:
+    @staticmethod
+    def RawArray(_typecode: str, size: int) -> bytearray:
+        return bytearray(size)
+
+    @staticmethod
+    def Pipe() -> tuple[_InProcessConn, _InProcessConn]:
+        a_to_b: queue.Queue = queue.Queue()
+        b_to_a: queue.Queue = queue.Queue()
+        return _InProcessConn(b_to_a, a_to_b), _InProcessConn(a_to_b, b_to_a)
+
+    @staticmethod
+    def Process(*, target, args, name, daemon) -> _InProcessChild:
+        return _InProcessChild(target=target, args=args, name=name, daemon=daemon)
+
+
+def test_verify_camera_identity_checks_name_and_device_id_and_skips_without_mf(monkeypatch):
+    monkeypatch.setattr(
+        devices,
+        "media_foundation_devices",
+        lambda: [("1080P USB", r"\\?\usb#side"), ("1080P USB", r"\\?\usb#front")],
+    )
+    assert devices.verify_camera_identity(
+        1, expected_name="  1080P USB  ", expected_device_id=r"\\?\USB#FRONT"
+    ) == ("1080P USB", r"\\?\usb#front")
+    assert devices.verify_camera_identity(0) == ("1080P USB", r"\\?\usb#side")
+
+    with pytest.raises(RuntimeError, match="刷新设备列表"):
+        devices.verify_camera_identity(0, expected_name="Logitech Front")
+    with pytest.raises(RuntimeError, match="硬件标识已变化"):
+        devices.verify_camera_identity(
+            0, expected_name="1080P USB", expected_device_id=r"\\?\usb#front"
+        )
+
+    # 传入 observed 快照时不触发 COM 枚举
+    calls: list[int] = []
+    monkeypatch.setattr(devices, "media_foundation_devices", lambda: calls.append(1) or None)
+    assert devices.verify_camera_identity(
+        0,
+        expected_name="Front",
+        expected_device_id=r"\\?\USB#F",
+        observed=(" Front ", r"\\?\usb#f"),
+    ) == ("Front", r"\\?\usb#f")
+    assert calls == []
+
+    # MF 不可用或设备缺符号链接时不抛错，且如实返回 None（不回填未核验预期值）
+    assert devices.verify_camera_identity(
+        0, expected_name="Front", expected_device_id=r"\\?\usb#front"
+    ) == (None, None)
     assert calls == [1]
+    assert devices.verify_camera_identity(
+        0, expected_name="Front", expected_device_id=r"\\?\usb#front", observed=("Front", None)
+    ) == ("Front", None)
+
+
+def test_process_camera_native_path_verifies_identity_and_propagates_metadata(monkeypatch):
+    open_calls: list[int] = []
+
+    class _NativeStubCapture:
+        def get(self, prop: int) -> float:
+            return {3: 64.0, 4: 48.0, 5: 30.0}.get(prop, 0.0)
+
+        def read(self):
+            return True, np.zeros((48, 64, 3), dtype=np.uint8)
+
+        def release(self) -> None:
+            pass
+
+    def fake_open_native(index: int, _w: int, _h: int, _policy: str = "prefer"):
+        open_calls.append(index)
+        return _NativeStubCapture(), np.zeros((48, 64, 3), dtype=np.uint8)
+
+    monkeypatch.setattr(capture_process.mp, "get_context", lambda _m: _InProcessSpawnContext())
+    monkeypatch.setattr(capture_process, "_open_native", fake_open_native)
+    monkeypatch.setattr(
+        devices,
+        "media_foundation_devices",
+        lambda: [("1080P USB", r"\\?\usb#side"), ("1080P USB", r"\\?\usb#front")],
+    )
+
+    # 1. 编号漂移：硬件标识与设备名不符均在打开原生设备前拦截
+    with pytest.raises(RuntimeError, match="硬件标识已变化"):
+        capture_process.ProcessCamera(
+            0, width=64, height=48, expected_name="1080P USB", expected_device_id=r"\\?\usb#front"
+        )
+    with pytest.raises(RuntimeError, match="刷新设备列表"):
+        capture_process.ProcessCamera(0, width=64, height=48, expected_name="Other Cam")
+    assert open_calls == []
+
+    # 2. 匹配成功：真实观测身份经 "ready" -> ProcessCamera -> CameraStream.camera_metadata() 端到端回传
+    svc = CameraService(pool=CameraPool(capture_process.ProcessCamera, join_timeout=0.5))
+
+    def _opened_meta(spec: CaptureSpec) -> dict[str, object]:
+        stream = svc.open_stream({PRIMARY: spec})
+        try:
+            stream.wait_ready(CancelToken())
+            stream.claim(CancelToken())
+            return stream.camera_metadata(PRIMARY)
+        finally:
+            stream.close(keep_warm=False)
+
+    try:
+        assert _opened_meta(CaptureSpec(1, 64, 48)) == {
+            "index": 1,
+            "device_name": "1080P USB",
+            "device_id": r"\\?\usb#front",
+        }
+
+        # 3. 缺符号链接（live_id is None）与 MF 不可用：严禁把未核验的 expected_device_id 当作实测身份回传
+        monkeypatch.setattr(devices, "media_foundation_devices", lambda: [("1080P USB", None)])
+        cam_no_id = capture_process.ProcessCamera(
+            0, width=64, height=48, expected_name="1080P USB", expected_device_id=r"\\?\usb#front"
+        )
+        try:
+            assert (cam_no_id.device_name, cam_no_id.device_id) == ("1080P USB", None)
+        finally:
+            cam_no_id.release()
+
+        spec = CaptureSpec(0, 64, 48, expected_name="1080P USB", device_id=r"\\?\usb#front")
+        assert _opened_meta(spec) == {"index": 0, "device_name": "1080P USB", "device_id": None}
+
+        monkeypatch.setattr(devices, "media_foundation_devices", lambda: None)
+        assert _opened_meta(spec) == {"index": 0, "device_name": None, "device_id": None}
+    finally:
+        svc.close(2.0)
 
 
 def test_require_policy_rejects_smaller_frames_prefer_accepts():
@@ -621,18 +794,3 @@ def test_capture_spec_device_id_validation_and_pool_forwarding():
         (0, "USB Cam", r"\\?\usb#a", "prefer"),
         (0, "USB Cam", r"\\?\usb#b", "prefer"),
     ]
-
-
-def test_verify_device_id_catches_same_name_drift_and_skips_without_mf(monkeypatch):
-    monkeypatch.setattr(
-        devices,
-        "media_foundation_devices",
-        lambda: [("1080P USB", r"\\?\usb#side"), ("1080P USB", r"\\?\usb#front")],
-    )
-    devices.verify_device_id(1, r"\\?\USB#FRONT")
-    devices.verify_device_id(0, None)
-    with pytest.raises(RuntimeError, match="硬件标识已变化"):
-        devices.verify_device_id(0, r"\\?\usb#front")
-
-    monkeypatch.setattr(devices, "media_foundation_devices", lambda: None)
-    assert devices.verify_device_id(0, r"\\?\usb#front") is None

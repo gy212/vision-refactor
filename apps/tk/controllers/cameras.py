@@ -25,8 +25,9 @@ from core.media import (
     CameraService,
     CaptureSpec,
     ProcessCamera,
+    apply_primary_selection,
+    apply_secondary_selection,
     endpoint_from_device,
-    enrich_endpoint_pref,
     pick_restored_labels,
     resolve_camera_selection,
 )
@@ -239,29 +240,37 @@ class CameraController:
         entry = self._entry_for_label(label)
         if entry is None:
             return
-        self.preferred_selection = CameraSelectionPref(
-            primary=endpoint_from_device(entry),
-            secondary=enrich_endpoint_pref(
-                self.preferred_selection.secondary, self._entry_for_label(self.secondary_label())
-            ),
+        self.preferred_selection, cleared = apply_primary_selection(
+            self.preferred_selection, entry, self._entry_for_label(self.secondary_label())
         )
+        if cleared or self.secondary_label() == label:
+            self.view.camera_choice_2.set(NO_SECOND_CAMERA)
         self._select(label)
         save_camera_selection(self.preferred_selection)
         self.set_refresh_enabled()
+        if cleared:
+            self._set_status("正面摄像头已改选为原侧面设备，已清空侧面绑定，请重新选择侧面摄像头。")
 
     def secondary_selected(self) -> None:
         label = self.view.camera_choice_2.get()
         entry = self._entry_for_label(label)
         if label != NO_SECOND_CAMERA and entry is None:
             return
-        secondary = (
-            CameraEndpointPref() if label == NO_SECOND_CAMERA else endpoint_from_device(entry)
+        primary_label = (self.view.camera_choice.get() or "").strip()
+        chosen = None if label == NO_SECOND_CAMERA else entry
+        next_pref, conflicted = apply_secondary_selection(
+            self.preferred_selection, chosen, self._entry_for_label(primary_label)
         )
-        primary_entry = self._entry_for_label((self.view.camera_choice.get() or "").strip())
-        self.preferred_selection = CameraSelectionPref(
-            primary=enrich_endpoint_pref(self.preferred_selection.primary, primary_entry),
-            secondary=secondary,
-        )
+        if conflicted:
+            sec = resolve_camera_selection(self.entries, self.preferred_selection).secondary.device
+            restore = sec.label if sec and sec.label != primary_label else NO_SECOND_CAMERA
+            self.view.camera_choice_2.set(restore)
+            self.set_refresh_enabled()
+            self._set_status(
+                f"侧面摄像头不能与正面相同（「{label}」），已保留原绑定配置，请选择其他摄像头。"
+            )
+            return
+        self.preferred_selection = next_pref
         save_camera_selection(self.preferred_selection)
         self.sync_warmup()
         self.set_refresh_enabled()

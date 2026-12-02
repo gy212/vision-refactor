@@ -250,6 +250,43 @@ def test_real_tk_device_id_rebind_swap_and_concurrent_enum_lock(root, monkeypatc
     assert str(capture.camera_combo_2.cget("state")) == "disabled"
 
 
+def test_real_tk_same_device_selection_prevents_dual_persistence_on_refresh(root, monkeypatch):
+    id_front = r"\\?\usb#front"
+    id_side = r"\\?\usb#side"
+    app = build_app(root, live=FakeLive())
+    saved: list[CameraSelectionPref] = []
+    monkeypatch.setattr(cameras_mod, "save_camera_selection", saved.append)
+    app.cameras.preferred_selection = CameraSelectionPref(
+        primary=CameraEndpointPref(index=0, device_id=id_front, name="USB Cam"),
+        secondary=CameraEndpointPref(index=1, device_id=id_side, name="USB Cam"),
+    )
+    entries = enumerate_cameras(
+        5, lambda _i: False, lambda: [("USB Cam", id_front), ("USB Cam", id_side)]
+    )
+    app.cameras.apply_entries(entries, True)
+    capture = app.window.capture
+
+    # 副路选到与主路相同设备：不覆盖持久化配置，并回退至有效原侧摄
+    capture.camera_choice_2.set(entries[0].label)
+    app.cameras.secondary_selected()
+    assert saved == []
+    assert capture.camera_choice_2.get() == entries[1].label
+    assert "不能与正面相同" in app.window.status.status_var.get()
+
+    # 主路改选为原侧摄：清空副路绑定与下拉，再刷新不报硬件缺失
+    capture.camera_choice.set(entries[1].label)
+    app.cameras.primary_selected()
+    assert len(saved) == 1
+    assert saved[0].primary.device_id == id_side
+    assert saved[0].secondary == CameraEndpointPref()
+    assert capture.camera_choice_2.get() == NO_SECOND_CAMERA
+    app.window.status.status_var.set("")
+    app.cameras.apply_entries(entries, True)
+    assert capture.camera_choice.get() == entries[1].label
+    assert capture.camera_choice_2.get() == NO_SECOND_CAMERA
+    assert "未找到" not in app.window.status.status_var.get()
+
+
 def test_failed_enumeration_keeps_previous_list(root):
     app, pool = _warm_app(root)
     app.cameras.apply_entries([], False)

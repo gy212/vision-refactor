@@ -217,12 +217,15 @@ class CameraStream:
         lease = self._leases.get(role)
         if lease is not None:
             cap = lease.capture
-            opened_name = getattr(cap, "device_name", None)
-            if isinstance(opened_name, str) and opened_name.strip():
-                device_name = opened_name.strip()
-            opened_id = normalize_camera_device_id(getattr(cap, "device_id", None))
-            if opened_id is not None:
-                device_id = opened_id
+            if hasattr(cap, "device_name"):
+                opened_name = getattr(cap, "device_name", None)
+                device_name = (
+                    opened_name.strip()
+                    if isinstance(opened_name, str) and opened_name.strip()
+                    else None
+                )
+            if hasattr(cap, "device_id"):
+                device_id = normalize_camera_device_id(getattr(cap, "device_id", None))
         return {
             "index": int(spec.index),
             "device_name": device_name or None,

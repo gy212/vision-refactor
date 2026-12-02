@@ -26,7 +26,12 @@ from core.media import (
     enumerate_cameras,
 )
 from core.workflows import ModeManager
-from tests.tk_headless_doubles import FakeVar, FakeWidget
+from tests.tk_headless_doubles import (
+    FakeVar,
+    FakeWidget,
+    HeadlessTclError,
+    isolated_tk_import_env,
+)
 
 
 class _SpyCaptureView:
@@ -146,6 +151,107 @@ def test_selecting_secondary_first_persists_current_primary_not_none(monkeypatch
     assert persisted[0].secondary == CameraEndpointPref(
         index=1, device_id=r"\\?\usb#side", name="USB Cam"
     )
+
+
+def test_camera_controller_blocks_same_device_dual_persistence_and_unplug_replug_lifecycle(
+    monkeypatch,
+):
+    id_front = r"\\?\usb#vid_1#front"
+    id_side = r"\\?\usb#vid_1#side"
+    initial_pref = CameraSelectionPref(
+        primary=CameraEndpointPref(index=0, device_id=id_front, name="Cam"),
+        secondary=CameraEndpointPref(index=1, device_id=id_side, name="Cam"),
+    )
+
+    # 触发 1：双摄在线时把第一路下拉改选为原侧摄 -> 清空侧摄持久化并置第二路为单摄，再刷新零误报
+    ctrl, view, _service, statuses, _posted, _active = _make_controller(
+        preferred=initial_pref, monkeypatch=monkeypatch
+    )
+    persisted: list[CameraSelectionPref] = []
+    monkeypatch.setattr(cameras_mod, "save_camera_selection", persisted.append)
+
+    both = enumerate_cameras(5, lambda _i: False, lambda: [("Cam", id_front), ("Cam", id_side)])
+    ctrl.apply_entries(both, True)
+    view.camera_choice.set(both[1].label)
+    ctrl.primary_selected()
+
+    assert len(persisted) == 1
+    assert persisted[-1].primary == CameraEndpointPref(index=1, device_id=id_side, name="Cam")
+    assert persisted[-1].secondary == CameraEndpointPref()
+    assert view.camera_choice_2.get() == NO_SECOND_CAMERA
+    assert view.swap_btn.cget("state") == "disabled"
+    assert statuses and "已清空侧面绑定" in statuses[-1]
+
+    statuses.clear()
+    ctrl.apply_entries(both, True)
+    assert view.camera_choice.get() == both[1].label
+    assert view.camera_choice_2.get() == NO_SECOND_CAMERA
+    assert statuses == []
+
+    # 触发 2：拔掉前摄后单摄回退到原侧摄并点击第一路确认，随后重插双摄刷新 -> 不产生虚假硬件缺失告警
+    ctrl2, view2, _svc2, statuses2, _p2, _a2 = _make_controller(
+        preferred=initial_pref, monkeypatch=monkeypatch
+    )
+    persisted2: list[CameraSelectionPref] = []
+    monkeypatch.setattr(cameras_mod, "save_camera_selection", persisted2.append)
+
+    only_side = enumerate_cameras(5, lambda _i: False, lambda: [("Cam", id_side)])
+    ctrl2.apply_entries(only_side, True)
+    assert view2.camera_choice.get() == only_side[0].label
+    assert view2.camera_choice_2.get() == NO_SECOND_CAMERA
+
+    ctrl2.primary_selected()
+    assert persisted2[-1].primary == CameraEndpointPref(index=0, device_id=id_side, name="Cam")
+    assert persisted2[-1].secondary == CameraEndpointPref()
+    assert "已清空侧面绑定" in statuses2[-1]
+
+    statuses2.clear()
+    ctrl2.apply_entries(both, True)
+    assert view2.camera_choice.get() == both[1].label
+    assert view2.camera_choice_2.get() == NO_SECOND_CAMERA
+    assert all("未找到" not in msg for msg in statuses2)
+
+    # 触发 3：副路选到与主路同一物理设备 -> 提示冲突、恢复副路下拉且不覆写有效持久化配置
+    ctrl3, view3, _svc3, statuses3, _p3, _a3 = _make_controller(
+        preferred=initial_pref, monkeypatch=monkeypatch
+    )
+    persisted3: list[CameraSelectionPref] = []
+    monkeypatch.setattr(cameras_mod, "save_camera_selection", persisted3.append)
+
+    ctrl3.apply_entries(both, True)
+    view3.camera_choice_2.set(both[0].label)
+    ctrl3.secondary_selected()
+
+    assert persisted3 == []
+    assert ctrl3.preferred_selection == initial_pref
+    assert view3.camera_choice_2.get() == both[1].label
+    assert statuses3 and "不能与正面相同" in statuses3[-1]
+
+    # 无硬件 ID（纯索引/DSHOW 降级）场景同样阻断同索引双绑持久化
+    no_id_pref = CameraSelectionPref(
+        primary=CameraEndpointPref(index=0, name="CamA"),
+        secondary=CameraEndpointPref(index=1, name="CamB"),
+    )
+    ctrl4, view4, _svc4, statuses4, _p4, _a4 = _make_controller(
+        preferred=no_id_pref, monkeypatch=monkeypatch
+    )
+    persisted4: list[CameraSelectionPref] = []
+    monkeypatch.setattr(cameras_mod, "save_camera_selection", persisted4.append)
+
+    no_id_entries = enumerate_cameras(5, lambda _i: False, lambda: [("CamA", None), ("CamB", None)])
+    ctrl4.apply_entries(no_id_entries, True)
+    view4.camera_choice_2.set(no_id_entries[0].label)
+    ctrl4.secondary_selected()
+    assert persisted4 == []
+    assert view4.camera_choice_2.get() == no_id_entries[1].label
+    assert "不能与正面相同" in statuses4[-1]
+
+    view4.camera_choice.set(no_id_entries[1].label)
+    ctrl4.primary_selected()
+    assert len(persisted4) == 1
+    assert persisted4[0].primary == CameraEndpointPref(index=1, name="CamB")
+    assert persisted4[0].secondary == CameraEndpointPref()
+    assert view4.camera_choice_2.get() == NO_SECOND_CAMERA
 
 
 def test_swap_cameras_swaps_selection_persists_and_syncs_warmup(monkeypatch):
@@ -380,11 +486,6 @@ def test_preview_surface_headers_roi_label_and_clear_in_headless_tk(monkeypatch,
 
 
 def test_main_window_blocks_combobox_wheel_and_capture_panel_wires_swap(monkeypatch, headless_tk):
-    monkeypatch.setitem(
-        sys.modules,
-        "apps.tk.views.practice_result",
-        SimpleNamespace(FeedbackResultPanel=lambda parent=None, **_kw: FakeWidget(parent)),
-    )
     with headless_tk.modules(
         "apps.tk.views.capture_panel",
         "apps.tk.views.main_window",
@@ -468,6 +569,50 @@ def test_main_window_blocks_combobox_wheel_and_capture_panel_wires_swap(monkeypa
         # 侧栏外 combobox 仍返回 "break" 防止误切，且不误滚动主侧栏
         assert wheel_cb(SimpleNamespace(widget=combo_outside, delta=-120)) == "break"
         assert len(win.left_canvas.scroll_calls) == 3
+
+
+def test_main_window_headless_import_leaves_feedback_panel_unpolluted_in_both_tk_modes(
+    monkeypatch, headless_tk
+):
+    """P1-5 双分支回归：无 tkinter 与模拟真 tkinter 下 FeedbackResultPanel 均可继承且退出零污染。"""
+
+    class _SimulatedRealTclError(Exception):
+        """模拟 Windows 标准库 _tkinter.TclError。"""
+
+    for simulated_err, expected_err in (
+        (_SimulatedRealTclError, _SimulatedRealTclError),
+        (None, HeadlessTclError),
+    ):
+        with isolated_tk_import_env(monkeypatch, simulated_tcl_error=simulated_err):
+            with monkeypatch.context() as inner_mp:
+                with headless_tk.modules(
+                    "apps.tk.views.practice_result",
+                    "apps.tk.views.main_window",
+                ) as ((pr_mod, win_mod), tcl_error):
+                    assert tcl_error is expected_err
+                    assert issubclass(pr_mod.FeedbackResultPanel, FakeWidget)
+                    assert win_mod.FeedbackResultPanel is pr_mod.FeedbackResultPanel
+
+                    # 绑定异常类的子类在销毁后仍精确抛出当前激活 TclError
+                    probe_widget = win_mod.ttk.Frame()
+                    probe_widget.destroy()
+                    with pytest.raises(expected_err):
+                        probe_widget.winfo_exists()
+
+                    # 用例内局部替换 FeedbackResultPanel，退场后必须完整恢复，严禁污染后续测试
+                    inner_mp.setattr(
+                        win_mod,
+                        "FeedbackResultPanel",
+                        lambda parent=None, **_kw: FakeWidget(parent, tcl_error=tcl_error),
+                    )
+                    assert win_mod.FeedbackResultPanel is not pr_mod.FeedbackResultPanel
+
+            if simulated_err is not None:
+                mw_after = sys.modules["apps.tk.views.main_window"]
+                pr_after = sys.modules["apps.tk.views.practice_result"]
+                assert mw_after.FeedbackResultPanel is pr_after.FeedbackResultPanel
+            else:
+                assert "apps.tk.views.main_window" not in sys.modules
 
 
 def test_session_controller_clears_preview_and_applies_deferred_enum_on_end(headless_tk):
