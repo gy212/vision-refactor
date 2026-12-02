@@ -264,7 +264,10 @@ def endpoint_from_device(device: "CameraDevice | None") -> CameraEndpointPref:
 
 
 def enrich_endpoint_pref(
-    existing: CameraEndpointPref, current_device: "CameraDevice | None"
+    existing: CameraEndpointPref,
+    current_device: "CameraDevice | None",
+    *,
+    allow_unique_name: bool = True,
 ) -> CameraEndpointPref:
     """补全空端点、升级旧版索引/设备名端点，或同步同硬件 ID 设备漂移后的最新索引，同时不覆盖未插入或异型号设备。"""
     if existing.empty:
@@ -278,7 +281,8 @@ def enrich_endpoint_pref(
     saved_name = _clean_name(existing.name)
     if saved_name is not None:
         if _clean_name(current_device.name) == saved_name and (
-            current_device.name_unique or current_device.index == existing.index
+            (allow_unique_name and current_device.name_unique)
+            or current_device.index == existing.index
         ):
             return endpoint_from_device(current_device)
         return existing
@@ -311,6 +315,38 @@ def _same_unique_device(
     return chosen_name is not None and chosen_name == _clean_name(endpoint.name)
 
 
+def _name_compatible_endpoint(endpoint: CameraEndpointPref, device: "CameraDevice") -> bool:
+    saved_name = _clean_name(endpoint.name)
+    return saved_name is None or saved_name == _clean_name(device.name)
+
+
+def _reconcile_other_endpoint(
+    *,
+    self_pref: CameraEndpointPref,
+    other_pref: CameraEndpointPref,
+    chosen: "CameraDevice",
+    active_other: "CameraDevice | None",
+    same_saved_name: bool,
+) -> tuple[CameraEndpointPref, bool]:
+    """协调对端偏好：优先判定在线对端互斥，再区分弱旧对端可升级/本槽位硬件漂移与真实冲突。"""
+    chosen_ep = endpoint_from_device(chosen)
+    other = enrich_endpoint_pref(other_pref, active_other, allow_unique_name=not same_saved_name)
+    active_other_ep = endpoint_from_device(active_other)
+    if not active_other_ep.empty and same_physical_endpoint(active_other_ep, chosen_ep):
+        return other, True
+    collides_saved = same_physical_endpoint(other, chosen_ep) or _same_unique_device(
+        chosen, other, same_saved_name=same_saved_name
+    )
+    if not collides_saved:
+        return other, False
+    if other.device_id is None:
+        if active_other is not None and _name_compatible_endpoint(other, active_other):
+            return active_other_ep, False
+        if self_pref.device_id is not None and chosen_ep.device_id == self_pref.device_id:
+            return other, False
+    return other, True
+
+
 def apply_primary_selection(
     preferred: CameraSelectionPref,
     chosen: "CameraDevice",
@@ -318,11 +354,14 @@ def apply_primary_selection(
 ) -> tuple[CameraSelectionPref, bool]:
     """计算改选正面摄像头后的偏好并维持主/侧物理设备互斥（冲突时清空侧面持久化绑定）。"""
     primary = endpoint_from_device(chosen)
-    secondary = enrich_endpoint_pref(preferred.secondary, current_secondary)
-    same_saved = _same_saved_name(preferred)
-    if same_physical_endpoint(primary, secondary) or _same_unique_device(
-        chosen, secondary, same_saved_name=same_saved
-    ):
+    secondary, conflicted = _reconcile_other_endpoint(
+        self_pref=preferred.primary,
+        other_pref=preferred.secondary,
+        chosen=chosen,
+        active_other=current_secondary,
+        same_saved_name=_same_saved_name(preferred),
+    )
+    if conflicted:
         return CameraSelectionPref(primary=primary, secondary=CameraEndpointPref()), True
     return CameraSelectionPref(primary=primary, secondary=secondary), False
 
@@ -333,17 +372,22 @@ def apply_secondary_selection(
     current_primary: "CameraDevice | None",
 ) -> tuple[CameraSelectionPref, bool]:
     """计算改选侧面摄像头后的偏好；与正面指向同一物理设备时拒绝覆盖有效持久化配置。"""
-    secondary = endpoint_from_device(chosen)
-    primary = enrich_endpoint_pref(preferred.primary, current_primary)
-    active_primary = endpoint_from_device(current_primary)
     same_saved = _same_saved_name(preferred)
-    if not secondary.empty and (
-        same_physical_endpoint(primary, secondary)
-        or same_physical_endpoint(active_primary, secondary)
-        or _same_unique_device(chosen, primary, same_saved_name=same_saved)
-    ):
+    if chosen is None:
+        primary = enrich_endpoint_pref(
+            preferred.primary, current_primary, allow_unique_name=not same_saved
+        )
+        return CameraSelectionPref(primary=primary, secondary=CameraEndpointPref()), False
+    primary, conflicted = _reconcile_other_endpoint(
+        self_pref=preferred.secondary,
+        other_pref=preferred.primary,
+        chosen=chosen,
+        active_other=current_primary,
+        same_saved_name=same_saved,
+    )
+    if conflicted:
         return preferred, True
-    return CameraSelectionPref(primary=primary, secondary=secondary), False
+    return CameraSelectionPref(primary=primary, secondary=endpoint_from_device(chosen)), False
 
 
 def pick_restored_labels(

@@ -88,6 +88,27 @@ def _make_controller(
     return controller, view, service, statuses, posted, session_flag
 
 
+def _entries(items):
+    return enumerate_cameras(5, lambda _i: False, lambda: list(items))
+
+
+def _ep(index: int | None = None, device_id: str | None = None, name: str | None = None):
+    return CameraEndpointPref(index=index, device_id=device_id, name=name)
+
+
+def _pref(primary: CameraEndpointPref, secondary: CameraEndpointPref | None = None):
+    return CameraSelectionPref(primary=primary, secondary=secondary or CameraEndpointPref())
+
+
+def _persisting_controller(preferred: CameraSelectionPref, monkeypatch: pytest.MonkeyPatch):
+    ctrl, view, _svc, statuses, _posted, _active = _make_controller(
+        preferred=preferred, monkeypatch=monkeypatch
+    )
+    persisted: list[CameraSelectionPref] = []
+    monkeypatch.setattr(cameras_mod, "save_camera_selection", persisted.append)
+    return ctrl, view, statuses, persisted
+
+
 # --------------------------------------------------------------------------- #
 # Pillar 1 & 3：硬件身份回绑、首路非 None 保存、一键互换、并发枚举竞态
 # --------------------------------------------------------------------------- #
@@ -96,19 +117,12 @@ def _make_controller(
 def test_camera_controller_rebinds_swapped_same_name_cameras_by_device_id(monkeypatch):
     id_front = r"\\?\usb#vid_046d&pid_085c#7&front"
     id_side = r"\\?\usb#vid_046d&pid_085c#7&side"
-    saved_pref = CameraSelectionPref(
-        primary=CameraEndpointPref(index=0, device_id=id_front, name="1080P USB Camera"),
-        secondary=CameraEndpointPref(index=1, device_id=id_side, name="1080P USB Camera"),
-    )
+    saved_pref = _pref(_ep(0, id_front, "1080P USB Camera"), _ep(1, id_side, "1080P USB Camera"))
     ctrl, view, service, statuses, _posted, _active = _make_controller(
         preferred=saved_pref, monkeypatch=monkeypatch
     )
 
-    swapped = enumerate_cameras(
-        5,
-        lambda _i: False,
-        lambda: [("1080P USB Camera", id_side), ("1080P USB Camera", id_front)],
-    )
+    swapped = _entries([("1080P USB Camera", id_side), ("1080P USB Camera", id_front)])
     ctrl.apply_entries(swapped, True)
 
     # 发生 0↔1 编号漂移后，正面回绑到索引 1、侧面回绑到索引 0，绝不静默颠倒
@@ -126,17 +140,8 @@ def test_camera_controller_rebinds_swapped_same_name_cameras_by_device_id(monkey
 
 
 def test_selecting_secondary_first_persists_current_primary_not_none(monkeypatch):
-    ctrl, view, _service, _statuses, _posted, _active = _make_controller(
-        preferred=CameraSelectionPref(), monkeypatch=monkeypatch
-    )
-    persisted: list[CameraSelectionPref] = []
-    monkeypatch.setattr(cameras_mod, "save_camera_selection", persisted.append)
-
-    entries = enumerate_cameras(
-        5,
-        lambda _i: False,
-        lambda: [("USB Cam", r"\\?\usb#front"), ("USB Cam", r"\\?\usb#side")],
-    )
+    ctrl, view, _statuses, persisted = _persisting_controller(CameraSelectionPref(), monkeypatch)
+    entries = _entries([("USB Cam", r"\\?\usb#front"), ("USB Cam", r"\\?\usb#side")])
     ctrl.apply_entries(entries, True)
     assert ctrl.preferred_selection == CameraSelectionPref()
 
@@ -144,80 +149,60 @@ def test_selecting_secondary_first_persists_current_primary_not_none(monkeypatch
     view.camera_choice_2.set(entries[1].label)
     ctrl.secondary_selected()
 
-    assert len(persisted) == 1
-    assert persisted[0].primary == CameraEndpointPref(
-        index=0, device_id=r"\\?\usb#front", name="USB Cam"
-    )
-    assert persisted[0].secondary == CameraEndpointPref(
-        index=1, device_id=r"\\?\usb#side", name="USB Cam"
-    )
+    assert persisted == [
+        _pref(_ep(0, r"\\?\usb#front", "USB Cam"), _ep(1, r"\\?\usb#side", "USB Cam"))
+    ]
 
 
 def test_camera_controller_blocks_same_device_dual_persistence_and_unplug_replug_lifecycle(
     monkeypatch,
 ):
-    id_front = r"\\?\usb#vid_1#front"
-    id_side = r"\\?\usb#vid_1#side"
-    initial_pref = CameraSelectionPref(
-        primary=CameraEndpointPref(index=0, device_id=id_front, name="Cam"),
-        secondary=CameraEndpointPref(index=1, device_id=id_side, name="Cam"),
-    )
+    id_front, id_side = r"\\?\usb#vid_1#front", r"\\?\usb#vid_1#side"
+    initial_pref = _pref(_ep(0, id_front, "Cam"), _ep(1, id_side, "Cam"))
 
     # 触发 1：双摄在线时把第一路下拉改选为原侧摄 -> 清空侧摄持久化并置第二路为单摄，再刷新零误报
-    ctrl, view, _service, statuses, _posted, _active = _make_controller(
-        preferred=initial_pref, monkeypatch=monkeypatch
-    )
-    persisted: list[CameraSelectionPref] = []
-    monkeypatch.setattr(cameras_mod, "save_camera_selection", persisted.append)
-
-    both = enumerate_cameras(5, lambda _i: False, lambda: [("Cam", id_front), ("Cam", id_side)])
+    ctrl, view, statuses, persisted = _persisting_controller(initial_pref, monkeypatch)
+    both = _entries([("Cam", id_front), ("Cam", id_side)])
     ctrl.apply_entries(both, True)
     view.camera_choice.set(both[1].label)
     ctrl.primary_selected()
 
-    assert len(persisted) == 1
-    assert persisted[-1].primary == CameraEndpointPref(index=1, device_id=id_side, name="Cam")
-    assert persisted[-1].secondary == CameraEndpointPref()
+    assert persisted == [_pref(_ep(1, id_side, "Cam"))]
     assert view.camera_choice_2.get() == NO_SECOND_CAMERA
     assert view.swap_btn.cget("state") == "disabled"
     assert statuses and "已清空侧面绑定" in statuses[-1]
 
     statuses.clear()
     ctrl.apply_entries(both, True)
-    assert view.camera_choice.get() == both[1].label
-    assert view.camera_choice_2.get() == NO_SECOND_CAMERA
+    assert (view.camera_choice.get(), view.camera_choice_2.get()) == (
+        both[1].label,
+        NO_SECOND_CAMERA,
+    )
     assert statuses == []
 
     # 触发 2：拔掉前摄后单摄回退到原侧摄并点击第一路确认，随后重插双摄刷新 -> 不产生虚假硬件缺失告警
-    ctrl2, view2, _svc2, statuses2, _p2, _a2 = _make_controller(
-        preferred=initial_pref, monkeypatch=monkeypatch
-    )
-    persisted2: list[CameraSelectionPref] = []
-    monkeypatch.setattr(cameras_mod, "save_camera_selection", persisted2.append)
-
-    only_side = enumerate_cameras(5, lambda _i: False, lambda: [("Cam", id_side)])
+    ctrl2, view2, statuses2, persisted2 = _persisting_controller(initial_pref, monkeypatch)
+    only_side = _entries([("Cam", id_side)])
     ctrl2.apply_entries(only_side, True)
-    assert view2.camera_choice.get() == only_side[0].label
-    assert view2.camera_choice_2.get() == NO_SECOND_CAMERA
+    assert (view2.camera_choice.get(), view2.camera_choice_2.get()) == (
+        only_side[0].label,
+        NO_SECOND_CAMERA,
+    )
 
     ctrl2.primary_selected()
-    assert persisted2[-1].primary == CameraEndpointPref(index=0, device_id=id_side, name="Cam")
-    assert persisted2[-1].secondary == CameraEndpointPref()
+    assert persisted2 == [_pref(_ep(0, id_side, "Cam"))]
     assert "已清空侧面绑定" in statuses2[-1]
 
     statuses2.clear()
     ctrl2.apply_entries(both, True)
-    assert view2.camera_choice.get() == both[1].label
-    assert view2.camera_choice_2.get() == NO_SECOND_CAMERA
+    assert (view2.camera_choice.get(), view2.camera_choice_2.get()) == (
+        both[1].label,
+        NO_SECOND_CAMERA,
+    )
     assert all("未找到" not in msg for msg in statuses2)
 
     # 触发 3：副路选到与主路同一物理设备 -> 提示冲突、恢复副路下拉且不覆写有效持久化配置
-    ctrl3, view3, _svc3, statuses3, _p3, _a3 = _make_controller(
-        preferred=initial_pref, monkeypatch=monkeypatch
-    )
-    persisted3: list[CameraSelectionPref] = []
-    monkeypatch.setattr(cameras_mod, "save_camera_selection", persisted3.append)
-
+    ctrl3, view3, statuses3, persisted3 = _persisting_controller(initial_pref, monkeypatch)
     ctrl3.apply_entries(both, True)
     view3.camera_choice_2.set(both[0].label)
     ctrl3.secondary_selected()
@@ -228,17 +213,9 @@ def test_camera_controller_blocks_same_device_dual_persistence_and_unplug_replug
     assert statuses3 and "不能与正面相同" in statuses3[-1]
 
     # 无硬件 ID（纯索引/DSHOW 降级）场景同样阻断同索引双绑持久化
-    no_id_pref = CameraSelectionPref(
-        primary=CameraEndpointPref(index=0, name="CamA"),
-        secondary=CameraEndpointPref(index=1, name="CamB"),
-    )
-    ctrl4, view4, _svc4, statuses4, _p4, _a4 = _make_controller(
-        preferred=no_id_pref, monkeypatch=monkeypatch
-    )
-    persisted4: list[CameraSelectionPref] = []
-    monkeypatch.setattr(cameras_mod, "save_camera_selection", persisted4.append)
-
-    no_id_entries = enumerate_cameras(5, lambda _i: False, lambda: [("CamA", None), ("CamB", None)])
+    no_id_pref = _pref(_ep(0, None, "CamA"), _ep(1, None, "CamB"))
+    ctrl4, view4, statuses4, persisted4 = _persisting_controller(no_id_pref, monkeypatch)
+    no_id_entries = _entries([("CamA", None), ("CamB", None)])
     ctrl4.apply_entries(no_id_entries, True)
     view4.camera_choice_2.set(no_id_entries[0].label)
     ctrl4.secondary_selected()
@@ -248,9 +225,7 @@ def test_camera_controller_blocks_same_device_dual_persistence_and_unplug_replug
 
     view4.camera_choice.set(no_id_entries[1].label)
     ctrl4.primary_selected()
-    assert len(persisted4) == 1
-    assert persisted4[0].primary == CameraEndpointPref(index=1, name="CamB")
-    assert persisted4[0].secondary == CameraEndpointPref()
+    assert persisted4 == [_pref(_ep(1, None, "CamB"))]
     assert view4.camera_choice_2.get() == NO_SECOND_CAMERA
 
 
@@ -258,81 +233,147 @@ def test_same_model_unplugged_selection_preserves_other_slot_without_false_colli
     """同名双摄拔掉一台时，仅剩一台虽表现 name_unique=True，但不得被误判为另一路同物理设备。"""
     # 1. 同名双摄（侧摄未保存 device_id 或双方无 device_id），拔掉侧摄后重新确认主摄：保留未插侧摄偏好且不误报冲突
     for pref_same in (
-        CameraSelectionPref(
-            primary=CameraEndpointPref(index=0, device_id=r"\\?\usb#front", name="1080P USB"),
-            secondary=CameraEndpointPref(index=1, name="1080P USB"),
-        ),
-        CameraSelectionPref(
-            primary=CameraEndpointPref(index=0, name="1080P USB"),
-            secondary=CameraEndpointPref(index=1, name="1080P USB"),
-        ),
+        _pref(_ep(0, r"\\?\usb#front", "1080P USB"), _ep(1, None, "1080P USB")),
+        _pref(_ep(0, None, "1080P USB"), _ep(1, None, "1080P USB")),
     ):
-        ctrl, view, _svc, statuses, _p, _a = _make_controller(
-            preferred=pref_same, monkeypatch=monkeypatch
-        )
-        persisted: list[CameraSelectionPref] = []
-        monkeypatch.setattr(cameras_mod, "save_camera_selection", persisted.append)
-
-        only_primary = enumerate_cameras(
-            5, lambda _i: False, lambda: [("1080P USB", r"\\?\usb#front")]
-        )
-        ctrl.apply_entries(only_primary, True)
+        ctrl, _view, statuses, persisted = _persisting_controller(pref_same, monkeypatch)
+        ctrl.apply_entries(_entries([("1080P USB", r"\\?\usb#front")]), True)
         statuses.clear()
         ctrl.primary_selected()
-
-        assert len(persisted) == 1
-        assert persisted[0].primary == CameraEndpointPref(
-            index=0, device_id=r"\\?\usb#front", name="1080P USB"
-        )
-        assert persisted[0].secondary == pref_same.secondary
+        assert persisted == [_pref(_ep(0, r"\\?\usb#front", "1080P USB"), pref_same.secondary)]
         assert statuses == []
 
     # 2. 同名双摄无 device_id，主摄当前连着其他型号、索引 1 为同名设备时允许选为侧摄
-    pref_dup = CameraSelectionPref(
-        primary=CameraEndpointPref(index=0, name="1080P USB"),
-        secondary=CameraEndpointPref(index=1, name="1080P USB"),
-    )
-    ctrl2, view2, _svc2, statuses2, _p2, _a2 = _make_controller(
-        preferred=pref_dup, monkeypatch=monkeypatch
-    )
-    persisted2: list[CameraSelectionPref] = []
-    monkeypatch.setattr(cameras_mod, "save_camera_selection", persisted2.append)
-
-    mixed = enumerate_cameras(
-        5, lambda _i: False, lambda: [("Other", r"\\?\usb#other"), ("1080P USB", r"\\?\usb#side")]
-    )
+    pref_dup = _pref(_ep(0, None, "1080P USB"), _ep(1, None, "1080P USB"))
+    ctrl2, view2, statuses2, persisted2 = _persisting_controller(pref_dup, monkeypatch)
+    mixed = _entries([("Other", r"\\?\usb#other"), ("1080P USB", r"\\?\usb#side")])
     ctrl2.apply_entries(mixed, True)
     view2.camera_choice.set(mixed[0].label)
     view2.camera_choice_2.set(mixed[1].label)
     statuses2.clear()
     ctrl2.secondary_selected()
 
-    assert len(persisted2) == 1
-    assert persisted2[0].primary == pref_dup.primary
-    assert persisted2[0].secondary == CameraEndpointPref(
-        index=1, device_id=r"\\?\usb#side", name="1080P USB"
-    )
+    assert persisted2 == [_pref(pref_dup.primary, _ep(1, r"\\?\usb#side", "1080P USB"))]
     assert view2.camera_choice_2.get() == mixed[1].label
     assert statuses2 == []
 
     # 3. 对照：异型号双摄（name 不同）无 device_id 时，拔掉主摄后侧摄漂移至索引 0，主路确认仍清空重复侧摄
-    pref_distinct = CameraSelectionPref(
-        primary=CameraEndpointPref(index=0, name="Front"),
-        secondary=CameraEndpointPref(index=1, name="Side"),
-    )
-    ctrl3, _view3, _svc3, statuses3, _p3, _a3 = _make_controller(
-        preferred=pref_distinct, monkeypatch=monkeypatch
-    )
-    persisted3: list[CameraSelectionPref] = []
-    monkeypatch.setattr(cameras_mod, "save_camera_selection", persisted3.append)
-
-    only_side_distinct = enumerate_cameras(5, lambda _i: False, lambda: [("Side", None)])
-    ctrl3.apply_entries(only_side_distinct, True)
+    pref_distinct = _pref(_ep(0, None, "Front"), _ep(1, None, "Side"))
+    ctrl3, _view3, statuses3, persisted3 = _persisting_controller(pref_distinct, monkeypatch)
+    ctrl3.apply_entries(_entries([("Side", None)]), True)
     statuses3.clear()
     ctrl3.primary_selected()
-    assert persisted3[-1].primary == CameraEndpointPref(index=0, name="Side")
-    assert persisted3[-1].secondary == CameraEndpointPref()
+    assert persisted3 == [_pref(_ep(0, None, "Side"))]
     assert statuses3 and "已清空侧面绑定" in statuses3[-1]
+
+
+def test_same_name_offline_secondary_action_does_not_hijack_primary(monkeypatch):
+    """同名双摄无硬件 ID 单路离线时，仅操作副摄不得跨索引将物理侧摄锁死为主摄硬件 ID。"""
+    id_front, id_side, id_obs = r"\\?\usb#front", r"\\?\usb#side", r"\\?\obs#1"
+
+    # 场景 1：仅剩物理侧摄在索引 0，仅触发副摄选单摄 -> 保留原主摄偏好，下次双摄齐插绝不静默颠倒
+    pref1 = _pref(_ep(1, None, "1080P USB"), _ep(0, None, "1080P USB"))
+    ctrl1, view1, statuses1, persisted1 = _persisting_controller(pref1, monkeypatch)
+    only_side = _entries([("1080P USB", id_side)])
+    ctrl1.apply_entries(only_side, True)
+    assert (view1.camera_choice.get(), view1.camera_choice_2.get()) == (
+        only_side[0].label,
+        NO_SECOND_CAMERA,
+    )
+    assert statuses1 and "未找到" in statuses1[-1]
+
+    statuses1.clear()
+    ctrl1.secondary_selected()
+    assert persisted1 == [_pref(pref1.primary)]
+
+    both_next = _entries([("1080P USB", id_side), ("1080P USB", id_front)])
+    ctrl1.apply_entries(both_next, True)
+    assert view1.camera_choice.get() == both_next[1].label
+    assert statuses1 and "同名" in statuses1[-1]
+
+    # 场景 2：三摄布局（正=1、侧=2 均无 ID），正摄离线、侧摄漂移至 0 且 OBS 在 1 -> 选 OBS 为副摄不篡改主摄
+    pref2 = _pref(_ep(1, None, "1080P USB"), _ep(2, None, "1080P USB"))
+    ctrl2, view2, _statuses2, persisted2 = _persisting_controller(pref2, monkeypatch)
+    side_obs = _entries([("1080P USB", id_side), ("OBS", id_obs)])
+    ctrl2.apply_entries(side_obs, True)
+    view2.camera_choice_2.set(side_obs[1].label)
+    ctrl2.secondary_selected()
+    assert persisted2 == [_pref(pref2.primary, _ep(1, id_obs, "OBS"))]
+
+
+def test_weak_legacy_other_slot_handles_swapped_reconnect_and_hardware_drift(monkeypatch):
+    """弱旧对端遇编号互换重连、单摄切换重选或单路离线漂移时，不再误判同设备冲突或误清离线对端。"""
+    id_front, id_side, id_other = r"\\?\usb#front", r"\\?\usb#side", r"\\?\usb#other"
+
+    # 场景 1：同名弱主摄 + 强侧摄在互换重连后直接确认副摄，及先切单摄再重选副摄均成功升级双摄
+    pref_s1 = _pref(_ep(0, None, "1080P USB"), _ep(1, id_side, "1080P USB"))
+    swapped = _entries([("1080P USB", id_side), ("1080P USB", id_front)])
+    expected_s1 = _pref(_ep(1, id_front, "1080P USB"), _ep(0, id_side, "1080P USB"))
+
+    ctrl1, view1, statuses1, persisted1 = _persisting_controller(pref_s1, monkeypatch)
+    ctrl1.apply_entries(swapped, True)
+    assert (view1.camera_choice.get(), view1.camera_choice_2.get()) == (
+        swapped[1].label,
+        swapped[0].label,
+    )
+    statuses1.clear()
+    ctrl1.secondary_selected()
+    assert persisted1 == [expected_s1] and statuses1 == []
+
+    ctrl1b, view1b, statuses1b, persisted1b = _persisting_controller(pref_s1, monkeypatch)
+    ctrl1b.apply_entries(swapped, True)
+    statuses1b.clear()
+    view1b.camera_choice_2.set(NO_SECOND_CAMERA)
+    ctrl1b.secondary_selected()
+    view1b.camera_choice_2.set(swapped[0].label)
+    ctrl1b.secondary_selected()
+    assert view1b.camera_choice_2.get() == swapped[0].label
+    assert persisted1b[-1] == expected_s1 and statuses1b == []
+
+    # 场景 2：旧版纯索引主摄 + 强侧摄在互换双摄下切单摄后重选侧摄，自动升级主摄为 Front
+    pref_s2 = _pref(_ep(0), _ep(1, id_side, "Side"))
+    swapped_distinct = _entries([("Side", id_side), ("Front", id_front)])
+    ctrl2, view2, statuses2, persisted2 = _persisting_controller(pref_s2, monkeypatch)
+    ctrl2.apply_entries(swapped_distinct, True)
+    assert (view2.camera_choice.get(), view2.camera_choice_2.get()) == (
+        swapped_distinct[1].label,
+        swapped_distinct[0].label,
+    )
+    statuses2.clear()
+    view2.camera_choice_2.set(NO_SECOND_CAMERA)
+    ctrl2.secondary_selected()
+    view2.camera_choice_2.set(swapped_distinct[0].label)
+    ctrl2.secondary_selected()
+    assert view2.camera_choice_2.get() == swapped_distinct[0].label
+    assert persisted2[-1] == _pref(_ep(1, id_front, "Front"), _ep(0, id_side, "Side"))
+    assert statuses2 == []
+
+    # 场景 3-B1（副摄漂移、弱主摄离线）：更新副摄索引并保留离线主摄，绝不覆写为异型号 Other
+    ctrl3a, view3a, statuses3a, persisted3a = _persisting_controller(pref_s1, monkeypatch)
+    side_other = _entries([("1080P USB", id_side), ("Other", id_other)])
+    ctrl3a.apply_entries(side_other, True)
+    assert (view3a.camera_choice.get(), view3a.camera_choice_2.get()) == (
+        side_other[1].label,
+        side_other[0].label,
+    )
+    statuses3a.clear()
+    ctrl3a.secondary_selected()
+    assert persisted3a == [_pref(pref_s1.primary, _ep(0, id_side, "1080P USB"))]
+    assert statuses3a == []
+
+    # 场景 3-B2（主摄漂移、弱侧摄离线）：更新主摄索引并保留离线侧摄，绝不误清空
+    pref_s3b = _pref(_ep(0, id_front, "1080P USB"), _ep(1, None, "1080P USB"))
+    ctrl3b, view3b, statuses3b, persisted3b = _persisting_controller(pref_s3b, monkeypatch)
+    other_front = _entries([("Other", id_other), ("1080P USB", id_front)])
+    ctrl3b.apply_entries(other_front, True)
+    assert (view3b.camera_choice.get(), view3b.camera_choice_2.get()) == (
+        other_front[1].label,
+        NO_SECOND_CAMERA,
+    )
+    statuses3b.clear()
+    ctrl3b.primary_selected()
+    assert persisted3b == [_pref(_ep(1, id_front, "1080P USB"), pref_s3b.secondary)]
+    assert statuses3b == []
 
 
 def test_swap_cameras_swaps_selection_persists_and_syncs_warmup(monkeypatch):
@@ -473,23 +514,20 @@ class _SpyCanvas(FakeWidget):
     def bind(self, seq: str, fn: Any) -> None:
         self.bindings[seq] = fn
 
-    def create_image(self, x: float, y: float, **kw: Any) -> int:
+    def _add(self, kind: str, coords: tuple[float, ...], **kw: Any) -> int:
         iid = self.next_id
         self.next_id += 1
-        self.items[iid] = {"kind": "image", "coords": (x, y), **kw}
+        self.items[iid] = {"kind": kind, "coords": coords, **kw}
         return iid
+
+    def create_image(self, x: float, y: float, **kw: Any) -> int:
+        return self._add("image", (x, y), **kw)
 
     def create_text(self, x: float, y: float, **kw: Any) -> int:
-        iid = self.next_id
-        self.next_id += 1
-        self.items[iid] = {"kind": "text", "coords": (x, y), **kw}
-        return iid
+        return self._add("text", (x, y), **kw)
 
     def create_rectangle(self, x0: float, y0: float, x1: float, y1: float, **kw: Any) -> int:
-        iid = self.next_id
-        self.next_id += 1
-        self.items[iid] = {"kind": "rect", "coords": (x0, y0, x1, y1), **kw}
-        return iid
+        return self._add("rect", (x0, y0, x1, y1), **kw)
 
     def coords(self, iid: int, *args: float) -> None:
         if iid in self.items:
@@ -591,7 +629,13 @@ def test_main_window_blocks_combobox_wheel_and_capture_panel_wires_swap(monkeypa
         monkeypatch.setattr(
             win_mod.ttk, "Style", lambda: SimpleNamespace(theme_use=lambda _t: None), raising=False
         )
-        for attr in ("RecordingPanel", "PracticeBlock", "ExamWorkspacePanel", "StatusPanel"):
+        for attr in (
+            "RecordingPanel",
+            "PracticeBlock",
+            "ExamWorkspacePanel",
+            "StatusPanel",
+            "PreviewSurface",
+        ):
             monkeypatch.setattr(
                 win_mod,
                 attr,
@@ -599,13 +643,6 @@ def test_main_window_blocks_combobox_wheel_and_capture_panel_wires_swap(monkeypa
                     frame=FakeWidget(parent, tcl_error=tcl_error)
                 ),
             )
-        monkeypatch.setattr(
-            win_mod,
-            "PreviewSurface",
-            lambda parent=None, **_kw: SimpleNamespace(
-                frame=FakeWidget(parent, tcl_error=tcl_error)
-            ),
-        )
         monkeypatch.setattr(
             win_mod,
             "FeedbackResultPanel",

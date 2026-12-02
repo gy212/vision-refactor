@@ -18,12 +18,15 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from core.foundation import CameraEndpointPref, CameraSelectionPref  # noqa: E402
 from core.media import (  # noqa: E402
+    apply_primary_selection,
+    apply_secondary_selection,
     device_tag,
     endpoint_from_device,
     enrich_endpoint_pref,
     media_foundation_devices,
     pick_restored_labels,
     resolve_camera_selection,
+    same_physical_endpoint,
 )
 from core.media.camera.devices import (  # noqa: E402
     SCAN_LIMIT_MAX,
@@ -469,6 +472,166 @@ def test_index_fallback_rejects_mismatched_saved_name_and_enrich_guards_upgrades
     dup_pref = CameraEndpointPref(index=0, name="USB Cam")
     assert enrich_endpoint_pref(dup_pref, dup_entries[0]) == endpoint_from_device(dup_entries[0])
     assert enrich_endpoint_pref(dup_pref, dup_entries[1]) == dup_pref
+
+    # 同名双摄单路离线（设备当前表现为 name_unique=True）：allow_unique_name=False 阻断跨索引升级，仍允许同索引升级
+    lone_side = enumerate_cameras(5, lambda _i: False, lambda: [("1080P USB", r"\\?\usb#side")])[0]
+    assert lone_side.name_unique is True
+    saved_slot_1 = CameraEndpointPref(index=1, name="1080P USB")
+    assert enrich_endpoint_pref(saved_slot_1, lone_side, allow_unique_name=True) == (
+        endpoint_from_device(lone_side)
+    )
+    assert enrich_endpoint_pref(saved_slot_1, lone_side, allow_unique_name=False) == saved_slot_1
+    saved_slot_0 = CameraEndpointPref(index=0, name="1080P USB")
+    assert enrich_endpoint_pref(saved_slot_0, lone_side, allow_unique_name=False) == (
+        endpoint_from_device(lone_side)
+    )
+
+
+def test_same_physical_endpoint_contracts() -> None:
+    empty = CameraEndpointPref()
+    id_a0 = CameraEndpointPref(index=0, device_id=r"\\?\usb#a", name="USB")
+    id_a1 = CameraEndpointPref(index=1, device_id=r"\\?\usb#a", name="USB")
+    id_b0 = CameraEndpointPref(index=0, device_id=r"\\?\usb#b", name="USB")
+    weak_usb0 = CameraEndpointPref(index=0, name="USB")
+    weak_other0 = CameraEndpointPref(index=0, name="Other")
+    weak_idx0 = CameraEndpointPref(index=0)
+    weak_idx1 = CameraEndpointPref(index=1)
+
+    assert same_physical_endpoint(empty, id_a0) is False
+    assert same_physical_endpoint(id_a0, empty) is False
+    # 双方均有硬件 ID：只按 device_id 判等（跨索引同 ID 为真，同索引异 ID 为假）
+    assert same_physical_endpoint(id_a0, id_a1) is True
+    assert same_physical_endpoint(id_a0, id_b0) is False
+    # 任一方缺硬件 ID：已知异型号必为假；名称兼容或缺失时按索引判等
+    assert same_physical_endpoint(weak_other0, id_a0) is False
+    assert same_physical_endpoint(weak_usb0, id_a0) is True
+    assert same_physical_endpoint(weak_usb0, id_a1) is False
+    assert same_physical_endpoint(weak_idx0, id_a0) is True
+    assert same_physical_endpoint(weak_idx1, id_a0) is False
+
+
+def test_apply_primary_and_secondary_selection_all_branches() -> None:
+    id_front = r"\\?\usb#front"
+    id_side = r"\\?\usb#side"
+    id_other = r"\\?\usb#other"
+    id_new = r"\\?\usb#brand_new"
+
+    swapped = enumerate_cameras(
+        5, lambda _i: False, lambda: [("1080P USB", id_side), ("1080P USB", id_front)]
+    )
+    lone_side = enumerate_cameras(5, lambda _i: False, lambda: [("1080P USB", id_side)])[0]
+    side_plus_obs = enumerate_cameras(
+        5, lambda _i: False, lambda: [("1080P USB", id_side), ("OBS", r"\\?\obs#1")]
+    )
+    side_plus_other = enumerate_cameras(
+        5, lambda _i: False, lambda: [("1080P USB", id_side), ("Other", id_other)]
+    )
+    other_plus_front = enumerate_cameras(
+        5, lambda _i: False, lambda: [("Other", id_other), ("1080P USB", id_front)]
+    )
+    distinct_swapped = enumerate_cameras(
+        5, lambda _i: False, lambda: [("Side", id_side), ("Front", id_front)]
+    )
+
+    # 1. 在线对端直接冲突：主路清空副路，副路拒绝覆盖
+    pref_ids = CameraSelectionPref(
+        primary=CameraEndpointPref(index=0, device_id=id_front, name="1080P USB"),
+        secondary=CameraEndpointPref(index=1, device_id=id_side, name="1080P USB"),
+    )
+    res_p, cleared = apply_primary_selection(pref_ids, swapped[0], swapped[0])
+    assert cleared is True
+    assert res_p == CameraSelectionPref(
+        primary=endpoint_from_device(swapped[0]), secondary=CameraEndpointPref()
+    )
+    res_s, conflicted = apply_secondary_selection(pref_ids, swapped[1], swapped[1])
+    assert conflicted is True and res_s == pref_ids
+
+    # 2. 同名双摄单路离线：操作副路（清空或选 OBS）不得将物理侧摄跨索引升级为主摄 ID
+    pref_same_no_id = CameraSelectionPref(
+        primary=CameraEndpointPref(index=1, name="1080P USB"),
+        secondary=CameraEndpointPref(index=0, name="1080P USB"),
+    )
+    res_clear, conflict_clear = apply_secondary_selection(pref_same_no_id, None, lone_side)
+    assert conflict_clear is False
+    assert res_clear.primary == pref_same_no_id.primary
+    assert res_clear.secondary == CameraEndpointPref()
+
+    pref_three = CameraSelectionPref(
+        primary=CameraEndpointPref(index=1, name="1080P USB"),
+        secondary=CameraEndpointPref(index=2, name="1080P USB"),
+    )
+    res_obs, conflict_obs = apply_secondary_selection(
+        pref_three, side_plus_obs[1], side_plus_obs[0]
+    )
+    assert conflict_obs is False
+    assert res_obs.primary == pref_three.primary
+    assert res_obs.secondary == endpoint_from_device(side_plus_obs[1])
+
+    # 3. 弱旧对端 + 名称兼容在线对端（同名互换 / 旧版纯索引）：正/侧双向均升级在线对端并保存双摄
+    pref_weak_pri = CameraSelectionPref(
+        primary=CameraEndpointPref(index=0, name="1080P USB"),
+        secondary=CameraEndpointPref(index=1, device_id=id_side, name="1080P USB"),
+    )
+    res_swap_sec, conf_swap_sec = apply_secondary_selection(pref_weak_pri, swapped[0], swapped[1])
+    assert conf_swap_sec is False
+    assert res_swap_sec == CameraSelectionPref(
+        primary=endpoint_from_device(swapped[1]), secondary=endpoint_from_device(swapped[0])
+    )
+
+    pref_weak_sec = CameraSelectionPref(
+        primary=CameraEndpointPref(index=0, device_id=id_front, name="1080P USB"),
+        secondary=CameraEndpointPref(index=1, name="1080P USB"),
+    )
+    res_swap_pri, clr_swap_pri = apply_primary_selection(pref_weak_sec, swapped[1], swapped[0])
+    assert clr_swap_pri is False
+    assert res_swap_pri == CameraSelectionPref(
+        primary=endpoint_from_device(swapped[1]), secondary=endpoint_from_device(swapped[0])
+    )
+
+    pref_legacy_idx = CameraSelectionPref(
+        primary=CameraEndpointPref(index=0),
+        secondary=CameraEndpointPref(),
+    )
+    res_legacy, conf_legacy = apply_secondary_selection(
+        pref_legacy_idx, distinct_swapped[0], distinct_swapped[1]
+    )
+    assert conf_legacy is False
+    assert res_legacy == CameraSelectionPref(
+        primary=endpoint_from_device(distinct_swapped[1]),
+        secondary=endpoint_from_device(distinct_swapped[0]),
+    )
+
+    # 4. 本槽位同硬件 ID 漂移到弱旧离线对端索引：保留离线对端且绝不覆写为异型号 Other
+    res_b1, conf_b1 = apply_secondary_selection(
+        pref_weak_pri, side_plus_other[0], side_plus_other[1]
+    )
+    assert conf_b1 is False
+    assert res_b1.primary == pref_weak_pri.primary
+    assert res_b1.secondary == endpoint_from_device(side_plus_other[0])
+
+    res_b2, clr_b2 = apply_primary_selection(pref_weak_sec, other_plus_front[1], None)
+    assert clr_b2 is False
+    assert res_b2.primary == endpoint_from_device(other_plus_front[1])
+    assert res_b2.secondary == pref_weak_sec.secondary
+
+    # 5. 非本槽位硬件漂移的新设备撞离线弱旧对端 / 异型号唯一名撞离线对端：维持原拦截与清空语义
+    brand_new_at_1 = enumerate_cameras(
+        5, lambda _i: False, lambda: [("Other", id_other), ("1080P USB", id_new)]
+    )[1]
+    res_new, clr_new = apply_primary_selection(pref_weak_sec, brand_new_at_1, None)
+    assert clr_new is True
+    assert res_new == CameraSelectionPref(
+        primary=endpoint_from_device(brand_new_at_1), secondary=CameraEndpointPref()
+    )
+
+    pref_distinct = CameraSelectionPref(
+        primary=CameraEndpointPref(index=0, name="Front"),
+        secondary=CameraEndpointPref(index=1, name="Side"),
+    )
+    lone_distinct_side = enumerate_cameras(5, lambda _i: False, lambda: [("Side", None)])[0]
+    res_dist, clr_dist = apply_primary_selection(pref_distinct, lone_distinct_side, None)
+    assert clr_dist is True
+    assert res_dist.secondary == CameraEndpointPref()
 
 
 def test_resolve_notice_priority_hardware_id_attribution_and_basis() -> None:
