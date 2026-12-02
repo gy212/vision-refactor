@@ -98,6 +98,7 @@ hiddenimports += [
     "core.media.camera",
     "core.media.camera.capture_process",
     "core.media.camera.devices",
+    "core.media.camera.identity",
     "core.media.camera.lease",
     "core.media.camera.pool",
     "core.media.camera.pool_checks",

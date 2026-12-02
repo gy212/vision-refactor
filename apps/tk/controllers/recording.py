@@ -91,9 +91,9 @@ class RecordingController:
         return self.service.state
 
     # ------------------------------------------------------------------ FrameSink
-    def begin_session(self, sizes, fps: float, *, feed=None, rotation_of=None) -> None:
+    def begin_session(self, sizes, fps: float, *, feed=None, rotation_of=None, **kw) -> None:
         self._attempt += 1
-        self.service.begin_session(sizes, fps, feed=feed, rotation_of=rotation_of)
+        self.service.begin_session(sizes, fps, feed=feed, rotation_of=rotation_of, **kw)
 
     def write(self, frames) -> None:
         self.service.write(frames)

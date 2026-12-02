@@ -14,6 +14,7 @@ from __future__ import annotations
 import threading
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
+from typing import Any
 
 import numpy as np
 
@@ -68,9 +69,12 @@ class RecordingService:
         *,
         feed: FrameFeed | None = None,
         rotation_of: RotationOf | None = None,
+        camera_meta: Mapping[str, Mapping[str, Any]] | None = None,
     ) -> None:
         """摄像头会话给出 ``feed``，各路录像线程从中取帧；视频文件会话没有，由会话线程 ``write``。"""
-        self._recorder.begin_session(sizes, fps, feed=feed, rotation_of=rotation_of)
+        self._recorder.begin_session(
+            sizes, fps, feed=feed, rotation_of=rotation_of, camera_meta=camera_meta
+        )
 
     def write(self, frames: Mapping[str, np.ndarray]) -> None:
         self._recorder.write(frames)

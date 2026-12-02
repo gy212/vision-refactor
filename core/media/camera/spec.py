@@ -1,10 +1,13 @@
 # -*- coding: utf-8 -*-
 """摄像头采集的请求与结果定义：角色名、请求时冻结的 ``CaptureSpec``和池的错误类型；采集帧的身份是 ``media.frames.CapturedFrame``。"""
+
 from __future__ import annotations
 
 from dataclasses import dataclass
 from numbers import Integral
 from typing import Final, Literal
+
+from core.foundation import normalize_camera_device_id
 
 PRIMARY: Final = "primary"
 SECONDARY: Final = "secondary"
@@ -39,6 +42,7 @@ class CaptureSpec:
     height: int = DEFAULT_CAPTURE_SIZE[1]
     expected_name: str | None = None
     policy: CapturePolicy = "prefer"
+    device_id: str | None = None
 
     def __post_init__(self) -> None:
         for name in ("index", "width", "height"):
@@ -53,11 +57,14 @@ class CaptureSpec:
             raise ValueError(f"camera policy must be one of {CAPTURE_POLICIES!r}")
         if self.expected_name is not None and not isinstance(self.expected_name, str):
             raise ValueError("camera expected_name must be a string")
+        if self.device_id is not None:
+            if not isinstance(self.device_id, str):
+                raise ValueError("camera device_id must be a string")
+            object.__setattr__(self, "device_id", normalize_camera_device_id(self.device_id))
 
     @property
     def size(self) -> tuple[int, int]:
         return self.width, self.height
-
 
 
 __all__ = [

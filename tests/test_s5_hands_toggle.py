@@ -17,7 +17,12 @@ if str(_REPO_ROOT) not in sys.path:
 
 from apps.cli import main as app_main  # noqa: E402
 from apps.tk.controllers.flags import LiveFlags  # noqa: E402
-from core.foundation.prefs import CAMERA_SELECTION, PreferenceStore  # noqa: E402
+from core.foundation.prefs import (  # noqa: E402
+    CAMERA_SELECTION,
+    CameraEndpointPref,
+    CameraSelectionPref,
+    PreferenceStore,
+)
 from core.live import LiveControls, SessionConfig, camera_session, video_session  # noqa: E402
 from core.live.stages import PoseStage, StageContext  # noqa: E402
 from core.media import PRIMARY, SECONDARY, CaptureSpec  # noqa: E402
@@ -307,8 +312,16 @@ def test_user_prefs_preserves_existing_and_unknown_keys(tmp_path):
         encoding="utf-8",
     )
     store = PreferenceStore(lambda: prefs_file)
-    assert store.get(CAMERA_SELECTION) == (1, 2)
-    store.set(CAMERA_SELECTION, (0, 2), strict=True)
+    assert store.get(CAMERA_SELECTION) == CameraSelectionPref(
+        primary=CameraEndpointPref(index=1), secondary=CameraEndpointPref(index=2)
+    )
+    store.set(
+        CAMERA_SELECTION,
+        CameraSelectionPref(
+            primary=CameraEndpointPref(index=0), secondary=CameraEndpointPref(index=2)
+        ),
+        strict=True,
+    )
     saved = json.loads(prefs_file.read_text(encoding="utf-8"))
     assert saved["camera_selection"] == {"primary_index": 0, "secondary_index": 2}
     assert saved["legacy_custom_flag"] is True

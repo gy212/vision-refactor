@@ -26,6 +26,21 @@ PRACTICE_TITLE = "学生练习（动作问题说明）"
 EXAM_TITLE = "考试模式（实时工作台）"
 
 
+def _wheel_scroll_units(event: Any) -> int:
+    delta = getattr(event, "delta", 0)
+    if delta:
+        step = int(-1 * (delta / 120))
+        if step != 0:
+            return step
+        return -1 if delta > 0 else 1
+    num = getattr(event, "num", None)
+    if num == 4:
+        return -1
+    if num == 5:
+        return 1
+    return 0
+
+
 class MainWindow:
     def __init__(
         self,
@@ -110,12 +125,35 @@ class MainWindow:
         canvas.bind("<Configure>", lambda event: canvas.itemconfigure(window, width=event.width))
 
         def wheel(event: Any) -> None:
-            canvas.yview_scroll(int(-1 * (event.delta / 120)), "units")
+            units = _wheel_scroll_units(event)
+            if units:
+                canvas.yview_scroll(units, "units")
 
         for widget in (canvas, inner):
             widget.bind("<Enter>", lambda _event: canvas.bind_all("<MouseWheel>", wheel))
             widget.bind("<Leave>", lambda _event: canvas.unbind_all("<MouseWheel>"))
+        self._guard_combobox_wheel()
         return inner
+
+    def _in_sidebar(self, widget: Any) -> bool:
+        current = widget
+        while current is not None:
+            if current is self.left_container:
+                return True
+            current = getattr(current, "master", None)
+        return False
+
+    def handle_combobox_wheel(self, event: Any) -> str:
+        """屏蔽 ``ttk.Combobox`` 默认滚轮改选；指针在左侧控制栏内时改为滚动侧栏。"""
+        if self._in_sidebar(getattr(event, "widget", None)):
+            units = _wheel_scroll_units(event)
+            if units:
+                self.left_canvas.yview_scroll(units, "units")
+        return "break"
+
+    def _guard_combobox_wheel(self) -> None:
+        for seq in ("<MouseWheel>", "<Button-4>", "<Button-5>"):
+            self.root.bind_class("TCombobox", seq, self.handle_combobox_wheel)
 
     def connect(
         self,

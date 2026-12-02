@@ -1,5 +1,6 @@
 # -*- coding: utf-8 -*-
 """``PoolArgumentChecks``：摄像头池公共方法的参数校验与采集工厂关键字探测，由 ``pool.py`` 拆出（D-15）。"""
+
 from __future__ import annotations
 
 import inspect
@@ -9,7 +10,14 @@ from typing import Any, Callable, Final
 from core.media.camera.slot import WarmupSlot
 from core.media.camera.spec import ROLES, CameraWarmupError, CaptureSpec
 
-_FACTORY_KEYWORDS: Final = ("stop_event", "width", "height", "expected_name", "policy")
+_FACTORY_KEYWORDS: Final = (
+    "stop_event",
+    "width",
+    "height",
+    "expected_name",
+    "expected_device_id",
+    "policy",
+)
 
 CaptureFactory = Callable[..., Any]
 
@@ -94,8 +102,7 @@ class PoolArgumentChecks:
             p.name
             for p in parameters
             if p.name in _FACTORY_KEYWORDS
-            and p.kind
-            in (inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY)
+            and p.kind in (inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY)
         )
 
     @staticmethod

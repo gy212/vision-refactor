@@ -10,6 +10,7 @@ from tkinter import TclError
 from typing import Any
 
 from core.live import DEFAULT_ROI
+from core.media import VIEW_LABELS
 
 RoiNorm = tuple[float, float, float, float]
 MIN_ROI_SIZE = 0.05
@@ -309,7 +310,10 @@ class RoiOverlay:
         label_x = max(6.0, x0)
         roi = self._roi_norm
         suffix = " · 拖拽框选或调边角" if self._editable else ""
-        text = f"ROI ({roi[0]:.2f}, {roi[1]:.2f})-({roi[2]:.2f}, {roi[3]:.2f}){suffix}"
+        text = (
+            f"{VIEW_LABELS['front']}站位 ROI "
+            f"({roi[0]:.2f}, {roi[1]:.2f})-({roi[2]:.2f}, {roi[3]:.2f}){suffix}"
+        )
         text_id = self._canvas.create_text(
             label_x + 4.0,
             label_y,

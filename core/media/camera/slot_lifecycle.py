@@ -147,6 +147,8 @@ class SlotLifecycle:
             kwargs["height"] = slot.spec.height
         if "expected_name" in self._factory_keywords and slot.spec.expected_name:
             kwargs["expected_name"] = slot.spec.expected_name
+        if "expected_device_id" in self._factory_keywords and slot.spec.device_id:
+            kwargs["expected_device_id"] = slot.spec.device_id
         if "policy" in self._factory_keywords and slot.spec.policy != "prefer":
             kwargs["policy"] = slot.spec.policy
         return self._capture_factory(slot.index, **kwargs)
