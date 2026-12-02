@@ -989,6 +989,8 @@ def test_step_front_low_kick_slow_uniform_pad_keeps_pre_pad_start_stance():
         pause_s: float = 0.35,
         jitter_torso: float = 0.0,
         jitter_sign: float = 1.0,
+        init_offset_torso: float = 0.0,
+        init_offset_frames: int = 0,
         walk_frames: int = 0,
         walk_pause_frames: int = 0,
     ) -> tuple[dict, int, int]:
@@ -1018,6 +1020,8 @@ def test_step_front_low_kick_slow_uniform_pad_keeps_pre_pad_start_stance():
         )
         base_f0 = lm_f[:1].copy()
         base_s0 = lm_s[:1].copy()
+        if init_offset_frames > 0 and init_offset_torso != 0.0:
+            lm_s[:init_offset_frames, r_ak, 0] += init_offset_torso * torso * dir_x
         if jitter_torso > 0.0:
             for i in range(stance_frames):
                 sign = jitter_sign if (i // 2) % 2 == 0 else -jitter_sign
@@ -1121,3 +1125,26 @@ def test_step_front_low_kick_slow_uniform_pad_keeps_pre_pad_start_stance():
         assert int(st[0]) >= floor_mp and int(st[-1]) < true_pad_mp
     pad_mp = _pad_states(views_mp, "left")
     assert pad_mp["pad_step_missing"] == "pass" and pad_mp["pad_step_pause"] == "pass"
+
+    # 垫步前站姿微向后蓄力/回稳（+0.06～+0.07*torso -> 0.00）叠慢速垫步：连续段最低基线防攀升，不丢弃精确离台帧
+    for stance, init_off, pad_n, disp_t, pause_s, expect_pause in (
+        ("left", 0.06, 25, 0.50, 0.35, "pass"),
+        ("right", 0.06, 25, 0.50, 0.35, "pass"),
+        ("left", 0.06, 25, 0.50, 0.0, "pass"),
+        ("left", 0.07, 20, 0.48, 0.35, "pass"),
+        ("left", 0.07, 20, 0.48, 0.65, "violation"),
+    ):
+        views_bs, _, true_pad_bs = _build_slow_views(
+            stance=stance,
+            stance_frames=10,
+            pad_frames=pad_n,
+            pad_disp_torso=disp_t,
+            pause_s=pause_s,
+            init_offset_torso=init_off,
+            init_offset_frames=5,
+        )
+        wins_bs, _, _, _ = shared_timeline(views_bs, "step_front_low_kick", stance, cfg)
+        assert int(wins_bs["front"][("stance", "start")][-1]) < true_pad_bs
+        assert int(wins_bs["side"][("stance", "start")][-1]) < true_pad_bs
+        pad_bs = _pad_states(views_bs, stance)
+        assert pad_bs["pad_step_missing"] == "pass" and pad_bs["pad_step_pause"] == expect_pause

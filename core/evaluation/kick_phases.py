@@ -93,7 +93,7 @@ def _filter_pre_pad_stable(
     hi: int,
     peak_val: float,
 ) -> list[np.ndarray]:
-    """按时间重叠将垫步前稳定窗聚为连续段，过滤相对段基线已明显前移的攀升窗。"""
+    """按时间重叠将垫步前稳定窗聚为连续段，追踪各段最低基线以过滤相对基线明显前移的攀升窗。"""
     filtered: list[np.ndarray] = []
     cur_end: int | None = None
     grp_base: float | None = None
@@ -111,8 +111,7 @@ def _filter_pre_pad_stable(
         if not fin_vals.size:
             continue
         med_val = float(np.median(fin_vals))
-        if grp_base is None:
-            grp_base = med_val
+        grp_base = med_val if grp_base is None else min(grp_base, med_val)
         if peak_val - med_val >= _PAD_ONSET_MIN_DISP and med_val <= grp_base + _PAD_ONSET_CLIMB_MAX:
             filtered.append(ix)
     return filtered
