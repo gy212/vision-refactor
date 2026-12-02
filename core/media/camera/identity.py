@@ -280,10 +280,11 @@ def enrich_endpoint_pref(
         return existing
     saved_name = _clean_name(existing.name)
     if saved_name is not None:
-        if _clean_name(current_device.name) == saved_name and (
-            (allow_unique_name and current_device.name_unique)
-            or current_device.index == existing.index
-        ):
+        if _clean_name(current_device.name) != saved_name:
+            return existing
+        if not allow_unique_name and current_device.name_unique:
+            return existing
+        if current_device.name_unique or current_device.index == existing.index:
             return endpoint_from_device(current_device)
         return existing
     if current_device.index == existing.index:
@@ -320,6 +321,29 @@ def _name_compatible_endpoint(endpoint: CameraEndpointPref, device: "CameraDevic
     return saved_name is None or saved_name == _clean_name(device.name)
 
 
+def _belongs_to_saved_slot(
+    device: "CameraDevice | None", endpoint: CameraEndpointPref, *, same_saved_name: bool
+) -> bool:
+    if device is None or endpoint.empty:
+        return False
+    if device.device_id is not None and endpoint.device_id is not None:
+        return device.device_id == endpoint.device_id
+    return _same_unique_device(device, endpoint, same_saved_name=same_saved_name)
+
+
+def _safe_upgrade_candidate(
+    active_other: "CameraDevice | None",
+    self_pref: CameraEndpointPref,
+    *,
+    same_saved_name: bool,
+) -> "CameraDevice | None":
+    if active_other is None or _belongs_to_saved_slot(
+        active_other, self_pref, same_saved_name=same_saved_name
+    ):
+        return None
+    return active_other
+
+
 def _reconcile_other_endpoint(
     *,
     self_pref: CameraEndpointPref,
@@ -330,7 +354,10 @@ def _reconcile_other_endpoint(
 ) -> tuple[CameraEndpointPref, bool]:
     """协调对端偏好：优先判定在线对端互斥，再区分弱旧对端可升级/本槽位硬件漂移与真实冲突。"""
     chosen_ep = endpoint_from_device(chosen)
-    other = enrich_endpoint_pref(other_pref, active_other, allow_unique_name=not same_saved_name)
+    upgrade_other = _safe_upgrade_candidate(
+        active_other, self_pref, same_saved_name=same_saved_name
+    )
+    other = enrich_endpoint_pref(other_pref, upgrade_other, allow_unique_name=not same_saved_name)
     active_other_ep = endpoint_from_device(active_other)
     if not active_other_ep.empty and same_physical_endpoint(active_other_ep, chosen_ep):
         return other, True
@@ -340,8 +367,12 @@ def _reconcile_other_endpoint(
     if not collides_saved:
         return other, False
     if other.device_id is None:
-        if active_other is not None and _name_compatible_endpoint(other, active_other):
-            return active_other_ep, False
+        if (
+            upgrade_other is not None
+            and not (same_saved_name and upgrade_other.name_unique)
+            and _name_compatible_endpoint(other, upgrade_other)
+        ):
+            return endpoint_from_device(upgrade_other), False
         if self_pref.device_id is not None and chosen_ep.device_id == self_pref.device_id:
             return other, False
     return other, True
@@ -374,8 +405,11 @@ def apply_secondary_selection(
     """计算改选侧面摄像头后的偏好；与正面指向同一物理设备时拒绝覆盖有效持久化配置。"""
     same_saved = _same_saved_name(preferred)
     if chosen is None:
+        upgrade_primary = _safe_upgrade_candidate(
+            current_primary, preferred.secondary, same_saved_name=same_saved
+        )
         primary = enrich_endpoint_pref(
-            preferred.primary, current_primary, allow_unique_name=not same_saved
+            preferred.primary, upgrade_primary, allow_unique_name=not same_saved
         )
         return CameraSelectionPref(primary=primary, secondary=CameraEndpointPref()), False
     primary, conflicted = _reconcile_other_endpoint(

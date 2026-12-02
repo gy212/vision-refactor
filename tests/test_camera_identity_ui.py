@@ -100,6 +100,14 @@ def _pref(primary: CameraEndpointPref, secondary: CameraEndpointPref | None = No
     return CameraSelectionPref(primary=primary, secondary=secondary or CameraEndpointPref())
 
 
+def _labels(view: _SpyCaptureView) -> tuple[str, str]:
+    return view.camera_choice.get(), view.camera_choice_2.get()
+
+
+def _states(*widgets: FakeWidget) -> tuple[str, ...]:
+    return tuple(widget.cget("state") for widget in widgets)
+
+
 def _persisting_controller(preferred: CameraSelectionPref, monkeypatch: pytest.MonkeyPatch):
     ctrl, view, _svc, statuses, _posted, _active = _make_controller(
         preferred=preferred, monkeypatch=monkeypatch
@@ -126,15 +134,12 @@ def test_camera_controller_rebinds_swapped_same_name_cameras_by_device_id(monkey
     ctrl.apply_entries(swapped, True)
 
     # 发生 0↔1 编号漂移后，正面回绑到索引 1、侧面回绑到索引 0，绝不静默颠倒
-    assert view.camera_choice.get() == swapped[1].label
-    assert view.camera_choice_2.get() == swapped[0].label
+    assert _labels(view) == (swapped[1].label, swapped[0].label)
     assert ctrl.selected_indices() == (1, 0)
-    assert ctrl.spec(1).device_id == id_front
-    assert ctrl.spec(0).device_id == id_side
-    assert service.prepared[-1][PRIMARY].index == 1
-    assert service.prepared[-1][PRIMARY].device_id == id_front
-    assert service.prepared[-1][SECONDARY].index == 0
-    assert service.prepared[-1][SECONDARY].device_id == id_side
+    assert (ctrl.spec(1).device_id, ctrl.spec(0).device_id) == (id_front, id_side)
+    prep = service.prepared[-1]
+    assert (prep[PRIMARY].index, prep[PRIMARY].device_id) == (1, id_front)
+    assert (prep[SECONDARY].index, prep[SECONDARY].device_id) == (0, id_side)
     assert statuses and "互换" in statuses[-1]
     assert view.swap_btn.cget("state") == "normal"
 
@@ -174,20 +179,14 @@ def test_camera_controller_blocks_same_device_dual_persistence_and_unplug_replug
 
     statuses.clear()
     ctrl.apply_entries(both, True)
-    assert (view.camera_choice.get(), view.camera_choice_2.get()) == (
-        both[1].label,
-        NO_SECOND_CAMERA,
-    )
+    assert _labels(view) == (both[1].label, NO_SECOND_CAMERA)
     assert statuses == []
 
     # 触发 2：拔掉前摄后单摄回退到原侧摄并点击第一路确认，随后重插双摄刷新 -> 不产生虚假硬件缺失告警
     ctrl2, view2, statuses2, persisted2 = _persisting_controller(initial_pref, monkeypatch)
     only_side = _entries([("Cam", id_side)])
     ctrl2.apply_entries(only_side, True)
-    assert (view2.camera_choice.get(), view2.camera_choice_2.get()) == (
-        only_side[0].label,
-        NO_SECOND_CAMERA,
-    )
+    assert _labels(view2) == (only_side[0].label, NO_SECOND_CAMERA)
 
     ctrl2.primary_selected()
     assert persisted2 == [_pref(_ep(0, id_side, "Cam"))]
@@ -195,10 +194,7 @@ def test_camera_controller_blocks_same_device_dual_persistence_and_unplug_replug
 
     statuses2.clear()
     ctrl2.apply_entries(both, True)
-    assert (view2.camera_choice.get(), view2.camera_choice_2.get()) == (
-        both[1].label,
-        NO_SECOND_CAMERA,
-    )
+    assert _labels(view2) == (both[1].label, NO_SECOND_CAMERA)
     assert all("未找到" not in msg for msg in statuses2)
 
     # 触发 3：副路选到与主路同一物理设备 -> 提示冲突、恢复副路下拉且不覆写有效持久化配置
@@ -268,37 +264,89 @@ def test_same_model_unplugged_selection_preserves_other_slot_without_false_colli
 
 
 def test_same_name_offline_secondary_action_does_not_hijack_primary(monkeypatch):
-    """同名双摄无硬件 ID 单路离线时，仅操作副摄不得跨索引将物理侧摄锁死为主摄硬件 ID。"""
+    """同名双摄无硬件 ID 单路离线时，跨索引与默认 0/1 序操作另一路均不得锁死离线槽位硬件 ID。"""
+    id_front, id_side, id_obs = r"\\?\usb#front", r"\\?\usb#side", r"\\?\obs#1"
+    only_side = _entries([("1080P USB", id_side)])
+
+    # 场景 1（逆序 1/0 与默认 0/1 序 C2）：拔正摄仅剩侧摄在 0，触发副摄选单摄 -> 保留主摄无 ID，次日双摄重连绝不静默颠倒
+    for pref_case in (
+        _pref(_ep(1, None, "1080P USB"), _ep(0, None, "1080P USB")),
+        _pref(_ep(0, None, "1080P USB"), _ep(1, None, "1080P USB")),
+    ):
+        ctrl, view, statuses, persisted = _persisting_controller(pref_case, monkeypatch)
+        ctrl.apply_entries(only_side, True)
+        assert _labels(view) == (only_side[0].label, NO_SECOND_CAMERA)
+        assert statuses and "未找到" in statuses[-1]
+        statuses.clear()
+        ctrl.secondary_selected()
+        assert persisted == [_pref(pref_case.primary)]
+        for next_items in (
+            [("1080P USB", id_front), ("1080P USB", id_side)],
+            [("1080P USB", id_side), ("1080P USB", id_front)],
+        ):
+            statuses.clear()
+            next_entries = _entries(next_items)
+            ctrl.apply_entries(next_entries, True)
+            assert view.camera_choice.get() == next_entries[pref_case.primary.index].label
+            assert statuses and "同名" in statuses[-1]
+
+    # 场景 2（三摄 1/2 序与默认 0/1 序 C3/C4）：单路离线时双向选 OBS 均不锁死离线同名槽位
+    for pref_obs in (
+        _pref(_ep(1, None, "1080P USB"), _ep(2, None, "1080P USB")),
+        _pref(_ep(0, None, "1080P USB"), _ep(1, None, "1080P USB")),
+    ):
+        ctrl2, view2, _s2, persisted2 = _persisting_controller(pref_obs, monkeypatch)
+        side_obs = _entries([("1080P USB", id_side), ("OBS", id_obs)])
+        ctrl2.apply_entries(side_obs, True)
+        view2.camera_choice_2.set(side_obs[1].label)
+        ctrl2.secondary_selected()
+        assert persisted2 == [_pref(pref_obs.primary, _ep(1, id_obs, "OBS"))]
+
+    pref_c4 = _pref(_ep(0, None, "1080P USB"), _ep(1, None, "1080P USB"))
+    ctrl4, view4, _s4, persisted4 = _persisting_controller(pref_c4, monkeypatch)
+    obs_front = _entries([("OBS", id_obs), ("1080P USB", id_front)])
+    ctrl4.apply_entries(obs_front, True)
+    view4.camera_choice.set(obs_front[0].label)
+    ctrl4.primary_selected()
+    assert persisted4 == [_pref(_ep(0, id_obs, "OBS"), pref_c4.secondary)]
+
+
+def test_untouched_weak_other_slot_blocks_self_owned_device_hijack(monkeypatch):
+    """未触碰弱/旧对端自动升级必须排除已归属本槽位的设备（C5/C6/C6b/C6c/C6d）。"""
     id_front, id_side, id_obs = r"\\?\usb#front", r"\\?\usb#side", r"\\?\obs#1"
 
-    # 场景 1：仅剩物理侧摄在索引 0，仅触发副摄选单摄 -> 保留原主摄偏好，下次双摄齐插绝不静默颠倒
-    pref1 = _pref(_ep(1, None, "1080P USB"), _ep(0, None, "1080P USB"))
-    ctrl1, view1, statuses1, persisted1 = _persisting_controller(pref1, monkeypatch)
-    only_side = _entries([("1080P USB", id_side)])
-    ctrl1.apply_entries(only_side, True)
-    assert (view1.camera_choice.get(), view1.camera_choice_2.get()) == (
-        only_side[0].label,
-        NO_SECOND_CAMERA,
-    )
-    assert statuses1 and "未找到" in statuses1[-1]
+    # C5（半升级同名）、C6（旧版纯索引+device_id 侧摄）与 C6b（旧版纯索引+唯一名侧摄）单摄回退
+    for pref_case, lone_items in (
+        (_pref(_ep(0, None, "1080P USB"), _ep(1, id_side, "1080P USB")), [("1080P USB", id_side)]),
+        (_pref(_ep(0), _ep(1, id_side, "Side")), [("Side", id_side)]),
+        (_pref(_ep(0), _ep(1, None, "Side")), [("Side", id_side)]),
+    ):
+        ctrl, view, _statuses, persisted = _persisting_controller(pref_case, monkeypatch)
+        lone = _entries(lone_items)
+        ctrl.apply_entries(lone, True)
+        assert _labels(view) == (lone[0].label, NO_SECOND_CAMERA)
+        ctrl.secondary_selected()
+        assert persisted == [_pref(pref_case.primary)]
 
-    statuses1.clear()
-    ctrl1.secondary_selected()
-    assert persisted1 == [_pref(pref1.primary)]
+    # C6c：副摄选 OBS 时，不把已归属副摄的 Side 写入旧版纯索引主摄
+    pref_c6c = _pref(_ep(0), _ep(1, id_side, "Side"))
+    ctrl_c6c, view_c6c, _sc, persisted_c6c = _persisting_controller(pref_c6c, monkeypatch)
+    side_obs = _entries([("Side", id_side), ("OBS", id_obs)])
+    ctrl_c6c.apply_entries(side_obs, True)
+    view_c6c.camera_choice.set(side_obs[0].label)
+    view_c6c.camera_choice_2.set(side_obs[1].label)
+    ctrl_c6c.secondary_selected()
+    assert persisted_c6c == [_pref(_ep(0), _ep(1, id_obs, "OBS"))]
 
-    both_next = _entries([("1080P USB", id_side), ("1080P USB", id_front)])
-    ctrl1.apply_entries(both_next, True)
-    assert view1.camera_choice.get() == both_next[1].label
-    assert statuses1 and "同名" in statuses1[-1]
-
-    # 场景 2：三摄布局（正=1、侧=2 均无 ID），正摄离线、侧摄漂移至 0 且 OBS 在 1 -> 选 OBS 为副摄不篡改主摄
-    pref2 = _pref(_ep(1, None, "1080P USB"), _ep(2, None, "1080P USB"))
-    ctrl2, view2, _statuses2, persisted2 = _persisting_controller(pref2, monkeypatch)
-    side_obs = _entries([("1080P USB", id_side), ("OBS", id_obs)])
-    ctrl2.apply_entries(side_obs, True)
-    view2.camera_choice_2.set(side_obs[1].label)
-    ctrl2.secondary_selected()
-    assert persisted2 == [_pref(pref2.primary, _ep(1, id_obs, "OBS"))]
+    # C6d：对称地，主摄选 OBS 时不把已归属主摄的 Front 写入旧版纯索引副摄
+    pref_c6d = _pref(_ep(0, id_front, "Front"), _ep(1))
+    ctrl_c6d, view_c6d, _sd, persisted_c6d = _persisting_controller(pref_c6d, monkeypatch)
+    obs_front = _entries([("OBS", id_obs), ("Front", id_front)])
+    ctrl_c6d.apply_entries(obs_front, True)
+    view_c6d.camera_choice.set(obs_front[0].label)
+    view_c6d.camera_choice_2.set(obs_front[1].label)
+    ctrl_c6d.primary_selected()
+    assert persisted_c6d == [_pref(_ep(0, id_obs, "OBS"), _ep(1))]
 
 
 def test_weak_legacy_other_slot_handles_swapped_reconnect_and_hardware_drift(monkeypatch):
@@ -312,10 +360,7 @@ def test_weak_legacy_other_slot_handles_swapped_reconnect_and_hardware_drift(mon
 
     ctrl1, view1, statuses1, persisted1 = _persisting_controller(pref_s1, monkeypatch)
     ctrl1.apply_entries(swapped, True)
-    assert (view1.camera_choice.get(), view1.camera_choice_2.get()) == (
-        swapped[1].label,
-        swapped[0].label,
-    )
+    assert _labels(view1) == (swapped[1].label, swapped[0].label)
     statuses1.clear()
     ctrl1.secondary_selected()
     assert persisted1 == [expected_s1] and statuses1 == []
@@ -335,10 +380,7 @@ def test_weak_legacy_other_slot_handles_swapped_reconnect_and_hardware_drift(mon
     swapped_distinct = _entries([("Side", id_side), ("Front", id_front)])
     ctrl2, view2, statuses2, persisted2 = _persisting_controller(pref_s2, monkeypatch)
     ctrl2.apply_entries(swapped_distinct, True)
-    assert (view2.camera_choice.get(), view2.camera_choice_2.get()) == (
-        swapped_distinct[1].label,
-        swapped_distinct[0].label,
-    )
+    assert _labels(view2) == (swapped_distinct[1].label, swapped_distinct[0].label)
     statuses2.clear()
     view2.camera_choice_2.set(NO_SECOND_CAMERA)
     ctrl2.secondary_selected()
@@ -352,10 +394,7 @@ def test_weak_legacy_other_slot_handles_swapped_reconnect_and_hardware_drift(mon
     ctrl3a, view3a, statuses3a, persisted3a = _persisting_controller(pref_s1, monkeypatch)
     side_other = _entries([("1080P USB", id_side), ("Other", id_other)])
     ctrl3a.apply_entries(side_other, True)
-    assert (view3a.camera_choice.get(), view3a.camera_choice_2.get()) == (
-        side_other[1].label,
-        side_other[0].label,
-    )
+    assert _labels(view3a) == (side_other[1].label, side_other[0].label)
     statuses3a.clear()
     ctrl3a.secondary_selected()
     assert persisted3a == [_pref(pref_s1.primary, _ep(0, id_side, "1080P USB"))]
@@ -366,10 +405,7 @@ def test_weak_legacy_other_slot_handles_swapped_reconnect_and_hardware_drift(mon
     ctrl3b, view3b, statuses3b, persisted3b = _persisting_controller(pref_s3b, monkeypatch)
     other_front = _entries([("Other", id_other), ("1080P USB", id_front)])
     ctrl3b.apply_entries(other_front, True)
-    assert (view3b.camera_choice.get(), view3b.camera_choice_2.get()) == (
-        other_front[1].label,
-        NO_SECOND_CAMERA,
-    )
+    assert _labels(view3b) == (other_front[1].label, NO_SECOND_CAMERA)
     statuses3b.clear()
     ctrl3b.primary_selected()
     assert persisted3b == [_pref(_ep(1, id_front, "1080P USB"), pref_s3b.secondary)]
@@ -383,15 +419,9 @@ def test_swap_cameras_swaps_selection_persists_and_syncs_warmup(monkeypatch):
     persisted: list[CameraSelectionPref] = []
     monkeypatch.setattr(cameras_mod, "save_camera_selection", persisted.append)
 
-    entries = enumerate_cameras(
-        5,
-        lambda _i: False,
-        lambda: [("USB Cam", r"\\?\usb#a"), ("USB Cam", r"\\?\usb#b")],
-    )
+    entries = _entries([("USB Cam", r"\\?\usb#a"), ("USB Cam", r"\\?\usb#b")])
     ctrl.apply_entries(entries, True)
-    # 单路状态禁止互换
-    assert view.swap_btn.cget("state") == "disabled"
-    assert ctrl.swap_cameras() is False
+    assert view.swap_btn.cget("state") == "disabled" and ctrl.swap_cameras() is False
 
     view.camera_choice_2.set(entries[1].label)
     ctrl.secondary_selected()
@@ -400,30 +430,26 @@ def test_swap_cameras_swaps_selection_persists_and_syncs_warmup(monkeypatch):
     persisted.clear()
 
     assert ctrl.swap_cameras() is True
-    assert view.camera_choice.get() == entries[1].label
-    assert view.camera_choice_2.get() == entries[0].label
+    assert _labels(view) == (entries[1].label, entries[0].label)
     assert ctrl.selected_indices() == (1, 0)
-    assert persisted[-1].primary.device_id == r"\\?\usb#b"
-    assert persisted[-1].secondary.device_id == r"\\?\usb#a"
-    assert service.prepared[-1][PRIMARY].index == 1
-    assert service.prepared[-1][SECONDARY].index == 0
+    assert (persisted[-1].primary.device_id, persisted[-1].secondary.device_id) == (
+        r"\\?\usb#b",
+        r"\\?\usb#a",
+    )
+    assert (service.prepared[-1][PRIMARY].index, service.prepared[-1][SECONDARY].index) == (1, 0)
     assert statuses and "已互换正/侧摄像头" in statuses[-1]
 
     # 运行中拒绝互换
     active[0] = True
     ctrl.set_refresh_enabled()
-    assert view.swap_btn.cget("state") == "disabled"
-    assert ctrl.swap_cameras() is False
+    assert view.swap_btn.cget("state") == "disabled" and ctrl.swap_cameras() is False
 
 
 def test_concurrent_enumeration_disables_both_combos_and_defers_while_session_active(monkeypatch):
     ctrl, view, service, _statuses, posted, active = _make_controller(
         preferred=CameraSelectionPref(), monkeypatch=monkeypatch
     )
-    initial = [
-        CameraDevice(label="摄像头 0: Front", index=0, name="Front", device_id=r"\\?\usb#f"),
-        CameraDevice(label="摄像头 1: Side", index=1, name="Side", device_id=r"\\?\usb#s"),
-    ]
+    initial = _entries([("Front", r"\\?\usb#f"), ("Side", r"\\?\usb#s")])
     ctrl.apply_entries(initial, True)
     view.camera_choice_2.set(initial[1].label)
     ctrl.secondary_selected()
@@ -432,25 +458,20 @@ def test_concurrent_enumeration_disables_both_combos_and_defers_while_session_ac
     # 1. 开始枚举时同步禁用两路下拉、刷新键与互换键
     ctrl.start_enumeration()
     assert ctrl.enumerating.is_set()
-    assert view.camera_combo.cget("state") == "disabled"
-    assert view.camera_combo_2.cget("state") == "disabled"
-    assert view.refresh_btn.cget("state") == "disabled"
-    assert view.swap_btn.cget("state") == "disabled"
+    assert (
+        _states(view.camera_combo, view.camera_combo_2, view.refresh_btn, view.swap_btn)
+        == ("disabled",) * 4
+    )
 
     # 2. 枚举未返回前会话启动；后台回调到达时绝不解锁下拉或篡改运行中 self.source
     active[0] = True
-    refreshed = [
-        CameraDevice(label="摄像头 0: Side", index=0, name="Side", device_id=r"\\?\usb#s"),
-        CameraDevice(label="摄像头 1: Front", index=1, name="Front", device_id=r"\\?\usb#f"),
-    ]
+    refreshed = _entries([("Side", r"\\?\usb#s"), ("Front", r"\\?\usb#f")])
     service.refresh_callbacks[-1](CatalogSnapshot(tuple(refreshed), ok=True))
     while posted:
         posted.pop(0)()
 
     assert not ctrl.enumerating.is_set()
-    assert view.camera_combo.cget("state") == "disabled"
-    assert view.camera_combo_2.cget("state") == "disabled"
-    assert view.refresh_btn.cget("state") == "disabled"
+    assert _states(view.camera_combo, view.camera_combo_2, view.refresh_btn) == ("disabled",) * 3
     assert ctrl.source.value == "0"
     assert view.camera_choice.get() == "摄像头 0: Front"
     assert service.prepared == []
@@ -458,11 +479,9 @@ def test_concurrent_enumeration_disables_both_combos_and_defers_while_session_ac
     # 3. 会话结束后补应用缓存结果：按硬件 ID 精确回绑并恢复 readonly
     active[0] = False
     assert ctrl.apply_pending_entries() is True
-    assert view.camera_combo.cget("state") == "readonly"
-    assert view.camera_combo_2.cget("state") == "readonly"
+    assert _states(view.camera_combo, view.camera_combo_2) == ("readonly", "readonly")
     assert ctrl.selected_indices() == (1, 0)
-    assert view.camera_choice.get() == "摄像头 1: Front"
-    assert view.camera_choice_2.get() == "摄像头 0: Side"
+    assert _labels(view) == ("摄像头 1: Front", "摄像头 0: Side")
     assert ctrl.apply_pending_entries() is False
 
 
@@ -474,12 +493,10 @@ def test_failed_enumeration_restores_both_combos_when_idle(monkeypatch):
         [CameraDevice(label="摄像头 0", index=0), CameraDevice(label="摄像头 1", index=1)], True
     )
     ctrl.start_enumeration()
-    assert view.camera_combo.cget("state") == "disabled"
-    assert view.camera_combo_2.cget("state") == "disabled"
+    assert _states(view.camera_combo, view.camera_combo_2) == ("disabled", "disabled")
 
     ctrl.apply_entries([], False)
-    assert view.camera_combo.cget("state") == "readonly"
-    assert view.camera_combo_2.cget("state") == "readonly"
+    assert _states(view.camera_combo, view.camera_combo_2) == ("readonly", "readonly")
     assert statuses[-1] == "刷新摄像头失败，已保留原有列表。"
 
 
@@ -629,6 +646,10 @@ def test_main_window_blocks_combobox_wheel_and_capture_panel_wires_swap(monkeypa
         monkeypatch.setattr(
             win_mod.ttk, "Style", lambda: SimpleNamespace(theme_use=lambda _t: None), raising=False
         )
+
+        def _panel(parent=None, **_kw):
+            return SimpleNamespace(frame=FakeWidget(parent, tcl_error=tcl_error))
+
         for attr in (
             "RecordingPanel",
             "PracticeBlock",
@@ -636,13 +657,7 @@ def test_main_window_blocks_combobox_wheel_and_capture_panel_wires_swap(monkeypa
             "StatusPanel",
             "PreviewSurface",
         ):
-            monkeypatch.setattr(
-                win_mod,
-                attr,
-                lambda parent=None, **_kw: SimpleNamespace(
-                    frame=FakeWidget(parent, tcl_error=tcl_error)
-                ),
-            )
+            monkeypatch.setattr(win_mod, attr, _panel)
         monkeypatch.setattr(
             win_mod,
             "FeedbackResultPanel",
@@ -738,20 +753,18 @@ def test_session_controller_clears_preview_and_applies_deferred_enum_on_end(head
         ctrl, capture_view, _service, _statuses, _posted, active = _make_controller()
         active[0] = True
         ctrl.start_enumeration()
-        new_entries = [
-            CameraDevice(label="摄像头 0: Front", index=0, name="Front", device_id=r"\\?\usb#f"),
-            CameraDevice(label="摄像头 1: Side", index=1, name="Side", device_id=r"\\?\usb#s"),
-        ]
+        new_entries = _entries([("Front", r"\\?\usb#f"), ("Side", r"\\?\usb#s")])
         # 会话活跃期间到达的枚举结果应先缓存，不得解锁下拉框
         ctrl.apply_entries(new_entries, True)
-        assert capture_view.camera_combo.cget("state") == "disabled"
-        assert capture_view.camera_combo_2.cget("state") == "disabled"
+        assert _states(capture_view.camera_combo, capture_view.camera_combo_2) == (
+            "disabled",
+            "disabled",
+        )
 
         preview_cleared: list[bool] = []
-        status_var = FakeVar(value="")
         view = SimpleNamespace(
             capture=capture_view,
-            status=SimpleNamespace(status_var=status_var),
+            status=SimpleNamespace(status_var=FakeVar(value="")),
             preview=SimpleNamespace(
                 clear=lambda: preview_cleared.append(True),
                 set_dual_visible=lambda _v: None,
@@ -759,15 +772,13 @@ def test_session_controller_clears_preview_and_applies_deferred_enum_on_end(head
             recording=SimpleNamespace(record_btn=FakeWidget()),
             compare_btn=FakeWidget(),
         )
-        workflows = SimpleNamespace(session_ended=lambda *_a, **_k: None)
-        recording = SimpleNamespace(session_running=lambda _r: None)
         session = session_mod.SessionController(
             view,
             controls=LiveControls(),
             cameras=ctrl,
-            recording=recording,
+            recording=SimpleNamespace(session_running=lambda _r: None),
             modes=ModeManager(),
-            workflows=workflows,
+            workflows=SimpleNamespace(session_ended=lambda *_a, **_k: None),
             flags=LiveFlags(),
             post=lambda cb: cb() or True,
             set_exam_mode=lambda _v: None,
@@ -782,6 +793,8 @@ def test_session_controller_clears_preview_and_applies_deferred_enum_on_end(head
         active[0] = False
         session.handle(SessionEvent("ended", 1, SessionOutcome("stopped", "已停止")))
         assert preview_cleared == [True]
-        assert capture_view.camera_combo.cget("state") == "readonly"
-        assert capture_view.camera_combo_2.cget("state") == "readonly"
+        assert _states(capture_view.camera_combo, capture_view.camera_combo_2) == (
+            "readonly",
+            "readonly",
+        )
         assert [e.index for e in ctrl.entries] == [0, 1]
