@@ -297,7 +297,7 @@ def _reference_stable_guard_windows(
                 )
                 if (
                     w_dev > cfg.return_distance / 2
-                    or h_dev > 0.15 * np.median(torso[ix])
+                    or h_dev > 0.08 * np.median(torso[ix])
                     or not (lm[ix, wr, 1] < lm[ix, hip, 1] + 0.1 * torso[ix]).all()
                 ):
                     visible = 0
@@ -306,7 +306,25 @@ def _reference_stable_guard_windows(
                     (lm[ix, wr, 1] <= lm[ix, sh, 1] + cfg.guard_wrist_height * torso[ix]).all()
                 )
             if visible and raised:
-                expected.append(ix)
+                t_med = np.median(torso[ix])
+                body_ok = True
+                for joints, ratio_limit in (
+                    ((13, 14), 0.10),
+                    ((25, 26), 0.12),
+                    ((27, 28, 29, 30, 31, 32), 0.08),
+                ):
+                    for joint in joints:
+                        if not mask[ix, joint].all():
+                            continue
+                        pts = lm[ix, joint, :2]
+                        dev = np.max(np.linalg.norm(pts - np.median(pts, axis=0), axis=1))
+                        if dev > ratio_limit * t_med:
+                            body_ok = False
+                            break
+                    if not body_ok:
+                        break
+                if body_ok:
+                    expected.append(ix)
     return expected
 
 
@@ -356,8 +374,8 @@ def test_stable_guard_windows_matches_framewise_reference_under_adversarial_inpu
     lm = np.zeros((t, 33, 4), dtype=lm_dtype)
     mask = np.zeros((t, 33), dtype=bool)
     if t > 0:
-        pts = data.draw(arrays(lm_dtype, (t, 6, 2), elements=_ADVERSARIAL_FLOATS))
-        lm[:, [11, 12, 15, 16, 23, 24], :2] = pts
+        pts = data.draw(arrays(lm_dtype, (t, 9, 2), elements=_ADVERSARIAL_FLOATS))
+        lm[:, [11, 12, 13, 15, 16, 23, 24, 25, 27], :2] = pts
         arm_mode = data.draw(st.sampled_from(["all_false", "left_only", "right_only", "random"]))
         if arm_mode == "left_only":
             mask[:, [11, 15, 23]] = True
@@ -367,6 +385,8 @@ def test_stable_guard_windows_matches_framewise_reference_under_adversarial_inpu
             mask[:, [11, 12, 15, 16, 23, 24]] = data.draw(
                 arrays(bool, (t, 6), elements=st.booleans())
             )
+        if arm_mode != "all_false":
+            mask[:, [13, 25, 27]] = data.draw(arrays(bool, (t, 3), elements=st.booleans()))
         torso = data.draw(arrays(torso_dtype, (t,), elements=_ADVERSARIAL_FLOATS))
     else:
         torso = np.zeros((0,), dtype=torso_dtype)
@@ -405,8 +425,8 @@ def test_stable_guard_windows_preserves_ieee754_nan_demorgan_and_arm_semantics()
         torso = np.full(t, 0.30, dtype=np.float64)
         return lm, mask, torso
 
-    # hip_x 或 wr_x 为 NaN 但 y 坐标满足条件时，原语义 NaN > thr 为 False，窗口必须保留。
-    for joint in (23, 15):
+    # hip_x、wr_x 或下肢/肘部坐标为 NaN 但其余条件满足时，NaN > thr 为 False，窗口必须保留。
+    for joint in (23, 15, 13, 25, 27):
         lm, mask, torso = base_guard()
         lm[2, joint, 0] = np.nan
         got = stable_guard_windows(lm, mask, torso, edge, cfg)
@@ -414,6 +434,26 @@ def test_stable_guard_windows_preserves_ieee754_nan_demorgan_and_arm_semantics()
         assert len(got) == len(want) == 3
         for a, e in zip(got, want):
             np.testing.assert_array_equal(a, e)
+
+    # 髋部静止限已收紧至 0.08*torso：0.08 < h_dev/torso <= 0.15 须拒绝，<= 0.08 保留。
+    lm_hip_mid, mask_hm, torso_hm = base_guard()
+    lm_hip_mid[2, 23, 0] += 0.12 * 0.30
+    assert stable_guard_windows(lm_hip_mid, mask_hm, torso_hm, edge, cfg) == ()
+    assert _reference_stable_guard_windows(lm_hip_mid, mask_hm, torso_hm, edge, cfg) == []
+    lm_hip_ok, mask_ho, torso_ho = base_guard()
+    lm_hip_ok[2, 23, 0] += 0.05 * 0.30
+    assert len(stable_guard_windows(lm_hip_ok, mask_ho, torso_ho, edge, cfg)) == 3
+
+    # 可见肘/膝/踝超静止限时拒绝窗口，遮挡（mask=False）时保留窗口且与逐帧参考一致。
+    for joint, disp_ratio in ((13, 0.15), (25, 0.16), (27, 0.12)):
+        lm_b, mask_b, torso_b = base_guard()
+        lm_b[2, joint, 0] += disp_ratio * 0.30
+        assert stable_guard_windows(lm_b, mask_b, torso_b, edge, cfg) == ()
+        assert _reference_stable_guard_windows(lm_b, mask_b, torso_b, edge, cfg) == []
+        mask_b[:, joint] = False
+        got_b = stable_guard_windows(lm_b, mask_b, torso_b, edge, cfg)
+        want_b = _reference_stable_guard_windows(lm_b, mask_b, torso_b, edge, cfg)
+        assert len(got_b) == len(want_b) == 3
 
     # y 坐标或躯干长度含 NaN 时，必须拒绝对应窗口。
     lm, mask, torso = base_guard()
