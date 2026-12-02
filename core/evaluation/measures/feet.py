@@ -21,6 +21,8 @@ from core.pose.landmarks import (
 )
 
 FEET = (L_HEEL, L_FOOT_INDEX, R_HEEL, R_FOOT_INDEX)
+OVERTAKE_TAIL_FRAMES = 10
+OVERTAKE_MIN_TAIL_RATIO = 0.5
 
 
 @dataclass(frozen=True)
@@ -341,6 +343,8 @@ def measure_rear_foot_overtake_frames(
     facing: float | None = None,
     mode: str = "tail_median",
     label: str = "后脚越前距离",
+    min_tail_valid: int = 3,
+    min_tail_ratio: float = OVERTAKE_MIN_TAIL_RATIO,
 ) -> tuple[np.ndarray, np.ndarray, dict[str, tuple[float, str]]]:
     """公共后脚超越前脚帧级测量：按落稳尾窗（末 10 帧有效帧尾部中位）判定，仅标记尾窗内真实越前帧。"""
     if mode != "tail_median":
@@ -352,9 +356,12 @@ def measure_rear_foot_overtake_frames(
         return invalid, invalid.copy(), {label: (float("nan"), "躯干长度")}
     full_torso = chain_torso(lm, mask)
     full_ok = mask[:, rear_ankle] & mask[:, front_ankle] & (full_torso > 1e-4)
-    lo = max(0, n - 10)
+    lo = max(0, n - OVERTAKE_TAIL_FRAMES)
     ok = full_ok[lo:]
-    if not ok.any():
+    tail_len = len(ok)
+    tail_valid = int(ok.sum())
+    need_valid = min(max(1, int(min_tail_valid)), tail_len)
+    if tail_valid < need_valid or (tail_valid / tail_len) < min_tail_ratio:
         return invalid, invalid.copy(), {label: (float("nan"), "躯干长度")}
     torso = full_torso[lo:]
     diff = (
@@ -380,6 +387,8 @@ def measure_rear_foot_overtake(
     facing: float | None = None,
     mode: str = "tail_median",
     label: str = "后脚越前距离",
+    min_tail_valid: int = 3,
+    min_tail_ratio: float = OVERTAKE_MIN_TAIL_RATIO,
 ) -> tuple[bool, np.ndarray, dict[str, tuple[float, str]]]:
     """公共后脚超越前脚测量：统一取步法落稳尾窗（末 10 帧有效帧尾部中位），避免迈步途中错判。"""
     bad_mask, valid_mask, details = measure_rear_foot_overtake_frames(
@@ -391,6 +400,8 @@ def measure_rear_foot_overtake(
         facing=facing,
         mode=mode,
         label=label,
+        min_tail_valid=min_tail_valid,
+        min_tail_ratio=min_tail_ratio,
     )
     return bool(bad_mask.any()), valid_mask, details
 

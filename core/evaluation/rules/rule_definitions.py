@@ -247,7 +247,7 @@ STRATEGY_REGISTRY: dict[str, StrategySpec] = _register(
         "side",
         per_instance=True,
         valid_ratio_override=0.5,
-        trigger_ratio_override=0.01,
+        trigger_ratio_override=1e-6,
     ),
     StrategySpec(
         "step_feet_together_paired",

@@ -7,11 +7,14 @@ import numpy as np
 
 from core.evaluation.body_sides import sides_for_stance
 from core.evaluation.measures.feet import (
+    OVERTAKE_MIN_TAIL_RATIO,
+    OVERTAKE_TAIL_FRAMES,
     measure_foot_forward_displacement,
     measure_rear_foot_overtake_frames,
     measure_step_feet_together,
     measure_step_landing_frames,
 )
+from core.evaluation.measures.torso import chain_torso
 from core.evaluation.rules.spec import PhaseCheck, RuleContext
 from core.evaluation.rules.window_context import (
     empty_result,
@@ -107,7 +110,31 @@ def measure_rear_foot_overtake_rule(
             facing=facing,
             mode="tail_median",
             label=label,
+            min_tail_valid=ctx.params.min_valid,
+            min_tail_ratio=OVERTAKE_MIN_TAIL_RATIO,
         )
+        if len(sub) > 0 and not valid_seg.any():
+            sub_ok = (
+                mask[sub, rear_ankle]
+                & mask[sub, front_ankle]
+                & (chain_torso(lm[sub], mask[sub]) > 1e-4)
+            )
+            sub_valid = int(sub_ok.sum())
+            need_sub = min(max(1, int(ctx.params.min_valid)), len(sub))
+            whole_enough = (
+                sub_valid >= need_sub and (sub_valid / len(sub)) >= OVERTAKE_MIN_TAIL_RATIO
+            )
+            if whole_enough or (len(sub) <= OVERTAKE_TAIL_FRAMES and sub_valid > 0):
+                tail_n = min(len(sub), OVERTAKE_TAIL_FRAMES)
+                tail_valid = int(sub_ok[-tail_n:].sum())
+                need_valid = min(max(1, int(ctx.params.min_valid)), tail_n)
+                issue_msg = (
+                    f"落稳尾窗有效帧不足（{tail_valid}/{tail_n}帧，"
+                    f"至少需要{need_valid}帧且占比达到{OVERTAKE_MIN_TAIL_RATIO:.0%}），"
+                    "无法核对后脚是否越前"
+                )
+                if issue_msg not in ctx.measurement_issues:
+                    ctx.measurement_issues.append(issue_msg)
         valid[sub] = valid_seg
         bad[sub] = bad_seg
         write_segment_details(detail_arrays, sub, n_frames, seg_details)

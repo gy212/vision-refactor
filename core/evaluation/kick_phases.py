@@ -52,6 +52,39 @@ def _span_indices(
     return np.arange(lo, hi + 1, dtype=int)
 
 
+def _pre_pad_plateau_onset(
+    rx: np.ndarray,
+    fin: np.ndarray,
+    local_times: np.ndarray,
+    peak_pos: int,
+    peak_val: float,
+    lo: int,
+) -> int | None:
+    """在有效前推序列中自峰值逆扫首个落回垫步前水平的平台，返回其后首个离台帧下标。"""
+    for pos in range(peak_pos, -1, -1):
+        cur_idx = int(fin[pos])
+        if peak_val - float(rx[cur_idx]) < _PAD_ONSET_MIN_DISP:
+            continue
+        if pos < 2:
+            break
+        prev_pos = pos - 2
+        while (
+            prev_pos > 0
+            and float(local_times[cur_idx] - local_times[int(fin[prev_pos])])
+            < _PAD_ONSET_PLATEAU_S - 1e-9
+        ):
+            prev_pos -= 1
+        seg = rx[fin[prev_pos : pos + 1]]
+        if (
+            float(rx[cur_idx] - rx[int(fin[prev_pos])]) <= _PAD_ONSET_PLATEAU_DELTA
+            and float(np.max(seg) - np.min(seg)) <= _PAD_ONSET_PLATEAU_PTP
+        ):
+            if pos + 1 < fin.size:
+                return lo + int(fin[pos + 1])
+            break
+    return None
+
+
 def _detect_pad_onset_time(
     series: dict,
     stance: str,
@@ -67,6 +100,7 @@ def _detect_pad_onset_time(
     if not pre_stable:
         return None
     first_stable_start = int(pre_stable[0][0])
+    first_stable_end = int(pre_stable[0][-1])
     context_lo = int(np.searchsorted(times, first_start_t - _PAD_CONTEXT_S, side="left"))
     lo = max(first_stable_start, context_lo)
     hi = first_start_idx + 1
@@ -86,27 +120,32 @@ def _detect_pad_onset_time(
     if peak_pos >= fin.size or int(fin[peak_pos]) != prog.peak_idx:
         peak_pos = int(np.argmax(rx[fin]))
     peak_val = float(rx[fin[peak_pos]])
-    local_times = prog.times
-    for pos in range(peak_pos, -1, -1):
-        cur_idx = int(fin[pos])
-        if peak_val - float(rx[cur_idx]) < _PAD_ONSET_MIN_DISP:
+    plateau_onset = _pre_pad_plateau_onset(rx, fin, prog.times, peak_pos, peak_val, lo)
+    pre_pad_stable: list[np.ndarray] = []
+    for ix in pre_stable:
+        sub = ix[(ix >= lo) & (ix < hi)] - lo
+        if sub.size == 0:
             continue
-        if pos < 2:
-            return float(times[lo + int(fin[0])])
-        prev_pos = pos - 2
-        while (
-            prev_pos > 0
-            and float(local_times[cur_idx] - local_times[int(fin[prev_pos])])
-            < _PAD_ONSET_PLATEAU_S - 1e-9
-        ):
-            prev_pos -= 1
-        seg = rx[fin[prev_pos : pos + 1]]
+        vals = rx[sub]
+        fin_vals = vals[np.isfinite(vals)]
+        if fin_vals.size and peak_val - float(np.median(fin_vals)) >= _PAD_ONSET_MIN_DISP:
+            pre_pad_stable.append(ix)
+    if pre_pad_stable:
+        last_win = max(pre_pad_stable, key=lambda ix: int(ix[-1]))
+        stable_onset = min(first_start_idx, int(last_win[-1]) + 1)
         if (
-            float(rx[cur_idx] - rx[int(fin[prev_pos])]) <= _PAD_ONSET_PLATEAU_DELTA
-            and float(np.max(seg) - np.min(seg)) <= _PAD_ONSET_PLATEAU_PTP
+            plateau_onset is not None
+            and int(last_win[0]) < plateau_onset <= stable_onset
+            and plateau_onset > first_stable_end
         ):
-            return float(times[lo + cur_idx])
-    return float(times[lo + int(fin[0])])
+            return float(times[plateau_onset])
+        return float(times[stable_onset])
+    if plateau_onset is not None and plateau_onset > first_stable_end:
+        return float(times[plateau_onset])
+    fallback_idx = lo + int(fin[0])
+    if fallback_idx > first_stable_end:
+        return float(times[fallback_idx])
+    return None
 
 
 def _select_start_stance(

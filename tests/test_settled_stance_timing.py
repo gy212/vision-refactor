@@ -352,12 +352,12 @@ def test_punch_unrecovered_e2e_short_truncation_nan_and_mid_hover():
 
 
 def test_step_and_pad_overtake_representative_frame_lands_in_overtaking_tail():
-    """step_overtake 与 pad_step_overtake 违规证据与代表帧必须落在尾窗实际越前帧上。"""
+    """step_overtake 与 pad_step_overtake 须兼顾尾窗代表帧、尾窗遮挡 unable 与长窗不稀释。"""
     cfg = FeedbackConfig()
     base = stance_pose("left", "side")
     fx = float(base[27, 0])
     torso = float(abs(base[12, 1] - base[24, 1]))
-    for action, scope, suffix, overtake_max in (
+    cases = (
         ("step_straight_combo", "step_footwork:motion", ":step_overtake", cfg.step_overtake_max),
         (
             "step_front_low_kick",
@@ -365,26 +365,55 @@ def test_step_and_pad_overtake_representative_frame_lands_in_overtaking_tail():
             ":pad_step_overtake",
             cfg.pad_step_overtake_max,
         ),
-    ):
-        lm = np.repeat(base[None], 30, axis=0)
-        lm[:24, 28, 0] = fx - 0.08  # 前 24 帧后脚在前脚后方，合规
-        lm[24:, 28, 0] = fx + 0.09  # 末 6 帧落稳后脚越前（+0.30*torso > 阈值）
+    )
+    for action, scope, suffix, overtake_max in cases:
         spec = next(r for r in rule_profile(action, "left", cfg).rules if r.code.endswith(suffix))
-        ctx = RuleContext(
-            "side",
-            action,
-            stance="left",
-            phase_windows={scope: np.arange(30)},
-            phase_instances={scope: ((1, np.arange(30)),)},
-            baseline=np.arange(5),
-            params=cfg,
-        )
-        out = evaluate_rules(lm, np.ones((30, 33), bool), RuleProfile("p", (spec,)), context=ctx)[0]
-        assert out.state == "violation"
-        assert out.evidence_frames and all(frame >= 20 for frame in out.evidence_frames)
+        profile = RuleProfile("p", (spec,))
+
+        def _run(lm_arr: np.ndarray, m_arr: np.ndarray):
+            n = len(lm_arr)
+            ctx = RuleContext(
+                "side",
+                action,
+                stance="left",
+                phase_windows={scope: np.arange(n)},
+                phase_instances={scope: ((1, np.arange(n)),)},
+                baseline=np.arange(5),
+                params=cfg,
+            )
+            return evaluate_rules(lm_arr, m_arr, profile, context=ctx)[0]
+
+        # 30 帧短窗：代表帧须落在尾窗真实越前帧上
+        lm = np.repeat(base[None], 30, axis=0)
+        lm[:24, 28, 0] = fx - 0.08
+        lm[24:, 28, 0] = fx + 0.09
+        out = _run(lm, np.ones((30, 33), bool))
+        assert out.state == "violation" and all(frame >= 20 for frame in out.evidence_frames)
         reps = [item.frame for item in out.evidence_instances if item.representative]
         assert len(reps) == 1 and reps[0] >= 24
         assert float(lm[reps[0], 28, 0] - lm[reps[0], 27, 0]) / torso > overtake_max
+
+        # 尾窗重度遮挡（仅 1/10 或 2/10 有效）不得凭前段伪造 pass，须退回 unable 并写明尾窗不足
+        for n_len, vis_end, tail_tag in ((42, 33, "1/10"), (110, 102, "2/10")):
+            lm_occ = np.repeat(base[None], n_len, axis=0)
+            m_occ = np.ones((n_len, 33), bool)
+            lm_occ[:vis_end, 28, 0] = fx - 0.17 * torso
+            lm_occ[vis_end - 1 :, 28, 0] = fx + (overtake_max + 0.25) * torso
+            if tail_tag == "1/10":
+                lm_occ[vis_end - 1, 28, 0] = fx - 0.17 * torso
+            m_occ[vis_end:, 28] = False
+            out_occ = _run(lm_occ, m_occ)
+            assert out_occ.state == "unable" and out_occ.measurements == ()
+            assert f"落稳尾窗有效帧不足（{tail_tag}帧" in out_occ.detail
+
+        # 210 帧全可见长窗仅末 2 帧越前拉高尾中位超限 -> 须稳定判 violation 且代表帧落于越前尾帧
+        lm_long = np.repeat(base[None], 210, axis=0)
+        lm_long[:208, 28, 0] = fx + (overtake_max - 0.01) * torso
+        lm_long[208:, 28, 0] = fx + (overtake_max + 0.28) * torso
+        out_long = _run(lm_long, np.ones((210, 33), bool))
+        assert out_long.state == "violation" and out_long.measurements[0]["median"] > overtake_max
+        long_reps = [item.frame for item in out_long.evidence_instances if item.representative]
+        assert len(long_reps) == 1 and long_reps[0] in (208, 209)
 
 
 def test_phase_bindings_and_single_frame_veto_removal_and_overtake_and_unrecovered():
@@ -544,38 +573,30 @@ def test_live_stillness_probe_single_hip_tolerance_and_practice_min_record():
         assert present is True and still is False
         assert cycle.update(present, t, still=still) == []
 
-    # 10Hz 持续慢走超过 0.8s（总位移远超 hip_span_ratio）不得触发 enter_stable
-    slow_probe = PresenceStillnessProbe()
-    slow_gate = PresenceGate(PresenceGateConfig(enter_stable_s=0.8))
-    slow_gate.begin_wait_enter()
-    slow_events = []
-    for k in range(12):
-        present, still = slow_probe(_pose_frame(hip_x=0.30 + k * 0.010), roi)
-        assert present is True
-        slow_events.extend(
-            slow_gate.update(
-                present, round(k * PRESENCE_INTERVAL_S, 3), mode="wait_enter", still=still
+    # 10Hz 持续慢走或原地转肩超过 0.8s 均不得触发 enter_stable
+    def _assert_no_enter_10hz(frames: list[np.ndarray]) -> None:
+        p = PresenceStillnessProbe()
+        gate = PresenceGate(PresenceGateConfig(enter_stable_s=0.8))
+        gate.begin_wait_enter()
+        ev = []
+        for k, fr in enumerate(frames):
+            present, still = p(fr, roi)
+            assert present is True
+            ev.extend(
+                gate.update(
+                    present, round(k * PRESENCE_INTERVAL_S, 3), mode="wait_enter", still=still
+                )
             )
-        )
-    assert slow_events == []
+        assert ev == []
 
-    # 10Hz 原地持续转肩摆架超过 0.8s（髋腿静止、双肩大幅旋转）不得触发 enter_stable
-    turn_probe = PresenceStillnessProbe()
-    turn_gate = PresenceGate(PresenceGateConfig(enter_stable_s=0.8))
-    turn_gate.begin_wait_enter()
-    turn_events = []
+    _assert_no_enter_10hz([_pose_frame(hip_x=0.30 + k * 0.010) for k in range(12)])
+    turn_frames = []
     for k in range(12):
         fr = _pose_frame(hip_x=0.50)
         fr[11, 0] += k * 0.025
         fr[12, 0] -= k * 0.025
-        present, still = turn_probe(fr, roi)
-        assert present is True
-        turn_events.extend(
-            turn_gate.update(
-                present, round(k * PRESENCE_INTERVAL_S, 3), mode="wait_enter", still=still
-            )
-        )
-    assert turn_events == []
+        turn_frames.append(fr)
+    _assert_no_enter_10hz(turn_frames)
 
     # 单侧交替遮挡跳变（左右零共同关节，含大幅跳变与同 x 切换）绝不得空真返回 still=True
     alt_probe = PresenceStillnessProbe()
@@ -679,8 +700,17 @@ def test_kick_and_step_windows_exclude_walkin_before_start_stance():
 
 
 def test_step_front_low_kick_pad_pause_keeps_pre_pad_start_stance_and_detects_pause():
-    """上步前低鞭腿垫步停顿（0.35/0.55/0.80s 及进框走动+垫步+0.35s停顿）正侧 stance:start 均不越界。"""
+    """上步前低鞭腿垫步停顿（0.35/0.55/0.80s、进框走动、7 帧短站姿与抖动）正侧 stance:start 均不越界。"""
     cfg = FeedbackConfig(pose_variant="heavy")
+    pad_all_pass = {
+        "pad_step_missing": "pass",
+        "pad_step_overtake": "pass",
+        "pad_step_pause": "pass",
+    }
+
+    def _pad_states(jv: dict) -> dict[str, str]:
+        return {c.code: c.state for c in jv["side"][0] if c.check_id.startswith("pad_step:")}
+
     for n_kicks, pause, expect_pause in (
         (1, 0.35, "pass"),
         (2, 0.35, "pass"),
@@ -700,10 +730,8 @@ def test_step_front_low_kick_pad_pause_keeps_pre_pad_start_stance_and_detects_pa
         # 垫步始于帧 25：正侧双路 stance:start 必须一致落在垫步之前（< 25）
         assert int(wins["front"][("stance", "start")][-1]) < 25
         assert int(wins["side"][("stance", "start")][-1]) < 25
-        jv = judge_views(views, "step_front_low_kick", "left", cfg)
-        pad_jv = {c.code: c.state for c in jv["side"][0] if c.check_id.startswith("pad_step:")}
-        assert pad_jv["pad_step_missing"] == "pass"
-        assert pad_jv["pad_step_pause"] == expect_pause
+        pad_jv = _pad_states(judge_views(views, "step_front_low_kick", "left", cfg))
+        assert pad_jv["pad_step_missing"] == "pass" and pad_jv["pad_step_pause"] == expect_pause
         ev = evaluate_series("step_front_low_kick", "left", views, cfg)
         pad_ev = {c["code"]: c["status"] for c in ev["checks"] if c["segment"] == "pad_step"}
         assert pad_ev["pad_step_missing"] == "not_observed"
@@ -715,8 +743,10 @@ def test_step_front_low_kick_pad_pause_keeps_pre_pad_start_stance_and_detects_pa
     lm_f_base, mf_w = make_kick_sequence(stance="left", view="front", n_kicks=1, pad_pause_s=0.35)
     lm_s_base, ms_w = make_kick_sequence(stance="left", view="side", n_kicks=1, pad_pause_s=0.35)
     walk_n = 20
-    walk_f = np.repeat(lm_f_base[:1], walk_n, axis=0)
-    walk_s = np.repeat(lm_s_base[:1], walk_n, axis=0)
+    walk_f, walk_s = (
+        np.repeat(lm_f_base[:1], walk_n, axis=0),
+        np.repeat(lm_s_base[:1], walk_n, axis=0),
+    )
     for i in range(walk_n):
         shift = (i - walk_n) * 0.012
         walk_f[i, 25:33, 0] += shift
@@ -726,17 +756,44 @@ def test_step_front_low_kick_pad_pause_keeps_pre_pad_start_stance_and_detects_pa
         "side": series_from_raw(np.concatenate([walk_s, lm_s_base], axis=0), ms_w),
     }
     wins_w, _, _, _ = shared_timeline(views_walk, "step_front_low_kick", "left", cfg)
-    # 进框结束于帧 20，垫步始于帧 45：双路 stance:start 须排除进框且停在垫步前
     for view in ("front", "side"):
         start_w = wins_w[view][("stance", "start")]
         assert int(start_w[0]) >= walk_n and int(start_w[-1]) < walk_n + 25
     assert int(wins_w["side"][("pad_step", "prepare")][0]) >= int(
         wins_w["side"][("stance", "start")][-1]
     )
-    jv_w = judge_views(views_walk, "step_front_low_kick", "left", cfg)
-    pad_w = {c.code: c.state for c in jv_w["side"][0] if c.check_id.startswith("pad_step:")}
-    assert pad_w == {
-        "pad_step_missing": "pass",
-        "pad_step_overtake": "pass",
-        "pad_step_pause": "pass",
-    }
+    assert _pad_states(judge_views(views_walk, "step_front_low_kick", "left", cfg)) == pad_all_pass
+
+    # 边界回归 A/B：7 帧紧接垫步与 25 帧 ±0.025*torso 2 帧块抖动均不得清空正侧 stance:start
+    for pause in (0.0, 0.35):
+        lm_f0, mf0 = make_kick_sequence(stance="left", view="front", n_kicks=1, pad_pause_s=pause)
+        lm_s0, ms0 = make_kick_sequence(stance="left", view="side", n_kicks=1, pad_pause_s=pause)
+        trim = int(np.where(np.abs(lm_s0[:, 28, 0] - lm_s0[0, 28, 0]) > 1e-6)[0][0]) - 7
+        lm_fa, lm_sa = lm_f0[trim:].copy(), lm_s0[trim:].copy()
+        views_a = {
+            "front": series_from_raw(lm_fa, {**mf0, "frame_indices": list(range(len(lm_fa)))}),
+            "side": series_from_raw(lm_sa, {**ms0, "frame_indices": list(range(len(lm_sa)))}),
+        }
+        wins_a, _, _, _ = shared_timeline(views_a, "step_front_low_kick", "left", cfg)
+        np.testing.assert_array_equal(wins_a["front"][("stance", "start")], np.arange(7))
+        np.testing.assert_array_equal(wins_a["side"][("stance", "start")], np.arange(7))
+        assert _pad_states(judge_views(views_a, "step_front_low_kick", "left", cfg)) == pad_all_pass
+
+        lm_sb = lm_s0.copy()
+        torso_b = float(abs(lm_sb[0, 12, 1] - lm_sb[0, 24, 1]))
+        for i in range(25):
+            lm_sb[i, 28, 0] += (1.0 if (i // 2) % 2 == 0 else -1.0) * 0.025 * torso_b
+        base_v = {"front": series_from_raw(lm_f0, mf0), "side": series_from_raw(lm_s0, ms0)}
+        jit_v = {"front": series_from_raw(lm_f0, mf0), "side": series_from_raw(lm_sb, ms0)}
+        wins_b, _, _, _ = shared_timeline(jit_v, "step_front_low_kick", "left", cfg)
+        assert int(wins_b["front"][("stance", "start")][-1]) < 25
+        assert int(wins_b["side"][("stance", "start")][-1]) < 25
+        jv_base = judge_views(base_v, "step_front_low_kick", "left", cfg)
+        jv_jit = judge_views(jit_v, "step_front_low_kick", "left", cfg)
+        for view in ("front", "side"):
+            base_s = {
+                c.check_id: c.state for c in jv_base[view][0] if "stance:start:" in c.check_id
+            }
+            jit_items = [c for c in jv_jit[view][0] if "stance:start:" in c.check_id]
+            assert {c.check_id: c.state for c in jit_items} == base_s
+            assert all(c.detail != "未找到该阶段" for c in jit_items)
