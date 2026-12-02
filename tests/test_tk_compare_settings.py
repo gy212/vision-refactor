@@ -223,24 +223,41 @@ def test_dialogs_build_and_close_on_real_tk(monkeypatch):
             compare.close()
             return "late.mp4"
 
-        def close_and_return_templates(**_kwargs):
-            compare.close()
-            return ("late.npz",)
-
         monkeypatch.setattr(
             "apps.tk.views.compare_dialog.filedialog.askopenfilename",
             close_and_return_video,
         )
         compare.browse_target_btn.invoke()
         assert not compare.is_open()
+        assert compare.target_video_var.get() == "v.mp4"
+        with pytest.raises(tk.TclError):
+            compare.template_listbox.get(0, "end")
 
         compare_tpl = CompareDialog(root, dispatcher.post, open_builder=lambda cb: cb([]))
+        added_after_close: list[str] = []
+        real_add_template = compare_tpl.add_template
+
+        def record_add_template(path: str) -> None:
+            added_after_close.append(path)
+            real_add_template(path)
+
+        monkeypatch.setattr(compare_tpl, "add_template", record_add_template)
+
+        def close_and_return_templates(**_kwargs):
+            compare_tpl.close()
+            return ("late.npz",)
+
         monkeypatch.setattr(
             "apps.tk.views.compare_dialog.filedialog.askopenfilenames",
             close_and_return_templates,
         )
+        errors_before = len(errors)
         compare_tpl.add_tpl_btn.invoke()
         assert not compare_tpl.is_open()
+        assert added_after_close == []
+        assert len(errors) == errors_before
+        with pytest.raises(tk.TclError):
+            compare_tpl.template_listbox.get(0, "end")
 
         settings = SettingsDialog(root, dispatcher.post, current_pose="lite", hands_enabled=False)
         assert "姿态模型：lite　手部检测：关闭" in settings.current_model_var.get()
@@ -530,3 +547,55 @@ def test_dialogs_abort_after_modal_close_in_compare_checks_and_benchmark(
         )
         bench_dlg.close_btn.command()
         assert not bench_dlg.is_open()
+
+
+def test_compare_dialog_aborts_when_closed_during_file_dialogs(monkeypatch, headless_tk, tmp_path):
+    with headless_tk.modules("apps.tk.views.compare_dialog", "apps.tk.views.widgets") as (
+        (cmp_mod, widgets_mod),
+        tcl_error,
+    ):
+        headless_tk.patch_widgets(cmp_mod, widgets_mod, tcl_error=tcl_error)
+
+        # 1) 选目标视频文件框挂起期间关窗：静默中止且不改 target_video_var，也不碰已毁控件
+        cmp_video = cmp_mod.CompareDialog(headless_tk.widget(tcl_error=tcl_error), lambda cb: cb())
+        cmp_video.target_video_var.set("v.mp4")
+
+        def close_and_return_video(**_kwargs):
+            cmp_video.close()
+            return "late.mp4"
+
+        monkeypatch.setattr(cmp_mod.filedialog, "askopenfilename", close_and_return_video)
+        cmp_video.browse_target_btn.command()
+        assert not cmp_video.is_open()
+        assert cmp_video.target_video_var.get() == "v.mp4"
+        with pytest.raises(tcl_error):
+            cmp_video.template_listbox.get(0, "end")
+
+        # 2) 选模板文件框挂起期间关窗：关闭当前 compare_tpl 实例，不调用 add_template 且不弹错
+        cmp_tpl = cmp_mod.CompareDialog(headless_tk.widget(tcl_error=tcl_error), lambda cb: cb())
+        added_after_close: list[str] = []
+        real_add_template = cmp_tpl.add_template
+
+        def record_add_template(path: str) -> None:
+            added_after_close.append(path)
+            real_add_template(path)
+
+        monkeypatch.setattr(cmp_tpl, "add_template", record_add_template)
+        errors: list[tuple[str, str]] = []
+        monkeypatch.setattr(
+            cmp_mod.messagebox,
+            "showerror",
+            lambda title, msg, **_k: errors.append((title, msg)),
+        )
+
+        def close_and_return_templates(**_kwargs):
+            cmp_tpl.close()
+            return (str(tmp_path / "late.npz"),)
+
+        monkeypatch.setattr(cmp_mod.filedialog, "askopenfilenames", close_and_return_templates)
+        cmp_tpl.add_tpl_btn.command()
+        assert not cmp_tpl.is_open()
+        assert added_after_close == []
+        assert errors == []
+        with pytest.raises(tcl_error):
+            cmp_tpl.template_listbox.get(0, "end")

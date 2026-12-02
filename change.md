@@ -1,3 +1,9 @@
+## 2026-12-02: [test] 修复真机比对窗关窗冒烟用例回调误关旧实例（#73）
+
+- 问题：Windows 真实 Tk 环境下运行 `tests/test_tk_compare_settings.py::test_dialogs_build_and_close_on_real_tk` 失败，原因是 `filedialog.askopenfilenames` 桩函数 `close_and_return_templates` 误调用前序已销毁的 `compare.close()` 而非新建待测实例 `compare_tpl.close()`，导致 `assert not compare_tpl.is_open()` 失败（生产代码无缺陷），且缺少 `CompareDialog` 文件选择框挂起期间关窗的无头回归覆盖。
+- 修改：在 `tests/test_tk_compare_settings.py` 中将 `close_and_return_templates` 改为关闭 `compare_tpl` 并核查全文件无其他旧实例误引用，补充 `target_video_var` 未被改写、未进入 `add_template`、未触发 `showerror` 与已销毁 `template_listbox` 抛 `TclError` 断言；新增无头回归用例 `test_compare_dialog_aborts_when_closed_during_file_dialogs`，在无 `tkinter` 环境下实跑 `askopenfilename`/`askopenfilenames` 挂起期间关窗中止路径。
+- 验证：隔离 worktree（分支 `fix/issue-73-tk-compare-close`）使用 WSL2 `.venv/wsl` 通过 `scripts/check_format.py origin/main`、`ruff check core apps batch analysis scripts packaging`、`square check .`（0 违规，110 条既有警告无新增）、`git -c core.whitespace=cr-at-eol diff --check origin/main HEAD` 及门禁与比对测试套件（`tests/test_tk_compare_settings.py` 10 passed, 1 skipped；含 6 套黄金/契约/架构门禁共 91 passed, 1 skipped）；WSL2 `.venv/wsl` 不含 `tkinter`，真机用例 `test_dialogs_build_and_close_on_real_tk` 按契约跳过，待 Windows 真实 Tk 环境复验。
+
 ## 2026-12-01: [feat] 考试系统 v2 全量升级（计分体系、共享报告/UI、工作流续考导出与一至三审闭环）
 
 - 问题：旧版考试系统存在系统性缺口：1）`ExamWindow` 独立 520×640 弹窗仅支持模板相似度单维计分，不支持 12 类散打动作显式选考、单动作/多动作、纯规则或混合评分、左右式区分及复核改判重算；2）学生练习与考试的结果详情页、可视化站位黄框 ROI 与检查项开关/扣分配置彼此割裂；3）考试后台缺少冻结配置透传、场次持久化续考与带扣分明细的 Excel/HTML 报告导出；4）PR #75 第一、二轮审查检出真 Tk 构造器非法参数、固定侧摄右式几何失真、多动作切次与按时间序分窗、换名单复用旧 `run_id`、续考死锁、只读挂载与退场写盘、Excel 公式注入、复核事务回滚、历史配置隔离、HTML 诊断 XSS 及外部成绩域越界等阻断缺陷；5）三审检出 `exam_snapshot` 维护 `_KNOWN_RUN_IDS` 影表并 `getattr` 探测不存在的 `has_run_id`、以及 `persist_exam_snapshot` 写盘异常仍推进签名致退场 `force=False` 丢失 `phase="aborted"`。
