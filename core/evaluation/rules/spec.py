@@ -73,6 +73,8 @@ class PhaseVerdict:
     在无次分组时需整窗有效帧全部有问题才算 ``violation``，在存在逐次重复切片时任一次有效帧全都有问题即算 ``violation``。
     ``per_instance=True`` 的按次标量项按每次重复切片独立校核有效帧门槛与违规比例：任一次有效且违规则判 ``violation``，
     无违规但存在任一次有效帧不足时退回 ``unable``，禁止其余正常次数跨次稀释遮挡伪造通过。
+    ``settled_tail`` 为 ``(0, 1]`` 比例时按定型尾窗收敛聚合：全窗有效帧仍须满足准入门槛，但违规占比仅统计
+    有效帧末尾 ``settled_tail`` 区间（至少 ``min_valid`` 帧），避免动作/站姿收敛前过渡帧触发抢判。
     """
 
     min_valid: int
@@ -80,6 +82,7 @@ class PhaseVerdict:
     trigger_ratio: float
     absence: bool = False
     per_instance: bool = False
+    settled_tail: float | None = None
 
 
 @dataclass(frozen=True)
@@ -114,6 +117,7 @@ class RuleEvidence:
     frame: int
     repetition: int | None = None
     purpose: Literal["violation", "observation", "diagnostic"] = "observation"
+    representative: bool = False
 
 
 @dataclass(frozen=True)

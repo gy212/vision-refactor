@@ -343,13 +343,15 @@ class ExamSession:
         )
         return cmds
 
-    def _on_presence(self, *, present: bool, now: float, **_: Any) -> list[ExamCommand]:
+    def _on_presence(
+        self, *, present: bool, now: float, still: bool = True, **_: Any
+    ) -> list[ExamCommand]:
         """站位样本：只在等待进入与录制中交给到位周期判定。"""
         self.present = bool(present)
         if self.phase not in {"wait_enter", "recording"}:
             return []
         cmds: list[ExamCommand] = []
-        for ev in self.presence.update(bool(present), now):
+        for ev in self.presence.update(bool(present), now, still=bool(still)):
             cmds.extend(self.handle(ev.kind, now=now))
         return cmds
 

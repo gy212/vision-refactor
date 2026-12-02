@@ -67,7 +67,7 @@ from core.evaluation.rule_checks import (
     synchronized_windows,
 )
 from core.evaluation.rules.adapters import RuleCheck
-from core.evaluation.action_catalog import SEGMENT_LABELS
+from core.evaluation.action_catalog import SEGMENT_LABELS, is_static_action
 from core.evaluation.rules.sanda_v5 import (
     ACTIONS,
     DEFAULT_STANCE,
@@ -278,6 +278,7 @@ __all__ = [
     "fuse_weighted_support",
     "infer_front_leg",
     "infer_kick_leg",
+    "is_static_action",
     "load_feedback_config",
     "load_template",
     "load_template_library",

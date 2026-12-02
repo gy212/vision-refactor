@@ -40,16 +40,29 @@ class CheckBlueprint:
     valid_ratio_override: float | None = None
     trigger_ratio_override: float | None = None
     mask_filter: Callable[..., np.ndarray] | None = None
+    settled_tail: float | None = None
 
 
 def _stance_phase_blueprints(phase: str, doc_rows: str) -> tuple[CheckBlueprint, ...]:
     doc_source = f"{DOC} {doc_rows}"
     return (
         CheckBlueprint(
-            "stance_elbow", phase, "front", "elbow_angle_range", USER_20261106_SOURCE, PARAMS
+            "stance_elbow",
+            phase,
+            "front",
+            "elbow_angle_range",
+            USER_20261106_SOURCE,
+            PARAMS,
+            settled_tail=0.5,
         ),
         CheckBlueprint(
-            "stance_height", phase, "front", "wrist_shoulder_floor", USER_20261105_SOURCE, PARAMS
+            "stance_height",
+            phase,
+            "front",
+            "wrist_shoulder_floor",
+            USER_20261105_SOURCE,
+            PARAMS,
+            settled_tail=0.5,
         ),
         CheckBlueprint(
             "stance_rear_guard",
@@ -58,11 +71,26 @@ def _stance_phase_blueprints(phase: str, doc_rows: str) -> tuple[CheckBlueprint,
             "elbow_body_distance",
             USER_20261105_SOURCE,
             PARAMS,
+            settled_tail=0.5,
         ),
         CheckBlueprint(
-            "guard_jaw", phase, "rear", "guard_wrist_jaw_distance", TEACHER_SOURCE, PARAMS
+            "guard_jaw",
+            phase,
+            "rear",
+            "guard_wrist_jaw_distance",
+            TEACHER_SOURCE,
+            PARAMS,
+            settled_tail=0.5,
         ),
-        CheckBlueprint("stance_knee", phase, "", "knee_angle_limit", USER_20261106_SOURCE, PARAMS),
+        CheckBlueprint(
+            "stance_knee",
+            phase,
+            "",
+            "knee_angle_limit",
+            USER_20261106_SOURCE,
+            PARAMS,
+            settled_tail=0.5,
+        ),
         CheckBlueprint(
             "stance_width",
             phase,
@@ -70,10 +98,25 @@ def _stance_phase_blueprints(phase: str, doc_rows: str) -> tuple[CheckBlueprint,
             "feet_paired_shoulder_ratio",
             USER_20261108_SOURCE,
             PARAMS,
+            settled_tail=0.5,
         ),
-        CheckBlueprint("stance_toes", phase, "", "rear_foot_toe_projection", doc_source, PARAMS),
         CheckBlueprint(
-            "stance_torso", phase, "", "paired_shoulder_projection_ratio", doc_source, PARAMS
+            "stance_toes",
+            phase,
+            "",
+            "rear_foot_toe_projection",
+            doc_source,
+            PARAMS,
+            settled_tail=0.5,
+        ),
+        CheckBlueprint(
+            "stance_torso",
+            phase,
+            "",
+            "paired_shoulder_projection_ratio",
+            doc_source,
+            PARAMS,
+            settled_tail=0.5,
         ),
     )
 
@@ -123,7 +166,7 @@ def _punch_guard_blueprints(
                 "guard_elbow", phase, guard_role, "elbow_shoulder_height", source, param_overrides
             )
         )
-        if include_jaw:
+        if include_jaw and phase == "finish":
             items.append(
                 CheckBlueprint(
                     "guard_jaw",
@@ -292,7 +335,6 @@ def _kick_guard_blueprints(
             KICK_SOURCE,
             back_params,
             standard=_KICK_GUARD_BACK_STD,
-            trigger_ratio_override=0.01,
         ),
         CheckBlueprint(
             "guard_elbow",
@@ -347,14 +389,6 @@ def _low_kick_blueprints(
         items.extend(
             (
                 CheckBlueprint(
-                    "foot_flexed",
-                    phase,
-                    role,
-                    "kick_ankle_extension_angle",
-                    KICK_SOURCE,
-                    KICK_PARAMS,
-                ),
-                CheckBlueprint(
                     "hip_turn", phase, role, "frontal_hip_width_ratio", KICK_SOURCE, KICK_PARAMS
                 ),
                 CheckBlueprint(
@@ -365,6 +399,16 @@ def _low_kick_blueprints(
                 ),
             )
         )
+    items.append(
+        CheckBlueprint(
+            "foot_flexed",
+            "finish",
+            role,
+            "kick_ankle_extension_angle",
+            KICK_SOURCE,
+            KICK_PARAMS,
+        )
+    )
     items.append(
         CheckBlueprint(
             "arm_swing", "finish", role, "arm_downward_extension", KICK_SOURCE, KICK_PARAMS
@@ -412,15 +456,6 @@ SEGMENT_CHECK_BLUEPRINTS: dict[str, tuple[CheckBlueprint, ...]] = {
     "stance": (*STANCE_START_BLUEPRINTS, *STANCE_END_BLUEPRINTS),
     "front_straight": (
         *_punch_guard_blueprints("rear", source=f"{DOC} 第10行", param_overrides=PARAMS),
-        CheckBlueprint(
-            "shoulder_level",
-            "motion",
-            "front",
-            "arm_torso_angle",
-            USER_20261106_SOURCE,
-            PARAMS,
-            standard=_FRONT_STRAIGHT_LEVEL_STD,
-        ),
         CheckBlueprint(
             "shoulder_level",
             "finish",

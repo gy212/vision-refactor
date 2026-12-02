@@ -21,6 +21,8 @@ from core.pose.landmarks import (
 )
 
 FEET = (L_HEEL, L_FOOT_INDEX, R_HEEL, R_FOOT_INDEX)
+OVERTAKE_TAIL_FRAMES = 10
+OVERTAKE_MIN_TAIL_RATIO = 0.5
 
 
 @dataclass(frozen=True)
@@ -331,6 +333,50 @@ def measure_foot_forward_displacement(
     )
 
 
+def measure_rear_foot_overtake_frames(
+    lm: np.ndarray,
+    mask: np.ndarray,
+    rear_ankle: int,
+    front_ankle: int,
+    *,
+    overtake_max: float = 0.20,
+    facing: float | None = None,
+    mode: str = "tail_median",
+    label: str = "后脚越前距离",
+    min_tail_valid: int = 3,
+    min_tail_ratio: float = OVERTAKE_MIN_TAIL_RATIO,
+) -> tuple[np.ndarray, np.ndarray, dict[str, tuple[float, str]]]:
+    """公共后脚超越前脚帧级测量：按落稳尾窗（末 10 帧有效帧尾部中位）判定，仅标记尾窗内真实越前帧。"""
+    if mode != "tail_median":
+        raise ValueError(f"不支持的后脚越前聚合模式: {mode!r}")
+    n = len(lm)
+    invalid = np.zeros(n, dtype=bool)
+    dir_x = _infer_facing(lm, mask) if facing is None else facing
+    if n == 0 or dir_x is None or dir_x == 0:
+        return invalid, invalid.copy(), {label: (float("nan"), "躯干长度")}
+    full_torso = chain_torso(lm, mask)
+    full_ok = mask[:, rear_ankle] & mask[:, front_ankle] & (full_torso > 1e-4)
+    lo = max(0, n - OVERTAKE_TAIL_FRAMES)
+    ok = full_ok[lo:]
+    tail_len = len(ok)
+    tail_valid = int(ok.sum())
+    need_valid = min(max(1, int(min_tail_valid)), tail_len)
+    if tail_valid < need_valid or (tail_valid / tail_len) < min_tail_ratio:
+        return invalid, invalid.copy(), {label: (float("nan"), "躯干长度")}
+    torso = full_torso[lo:]
+    diff = (
+        (lm[lo:, rear_ankle, 0] - lm[lo:, front_ankle, 0])
+        * float(dir_x)
+        / np.where(torso > 1e-4, torso, 1.0)
+    )
+    vals = diff[ok]
+    metric = float(np.median(vals[-min(4, len(vals)) :]))
+    bad_mask = np.zeros(n, dtype=bool)
+    if metric > overtake_max:
+        bad_mask[lo:] = ok & (diff > overtake_max)
+    return bad_mask, full_ok, {label: (metric, "躯干长度")}
+
+
 def measure_rear_foot_overtake(
     lm: np.ndarray,
     mask: np.ndarray,
@@ -341,39 +387,23 @@ def measure_rear_foot_overtake(
     facing: float | None = None,
     mode: str = "tail_median",
     label: str = "后脚越前距离",
+    min_tail_valid: int = 3,
+    min_tail_ratio: float = OVERTAKE_MIN_TAIL_RATIO,
 ) -> tuple[bool, np.ndarray, dict[str, tuple[float, str]]]:
-    """公共后脚超越前脚测量：tail_median 取窗尾中位（垫步），peak_median 取窗内最高值中位（跟步）。"""
-    n = len(lm)
-    invalid = np.zeros(n, dtype=bool)
-    dir_x = _infer_facing(lm, mask) if facing is None else facing
-    if n == 0 or dir_x is None or dir_x == 0:
-        return False, invalid, {label: (float("nan"), "躯干长度")}
-    full_torso = chain_torso(lm, mask)
-    full_ok = mask[:, rear_ankle] & mask[:, front_ankle] & (full_torso > 1e-4)
-    if mode == "tail_median":
-        lo = max(0, n - 10)
-        ok = full_ok[lo:]
-        if not ok.any():
-            return False, invalid, {label: (float("nan"), "躯干长度")}
-        torso = full_torso[lo:]
-        diff = (
-            (lm[lo:, rear_ankle, 0] - lm[lo:, front_ankle, 0])
-            * float(dir_x)
-            / np.where(torso > 1e-4, torso, 1.0)
-        )
-        vals = diff[ok]
-        metric = float(np.median(vals[-min(4, len(vals)) :]))
-    else:
-        if not full_ok.any():
-            return False, invalid, {label: (float("nan"), "躯干长度")}
-        diff = (
-            (lm[:, rear_ankle, 0] - lm[:, front_ankle, 0])
-            * float(dir_x)
-            / np.where(full_torso > 1e-4, full_torso, 1.0)
-        )
-        vals = np.sort(diff[full_ok])
-        metric = float(np.median(vals[-min(4, len(vals)) :]))
-    return bool(metric > overtake_max), full_ok, {label: (metric, "躯干长度")}
+    """公共后脚超越前脚测量：统一取步法落稳尾窗（末 10 帧有效帧尾部中位），避免迈步途中错判。"""
+    bad_mask, valid_mask, details = measure_rear_foot_overtake_frames(
+        lm,
+        mask,
+        rear_ankle,
+        front_ankle,
+        overtake_max=overtake_max,
+        facing=facing,
+        mode=mode,
+        label=label,
+        min_tail_valid=min_tail_valid,
+        min_tail_ratio=min_tail_ratio,
+    )
+    return bool(bad_mask.any()), valid_mask, details
 
 
 def measure_step_feet_together(

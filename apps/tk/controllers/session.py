@@ -27,7 +27,7 @@ from core.live import (
     SessionOutcome,
 )
 from core.media import PRIMARY, SECONDARY
-from core.workflows import ModeManager, WorkflowHost, hip_midpoint_in_roi
+from core.workflows import ModeManager, PresenceStillnessProbe, WorkflowHost
 
 from apps.tk.controllers.flags import LiveFlags
 from apps.tk.controllers.session_config import (
@@ -70,13 +70,13 @@ class SessionController:
         self._pending_lock = threading.Lock()
 
     def build_live(self, *, sink: Any) -> LiveSessionManager:
-        """组装会话管理器：摄像头经 ``CameraService``，录制经 ``sink``，站位判定用髋中点 ROI。"""
+        """组装会话管理器：摄像头经 ``CameraService``，录制经 ``sink``，站位判定用髋部 ROI + 静止度探针。"""
         self.live = LiveSessionManager(
             make_input=self.cameras.make_input,
             on_event=self.on_event,
             controls=self.controls,
             sink=sink,
-            probe=hip_midpoint_in_roi,
+            probe=PresenceStillnessProbe(),
             preview_target=self.view.preview.size_of,
         )
         return self.live
@@ -248,7 +248,10 @@ class SessionController:
         """站位采样：会话未在停止时交给当前激活的工作流（考试或学生练习），时刻是源帧的采集时刻（D-30）。"""
         if self.live_now():
             self.workflows.presence(
-                self.live.token, bool(sample.present), float(sample.captured_at)
+                self.live.token,
+                bool(sample.present),
+                float(sample.captured_at),
+                still=bool(sample.still),
             )
 
     def _on_running(self, _info: RunningInfo) -> None:

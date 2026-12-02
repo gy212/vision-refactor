@@ -71,8 +71,10 @@ def _make_kick_sequence(
     view: str = "side",
     n_kicks: int = 2,
     fps: float = 30.0,
+    stance_frames: int = 25,
+    pad_frames: int = 14,
     pad_disp: float = 0.22,
-    pad_overtake: float = -0.02,
+    pad_overtake: float | None = -0.02,
     pad_pause_s: float = 0.0,
     retract_offset: float = 0.04,
     drop_guard_shoulder: bool = False,
@@ -83,13 +85,14 @@ def _make_kick_sequence(
 ) -> tuple[np.ndarray, dict]:
     """构造可运行完整练习/考试链路的合成正侧双视角 Pose33 序列（含可注入动作缺陷）。"""
     dir_x = 1.0 if stance == "left" else -1.0
-    if view == "side":
-        total = 35 + n_kicks * 60 + 25
-    else:
-        total = 35 + n_kicks * 60 + 25
+    scale = fps / 30.0
+    kick_peak_off = max(3, int(round(10 * scale)))
+    kick_len = max(6, int(round(22 * scale)))
+    tail_len = max(10, int(round(25 * scale)))
     pause_frames = int(round(pad_pause_s * fps))
-    if pause_frames > 0:
-        total += n_kicks * pause_frames
+    default_total = 35 + n_kicks * 60 + 25 + n_kicks * max(0, pause_frames)
+    min_total = stance_frames + n_kicks * (pad_frames + max(0, pause_frames) + kick_len + tail_len)
+    total = max(default_total, min_total + 10)
 
     lm = np.zeros((total, 33, 4), dtype=np.float32)
     lm[:, :, 3] = 0.95
@@ -142,25 +145,26 @@ def _make_kick_sequence(
         lm[:, r_hl, 0] = 0.58 if stance == "left" else 0.42
         lm[:, r_to, 0] = 0.56 if stance == "left" else 0.44
 
-    cursor = 25
+    cursor = stance_frames
     for rep in range(n_kicks):
         pad_start = cursor
-        pad_end = pad_start + 14
+        pad_end = pad_start + pad_frames
         kick_start = pad_end + pause_frames
-        kick_peak = kick_start + 10
-        kick_end = kick_start + 22
+        kick_peak = kick_start + kick_peak_off
+        kick_end = kick_start + kick_len
 
         if view == "side":
             rear_start_x = 0.50 - 0.10 * dir_x
-            rear_target_x = (
-                max(
-                    rear_start_x * dir_x + pad_disp,
-                    (0.50 + 0.14 * dir_x) * dir_x + pad_overtake,
-                )
-                * dir_x
-            )
-            if pad_disp < 0.05:
+            if pad_overtake is None or pad_disp < 0.05:
                 rear_target_x = rear_start_x + pad_disp * dir_x
+            else:
+                rear_target_x = (
+                    max(
+                        rear_start_x * dir_x + pad_disp,
+                        (0.50 + 0.14 * dir_x) * dir_x + pad_overtake,
+                    )
+                    * dir_x
+                )
             for i in range(pad_start, pad_end + 1):
                 u = (i - pad_start) / max(1, pad_end - pad_start)
                 lm[i, r_ak, 0] = rear_start_x + u * (rear_target_x - rear_start_x)
@@ -228,7 +232,7 @@ def _make_kick_sequence(
             lm[kick_start : kick_end + 1, f_wr, 0] = swing_sh_x
             lm[kick_start : kick_end + 1, f_wr, 1] = 0.49
 
-        cursor = kick_end + 25
+        cursor = kick_end + tail_len
 
     if missing_head_frames > 0:
         lm[:missing_head_frames, :, 3] = 0.0
@@ -308,9 +312,9 @@ def test_kick_segment_reuse_and_strategy_isolation():
 
 def test_kick_checks_enabled_across_all_models():
     for action, expected_total in (
-        ("step_front_low_kick", 37),
-        ("front_low_kick", 34),
-        ("rear_low_kick", 35),
+        ("step_front_low_kick", 36),
+        ("front_low_kick", 33),
+        ("rear_low_kick", 34),
     ):
         full_checks = build_checks(action, "left", pose_variant="full")
         assert len(full_checks) == expected_total
@@ -964,3 +968,183 @@ def test_kick_measure_without_stance_start_records_issue_and_returns_empty():
     assert not bad.any()
     assert not valid.any()
     assert any("缺少起始护位窗口" in msg for msg in issues)
+
+
+def test_step_front_low_kick_slow_uniform_pad_keeps_pre_pad_start_stance():
+    """慢速匀速垫步（<0.80*torso/s）跨帧率、左右式、抖动与进框微顿均不得把 stance:start 拖入垫步。"""
+    cfg = FeedbackConfig(pose_variant="heavy")
+    torso = 0.30
+
+    def _pad_states(views: dict, stance: str) -> dict[str, str]:
+        jv = judge_views(views, "step_front_low_kick", stance, cfg)
+        return {c.code: c.state for c in jv["side"][0] if c.check_id.startswith("pad_step:")}
+
+    def _build_slow_views(
+        *,
+        stance: str = "left",
+        fps: float = 30.0,
+        stance_frames: int = 15,
+        pad_frames: int = 20,
+        pad_disp_torso: float = 0.50,
+        pause_s: float = 0.35,
+        jitter_torso: float = 0.0,
+        jitter_sign: float = 1.0,
+        init_offset_torso: float = 0.0,
+        init_offset_frames: int = 0,
+        walk_frames: int = 0,
+        walk_pause_frames: int = 0,
+    ) -> tuple[dict, int, int]:
+        dir_x = 1.0 if stance == "left" else -1.0
+        r_ak = sides_for_stance("rear", stance)[5]
+        lm_f, mf = _make_kick_sequence(
+            stance=stance,
+            view="front",
+            n_kicks=1,
+            fps=fps,
+            stance_frames=stance_frames,
+            pad_frames=pad_frames,
+            pad_disp=pad_disp_torso * torso,
+            pad_overtake=None,
+            pad_pause_s=pause_s,
+        )
+        lm_s, ms = _make_kick_sequence(
+            stance=stance,
+            view="side",
+            n_kicks=1,
+            fps=fps,
+            stance_frames=stance_frames,
+            pad_frames=pad_frames,
+            pad_disp=pad_disp_torso * torso,
+            pad_overtake=None,
+            pad_pause_s=pause_s,
+        )
+        base_f0 = lm_f[:1].copy()
+        base_s0 = lm_s[:1].copy()
+        if init_offset_frames > 0 and init_offset_torso != 0.0:
+            lm_s[:init_offset_frames, r_ak, 0] += init_offset_torso * torso * dir_x
+        if jitter_torso > 0.0:
+            for i in range(stance_frames):
+                sign = jitter_sign if (i // 2) % 2 == 0 else -jitter_sign
+                lm_s[i, r_ak, 0] += sign * jitter_torso * torso
+        prefix = walk_pause_frames + walk_frames
+        if prefix > 0:
+            pre_f = np.repeat(base_f0, prefix, axis=0)
+            pre_s = np.repeat(base_s0, prefix, axis=0)
+            if walk_pause_frames > 0:
+                shift0 = -walk_frames * 0.012 * dir_x
+                pre_f[:walk_pause_frames, 25:33, 0] += shift0
+                pre_s[:walk_pause_frames, 25:33, 0] += shift0
+            for i in range(walk_frames):
+                shift = (i - walk_frames) * 0.012 * dir_x
+                pre_f[walk_pause_frames + i, 25:33, 0] += shift
+                pre_s[walk_pause_frames + i, 25:33, 0] += shift
+            lm_f = np.concatenate([pre_f, lm_f], axis=0)
+            lm_s = np.concatenate([pre_s, lm_s], axis=0)
+        views = {"front": series_from_raw(lm_f, mf), "side": series_from_raw(lm_s, ms)}
+        return views, prefix, prefix + stance_frames
+
+    # Case A：30fps 15f 站稳 + 20f/0.67s 慢垫步 0.48*torso + 0.35s 合法停顿（左式、右式、进框走动）
+    for stance, walk_n in (("left", 0), ("right", 0), ("left", 20)):
+        views_a, floor_a, true_pad_a = _build_slow_views(
+            stance=stance,
+            stance_frames=15,
+            pad_frames=20,
+            pad_disp_torso=0.48,
+            pause_s=0.35,
+            walk_frames=walk_n,
+        )
+        wins_a, _, _, _ = shared_timeline(views_a, "step_front_low_kick", stance, cfg)
+        for view in ("front", "side"):
+            st = wins_a[view][("stance", "start")]
+            assert int(st[0]) >= floor_a and int(st[-1]) < true_pad_a
+        pad_a = _pad_states(views_a, stance)
+        assert pad_a["pad_step_missing"] == "pass" and pad_a["pad_step_pause"] == "pass"
+
+    # Case B：15/30/60fps 同物理时长 0.67s 慢垫步 0.50*torso + 0.65s 超限停顿 -> 双路停垫步前且报停顿违规
+    for fps, stance_n, pad_n in ((15.0, 9, 10), (30.0, 10, 20), (60.0, 21, 40)):
+        views_b, _, true_pad_b = _build_slow_views(
+            fps=fps,
+            stance_frames=stance_n,
+            pad_frames=pad_n,
+            pad_disp_torso=0.50,
+            pause_s=0.65,
+        )
+        wins_b, _, _, _ = shared_timeline(views_b, "step_front_low_kick", "left", cfg)
+        assert int(wins_b["front"][("stance", "start")][-1]) < true_pad_b
+        assert int(wins_b["side"][("stance", "start")][-1]) < true_pad_b
+        pad_b = _pad_states(views_b, "left")
+        assert pad_b["pad_step_missing"] == "pass" and pad_b["pad_step_pause"] == "violation"
+    ev_b30 = evaluate_series(
+        "step_front_low_kick",
+        "left",
+        _build_slow_views(stance_frames=10, pad_frames=20, pad_disp_torso=0.50, pause_s=0.65)[0],
+        cfg,
+    )
+    ev_pad = {c["code"]: c["status"] for c in ev_b30["checks"] if c["segment"] == "pad_step"}
+    assert ev_pad["pad_step_missing"] == "not_observed" and ev_pad["pad_step_pause"] == "candidate"
+
+    # Case C：30fps 15f 站稳 + 25f/0.83s 慢垫步 0.55*torso + 0.0s 停顿 -> 双路停垫步前且垫步通过
+    views_c, _, true_pad_c = _build_slow_views(
+        stance_frames=15, pad_frames=25, pad_disp_torso=0.55, pause_s=0.0
+    )
+    wins_c, _, _, _ = shared_timeline(views_c, "step_front_low_kick", "left", cfg)
+    assert int(wins_c["front"][("stance", "start")][-1]) < true_pad_c
+    assert int(wins_c["side"][("stance", "start")][-1]) < true_pad_c
+    pad_c = _pad_states(views_c, "left")
+    assert pad_c["pad_step_missing"] == "pass" and pad_c["pad_step_pause"] == "pass"
+
+    # Case D：30fps 15f ±0.035*torso 抖动 + 20f/0.67s 慢垫步 0.50*torso + 0.65s 停顿（正负起始相均成立）
+    for sign in (1.0, -1.0):
+        views_d, _, true_pad_d = _build_slow_views(
+            stance_frames=15,
+            pad_frames=20,
+            pad_disp_torso=0.50,
+            pause_s=0.65,
+            jitter_torso=0.035,
+            jitter_sign=sign,
+        )
+        wins_d, _, _, _ = shared_timeline(views_d, "step_front_low_kick", "left", cfg)
+        assert int(wins_d["front"][("stance", "start")][-1]) < true_pad_d
+        assert int(wins_d["side"][("stance", "start")][-1]) < true_pad_d
+        pad_d = _pad_states(views_d, "left")
+        assert pad_d["pad_step_missing"] == "pass" and pad_d["pad_step_pause"] == "violation"
+
+    # 进框平坦微顿 + 略微抖动的真实垫步前站姿 + 慢垫步：必须保留真实站姿，不得误跳回进框微顿
+    views_mp, floor_mp, true_pad_mp = _build_slow_views(
+        stance_frames=20,
+        pad_frames=20,
+        pad_disp_torso=0.50,
+        pause_s=0.35,
+        jitter_torso=0.025,
+        walk_frames=15,
+        walk_pause_frames=8,
+    )
+    wins_mp, _, _, _ = shared_timeline(views_mp, "step_front_low_kick", "left", cfg)
+    for view in ("front", "side"):
+        st = wins_mp[view][("stance", "start")]
+        assert int(st[0]) >= floor_mp and int(st[-1]) < true_pad_mp
+    pad_mp = _pad_states(views_mp, "left")
+    assert pad_mp["pad_step_missing"] == "pass" and pad_mp["pad_step_pause"] == "pass"
+
+    # 垫步前站姿微向后蓄力/回稳（+0.06～+0.07*torso -> 0.00）叠慢速垫步：连续段最低基线防攀升，不丢弃精确离台帧
+    for stance, init_off, pad_n, disp_t, pause_s, expect_pause in (
+        ("left", 0.06, 25, 0.50, 0.35, "pass"),
+        ("right", 0.06, 25, 0.50, 0.35, "pass"),
+        ("left", 0.06, 25, 0.50, 0.0, "pass"),
+        ("left", 0.07, 20, 0.48, 0.35, "pass"),
+        ("left", 0.07, 20, 0.48, 0.65, "violation"),
+    ):
+        views_bs, _, true_pad_bs = _build_slow_views(
+            stance=stance,
+            stance_frames=10,
+            pad_frames=pad_n,
+            pad_disp_torso=disp_t,
+            pause_s=pause_s,
+            init_offset_torso=init_off,
+            init_offset_frames=5,
+        )
+        wins_bs, _, _, _ = shared_timeline(views_bs, "step_front_low_kick", stance, cfg)
+        assert int(wins_bs["front"][("stance", "start")][-1]) < true_pad_bs
+        assert int(wins_bs["side"][("stance", "start")][-1]) < true_pad_bs
+        pad_bs = _pad_states(views_bs, stance)
+        assert pad_bs["pad_step_missing"] == "pass" and pad_bs["pad_step_pause"] == expect_pause

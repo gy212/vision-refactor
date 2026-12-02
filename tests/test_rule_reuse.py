@@ -281,12 +281,12 @@ def test_straight_hook_and_kick_share_common_guard_and_punch_definitions():
             assert {c["strategy"] for c in items} == {strategy}
             assert {c["primaryView"] for c in items} == {expected_view}
 
-    # 验证摆拳与步法/姿态/衔接接入公共层、低鞭腿甩手收口到 finish 后的唯一目录数与各动作检查数。
-    assert len(catalog_checks("left")) == 149
+    # 验证摆拳与步法/姿态/衔接接入公共层、低鞭腿甩手/脚背与拳法齐肩/护颚收口到 finish 后的唯一目录数与各动作检查数。
+    assert len(catalog_checks("left")) == 144
     assert len(build_checks("front_hook", "left")) == 36
-    assert len(build_checks("rear_hook", "left")) == 41
-    assert len(build_checks("hook_combo", "left")) == 62
-    assert len(build_checks("step_hook_combo", "left")) == 66
+    assert len(build_checks("rear_hook", "left")) == 40
+    assert len(build_checks("hook_combo", "left")) == 61
+    assert len(build_checks("step_hook_combo", "left")) == 65
 
     front_hook_checks = by_seg["front_hook"]
     rear_hook_checks = by_seg["rear_hook"]
@@ -301,10 +301,8 @@ def test_straight_hook_and_kick_share_common_guard_and_punch_definitions():
         assert [c["phase"] for c in seg_checks if c["code"] == "shoulder_level"] == ["finish"]
 
     rear_straight_ids = {c["id"] for c in by_seg["rear_straight"]}
-    assert {
-        "rear_straight:motion:front:guard_jaw",
-        "rear_straight:finish:front:guard_jaw",
-    } <= rear_straight_ids
+    assert "rear_straight:finish:front:guard_jaw" in rear_straight_ids
+    assert "rear_straight:motion:front:guard_jaw" not in rear_straight_ids
 
     rear_hook_ids = {c["id"] for c in rear_hook_checks}
     assert {
@@ -312,13 +310,13 @@ def test_straight_hook_and_kick_share_common_guard_and_punch_definitions():
         "rear_hook:prepare:rear:punch_prepull",
         "rear_hook:motion:front:guard_back",
         "rear_hook:finish:front:guard_back",
-        "rear_hook:motion:front:guard_jaw",
         "rear_hook:finish:front:guard_jaw",
         "rear_hook:recovered:rear:punch_recover",
         "rear_hook:finish:rear:hook_arm_bend",
         "rear_hook:finish:rear:hook_forearm_level",
         "rear_hook:finish:rear:hook_over_center",
     } <= rear_hook_ids
+    assert "rear_hook:motion:front:guard_jaw" not in rear_hook_ids
     assert "rear_hook:prepare:rear:punch_preelbow" not in rear_hook_ids
 
     # 摆拳齐肩复用公共 wrist_shoulder_height_gap（0.20 + 双视角融合 any），公共护手抬肘统一为 -0.18。
@@ -335,7 +333,7 @@ def test_hook_common_guard_issues_group_across_motion_and_finish():
     """摆拳接入公共护手后，motion 与 finish 同类护手提醒合并出卡，不重复提醒。"""
     for segment, role, code in (
         ("front_hook", "rear", "guard_shoulder"),
-        ("rear_hook", "front", "guard_jaw"),
+        ("rear_hook", "front", "guard_elbow"),
     ):
         record = make_html_test_record(action=segment)
         base = record["result"]["checks"][0]
@@ -363,14 +361,14 @@ def test_hook_common_guard_issues_group_across_motion_and_finish():
 
 
 def test_catalog_standards_are_plain_language_and_paired_torso_label_simplified():
-    """护栏：全量 149 条目录标准均为大白话（零程序黑话，46 条唯一共享标准），且双摄肩宽比显示名已简化。"""
+    """护栏：全量 144 条目录标准均为大白话（零程序黑话，46 条唯一共享标准），且双摄肩宽比显示名已简化。"""
     from core.evaluation.paired_torso import paired_torso_check
     from core.evaluation.rules.spec import RuleContext
 
     forbidden_jargon = ("躯干长", "正交机位", "垂向位置", "归一肩宽比", "锁定角")
     left_catalog = catalog_checks("left")
     right_catalog = catalog_checks("right")
-    assert len(left_catalog) == 149
+    assert len(left_catalog) == 144
     for item in (*left_catalog, *right_catalog):
         std = item["standard"]
         assert std, f"{item['id']} 缺少标准文案"

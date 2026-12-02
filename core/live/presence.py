@@ -32,12 +32,13 @@ IDLE_POLL_S = 0.05  # 未启用或没有新帧时再看一次的间隔
 
 @dataclass(frozen=True)
 class PresenceSample:
-    """站位检测的一次采样：人是否在 ROI 内；``captured_at`` 是源帧的采集时刻（``time.monotonic`` 秒），
+    """站位检测的一次采样：人是否在 ROI 内、是否站稳；``captured_at`` 是源帧的采集时刻（``time.monotonic`` 秒），
     ``seq`` 是该帧在主路的序号。"""
 
     present: bool
     captured_at: float
     seq: int = 0
+    still: bool = True
 
 
 class LatestFeed(Protocol):
@@ -56,6 +57,12 @@ class PresenceSampler:
         self._origin_ns: int | None = None
         self._last_ts = -1
         self._last_frame: tuple[int, int] | None = None
+        self._last_version: int | None = None
+
+    def _reset_probe(self) -> None:
+        reset = getattr(self._probe, "reset", None)
+        if callable(reset):
+            reset()
 
     def run(
         self,
@@ -71,6 +78,7 @@ class PresenceSampler:
                 wait = self._interval_s - (time.monotonic() - started) if sampled else IDLE_POLL_S
                 token.wait(max(0.0, wait))
         finally:
+            self._reset_probe()
             self._close_engine()
 
     def _sample(
@@ -80,8 +88,14 @@ class PresenceSampler:
         version = controls.occupancy.version
         settings = controls.occupancy.get()
         if not settings.armed:
+            if self._last_version != version:
+                self._reset_probe()
+                self._last_version = version
             self._close_engine()
             return False
+        if self._last_version != version:
+            self._reset_probe()
+            self._last_version = version
         frame = feed.latest(PRIMARY)
         if frame is None or (frame.generation, frame.seq) == self._last_frame:
             return False
@@ -90,15 +104,26 @@ class PresenceSampler:
             engine = self._ensure_engine()
             image = apply_rotation(frame.bgr, controls.rotation_of(PRIMARY))
             pose, _ = engine.infer(image, timestamp_ms=self._timestamp_ms(frame.captured_at_ns))
-            present = bool(self._probe(pose, settings.roi))
+            probed = self._probe(pose, settings.roi)
+            if isinstance(probed, tuple):
+                present, still = bool(probed[0]), bool(probed[1])
+            else:
+                present, still = bool(probed), True
         except Exception:
             _logger.debug("站位采样单帧推理失败，跳过本次采样", exc_info=True)
             return True
         if controls.occupancy.version != version:  # 推理期间停用、重新启用或改了 ROI：结果作废
+            self._reset_probe()
+            self._last_version = controls.occupancy.version
             return True
         emit(
             "presence",
-            PresenceSample(present, monotonic_of_capture(frame.captured_at_ns), frame.seq),
+            PresenceSample(
+                present,
+                monotonic_of_capture(frame.captured_at_ns),
+                frame.seq,
+                still=still,
+            ),
         )
         return True
 

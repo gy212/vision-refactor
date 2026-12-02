@@ -35,6 +35,34 @@ class EventPolicy:
     hold_seconds: float = 0.3
     max_gap_seconds: float | None = None
     rearm_after_gap: bool = True
+    max_onset_seconds: float | None = None
+
+
+def _onset_index(
+    signal: np.ndarray,
+    times: np.ndarray,
+    index: int,
+    rest: int,
+    fall: float,
+    policy: EventPolicy,
+) -> int:
+    """按策略确定事件起点：起动回溯仅追到离开回落阈值后的有限连续起动段，不跨长停顿。"""
+    if not policy.start_at_rest:
+        return index
+    if policy.max_onset_seconds is None:
+        return rest
+    k = index
+    while k > rest + 1:
+        prev = k - 1
+        if times[index] - times[prev] > policy.max_onset_seconds + 1e-9:
+            break
+        val = signal[prev]
+        if not np.isfinite(val):
+            break
+        if val <= fall if policy.inclusive_return else val < fall:
+            break
+        k = prev
+    return k
 
 
 def _observed_event(
@@ -77,7 +105,9 @@ def _held_end(
             and np.min(window) > rise
             and np.ptp(window) <= cfg.return_distance / 2
         ):
-            return end
+            # 外层扫描已保证 start..last 全程未回落至 fall 且无超 max_gap 断档；
+            # 确认持续停住后直接延伸至 last，避免单帧缺检或 (fall, rise] 缓松提前截断滞留时长。
+            return last
     return None
 
 
@@ -115,7 +145,7 @@ def excursion_events(
             if returned:
                 armed, rest = True, index
             elif value > rise and armed:
-                start = rest if policy.start_at_rest else index
+                start = _onset_index(signal, times, index, rest, fall, policy)
                 armed = False
         elif returned:
             event = _observed_event(signal, times, start, index, "returned", cfg, forward, downward)

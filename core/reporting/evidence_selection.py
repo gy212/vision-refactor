@@ -24,6 +24,8 @@ class EvidenceSelection:
     repetition: int | None = None
     timing_source: str = ""
     reference_for: str = ""
+    representative: bool = False
+    phase: str = ""
 
 
 def _saved_selection(check: NormalizedCheck, detail: dict, catalog: dict) -> EvidenceSelection:
@@ -41,6 +43,8 @@ def _saved_selection(check: NormalizedCheck, detail: dict, catalog: dict) -> Evi
         repetition=detail.get("repetition"),
         timing_source=str(detail.get("timingSource", "")),
         reference_for=str(detail.get("referenceFor", "")),
+        representative=bool(detail.get("representative", False)),
+        phase=str(detail.get("phase", check.phase)),
     )
 
 
@@ -67,6 +71,7 @@ def _legacy_selection(check: NormalizedCheck, ref: str, catalog: dict) -> Eviden
         purpose,
         0.0 if raw_weight is None else raw_weight,
         False,
+        phase=check.phase,
     )
 
 
@@ -80,11 +85,16 @@ def _member_candidates(check: NormalizedCheck, catalog: dict) -> list[EvidenceSe
         for ref in dict.fromkeys(check.evidence_refs)
         if ref not in saved_refs
     )
-    # 支持结论的画面优先；共同测量的参照面保留；主观测先于伴随观测；权重只使用记录保存值。
+    # 支持结论的画面优先；共同测量的参照面保留；主观测先于伴随观测；同级优先规则标记的最典型代表帧。
     priority = {"violation": 0, "diagnostic": 0, "reference": 1, "observation": 2, "unknown": 3}
     return sorted(
         result,
-        key=lambda item: (priority.get(item.purpose, 3), bool(item.reference_for), -item.weight),
+        key=lambda item: (
+            priority.get(item.purpose, 3),
+            bool(item.reference_for),
+            -item.weight,
+            not item.representative,
+        ),
     )
 
 
@@ -204,13 +214,17 @@ def prioritize_evidence(selections: Sequence[EvidenceSelection]) -> list[Evidenc
     for selected in selections:
         identity = (selected.check_id, selected.repetition, selected.view)
         instance = (selected.check_id, selected.repetition)
+        source_purpose = (
+            purposes.get((*instance, selected.reference_for), "reference")
+            if selected.purpose == "reference"
+            else selected.purpose
+        )
         if identity in representatives:
             priority = 4
         else:
             representatives.add(identity)
             if selected.purpose == "reference":
-                source = (*instance, selected.reference_for)
-                priority = 2 if purposes.get(source) in {"violation", "diagnostic"} else 3
+                priority = 2 if source_purpose in {"violation", "diagnostic"} else 3
             elif selected.purpose in {"violation", "diagnostic"}:
                 stage = (selected.phase_label, selected.repetition, selected.purpose)
                 if instance in supported_instances:
@@ -221,7 +235,9 @@ def prioritize_evidence(selections: Sequence[EvidenceSelection]) -> list[Evidenc
                 supported_instances.add(instance)
             else:
                 priority = 3
-        ranked.append((priority, selected))
+        purpose_rank = {"violation": 0, "diagnostic": 1}.get(source_purpose, 2)
+        phase_rank = {"finish": 0, "motion": 1}.get(selected.phase, 0)
+        ranked.append(((priority, purpose_rank, phase_rank), selected))
     return [selected for _, selected in sorted(ranked, key=lambda item: item[0])]
 
 

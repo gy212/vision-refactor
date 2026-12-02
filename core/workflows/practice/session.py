@@ -4,7 +4,7 @@
 承接原 App 的 ``_student_start``、``_student_wait_for_position``、``_student_on_occupancy``、
 ``_student_try_begin_recording``、``_student_end``、``_on_student_postprocess_update``、``_student_judge``
 的流程逻辑（设计文档 §8.6）。不依赖 Tk：界面、录制、播报与分析都经命令交给 ``CommandExecutor``。
-到位/离场用 ``PresenceRecordingCycle``，离场 2 s 即结束，不设最短录制时长。
+到位/离场用 ``PresenceRecordingCycle``，默认共享 3 s 最短录制时长与 2 s 离场防抖，避免动作中短暂遮挡或出框提前停录。
 开录是异步的：两路写出首帧（``record_started``）后才播报"开始"；确认之前结束或退出时丢弃这一段。
 录制失败（队列溢出、断流、写盘失败）的片段不能评判，只有"录制成功、后处理失败但源文件可读"的片段走降级（D-27）。
 """
@@ -80,7 +80,7 @@ class PracticeSession:
         presence: PresenceGateConfig | None = None,
     ) -> None:
         self._identity = identity
-        self.presence = PresenceRecordingCycle(presence or PresenceGateConfig(min_record_s=0.0))
+        self.presence = PresenceRecordingCycle(presence or PresenceGateConfig())
         self.phase: PracticePhase = "idle"
         self.session_ready = False
         self.busy = False  # 有分析任务在跑（含导入旧视频）
@@ -180,11 +180,13 @@ class PracticeSession:
         self.phase = self._rest_phase()
         return [_status(message)] if message else []
 
-    def _on_presence(self, *, present: bool, now: float, **_: Any) -> list[Command]:
+    def _on_presence(
+        self, *, present: bool, now: float, still: bool = True, **_: Any
+    ) -> list[Command]:
         if self.busy or self.phase not in {"waiting_enter", "recording"}:
             return []
         cmds: list[Command] = []
-        for ev in self.presence.update(bool(present), now):
+        for ev in self.presence.update(bool(present), now, still=bool(still)):
             cmds.extend(self.handle(ev.kind, now=now))
         return cmds
 

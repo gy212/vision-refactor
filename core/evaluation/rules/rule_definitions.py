@@ -71,6 +71,7 @@ class StrategySpec:
     per_instance: bool = False
     valid_ratio_override: float | None = None
     trigger_ratio_override: float | None = None
+    settled_tail: float | None = None
 
 
 @dataclass(frozen=True)
@@ -91,6 +92,7 @@ class RuleDefinition:
     per_instance: bool = False
     valid_ratio_override: float | None = None
     trigger_ratio_override: float | None = None
+    settled_tail: float | None = None
 
     @property
     def highlight_joints(self) -> tuple[int, ...]:
@@ -112,6 +114,7 @@ class RuleDefinition:
             trigger_ratio,
             absence=self.absence,
             per_instance=self.per_instance,
+            settled_tail=self.settled_tail,
         )
 
 
@@ -159,6 +162,7 @@ STRATEGY_REGISTRY: dict[str, StrategySpec] = _register(
         punch_landmarks,
         build_punch_check,
         "front",
+        settled_tail=0.5,
     ),
     StrategySpec("wrist_shoulder_height_gap", "punch", punch_landmarks, build_punch_check, "side"),
     StrategySpec(
@@ -186,7 +190,6 @@ STRATEGY_REGISTRY: dict[str, StrategySpec] = _register(
         body_posture_landmarks,
         build_body_posture_check,
         "side",
-        trigger_ratio_override=0.01,
     ),
     StrategySpec(
         "shoulder_line_tilt_angle",
@@ -194,7 +197,6 @@ STRATEGY_REGISTRY: dict[str, StrategySpec] = _register(
         body_posture_landmarks,
         build_body_posture_check,
         "front",
-        trigger_ratio_override=0.01,
     ),
     StrategySpec(
         "trunk_sagittal_tilt_angle",
@@ -245,7 +247,7 @@ STRATEGY_REGISTRY: dict[str, StrategySpec] = _register(
         "side",
         per_instance=True,
         valid_ratio_override=0.5,
-        trigger_ratio_override=0.01,
+        trigger_ratio_override=1e-6,
     ),
     StrategySpec(
         "step_feet_together_paired",
@@ -453,6 +455,7 @@ def resolve_blueprint(segment: str, bp: CheckBlueprint, stance: str) -> RuleDefi
         if bp.trigger_ratio_override is not None
         else spec.trigger_ratio_override
     )
+    settled_tail = bp.settled_tail if bp.settled_tail is not None else spec.settled_tail
     return RuleDefinition(
         strategy=bp.strategy,
         check=bound_check,
@@ -468,6 +471,7 @@ def resolve_blueprint(segment: str, bp: CheckBlueprint, stance: str) -> RuleDefi
         per_instance=spec.per_instance,
         valid_ratio_override=valid_override,
         trigger_ratio_override=trigger_override,
+        settled_tail=settled_tail,
     )
 
 

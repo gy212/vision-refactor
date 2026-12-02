@@ -5,6 +5,7 @@
   把四个旧循环的差异变成字段默认值；runner 和 stages 只读它，不再读 Tk 变量或模式标志。
 - ``LiveControls`` 的每一项都是带版本号的线程安全值（``Versioned``）：UI 线程写，runner 每帧读。
 """
+
 from __future__ import annotations
 
 import threading
@@ -17,7 +18,8 @@ from core.media import PRIMARY, ROLES, SECONDARY, CaptureSpec
 T = TypeVar("T")
 
 Roi = tuple[float, float, float, float]
-PresenceProbe = Callable[[object, Roi], bool]   # (pose landmarks, ROI) -> 人是否在 ROI 内
+# (pose landmarks, ROI) -> present 或 (present, still)
+PresenceProbe = Callable[[object, Roi], bool | tuple[bool, bool]]
 
 DEFAULT_ROI: Roi = (0.2, 0.1, 0.8, 0.95)
 NOMINAL_CAMERA_FPS = 30.0
@@ -33,24 +35,26 @@ class SessionConfig:
     enable_hands: bool = False
     delegate: str = "cpu"
     workers: int = 1
-    parallel: bool = False            # True：ParallelPoseEngine（IMAGE 模式）；摄像头满则丢帧，视频保序
-    inference: bool = True            # False：不构造引擎，预览与录制都是裸帧（摄像头骨架关）
-    record_hud: bool = True           # 视频文件会话：HUD 在写录像之前画上（并行视频的旧行为是写完再画）
-    smoothing: bool = False           # 预览平滑（PreviewLandmarkSmoother）
-    online_match: bool = False        # 在线动作识别（OnlineActionMatcher）
+    parallel: bool = False  # True：ParallelPoseEngine（IMAGE 模式）；摄像头满则丢帧，视频保序
+    inference: bool = True  # False：不构造引擎，预览与录制都是裸帧（摄像头骨架关）
+    record_hud: bool = True  # 视频文件会话：HUD 在写录像之前画上（并行视频的旧行为是写完再画）
+    smoothing: bool = False  # 预览平滑（PreviewLandmarkSmoother）
+    online_match: bool = False  # 在线动作识别（OnlineActionMatcher）
     loading_raw_preview: bool = False  # 构造模型期间由裸帧泵发布预览（D-8）
-    occupancy: bool = False           # 是否具备站位检测能力（骨架关的双摄会话）
+    occupancy: bool = False  # 是否具备站位检测能力（骨架关的双摄会话）
     hud: Literal["tk", "cli"] = "tk"
-    hud_hint: bool = True             # HUD 底部的"点击停止"/"按 q 退出"提示
+    hud_hint: bool = True  # HUD 底部的"点击停止"/"按 q 退出"提示
     hud_title: str = "FPS"
     nominal_fps: float = NOMINAL_CAMERA_FPS
-    latest_frame: bool = False        # 采集与推理分线程、推理只取最新帧（CLI 的 latest-frame 冒烟）
-    limit_frames: int | None = None   # 最多采集这么多帧（冒烟用）
+    latest_frame: bool = False  # 采集与推理分线程、推理只取最新帧（CLI 的 latest-frame 冒烟）
+    limit_frames: int | None = None  # 最多采集这么多帧（冒烟用）
 
     def __post_init__(self) -> None:
         if (self.cameras is None) == (self.video_path is None):
             raise ValueError("SessionConfig needs exactly one of cameras / video_path")
-        if self.cameras is not None and (PRIMARY not in self.cameras or set(self.cameras) - set(ROLES)):
+        if self.cameras is not None and (
+            PRIMARY not in self.cameras or set(self.cameras) - set(ROLES)
+        ):
             raise ValueError("cameras needs a primary role and only primary/secondary")
 
     @property
@@ -126,7 +130,7 @@ def video_session(
         delegate=delegate,
         workers=max(1, int(workers)),
         parallel=workers > 1,
-        record_hud=hud == "cli" or workers <= 1,   # Tk 并行视频录原始帧；CLI 导出一直带 HUD
+        record_hud=hud == "cli" or workers <= 1,  # Tk 并行视频录原始帧；CLI 导出一直带 HUD
         hud=hud,
         hud_hint=hud == "cli" or workers <= 1,
     )
@@ -158,7 +162,7 @@ class Versioned(Generic[T]):
 
 @dataclass(frozen=True)
 class OccupancySettings:
-    armed_by: frozenset[str] = frozenset()   # 谁在用站位检测（考试、学生练习）；非空即启用
+    armed_by: frozenset[str] = frozenset()  # 谁在用站位检测（考试、学生练习）；非空即启用
     roi: Roi = DEFAULT_ROI
 
     @property
@@ -173,7 +177,9 @@ class LiveControls:
     rotation: dict[str, Versioned[int]] = field(
         default_factory=lambda: {role: Versioned(0) for role in ROLES}
     )
-    occupancy: Versioned[OccupancySettings] = field(default_factory=lambda: Versioned(OccupancySettings()))
+    occupancy: Versioned[OccupancySettings] = field(
+        default_factory=lambda: Versioned(OccupancySettings())
+    )
     _lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
 
     def rotation_of(self, role: str) -> int:

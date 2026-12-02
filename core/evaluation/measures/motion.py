@@ -82,5 +82,8 @@ def measure_punch_post_peak_hold(
                 ret_idx = int(k)
                 break
     hold_s = max(0.0, float(times[ret_idx] - times[hold_start]))
-    bad = bool(held_ending or hold_s > hold_max)
+    if held_ending and hold_s <= hold_max:
+        # 录像在达到 hold_max 上限前截断，无法区分是滞留违规还是尚未完成收回，退回证据不足（unable）。
+        return False, invalid, {label: (hold_s, "秒")}
+    bad = bool(hold_s > hold_max)
     return bad, valid, {label: (hold_s, "秒")}

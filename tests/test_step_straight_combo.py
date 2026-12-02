@@ -278,7 +278,7 @@ def test_project_windows_maps_runs_by_time() -> None:
 
 def test_all_combo_checks_run_directly_across_models() -> None:
     checks = build_checks(ACTION, "left")
-    assert len(checks) == 64
+    assert len(checks) == 62
     assert all("availability" not in c and "blockedReason" not in c for c in checks)
     assert not {"stance_head", "vertical_fist"} & {c["code"] for c in checks}
     guards = [

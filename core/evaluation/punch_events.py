@@ -14,6 +14,7 @@ from core.evaluation.rules.feedback_config import FeedbackConfig
 REAR_REACH = 0.30
 FRONT_REACH = 0.25
 RETURN_REACH = 0.12
+PUNCH_ONSET_MAX_SECONDS = 0.20
 
 
 @dataclass(frozen=True)
@@ -164,11 +165,16 @@ def observe_projected_punch(
         cfg,
         rise=rise,
         fall=RETURN_REACH,
-        policy=EventPolicy(max_gap_seconds=0.25, rearm_after_gap=True),
+        policy=EventPolicy(
+            start_at_rest=True,
+            max_gap_seconds=0.25,
+            rearm_after_gap=True,
+            max_onset_seconds=PUNCH_ONSET_MAX_SECONDS,
+        ),
         forward=np.abs(displacement[:, 0]),
         downward=displacement[:, 1],
     )
-    events = settled_returns(events, distance, times, stable, cfg, rise=rise)
+    events = settled_returns(events, distance, times, stable, cfg, rise=rise, fall=RETURN_REACH)
     return PunchObservation(distance, 0.0, events)
 
 
@@ -191,7 +197,9 @@ def observe_punch(
     events = reach_events(
         reach, relative[:, 1], times, baseline, cfg, rise=initial + rise, fall=initial + fall
     )
-    events = settled_returns(events, reach, times, stable, cfg, rise=initial + rise)
+    events = settled_returns(
+        events, reach, times, stable, cfg, rise=initial + rise, fall=initial + fall
+    )
     return PunchObservation(reach, initial, events)
 
 
@@ -245,7 +253,12 @@ def reach_events(
         cfg,
         rise=rise,
         fall=fall,
-        policy=EventPolicy(max_gap_seconds=0.25, rearm_after_gap=True),
+        policy=EventPolicy(
+            start_at_rest=True,
+            max_gap_seconds=0.25,
+            rearm_after_gap=True,
+            max_onset_seconds=PUNCH_ONSET_MAX_SECONDS,
+        ),
         forward=forward,
         downward=descent,
     )
@@ -259,8 +272,10 @@ def settled_returns(
     cfg,
     *,
     rise: float,
+    fall: float | None = None,
 ) -> list[MotionEvent]:
-    """已回撤并稳定时提前结束事件，不等待旧护位阈值在退场时才被越过。"""
+    """已充分回撤并停稳时提前结束事件，避免半收回微顿误判结束或等待退场才越过旧基线。"""
+    settle_cap = 0.5 * (rise + fall) if fall is not None else rise
     result = []
     for event in events:
         end = event.end
@@ -277,9 +292,14 @@ def settled_returns(
                 ):
                     continue
                 values = reach[window]
+                below_cap = (
+                    (values <= settle_cap).all() if fall is not None else (values < rise).all()
+                )
+                settled_drift = float(values[0] - values[-1]) <= cfg.return_distance / 2
                 if (
                     np.isfinite(values).all()
-                    and (values < rise).all()
+                    and below_cap
+                    and settled_drift
                     and reach[event.peak] - values.max() > cfg.return_distance
                 ):
                     end = candidate

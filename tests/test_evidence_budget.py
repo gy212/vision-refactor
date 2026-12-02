@@ -45,7 +45,7 @@ def test_two_slots_keep_process_and_finish_problem_images(monkeypatch):
     record = _record_with_evidence(grouped=True)
     requested, rendered = _render_requests(monkeypatch, record, max_images=2)
 
-    assert _decoded(requested) == [("side", 10), ("side", 20)]
+    assert _decoded(requested) == [("side", 20), ("side", 10)]
     assert "动作结束瞬间 · 侧面问题依据 · 0.667s · 第20帧（图片数量" not in rendered
     assert "动作过程 · 正面观测画面 · 0.333s · 第10帧（图片数量" in rendered
 
@@ -60,10 +60,10 @@ def test_default_remaining_two_slots_keep_both_stages(monkeypatch):
     assert ("front", 20) in _decoded(default_requested)
     assert "图片数量已达上限" not in default_rendered
 
-    # 显式传入 max_images=12 时，剩余两个名额仍优先保留过程与结束两阶段主图。
+    # 显式传入 max_images=12 时，剩余两个名额仍优先保留结束与过程两阶段主图（结束优先于过程）。
     requested, rendered = _render_requests(monkeypatch, record, max_images=12)
 
-    assert _decoded(requested) == [("side", 100), ("side", 10), ("side", 20)] + [
+    assert _decoded(requested) == [("side", 100), ("side", 20), ("side", 10)] + [
         ("side", 100 + i) for i in range(1, 10)
     ]
     assert rendered.count("data:image/jpeg;base64,") == 12
@@ -76,7 +76,7 @@ def test_second_problem_view_does_not_replace_another_stages_first_image(monkeyp
             detail["purpose"] = "violation"
     requested, _ = _render_requests(monkeypatch, record, max_images=2)
 
-    assert _decoded(requested) == [("side", 10), ("side", 20)]
+    assert _decoded(requested) == [("side", 20), ("side", 10)]
 
 
 def test_prior_cards_observations_cannot_consume_later_stages_budget(monkeypatch):
@@ -84,7 +84,7 @@ def test_prior_cards_observations_cannot_consume_later_stages_budget(monkeypatch
     _add_prior_issues(record, 5, with_observation=True)
     requested, _ = _render_requests(monkeypatch, record, max_images=7)
 
-    assert _decoded(requested) == [("side", 100), ("side", 10), ("side", 20)] + [
+    assert _decoded(requested) == [("side", 100), ("side", 20), ("side", 10)] + [
         ("side", 100 + i) for i in range(1, 5)
     ]
 
@@ -104,7 +104,7 @@ def test_every_repetition_gets_support_before_observation(monkeypatch):
         for check in record["result"]["checks"]
         for repetition in (1, 2, 3)
     }
-    assert _decoded(requested) == [("side", frame) for frame in (10, 11, 12, 20, 21, 22)]
+    assert _decoded(requested) == [("side", frame) for frame in (20, 21, 22, 10, 11, 12)]
 
 
 def test_required_reference_uses_primary_sample_and_precedes_observation(monkeypatch):
@@ -119,7 +119,7 @@ def test_required_reference_uses_primary_sample_and_precedes_observation(monkeyp
             detail["referenceFor"] = detail["ref"].replace("front:", "side:")
     requested, rendered = _render_requests(monkeypatch, record, max_images=4)
 
-    assert _decoded(requested) == [("side", 10), ("side", 20), ("front", 10), ("front", 20)]
+    assert _decoded(requested) == [("side", 20), ("side", 10), ("front", 20), ("front", 10)]
     assert "正面测量参照" in rendered
     assert "正面问题依据" not in rendered
 
@@ -153,7 +153,7 @@ def test_reference_for_observation_cannot_displace_another_stages_problem(monkey
                 detail["purpose"] = "observation"
     requested, _ = _render_requests(monkeypatch, record, max_images=4)
 
-    assert _decoded(requested) == [("side", 10), ("side", 20), ("front", 10), ("front", 20)]
+    assert _decoded(requested) == [("side", 20), ("side", 10), ("front", 20), ("front", 10)]
 
 
 def test_customer_sized_report_keeps_finish_diagnostic_with_default_budget(monkeypatch):
@@ -396,3 +396,168 @@ def test_multi_action_shared_check_id_keeps_all_primary_violations_above_observa
     assert "正面问题依据 · 0.100s · 第1帧（图片数量已达上限" not in html_out
     assert "正面问题依据 · 0.400s · 第4帧（图片数量已达上限" not in html_out
     assert "图片数量已达上限，本阶段此机位图片已省略" in html_out
+
+
+def test_unable_diagnostics_do_not_starve_motion_violation_cards_under_budget(monkeypatch):
+    """有限图额下同优先级桶内真实 motion 违规卡优先于 start/end/finish 折叠 unable 诊断图。"""
+    record = _record_with_evidence()
+    template = deepcopy(record["result"]["checks"][0])
+    checks, catalog = [], []
+    for number in range(5):
+        check = deepcopy(template)
+        frame = 10 + number
+        ref = f"side:{frame}"
+        check.update(
+            id=f"front_straight:motion:front:issue{number}",
+            code=f"issue{number}",
+            status="candidate",
+            phase="motion",
+            phaseLabel="动作过程",
+            reason="发现疑似问题",
+            evidence=[ref],
+            evidenceDetails=[
+                {
+                    "ref": ref,
+                    "checkId": f"front_straight:motion:front:issue{number}",
+                    "phase": "motion",
+                    "phaseLabel": "动作过程",
+                    "view": "side",
+                    "purpose": "violation",
+                    "weight": 1.0,
+                    "highlightJoints": [11, 15],
+                }
+            ],
+        )
+        checks.append(check)
+        catalog.append({"id": ref, "view": "side", "frame": frame, "timeSeconds": frame / 30.0})
+    for number in range(8):
+        check = deepcopy(template)
+        frame = 100 + number
+        ref = f"side:{frame}"
+        check.update(
+            id=f"stance:end:front:unable{number}",
+            code=f"unable{number}",
+            status="unable",
+            phase="end",
+            phaseLabel="结束实战式",
+            reason="关键点有效帧不足",
+            evidence=[ref],
+            evidenceDetails=[
+                {
+                    "ref": ref,
+                    "checkId": f"stance:end:front:unable{number}",
+                    "phase": "end",
+                    "phaseLabel": "结束实战式",
+                    "view": "side",
+                    "purpose": "diagnostic",
+                    "weight": 1.0,
+                    "highlightJoints": [11, 15],
+                }
+            ],
+        )
+        checks.append(check)
+        catalog.append({"id": ref, "view": "side", "frame": frame, "timeSeconds": frame / 30.0})
+    record["result"]["checks"] = checks
+    record["result"]["evidence"] = catalog
+
+    requested, rendered = _render_requests(monkeypatch, record, max_images=8)
+    decoded = _decoded(requested)
+    assert len(decoded) == 8
+    # 全部 5 张真实 motion 违规主图必须完整保留，剩余 3 个名额再分给 unable 诊断图
+    for frame in range(10, 15):
+        assert ("side", frame) in decoded
+    assert sum(1 for _, frame in decoded if frame >= 100) == 3
+    for frame in range(10, 15):
+        assert f"第{frame}帧（图片数量已达上限" not in rendered
+
+    # 直接校验 prioritize_evidence：同级桶内 violation 及配套 reference 均优先于 diagnostic
+    from core.reporting.evidence_selection import prioritize_evidence
+
+    model = build_report_model(record)
+    ordered = prioritize_evidence(
+        [
+            selected
+            for check in [*model.candidate_checks, *model.unable_checks]
+            for selected in select_evidence(check, model.evidence_catalog)
+        ]
+    )
+    top8_ids = [item.check_id for item in ordered[:8]]
+    for number in range(5):
+        assert f"front_straight:motion:front:issue{number}" in top8_ids
+
+
+def test_engine_and_selection_pick_peak_deviation_frame_over_entry_edge():
+    """过程违规规则标记最大偏离峰值代表帧，select_evidence 优先将其排在首位。"""
+    from core.evaluation.rules.engine import evaluate_rules
+    from core.evaluation.rules.spec import PhaseVerdict, RuleContext, RuleProfile, RuleSpec
+
+    vals = np.array([0.1, 0.1, 0.35, 0.50, 0.65, 0.90, 0.45, 0.40])
+    bad = vals > 0.30
+    spec = RuleSpec(
+        "peak_rule",
+        "峰值偏离测试",
+        lambda *_a: (bad.copy(), np.ones(8, dtype=bool), {"偏离度": (vals.copy(), "单位")}),
+        (11,),
+        "side",
+        "front_straight:motion",
+        PhaseVerdict(3, 0.5, 0.3),
+    )
+    outcome = evaluate_rules(
+        np.zeros((8, 33, 4)),
+        np.ones((8, 33), dtype=bool),
+        RuleProfile("p", (spec,)),
+        context=RuleContext(
+            "side",
+            "front_straight",
+            phase_windows={"front_straight:motion": np.arange(8)},
+            baseline=np.arange(3),
+        ),
+    )[0]
+    assert outcome.state == "violation"
+    rep_items = [item for item in outcome.evidence_instances if item.representative]
+    assert len(rep_items) == 1 and rep_items[0].frame == 5
+
+    record = {
+        "id": "r" * 32,
+        "action": "front_straight",
+        "stance": "left",
+        "result": {
+            "schemaVersion": 1,
+            "checks": [
+                {
+                    "id": "front_straight:motion:rear:guard_elbow",
+                    "segment": "front_straight",
+                    "phase": "motion",
+                    "phaseLabel": "动作过程",
+                    "code": "guard_elbow",
+                    "name": "抬肘",
+                    "bodyPart": "后手",
+                    "status": "candidate",
+                    "review": "pending",
+                    "reason": "疑似问题",
+                    "evidence": ["side:2", "side:5", "side:7"],
+                    "evidenceDetails": [
+                        {
+                            "ref": f"side:{f}",
+                            "checkId": "front_straight:motion:rear:guard_elbow",
+                            "phase": "motion",
+                            "phaseLabel": "动作过程",
+                            "view": "side",
+                            "highlightJoints": [12, 14, 16],
+                            "purpose": "violation",
+                            "weight": 1.0,
+                            **({"representative": True} if f == 5 else {}),
+                        }
+                        for f in (2, 5, 7)
+                    ],
+                }
+            ],
+            "evidence": [
+                {"id": f"side:{f}", "view": "side", "frame": f, "timeSeconds": f / 30.0}
+                for f in (2, 5, 7)
+            ],
+        },
+    }
+    model = build_report_model(record)
+    picked = select_evidence(model.all_checks[0], model.evidence_catalog)
+    assert picked[0].ref == "side:5"

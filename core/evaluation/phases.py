@@ -14,6 +14,7 @@ from core.evaluation.event_phases import (
     observed_phase_windows,
 )
 from core.evaluation.motion_input import MotionInput, prepare_motion_input
+from core.evaluation.stance_windows import select_settled_window
 
 
 def phase_windows(
@@ -40,8 +41,10 @@ def phase_windows(
     if not stable:
         return {}
     baseline = stable[0]
+    settled = select_settled_window(stable)
+    assert settled is not None
     diagnostics["reason"] = "未检测到完整离开并回收的动作"
-    windows = {("stance", "start"): baseline, ("stance", "end"): stable[-1]}
+    windows = {("stance", "start"): settled, ("stance", "end"): settled}
     all_segments = action_segments(action)
     segments = list(motion_segments(action))
     observed = action_events(
@@ -56,6 +59,9 @@ def phase_windows(
         )
     if not observed:
         return windows
+    first_start = min(ev.motion.start for ev in observed)
+    start_win = select_settled_window([ix for ix in stable if int(ix[-1]) < first_start])
+    windows[("stance", "start")] = start_win if start_win is not None else baseline
     diagnostics["reason"] = "已检测到完整动作"
     # 组合顺序只影响组合说明，不抹掉已观察到的独立动作段。
     if len(segments) > 1:

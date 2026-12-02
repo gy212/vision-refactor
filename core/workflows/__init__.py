@@ -64,6 +64,7 @@ from core.workflows.presence import (
     PresenceGate,
     PresenceGateConfig,
     PresenceRecordingCycle,
+    PresenceStillnessProbe,
     hip_midpoint_in_roi,
 )
 
@@ -104,6 +105,7 @@ __all__ = [
     "PresenceGate",
     "PresenceGateConfig",
     "PresenceRecordingCycle",
+    "PresenceStillnessProbe",
     "RULE_SUMMARY_HEADERS",
     "RosterError",
     "RowStatus",

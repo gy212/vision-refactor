@@ -27,7 +27,7 @@ from tests.test_feedback_html_export import make_html_test_record
 from tests.test_step_straight_combo import ACTION, _base_pose, _series
 
 
-def test_stance_uses_first_settled_period_and_prefers_visible_points() -> None:
+def test_stance_uses_settled_final_period_without_visibility_edge_drag() -> None:
     series = _series(0, seconds=5)
     series["landmarks"][45:60, 16, 0] += np.arange(15) * 0.02
     windows = {("stance", "start"): np.arange(7)}
@@ -36,12 +36,12 @@ def test_stance_uses_first_settled_period_and_prefers_visible_points() -> None:
 
     settled = settled_stance_windows(series, windows, reps, FeedbackConfig())
     chosen = settled[("stance", "start")]
-    assert chosen[0] > 7 and chosen[-1] < 45
-    # 中间的嘴部看不清时，在同一段站姿里选可见画面，不能跳到后面的预摆停顿。
-    series["valid_mask"][:31, [9, 10]] = False
+    # 45..59 调整后进入 60..89 最终定型站姿，须选收敛后的末段居中窗而非早期 0..44 过渡段。
+    assert chosen[0] >= 60 and chosen[-1] < 90
+    # 屏蔽嘴部可见性不得把稳定站姿窗拉向边缘（不再按嘴/腕可见计数压倒时间居中）。
+    series["valid_mask"][:75, [9, 10]] = False
     clearer = settled_stance_windows(series, windows, reps, FeedbackConfig())
-    assert clearer[("stance", "start")][0] >= 31
-    assert clearer[("stance", "start")][-1] < 45
+    np.testing.assert_array_equal(clearer[("stance", "start")], chosen)
     np.testing.assert_array_equal(windows[("stance", "start")], original[("stance", "start")])
     assert reps == [{"start": 3.0}]
 

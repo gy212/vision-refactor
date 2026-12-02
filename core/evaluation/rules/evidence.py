@@ -46,7 +46,7 @@ def _detail(
 ) -> dict:
     spec = outcome.spec
     view = frame["view"]
-    return {
+    detail = {
         "ref": frame["id"],
         "frame": frame["frame"],
         "timeSeconds": frame["timeSeconds"],
@@ -64,6 +64,9 @@ def _detail(
         "requiredViews": list(spec.required_views),
         "timingSource": timing_source,
     }
+    if instance.representative:
+        detail["representative"] = True
+    return detail
 
 
 def _paired_references(
@@ -95,6 +98,7 @@ def _paired_references(
             "highlightJoints": list(joints),
             "timingSource": diagnostics.get(view, {}).get("timingSource", "own_view"),
         }
+        reference.pop("representative", None)
         result.append((reference, frame))
     return result
 
@@ -149,6 +153,7 @@ def _companion_observations(
             "weight": 0.0,
             "timingSource": diagnostics.get(view, {}).get("timingSource", "own_view"),
         }
+        observation.pop("representative", None)
         result.append((observation, frame))
     return result
 

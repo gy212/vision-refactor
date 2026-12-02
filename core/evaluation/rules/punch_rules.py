@@ -204,6 +204,12 @@ def measure_punch_unrecovered(
         )
         valid[sub] = valid_seg
         bad[sub] = valid_seg if bad_seg else False
+        if held_ending and not valid_seg.any():
+            hold_val = seg_details.get("出拳峰值后滞留时长", (float("nan"), ""))[0]
+            if np.isfinite(hold_val):
+                ctx.measurement_issues.append(
+                    f"末次出拳峰值后仅观测到{hold_val:.2f}秒即结束，不足上限{ctx.params.punch_unrecovered_hold_seconds:.2f}秒，无法确认是否未收回"
+                )
         write_segment_details(detail_arrays, sub, n_frames, seg_details)
     return bad, valid, detail_arrays
 

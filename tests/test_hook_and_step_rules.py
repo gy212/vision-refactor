@@ -377,12 +377,13 @@ def test_c40_post_peak_recovery_handles_normal_held_and_delayed_drop():
     )
     assert val_d.all() and bad_d and det_d["出拳峰值后滞留时长"][0] > 0.45
 
-    lm_held = np.repeat(base[:1], 12, axis=0)
-    lm_held[2:, 15, 0] += 0.18
-    bad_h, val_h, _ = measure_punch_post_peak_hold(
-        lm_held,
+    # 短截断（0.33s <= 0.45s）不能判违规，须退回无效掩码（引擎判 unable）
+    lm_short_held = np.repeat(base[:1], 12, axis=0)
+    lm_short_held[2:, 15, 0] += 0.18
+    bad_sh, val_sh, _ = measure_punch_post_peak_hold(
+        lm_short_held,
         m12,
-        chain_torso(lm_held, m12),
+        chain_torso(lm_short_held, m12),
         times[:12],
         base,
         bmask,
@@ -392,7 +393,26 @@ def test_c40_post_peak_recovery_handles_normal_held_and_delayed_drop():
         1.0,
         held_ending=True,
     )
-    assert val_h.all() and bad_h
+    assert not val_sh.any() and not bad_sh
+
+    # 持续滞留超过 hold_max（0.60s > 0.45s）即使 held_ending 也明确判违规
+    m22 = np.ones((22, 33), bool)
+    lm_held = np.repeat(base[:1], 22, axis=0)
+    lm_held[2:, 15, 0] += 0.18
+    bad_h, val_h, det_h = measure_punch_post_peak_hold(
+        lm_held,
+        m22,
+        chain_torso(lm_held, m22),
+        times[:22],
+        base,
+        bmask,
+        btorso,
+        11,
+        15,
+        1.0,
+        held_ending=True,
+    )
+    assert val_h.all() and bad_h and det_h["出拳峰值后滞留时长"][0] > 0.45
 
 
 def test_c47_overlap_pairing_and_pause_threshold():
@@ -475,19 +495,28 @@ def test_c23_c24_c25_step_footwork_measures_and_noise_immunity():
     )
     assert val_yes.all() and not bad_yes
 
+    # 迈步途中短暂越前但落稳回归后位不应误报；落稳后仍越前才判违规；单帧尖峰噪声免疫
     lm_mid = lm.copy()
     lm_mid[:, [f_ak, r_ak], 0] = (0.60, 0.52)
     lm_mid[10:14, r_ak, 0] = 0.65
+    bad_mid, val_mid, _ = measure_rear_foot_overtake(
+        lm_mid, mask, r_ak, f_ak, overtake_max=0.02, facing=1.0
+    )
+    assert val_mid.all() and not bad_mid
+
+    lm_tail = lm.copy()
+    lm_tail[:, [f_ak, r_ak], 0] = (0.60, 0.52)
+    lm_tail[24:, r_ak, 0] = 0.65
     bad_ov, val_ov, _ = measure_rear_foot_overtake(
-        lm_mid, mask, r_ak, f_ak, overtake_max=0.02, facing=1.0, mode="peak_median"
+        lm_tail, mask, r_ak, f_ak, overtake_max=0.02, facing=1.0
     )
     assert val_ov.all() and bad_ov
 
     lm_spike = lm.copy()
     lm_spike[:, [f_ak, r_ak], 0] = (0.60, 0.52)
-    lm_spike[12, r_ak, 0] = 0.80
+    lm_spike[28, r_ak, 0] = 0.80
     bad_sp, val_sp, _ = measure_rear_foot_overtake(
-        lm_spike, mask, r_ak, f_ak, overtake_max=0.02, facing=1.0, mode="peak_median"
+        lm_spike, mask, r_ak, f_ak, overtake_max=0.02, facing=1.0
     )
     assert val_sp.all() and not bad_sp
 
@@ -592,7 +621,7 @@ def test_step_hook_combo_end_to_end_practice_and_step_defects(stance):
 
     views = _make_step_hook_views(stance=stance, reps=2)
     res = evaluate_series("step_hook_combo", stance, views)
-    assert len(res["checks"]) == 66 and res["repetitions"]["detected"] == 2
+    assert len(res["checks"]) == 65 and res["repetitions"]["detected"] == 2
     by_id = {c["id"]: c for c in res["checks"]}
     for cid in (
         "step_footwork:motion:rear:step_follow_missing",

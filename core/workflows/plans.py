@@ -13,7 +13,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from core.evaluation import ExamScoringConfig
+from core.evaluation import ExamScoringConfig, is_static_action
 from core.recording import (
     FinishedSegment,
     ProcessingPlan,
@@ -103,7 +103,12 @@ def build_segment_plan(segment: FinishedSegment, settings: PlanSettings) -> Proc
     )
     exam = dict(intent.exam) if intent.exam is not None else None
     if exam is not None:
-        steps = (ExamClipStep(), *steps)
+        has_static = bool(
+            exam_config is not None
+            and exam_config.actions
+            and any(is_static_action(act) for act in exam_config.actions)
+        )
+        steps = (ExamClipStep(is_static=has_static), *steps)
     return ProcessingPlan(
         steps,
         result=ResultSpec(

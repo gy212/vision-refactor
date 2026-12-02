@@ -30,7 +30,7 @@ _GROUPED_ATTACK_CODES = frozenset(
         "stance_knee",
     }
 )
-_GROUPED_KICK_CODES = frozenset({"body_lean", "foot_flexed"})
+_GROUPED_KICK_CODES = frozenset({"body_lean"})
 
 
 def group_checks_by_reason(checks: list[NormalizedCheck]) -> list[GroupedReason]:

@@ -11,6 +11,7 @@ from core.evaluation.phase_instances import phase_instance
 from core.evaluation.punch_events import preceding_punch
 from core.evaluation.punch_phases import punch_detail_windows
 from core.evaluation.rules.feedback_config import FeedbackConfig
+from core.evaluation.stance_windows import select_settled_window
 
 
 def observed_phase_windows(
@@ -137,8 +138,8 @@ def combo_transition_windows(
 
 
 def final_stance_window(observed: list[ActionEvent], stable: list[np.ndarray]) -> np.ndarray | None:
-    """结束实战式只取全部已观测动作之后的真实回收窗口。"""
+    """结束实战式只取全部已观测动作之后的收敛稳定回收窗口。"""
     last = max(observed, key=lambda event: event.motion.end).motion
     if last.ending == "returned":
-        return next((indices for indices in stable if indices[0] >= last.end), None)
+        return select_settled_window([indices for indices in stable if indices[0] >= last.end])
     return None
