@@ -8,7 +8,7 @@ import numpy as np
 from core.evaluation.body_sides import sides_for_stance
 from core.evaluation.measures.feet import (
     measure_foot_forward_displacement,
-    measure_rear_foot_overtake,
+    measure_rear_foot_overtake_frames,
     measure_step_feet_together,
     measure_step_landing_frames,
 )
@@ -98,7 +98,7 @@ def measure_rear_foot_overtake_rule(
     valid = np.zeros(n_frames, dtype=bool)
     detail_arrays: dict[str, tuple[np.ndarray, str]] = {}
     for sub, _ in iter_instance_slices(n_frames, ctx, scope):
-        bad_seg, valid_seg, seg_details = measure_rear_foot_overtake(
+        bad_seg, valid_seg, seg_details = measure_rear_foot_overtake_frames(
             lm[sub],
             mask[sub],
             rear_ankle,
@@ -109,7 +109,7 @@ def measure_rear_foot_overtake_rule(
             label=label,
         )
         valid[sub] = valid_seg
-        bad[sub] = valid_seg if bad_seg else False
+        bad[sub] = bad_seg
         write_segment_details(detail_arrays, sub, n_frames, seg_details)
     return bad, valid, detail_arrays
 

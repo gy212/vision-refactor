@@ -214,13 +214,17 @@ def prioritize_evidence(selections: Sequence[EvidenceSelection]) -> list[Evidenc
     for selected in selections:
         identity = (selected.check_id, selected.repetition, selected.view)
         instance = (selected.check_id, selected.repetition)
+        source_purpose = (
+            purposes.get((*instance, selected.reference_for), "reference")
+            if selected.purpose == "reference"
+            else selected.purpose
+        )
         if identity in representatives:
             priority = 4
         else:
             representatives.add(identity)
             if selected.purpose == "reference":
-                source = (*instance, selected.reference_for)
-                priority = 2 if purposes.get(source) in {"violation", "diagnostic"} else 3
+                priority = 2 if source_purpose in {"violation", "diagnostic"} else 3
             elif selected.purpose in {"violation", "diagnostic"}:
                 stage = (selected.phase_label, selected.repetition, selected.purpose)
                 if instance in supported_instances:
@@ -231,8 +235,9 @@ def prioritize_evidence(selections: Sequence[EvidenceSelection]) -> list[Evidenc
                 supported_instances.add(instance)
             else:
                 priority = 3
+        purpose_rank = {"violation": 0, "diagnostic": 1}.get(source_purpose, 2)
         phase_rank = {"finish": 0, "motion": 1}.get(selected.phase, 0)
-        ranked.append(((priority, phase_rank), selected))
+        ranked.append(((priority, purpose_rank, phase_rank), selected))
     return [selected for _, selected in sorted(ranked, key=lambda item: item[0])]
 
 

@@ -95,8 +95,8 @@ def _resolve_aggregation(
     instances: tuple,
     agg: PhaseVerdict,
     ctx: RuleContext,
-) -> tuple[bool, np.ndarray, float, bool]:
-    """按策略聚合单视角有效帧与违规结果，返回 ``(是否违规, 有效证据违规掩码, 违规比例, 是否退回 unable)``。"""
+) -> tuple[bool, np.ndarray, float, bool, np.ndarray]:
+    """按策略聚合单视角有效帧与违规结果，返回 ``(是否违规, 有效证据违规掩码, 违规比例, 是否退回 unable, 摘要统计掩码)``。"""
     count = int(valid.sum())
     total = len(indices)
     if agg.per_instance:
@@ -107,11 +107,21 @@ def _resolve_aggregation(
         if not issue and has_insufficient:
             if instances and not ctx.measurement_issues:
                 ctx.measurement_issues.append("存在有效帧不足的动作次，无法确认全部次数均未违规")
-            return False, out_bad, 0.0, True
+            return False, out_bad, 0.0, True, valid
         violation = float((out_bad & valid).sum() / count) if count else 0.0
-        return issue, out_bad, violation, False
+        return issue, out_bad, violation, False, valid
+    if agg.settled_tail is not None:
+        # 定型尾窗规则逐次独立门控（无次切片时在内部执行全窗门槛）：不因另一次遮挡吞没已确认违规。
+        issue, out_bad, tail_ratio, has_insufficient, tail_mask = _resolve_settled_tail(
+            indices, valid, bad, instances, agg
+        )
+        if not issue and has_insufficient:
+            if instances and not ctx.measurement_issues:
+                ctx.measurement_issues.append("存在有效帧不足的动作次，无法确认全部次数均未违规")
+            return False, out_bad, tail_ratio, True, valid
+        return issue, out_bad, tail_ratio, False, tail_mask
     if count < agg.min_valid or count / total < agg.valid_ratio:
-        return False, bad, float((bad & valid).sum() / count) if count else 0.0, True
+        return False, bad, float((bad & valid).sum() / count) if count else 0.0, True, valid
     if agg.absence:
         # "未做某动作"按每次重复独立判定：任一次有效帧全程未出现该动作即成立；
         # 若未发现明确违规但存在有效帧不足的次，不能伪造通过，退回 unable。
@@ -120,20 +130,11 @@ def _resolve_aggregation(
         )
         if not issue and has_insufficient:
             ctx.measurement_issues.append("存在有效帧不足的动作次，无法确认全部次数均未违规")
-            return False, out_bad, 0.0, True
+            return False, out_bad, 0.0, True, valid
         violation = float((out_bad & valid).sum() / count) if count else 0.0
-        return issue, out_bad, violation, False
-    if agg.settled_tail is not None:
-        issue, out_bad, tail_ratio, has_insufficient = _resolve_settled_tail(
-            indices, valid, bad, instances, agg
-        )
-        if not issue and has_insufficient:
-            if instances and not ctx.measurement_issues:
-                ctx.measurement_issues.append("存在有效帧不足的动作次，无法确认全部次数均未违规")
-            return False, out_bad, tail_ratio, True
-        return issue, out_bad, tail_ratio, False
+        return issue, out_bad, violation, False, valid
     violation = float((bad & valid).sum() / count) if count else 0.0
-    return violation >= agg.trigger_ratio, bad, violation, False
+    return violation >= agg.trigger_ratio, bad, violation, False, valid
 
 
 def _evaluate_phase(
@@ -160,11 +161,11 @@ def _evaluate_phase(
     )
     count = int(valid.sum())
     total = len(indices)
-    measurements = _measurement_summaries(details, valid)
     instances = ctx.phase_instances.get(spec.scope, ())
-    issue, out_bad, violation, unable = _resolve_aggregation(
+    issue, out_bad, violation, unable, summary_mask = _resolve_aggregation(
         indices, valid, bad, instances, agg, ctx
     )
+    measurements = _measurement_summaries(details, valid if unable else summary_mask)
     if unable:
         return _insufficient_outcome(
             spec,
@@ -353,19 +354,25 @@ def _resolve_settled_tail(
     bad: np.ndarray,
     instances: tuple,
     agg: PhaseVerdict,
-) -> tuple[bool, np.ndarray, float, bool]:
-    """定型尾窗收敛聚合：全窗有效帧达标后仅统计尾部 settled_tail 比例（至少 min_valid 帧）。"""
+) -> tuple[bool, np.ndarray, float, bool, np.ndarray]:
+    """定型尾窗收敛聚合：逐次或全窗有效帧达标后仅统计尾部 settled_tail 比例（至少 min_valid 帧）。"""
     tail_frac = float(agg.settled_tail) if agg.settled_tail is not None else 1.0
+    tail_mask = np.zeros_like(valid)
     if not instances:
+        total = len(indices)
+        count = int(valid.sum())
+        if total == 0 or count < agg.min_valid or count / total < agg.valid_ratio:
+            return False, np.zeros_like(bad), 0.0, True, tail_mask
         valid_pos = np.flatnonzero(valid)
         tail_k = min(len(valid_pos), max(agg.min_valid, int(math.ceil(len(valid_pos) * tail_frac))))
         tail_pos = valid_pos[-tail_k:]
+        tail_mask[tail_pos] = True
         tail_ratio = float(bad[tail_pos].mean()) if len(tail_pos) else 0.0
         issue = tail_ratio >= agg.trigger_ratio
         out_bad = np.zeros_like(bad)
         if issue:
             out_bad[tail_pos] = bad[tail_pos]
-        return issue, out_bad, tail_ratio, False
+        return issue, out_bad, tail_ratio, False, tail_mask
     out_bad = np.zeros_like(bad)
     issue = False
     has_insufficient = False
@@ -384,13 +391,14 @@ def _resolve_settled_tail(
         valid_pos = np.flatnonzero(inst_valid)
         tail_k = min(len(valid_pos), max(agg.min_valid, int(math.ceil(len(valid_pos) * tail_frac))))
         tail_pos = valid_pos[-tail_k:]
+        tail_mask[tail_pos] = True
         tail_bad_sum += int(bad[tail_pos].sum())
         tail_total_sum += len(tail_pos)
         if float(bad[tail_pos].mean()) >= agg.trigger_ratio:
             issue = True
             out_bad[tail_pos] = bad[tail_pos]
     ratio = float(tail_bad_sum / tail_total_sum) if tail_total_sum else 0.0
-    return issue, out_bad, ratio, has_insufficient
+    return issue, out_bad, ratio, has_insufficient, tail_mask
 
 
 def _select_representative_pos(

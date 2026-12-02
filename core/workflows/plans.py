@@ -103,12 +103,12 @@ def build_segment_plan(segment: FinishedSegment, settings: PlanSettings) -> Proc
     )
     exam = dict(intent.exam) if intent.exam is not None else None
     if exam is not None:
-        static_only = bool(
+        has_static = bool(
             exam_config is not None
             and exam_config.actions
-            and all(is_static_action(act) for act in exam_config.actions)
+            and any(is_static_action(act) for act in exam_config.actions)
         )
-        steps = (ExamClipStep(is_static=static_only), *steps)
+        steps = (ExamClipStep(is_static=has_static), *steps)
     return ProcessingPlan(
         steps,
         result=ResultSpec(

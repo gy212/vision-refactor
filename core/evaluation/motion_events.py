@@ -105,10 +105,9 @@ def _held_end(
             and np.min(window) > rise
             and np.ptp(window) <= cfg.return_distance / 2
         ):
-            # 确认持续停住后延伸至完整保持段末尾，避免把长滞留人为截短为 hold_seconds（0.3s）。
-            while end < last and np.isfinite(signal[end + 1]) and signal[end + 1] > rise:
-                end += 1
-            return end
+            # 外层扫描已保证 start..last 全程未回落至 fall 且无超 max_gap 断档；
+            # 确认持续停住后直接延伸至 last，避免单帧缺检或 (fall, rise] 缓松提前截断滞留时长。
+            return last
     return None
 
 

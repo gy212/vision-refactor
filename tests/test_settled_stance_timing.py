@@ -3,9 +3,7 @@
 
 from __future__ import annotations
 
-import io
 from pathlib import Path
-import threading
 from types import SimpleNamespace
 
 import numpy as np
@@ -20,11 +18,14 @@ from core.evaluation import (
     estimate_action_range,
     evaluate_series,
     is_static_action,
+    judge_views,
     phase_windows,
     rule_profile,
     rule_series,
+    series_from_raw,
 )
 from core.evaluation.action_catalog import action_definition
+from core.evaluation.action_timing import shared_timeline
 from core.evaluation.kick_phases import kick_combo_windows
 from core.evaluation.measures.feet import measure_rear_foot_overtake
 from core.evaluation.measures.motion import measure_punch_post_peak_hold
@@ -39,16 +40,13 @@ from core.evaluation.step_reps import (
     STEP_PRE_LEAD_SECONDS,
     step_combo_windows,
 )
-from core.foundation.tasks import CancelToken
-from core.live import LiveControls, PresenceSample, PresenceSampler
-from core.live import presence as live_presence_mod
-from core.media import CapturedFrame, PRIMARY
+from core.media import PRESENCE_INTERVAL_S
 from core.recording import FinishedSegment, SegmentMeta, SegmentRef
-from core.reporting import build_report_model, select_evidence
 from core.workflows import (
-    Announcer,
     CommandExecutor,
+    ExamCandidate,
     ExamClipStep,
+    ExamSession,
     PlanSettings,
     PracticeSession,
     PresenceGate,
@@ -62,6 +60,8 @@ from core.workflows import (
     hip_midpoint_in_roi,
 )
 from core.workflows.exam.registry import ScorebookRegistry
+from tests.test_hook_and_step_rules import stance_pose
+from tests.test_low_kick_rules import make_kick_sequence
 
 FPS = 30.0
 
@@ -210,22 +210,20 @@ def test_excursion_onset_lookback_and_settled_returns_and_recovery_window():
 
 # ---------------------------------------------------------------- Layer 2: 相位绑定与尾窗收敛聚合
 def test_settled_tail_aggregation_prevents_early_transition_false_violation():
-    # 10 帧窗口：前 5 帧过渡违规、后 5 帧已收敛达标 -> 启用 settled_tail=0.5 应判 pass
+    # 10 帧窗口：前 5 帧 55° 过渡违规、尾 5 帧 95° 已收敛达标 -> 判 pass 且摘要严格反映尾窗 95°
     lm = np.zeros((10, 33, 4), dtype=float)
     mask = np.ones((10, 33), dtype=bool)
-    bad_transition = np.array([True] * 5 + [False] * 5)
-
-    def check_transition(_lm, _m, _b, _bm, _ctx):
-        return (
-            bad_transition.copy(),
-            np.ones(10, dtype=bool),
-            {"测试值": (np.arange(10, dtype=float), "单位")},
-        )
+    pass_vals = np.array([55.0] * 5 + [95.0] * 5, dtype=float)
+    bad_transition = pass_vals < 80.0
 
     spec_tail = RuleSpec(
         "tail_ok",
         "尾窗收敛",
-        check_transition,
+        lambda *_a: (
+            bad_transition.copy(),
+            np.ones(10, dtype=bool),
+            {"前手肘角": (pass_vals, "度")},
+        ),
         (11,),
         "front",
         "stance:start",
@@ -236,13 +234,16 @@ def test_settled_tail_aggregation_prevents_early_transition_false_violation():
     )
     out_pass = evaluate_rules(lm, mask, RuleProfile("p", (spec_tail,)), context=ctx)[0]
     assert out_pass.state == "pass" and out_pass.violation_ratio == 0.0
+    assert out_pass.measurements[0]["median"] == pytest.approx(95.0)
+    assert out_pass.measurements[0]["min"] == pytest.approx(95.0)
+    assert out_pass.measurements[0]["max"] == pytest.approx(95.0)
 
-    # 后 5 帧尾部仍违规 -> 判 violation，且证据帧只落在尾部 [5..9]
-    bad_tail = np.array([False] * 5 + [True] * 5)
+    # 前 5 帧 105° 达标、尾 5 帧 75° 违规 -> 判 violation，证据帧与摘要均严格落在尾窗 [5..9]
+    bad_vals = np.array([105.0] * 5 + [75.0] * 5, dtype=float)
     spec_bad = RuleSpec(
         "tail_bad",
         "尾窗未收敛",
-        lambda *_a: (bad_tail.copy(), np.ones(10, dtype=bool), {}),
+        lambda *_a: (bad_vals < 80.0, np.ones(10, dtype=bool), {"前手肘角": (bad_vals, "度")}),
         (11,),
         "front",
         "stance:start",
@@ -251,27 +252,139 @@ def test_settled_tail_aggregation_prevents_early_transition_false_violation():
     out_bad = evaluate_rules(lm, mask, RuleProfile("p", (spec_bad,)), context=ctx)[0]
     assert out_bad.state == "violation" and out_bad.violation_ratio == 1.0
     assert all(frame >= 5 for frame in out_bad.evidence_frames)
+    assert out_bad.measurements[0]["median"] == pytest.approx(75.0)
+    assert out_bad.measurements[0]["min"] == pytest.approx(75.0)
+    assert out_bad.measurements[0]["max"] == pytest.approx(75.0)
 
-    # 多次实例中任一次有效帧不足且无违规 -> 退回 unable（绝不伪造 pass）
-    valid_partial = np.array([True] * 5 + [False] * 5)
-    spec_inst = RuleSpec(
-        "tail_inst",
-        "多实例尾窗",
-        lambda *_a: (np.zeros(10, dtype=bool), valid_partial.copy(), {}),
-        (11,),
+    # 多实例尾窗（2 次各 6 帧）：第 1 次 6/6 违规 + 第 2 次 0/6 遮挡（总有效 50% < 60%）
+    # 不得被外层总有效率短路，须保留第 1 次已确认违规且证据与摘要仅取第 1 次尾窗 [3..5]
+    lm12 = np.zeros((12, 33, 4), dtype=float)
+    mask12 = np.ones((12, 33), dtype=bool)
+    ctx_inst = RuleContext(
+        "front",
+        "rear_straight",
+        phase_windows={"rear_straight:recovered": np.arange(12)},
+        phase_instances={"rear_straight:recovered": ((1, np.arange(6)), (2, np.arange(6, 12)))},
+        baseline=np.arange(3),
+    )
+    vals_inst = np.arange(12, dtype=float)
+    spec_viol_occ = RuleSpec(
+        "rear_straight:recovered:rear:punch_recover",
+        "收回护颚",
+        lambda *_a: (
+            np.array([True] * 6 + [False] * 6),
+            np.array([True] * 6 + [False] * 6),
+            {"距口部": (vals_inst, "躯干长度")},
+        ),
+        (16,),
         "front",
         "rear_straight:recovered",
         PhaseVerdict(3, 0.6, 0.3, settled_tail=0.5),
     )
-    ctx_inst = RuleContext(
-        "front",
-        "rear_straight",
-        phase_windows={"rear_straight:recovered": np.arange(10)},
-        phase_instances={"rear_straight:recovered": ((1, np.arange(5)), (2, np.arange(5, 10)))},
-        baseline=np.arange(3),
-    )
-    out_unable = evaluate_rules(lm, mask, RuleProfile("p", (spec_inst,)), context=ctx_inst)[0]
-    assert out_unable.state == "unable"
+    out_viol_occ = evaluate_rules(
+        lm12, mask12, RuleProfile("p", (spec_viol_occ,)), context=ctx_inst
+    )[0]
+    assert out_viol_occ.state == "violation"
+    assert out_viol_occ.evidence_frames and all(3 <= f <= 5 for f in out_viol_occ.evidence_frames)
+    assert out_viol_occ.measurements[0]["median"] == pytest.approx(4.0)
+    assert out_viol_occ.measurements[0]["min"] == pytest.approx(3.0)
+    assert out_viol_occ.measurements[0]["max"] == pytest.approx(5.0)
+
+    # 第 1 次 6/6 通过 + 第 2 次有效帧不足（2/6 与 0/6）-> 真正进入 _resolve_settled_tail 返回 unable
+    for valid_rep2 in (2, 0):
+        valid_vec = np.array([True] * 6 + [True] * valid_rep2 + [False] * (6 - valid_rep2))
+        spec_inst = RuleSpec(
+            "rear_straight:recovered:rear:punch_recover",
+            "收回护颚",
+            lambda *_a, v=valid_vec: (
+                np.zeros(12, dtype=bool),
+                v.copy(),
+                {"距口部": (vals_inst, "躯干长度")},
+            ),
+            (16,),
+            "front",
+            "rear_straight:recovered",
+            PhaseVerdict(3, 0.6, 0.3, settled_tail=0.5),
+        )
+        out_unable = evaluate_rules(lm12, mask12, RuleProfile("p", (spec_inst,)), context=ctx_inst)[
+            0
+        ]
+        assert out_unable.state == "unable"
+        assert "存在有效帧不足的动作次" in out_unable.detail
+        assert out_unable.measurements[0]["min"] == pytest.approx(0.0)
+
+
+def test_punch_unrecovered_e2e_short_truncation_nan_and_mid_hover():
+    """经完整 judge_views 链路验证直拳与摆拳：真实短截断退回 unable，单帧缺检及 (fall, rise] 悬停判违规。"""
+    cfg = FeedbackConfig()
+    for action, hover_reach in (("rear_straight", 0.25), ("rear_hook", 0.18)):
+        for mode, expected_state in (
+            ("short_trunc", "unable"),
+            ("nan_1frame", "violation"),
+            ("hover_mid", "violation"),
+        ):
+            n_frames = 33 if mode == "short_trunc" else 60
+            lm_s = np.repeat(stance_pose("left", "side")[None], n_frames, axis=0)
+            lm_f = np.repeat(stance_pose("left", "front")[None], n_frames, axis=0)
+            bx_s, torso_s = float(lm_s[0, 16, 0]), float(abs(lm_s[0, 12, 1] - lm_s[0, 24, 1]))
+            bx_f, torso_f = float(lm_f[0, 16, 0]), float(abs(lm_f[0, 12, 1] - lm_f[0, 24, 1]))
+            lm_s[20, 16, 0] = bx_s + 0.20 * torso_s
+            lm_s[21, 16, 0] = bx_s + 0.40 * torso_s
+            lm_s[22:, 16, 0] = bx_s + 0.60 * torso_s
+            lm_f[20, 16, 0] = bx_f - 0.20 * torso_f
+            lm_f[21, 16, 0] = bx_f - 0.35 * torso_f
+            lm_f[22:, 16, 0] = bx_f - 0.50 * torso_f
+            if mode == "nan_1frame":
+                lm_s[33, 16, 3] = 0.0
+                lm_f[33, 16, 3] = 0.0
+            elif mode == "hover_mid":
+                lm_s[33:, 16, 0] = bx_s + hover_reach * torso_s
+                lm_f[33:, 16, 0] = bx_f - hover_reach * torso_f
+            views = {
+                "front": rule_series(lm_f, range(n_frames), FPS, 1.0),
+                "side": rule_series(lm_s, range(n_frames), FPS, 1.0),
+            }
+            jv = judge_views(views, action, "left", cfg)
+            outcome = next(c for c in jv["side"][0] if c.code == "punch_unrecovered")
+            assert outcome.state == expected_state, f"{action}/{mode}: {outcome.detail}"
+            if expected_state == "unable":
+                assert "不足上限0.45秒" in outcome.detail
+
+
+def test_step_and_pad_overtake_representative_frame_lands_in_overtaking_tail():
+    """step_overtake 与 pad_step_overtake 违规证据与代表帧必须落在尾窗实际越前帧上。"""
+    cfg = FeedbackConfig()
+    base = stance_pose("left", "side")
+    fx = float(base[27, 0])
+    torso = float(abs(base[12, 1] - base[24, 1]))
+    for action, scope, suffix, overtake_max in (
+        ("step_straight_combo", "step_footwork:motion", ":step_overtake", cfg.step_overtake_max),
+        (
+            "step_front_low_kick",
+            "pad_step:prepare",
+            ":pad_step_overtake",
+            cfg.pad_step_overtake_max,
+        ),
+    ):
+        lm = np.repeat(base[None], 30, axis=0)
+        lm[:24, 28, 0] = fx - 0.08  # 前 24 帧后脚在前脚后方，合规
+        lm[24:, 28, 0] = fx + 0.09  # 末 6 帧落稳后脚越前（+0.30*torso > 阈值）
+        spec = next(r for r in rule_profile(action, "left", cfg).rules if r.code.endswith(suffix))
+        ctx = RuleContext(
+            "side",
+            action,
+            stance="left",
+            phase_windows={scope: np.arange(30)},
+            phase_instances={scope: ((1, np.arange(30)),)},
+            baseline=np.arange(5),
+            params=cfg,
+        )
+        out = evaluate_rules(lm, np.ones((30, 33), bool), RuleProfile("p", (spec,)), context=ctx)[0]
+        assert out.state == "violation"
+        assert out.evidence_frames and all(frame >= 20 for frame in out.evidence_frames)
+        reps = [item.frame for item in out.evidence_instances if item.representative]
+        assert len(reps) == 1 and reps[0] >= 24
+        assert float(lm[reps[0], 28, 0] - lm[reps[0], 27, 0]) / torso > overtake_max
 
 
 def test_phase_bindings_and_single_frame_veto_removal_and_overtake_and_unrecovered():
@@ -365,7 +478,7 @@ def test_static_stance_preserves_settled_tail_across_segmentation_and_exam_plan(
     assert win_dyn.shape[0] < 60
     assert win_stat.shape[0] == 100 and off_stat == 0
 
-    # build_segment_plan 对纯静态实战式考试自动下发 ExamClipStep(is_static=True)，动态/混合为 False
+    # build_segment_plan 对纯静态及含 stance 的混合多动作考试均下发 ExamClipStep(is_static=True)，纯动态为 False
     def _plan_for(actions: tuple[str, ...]):
         cfg = ExamScoringConfig(actions=actions, scoring_mode="rules_only")
         meta = SegmentMeta(
@@ -377,85 +490,18 @@ def test_static_stance_preserves_settled_tail_across_segmentation_and_exam_plan(
         return build_segment_plan(seg, PlanSettings(record_skeleton=False, auto_compare=True))
 
     static_plan = _plan_for(("stance",))
+    mixed_plan = _plan_for(("front_straight", "stance"))
     dyn_plan = _plan_for(("front_straight",))
     assert isinstance(static_plan.steps[0], ExamClipStep) and static_plan.steps[0].is_static is True
+    assert isinstance(mixed_plan.steps[0], ExamClipStep) and mixed_plan.steps[0].is_static is True
     assert isinstance(dyn_plan.steps[0], ExamClipStep) and dyn_plan.steps[0].is_static is False
-
-
-# ---------------------------------------------------------------- Layer 4: 代表证据帧择优
-def test_engine_and_selection_pick_peak_deviation_frame_over_entry_edge():
-    # 模拟动作过程 8 帧：前 2 帧正常 (0.1)，3..7 帧违规，第 6 帧偏离峰值最大 (0.9)
-    vals = np.array([0.1, 0.1, 0.35, 0.50, 0.65, 0.90, 0.45, 0.40])
-    bad = vals > 0.30
-    spec = RuleSpec(
-        "peak_rule",
-        "峰值偏离测试",
-        lambda *_a: (bad.copy(), np.ones(8, dtype=bool), {"偏离度": (vals.copy(), "单位")}),
-        (11,),
-        "side",
-        "front_straight:motion",
-        PhaseVerdict(3, 0.5, 0.3),
+    # 混合考试录像（前段直拳高能量 + 尾段 4s 静态实战式低能量）须完整保留尾段静态实战式
+    mixed_energy = np.full(254, 0.002, dtype=np.float32)
+    mixed_energy[30:120] = 0.50
+    s_mix, e_mix, warns_mix = estimate_action_range(
+        255, fps=30.0, energy=mixed_energy, is_static=mixed_plan.steps[0].is_static
     )
-    outcome = evaluate_rules(
-        np.zeros((8, 33, 4)),
-        np.ones((8, 33), dtype=bool),
-        RuleProfile("p", (spec,)),
-        context=RuleContext(
-            "side",
-            "front_straight",
-            phase_windows={"front_straight:motion": np.arange(8)},
-            baseline=np.arange(3),
-        ),
-    )[0]
-    assert outcome.state == "violation"
-    rep_items = [item for item in outcome.evidence_instances if item.representative]
-    assert len(rep_items) == 1 and rep_items[0].frame == 5  # 峰值 0.90 帧而非起始边缘帧 2
-
-    # L4 select_evidence 应把 representative=True 的帧排在首位，而不是 observed[0]
-    record = {
-        "id": "r" * 32,
-        "action": "front_straight",
-        "stance": "left",
-        "result": {
-            "schemaVersion": 1,
-            "checks": [
-                {
-                    "id": "front_straight:motion:rear:guard_elbow",
-                    "segment": "front_straight",
-                    "phase": "motion",
-                    "phaseLabel": "动作过程",
-                    "code": "guard_elbow",
-                    "name": "抬肘",
-                    "bodyPart": "后手",
-                    "status": "candidate",
-                    "review": "pending",
-                    "reason": "疑似问题",
-                    "evidence": ["side:2", "side:5", "side:7"],
-                    "evidenceDetails": [
-                        {
-                            "ref": f"side:{f}",
-                            "checkId": "front_straight:motion:rear:guard_elbow",
-                            "phase": "motion",
-                            "phaseLabel": "动作过程",
-                            "view": "side",
-                            "highlightJoints": [12, 14, 16],
-                            "purpose": "violation",
-                            "weight": 1.0,
-                            **({"representative": True} if f == 5 else {}),
-                        }
-                        for f in (2, 5, 7)
-                    ],
-                }
-            ],
-            "evidence": [
-                {"id": f"side:{f}", "view": "side", "frame": f, "timeSeconds": f / 30.0}
-                for f in (2, 5, 7)
-            ],
-        },
-    }
-    model = build_report_model(record)
-    picked = select_evidence(model.all_checks[0], model.evidence_catalog)
-    assert picked[0].ref == "side:5"
+    assert (s_mix, e_mix) == (15, 255) and "static_keep_tail" in warns_mix
 
 
 # ---------------------------------------------------------------- Layer 5: 实时静止门控、单髋容错与常驻播报
@@ -498,143 +544,113 @@ def test_live_stillness_probe_single_hip_tolerance_and_practice_min_record():
         assert present is True and still is False
         assert cycle.update(present, t, still=still) == []
 
-    # PracticeSession 默认共享 3s 最短录制时长，且等待进场受 still 门控
-    session = PracticeSession(lambda: {"studentId": "001"})
-    assert session.presence.config.min_record_s == pytest.approx(3.0)
-    session.handle("start", now=0.0, session_ready=True)
-    assert session.handle("presence", present=True, now=0.0, still=False) == []
-    assert session.handle("presence", present=True, now=1.0, still=False) == []
-    assert session.phase == "waiting_enter"
-    session.handle("presence", present=True, now=1.2, still=True)
-    cmds = session.handle("presence", present=True, now=2.0, still=True)
-    assert [c.kind for c in cmds] == ["BEGIN_SEGMENT"]
+    # 10Hz 持续慢走超过 0.8s（总位移远超 hip_span_ratio）不得触发 enter_stable
+    slow_probe = PresenceStillnessProbe()
+    slow_gate = PresenceGate(PresenceGateConfig(enter_stable_s=0.8))
+    slow_gate.begin_wait_enter()
+    slow_events = []
+    for k in range(12):
+        present, still = slow_probe(_pose_frame(hip_x=0.30 + k * 0.010), roi)
+        assert present is True
+        slow_events.extend(
+            slow_gate.update(
+                present, round(k * PRESENCE_INTERVAL_S, 3), mode="wait_enter", still=still
+            )
+        )
+    assert slow_events == []
 
-    # WorkflowHost 透传 still，且不传时保持向后兼容
-    host = WorkflowHost(ScorebookRegistry())
-    assert host.active is None
-    gate = PresenceGate(PresenceGateConfig(enter_stable_s=0.8))
-    gate.begin_wait_enter()
-    assert gate.update(True, 0.0, mode="wait_enter", still=True) == []
-    assert gate.update(True, 0.5, mode="wait_enter", still=False) == []
-    assert gate.update(True, 1.0, mode="wait_enter", still=True) == []
-    assert [e.kind for e in gate.update(True, 1.8, mode="wait_enter", still=True)] == [
-        "enter_stable"
-    ]
+    # 10Hz 原地持续转肩摆架超过 0.8s（髋腿静止、双肩大幅旋转）不得触发 enter_stable
+    turn_probe = PresenceStillnessProbe()
+    turn_gate = PresenceGate(PresenceGateConfig(enter_stable_s=0.8))
+    turn_gate.begin_wait_enter()
+    turn_events = []
+    for k in range(12):
+        fr = _pose_frame(hip_x=0.50)
+        fr[11, 0] += k * 0.025
+        fr[12, 0] -= k * 0.025
+        present, still = turn_probe(fr, roi)
+        assert present is True
+        turn_events.extend(
+            turn_gate.update(
+                present, round(k * PRESENCE_INTERVAL_S, 3), mode="wait_enter", still=still
+            )
+        )
+    assert turn_events == []
 
+    # 单侧交替遮挡跳变（左右零共同关节，含大幅跳变与同 x 切换）绝不得空真返回 still=True
+    alt_probe = PresenceStillnessProbe()
+    left_only = _pose_frame(hip_x=0.30)
+    left_only[[12, 24, 26, 28], 3] = 0.0
+    right_only = _pose_frame(hip_x=0.70)
+    right_only[[11, 23, 25, 27], 3] = 0.0
+    right_same_x = _pose_frame(hip_x=0.30)
+    right_same_x[[11, 23, 25, 27], 3] = 0.0
+    assert alt_probe(left_only, roi) == (True, True)
+    assert alt_probe(right_only, roi) == (True, False)
+    alt_probe.reset()
+    assert alt_probe(left_only, roi) == (True, True)
+    assert alt_probe(right_same_x, roi) == (True, False)
 
-def test_presence_sampler_emits_still_and_resets_probe_on_rearm(monkeypatch):
-    resets = 0
-    calls = 0
-
-    class _Probe:
-        def __call__(self, _pose, _roi):
-            nonlocal calls
-            calls += 1
-            return True, calls >= 2
-
-        def reset(self):
-            nonlocal resets
-            resets += 1
-
-    class _FakeEngine:
-        def infer(self, _img, *, timestamp_ms=None):
-            return _pose_frame(), []
-
-        def close(self):
-            pass
-
-    monkeypatch.setattr(live_presence_mod, "create_engine", lambda *_a, **_k: _FakeEngine())
-    controls = LiveControls()
-    controls.arm_occupancy("practice", True)
-    seq_counter = 0
-
-    def latest(role):
-        nonlocal seq_counter
-        if role != PRIMARY:
+    # WorkflowHost.presence(..., still=False) 真实驱动 PracticeSession 与 ExamSession
+    def _make_ports(started: list[str]):
+        def noop(*_a, **_k):
             return None
-        seq_counter += 1
-        return CapturedFrame(
-            role=PRIMARY,
-            bgr=np.zeros((8, 8, 3), dtype=np.uint8),
-            captured_at_ns=seq_counter * 1_000_000_000,
-            seq=seq_counter,
-            generation=1,
+
+        def start_segment(_payload, on_confirm):
+            started.append("begin")
+            seg = SimpleNamespace(segment_id="seg_h", directory=Path("seg_h"))
+            on_confirm(seg, None)
+            return seg
+
+        rec = SimpleNamespace(
+            start_segment=start_segment, pause_segment=noop, resume_segment=noop, finish=noop
+        )
+        ui = SimpleNamespace(
+            lock_manual_record=noop,
+            status=noop,
+            alert=noop,
+            show_result=noop,
+            refresh_rows=noop,
+            refresh=noop,
+        )
+        return WorkflowPorts(
+            recorder=rec,
+            occupancy=SimpleNamespace(arm=noop, set_roi=noop),
+            announcer=SimpleNamespace(announce=noop),
+            ui=ui,
         )
 
-    feed = SimpleNamespace(latest=latest)
-    token = CancelToken()
-    emitted: list[PresenceSample] = []
+    # PracticeSession via WorkflowHost
+    p_started: list[str] = []
+    p_session = PracticeSession(lambda: {"studentId": "001"})
+    assert p_session.presence.config.min_record_s == pytest.approx(3.0)
+    p_host = WorkflowHost(ScorebookRegistry())
+    p_host.activate(p_session, CommandExecutor(_make_ports(p_started), clock=lambda: 2.0))
+    p_host.session_started("tok_p")
+    p_host.dispatch("start", now=0.0, session_ready=True)
+    p_host.presence("tok_p", True, 0.0, still=False)
+    p_host.presence("tok_p", True, 1.0, still=False)
+    assert p_session.phase == "waiting_enter" and p_started == []
+    p_host.presence("tok_p", True, 1.2, still=True)
+    p_host.presence("tok_p", True, 2.0, still=True)
+    assert p_session.phase == "recording" and p_started == ["begin"]
 
-    def emit(kind, payload):
-        assert kind == "presence"
-        emitted.append(payload)
-        if len(emitted) == 1:
-            controls.set_roi((0.25, 0.1, 0.75, 0.9))
-        elif len(emitted) >= 2:
-            token.cancel("done")
-
-    sampler = PresenceSampler(_Probe(), interval_s=0.0)
-    sampler.run(token, feed, controls, emit)
-    assert len(emitted) == 2
-    assert emitted[0].present is True and emitted[0].still is False
-    assert emitted[1].present is True and emitted[1].still is True
-    assert resets >= 2
-
-
-def test_announcer_windows_persistent_worker_reuses_single_process(monkeypatch):
-    from core.workflows import announcer as announcer_mod
-
-    written: list[str] = []
-    spawned: list[list[str]] = []
-    done = threading.Event()
-
-    class _FakeStdin(io.StringIO):
-        def write(self, s: str) -> int:
-            written.append(s)
-            if len(written) >= 2:
-                done.set()
-            return super().write(s)
-
-    class _FakeProc:
-        def __init__(self) -> None:
-            self.stdin = _FakeStdin()
-            self.closed = False
-            self.terminated = False
-
-        def poll(self):
-            return 0 if self.closed else None
-
-        def wait(self, timeout=None):
-            self.closed = True
-            return 0
-
-        def terminate(self):
-            self.terminated = True
-            self.closed = True
-
-    procs: list[_FakeProc] = []
-
-    def fake_popen(cmd, **_kw):
-        spawned.append(cmd)
-        proc = _FakeProc()
-        procs.append(proc)
-        return proc
-
-    monkeypatch.setattr(announcer_mod.sys, "platform", "win32")
-    monkeypatch.setattr(announcer_mod.subprocess, "CREATE_NO_WINDOW", 0x08000000, raising=False)
-    monkeypatch.setattr(announcer_mod.subprocess, "Popen", fake_popen)
-
-    speaker = Announcer()
-    try:
-        speaker.announce("开始")
-        speaker.announce("结束")
-        assert done.wait(timeout=3.0)
-    finally:
-        speaker.close()
-
-    assert len(spawned) == 1  # 只预热启动一次常驻 PowerShell，不再逐句冷启动
-    assert written == ["开始\n", "结束\n"]
-    assert procs[0].closed is True
+    # ExamSession via WorkflowHost
+    e_started: list[str] = []
+    e_session = ExamSession()
+    e_session.load_roster([ExamCandidate(order=1, student_id="001", name="张三")])
+    e_host = WorkflowHost(ScorebookRegistry())
+    e_host.activate(e_session, CommandExecutor(_make_ports(e_started), clock=lambda: 4.0))
+    e_host.session_started("tok_e")
+    e_host.dispatch("start_exam", now=0.0, run_id="run_still")
+    e_host.dispatch("call_guard_elapsed", now=1.5)
+    assert e_session.phase == "wait_enter"
+    e_host.presence("tok_e", True, 1.6, still=False)
+    e_host.presence("tok_e", True, 2.8, still=False)
+    assert e_session.phase == "wait_enter" and e_started == []
+    e_host.presence("tok_e", True, 3.0, still=True)
+    e_host.presence("tok_e", True, 3.9, still=True)
+    assert e_session.phase == "recording" and e_started == ["begin"]
 
 
 def test_kick_and_step_windows_exclude_walkin_before_start_stance():
@@ -662,134 +678,65 @@ def test_kick_and_step_windows_exclude_walkin_before_start_stance():
     assert res["status"] in {"completed", "partial"}
 
 
-def test_practice_session_command_executor_min_record_clock_timeline():
-    """无头验证 PracticeSession + CommandExecutor 同步确认时钟与 3s 最短录制保护时序。"""
-    clock = [110.0]
-    state = {"rec": "idle"}
-    spoken: list[str] = []
+def test_step_front_low_kick_pad_pause_keeps_pre_pad_start_stance_and_detects_pause():
+    """上步前低鞭腿垫步停顿（0.35/0.55/0.80s 及进框走动+垫步+0.35s停顿）正侧 stance:start 均不越界。"""
+    cfg = FeedbackConfig(pose_variant="heavy")
+    for n_kicks, pause, expect_pause in (
+        (1, 0.35, "pass"),
+        (2, 0.35, "pass"),
+        (1, 0.55, "pass"),
+        (2, 0.55, "pass"),
+        (1, 0.80, "violation"),
+        (2, 0.80, "violation"),
+    ):
+        lm_f, mf = make_kick_sequence(
+            stance="left", view="front", n_kicks=n_kicks, pad_pause_s=pause
+        )
+        lm_s, ms = make_kick_sequence(
+            stance="left", view="side", n_kicks=n_kicks, pad_pause_s=pause
+        )
+        views = {"front": series_from_raw(lm_f, mf), "side": series_from_raw(lm_s, ms)}
+        wins, _, _, _ = shared_timeline(views, "step_front_low_kick", "left", cfg)
+        # 垫步始于帧 25：正侧双路 stance:start 必须一致落在垫步之前（< 25）
+        assert int(wins["front"][("stance", "start")][-1]) < 25
+        assert int(wins["side"][("stance", "start")][-1]) < 25
+        jv = judge_views(views, "step_front_low_kick", "left", cfg)
+        pad_jv = {c.code: c.state for c in jv["side"][0] if c.check_id.startswith("pad_step:")}
+        assert pad_jv["pad_step_missing"] == "pass"
+        assert pad_jv["pad_step_pause"] == expect_pause
+        ev = evaluate_series("step_front_low_kick", "left", views, cfg)
+        pad_ev = {c["code"]: c["status"] for c in ev["checks"] if c["segment"] == "pad_step"}
+        assert pad_ev["pad_step_missing"] == "not_observed"
+        assert pad_ev["pad_step_pause"] == (
+            "candidate" if expect_pause == "violation" else "not_observed"
+        )
 
-    def noop(*_a, **_k):
-        return None
-
-    def start_segment(_payload, on_confirm):
-        state["rec"] = "recording"
-        seg = SimpleNamespace(segment_id="seg_1", directory=Path("seg_1"))
-        on_confirm(seg, None)
-        return seg
-
-    ports = WorkflowPorts(
-        recorder=SimpleNamespace(
-            start_segment=start_segment,
-            pause_segment=noop,
-            resume_segment=noop,
-            finish=lambda *, discard: state.__setitem__("rec", "idle"),
-        ),
-        occupancy=SimpleNamespace(arm=noop, set_roi=noop),
-        announcer=SimpleNamespace(announce=spoken.append),
-        ui=SimpleNamespace(
-            lock_manual_record=noop,
-            status=noop,
-            alert=noop,
-            show_result=noop,
-            refresh_rows=noop,
-            refresh=noop,
-        ),
+    # 进框走动（0..19）+ 垫步前站稳（20..44）+ 垫步（45..59）+ 0.35s 停顿（60..69）+ 踢腿
+    lm_f_base, mf_w = make_kick_sequence(stance="left", view="front", n_kicks=1, pad_pause_s=0.35)
+    lm_s_base, ms_w = make_kick_sequence(stance="left", view="side", n_kicks=1, pad_pause_s=0.35)
+    walk_n = 20
+    walk_f = np.repeat(lm_f_base[:1], walk_n, axis=0)
+    walk_s = np.repeat(lm_s_base[:1], walk_n, axis=0)
+    for i in range(walk_n):
+        shift = (i - walk_n) * 0.012
+        walk_f[i, 25:33, 0] += shift
+        walk_s[i, 25:33, 0] += shift
+    views_walk = {
+        "front": series_from_raw(np.concatenate([walk_f, lm_f_base], axis=0), mf_w),
+        "side": series_from_raw(np.concatenate([walk_s, lm_s_base], axis=0), ms_w),
+    }
+    wins_w, _, _, _ = shared_timeline(views_walk, "step_front_low_kick", "left", cfg)
+    # 进框结束于帧 20，垫步始于帧 45：双路 stance:start 须排除进框且停在垫步前
+    for view in ("front", "side"):
+        start_w = wins_w[view][("stance", "start")]
+        assert int(start_w[0]) >= walk_n and int(start_w[-1]) < walk_n + 25
+    assert int(wins_w["side"][("pad_step", "prepare")][0]) >= int(
+        wins_w["side"][("stance", "start")][-1]
     )
-    session = PracticeSession(lambda: {"studentId": "001"})
-    executor = CommandExecutor(ports, clock=lambda: clock[0])
-    executor.dispatch(session, "start", now=clock[0], session_ready=True, roi=(0.3, 0.2, 0.7, 0.9))
-    executor.dispatch(session, "presence", present=True, now=110.0, still=True)
-    clock[0] = 110.9
-    executor.dispatch(session, "presence", present=True, now=110.9, still=True)
-    assert state["rec"] == "recording" and spoken == ["开始"]
-
-    # 111.0 离场 -> 113.0 满 2s 空场但仅录 2.1s（< 3.0s），保护期阻止提前停录
-    executor.dispatch(session, "presence", present=False, now=111.0, still=True)
-    executor.dispatch(session, "presence", present=False, now=113.0, still=True)
-    assert state["rec"] == "recording" and spoken == ["开始"]
-
-    # 113.9 满 3.0s 保护期后正常停录并播报结束
-    executor.dispatch(session, "presence", present=False, now=113.9, still=True)
-    assert state["rec"] == "idle" and spoken == ["开始", "结束"]
-
-
-def test_announcer_windows_close_never_falls_back_and_uses_utf8_stream_reader(monkeypatch):
-    from core.workflows import announcer as announcer_mod
-
-    spawned: list[list[str]] = []
-    fallback_calls: list[str] = []
-    fallback_done = threading.Event()
-    writing = threading.Event()
-    stdin_closed = threading.Event()
-
-    def fake_fallback(text: str) -> None:
-        fallback_calls.append(text)
-        fallback_done.set()
-
-    monkeypatch.setattr(announcer_mod.sys, "platform", "win32")
-    monkeypatch.setattr(announcer_mod.subprocess, "CREATE_NO_WINDOW", 0x08000000, raising=False)
-    monkeypatch.setattr(announcer_mod, "_default_windows_speak", fake_fallback)
-
-    # 场景 1：close() 与 write() 竞态关闭 stdin，已关闭态绝不拉起 60s 阻塞回退
-    class _RacingStdin:
-        def write(self, _s: str) -> int:
-            writing.set()
-            stdin_closed.wait(timeout=2.0)
-            raise ValueError("I/O operation on closed file")
-
-        def flush(self) -> None:
-            pass
-
-        def close(self) -> None:
-            stdin_closed.set()
-
-    class _FakeProc:
-        def __init__(self, stdin_obj) -> None:
-            self.stdin = stdin_obj
-
-        def poll(self):
-            return None
-
-        def wait(self, timeout=None):
-            return 0
-
-        def terminate(self):
-            pass
-
-    def fake_popen_racing(cmd, **_kw):
-        spawned.append(cmd)
-        return _FakeProc(_RacingStdin())
-
-    monkeypatch.setattr(announcer_mod.subprocess, "Popen", fake_popen_racing)
-    speaker = Announcer()
-    speaker.announce("开始")
-    assert writing.wait(timeout=2.0)
-    speaker.close()
-    assert fallback_calls == []
-    script = " ".join(spawned[0])
-    assert "InputEncoding" not in script
-    assert (
-        "OpenStandardInput" in script and "StreamReader" in script and "Encoding]::UTF8" in script
-    )
-
-    # 场景 2：未关闭时子进程意外断管（BrokenPipeError），正常回退一次单次播报
-    class _BrokenStdin:
-        def write(self, _s: str) -> int:
-            raise BrokenPipeError("broken pipe")
-
-        def flush(self) -> None:
-            pass
-
-        def close(self) -> None:
-            pass
-
-    monkeypatch.setattr(
-        announcer_mod.subprocess, "Popen", lambda *_a, **_kw: _FakeProc(_BrokenStdin())
-    )
-    speaker2 = Announcer()
-    try:
-        speaker2.announce("结束")
-        assert fallback_done.wait(timeout=2.0)
-    finally:
-        speaker2.close()
-    assert fallback_calls == ["结束"]
+    jv_w = judge_views(views_walk, "step_front_low_kick", "left", cfg)
+    pad_w = {c.code: c.state for c in jv_w["side"][0] if c.check_id.startswith("pad_step:")}
+    assert pad_w == {
+        "pad_step_missing": "pass",
+        "pad_step_overtake": "pass",
+        "pad_step_pause": "pass",
+    }

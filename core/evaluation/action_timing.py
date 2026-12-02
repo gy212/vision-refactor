@@ -224,8 +224,14 @@ def shared_timeline(
         if missing:
             diagnostics[view]["reason"] = "本机位录像未覆盖共享阶段的完整时间范围"
         boundaries = data["eventDetails"]
+        start_before = data.get("stanceStartBefore")
         windows[view] = settled_stance_windows(
-            series, dict(windows[view]), boundaries, cfg, stable=prepared[view].stable
+            series,
+            dict(windows[view]),
+            boundaries,
+            cfg,
+            stable=prepared[view].stable,
+            start_before=start_before,
         )
     correspondence = phase_correspondence(
         views, windows, source, source_windows, data["phaseInstances"]

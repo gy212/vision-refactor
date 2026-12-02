@@ -10,7 +10,9 @@ from core.evaluation.action_catalog import (
     action_definition,
     action_segments,
 )
+from core.evaluation.body_sides import sides_for_stance
 from core.evaluation.kick_events import segment_kick_events
+from core.evaluation.measures.feet import foot_forward_progression
 from core.evaluation.motion_input import MotionInput, prepare_motion_input
 from core.evaluation.phase_instances import PhaseInstance, phase_instance
 from core.evaluation.stance_windows import select_settled_window
@@ -18,6 +20,10 @@ from core.evaluation.stance_windows import select_settled_window
 _EXPECTED_REPETITIONS = 2
 _PAD_CONTEXT_S = 1.5
 _PAD_POST_SETTLE_S = 0.15
+_PAD_ONSET_MIN_DISP = 0.15
+_PAD_ONSET_PLATEAU_S = 0.10
+_PAD_ONSET_PLATEAU_DELTA = 0.025
+_PAD_ONSET_PLATEAU_PTP = 0.04
 _FINISH_PAD_S = 0.06
 _RETRACT_TAIL_TRIM_S = 0.03
 
@@ -44,6 +50,63 @@ def _span_indices(
         if (hi - lo + 1) < min_frames and hi < bound_hi:
             hi += 1
     return np.arange(lo, hi + 1, dtype=int)
+
+
+def _detect_pad_onset_time(
+    series: dict,
+    stance: str,
+    times: np.ndarray,
+    motion_in: MotionInput,
+    first_start_idx: int,
+) -> float | None:
+    """在首次起脚前回看区间内复用公共前推序列定位实质垫步起动时刻，排除进框走动并避开垫步后停顿。"""
+    first_start_t = float(times[first_start_idx])
+    pre_stable = [
+        ix for ix in motion_in.stable if len(ix) > 0 and float(times[ix[-1]]) < first_start_t
+    ]
+    if not pre_stable:
+        return None
+    first_stable_start = int(pre_stable[0][0])
+    context_lo = int(np.searchsorted(times, first_start_t - _PAD_CONTEXT_S, side="left"))
+    lo = max(first_stable_start, context_lo)
+    hi = first_start_idx + 1
+    if hi - lo < 5:
+        return None
+    lm = np.asarray(series["landmarks"], dtype=float)
+    mask = np.asarray(series["valid_mask"], dtype=bool)
+    rear_ankle = sides_for_stance("rear", stance)[5]
+    prog = foot_forward_progression(lm[lo:hi], mask[lo:hi], times[lo:hi], rear_ankle, facing=None)
+    if not prog.ok or prog.displacement < _PAD_ONSET_MIN_DISP:
+        return None
+    rx = prog.smoothed_x
+    fin = np.flatnonzero(np.isfinite(rx))
+    if fin.size < 2:
+        return None
+    peak_pos = int(np.searchsorted(fin, prog.peak_idx))
+    if peak_pos >= fin.size or int(fin[peak_pos]) != prog.peak_idx:
+        peak_pos = int(np.argmax(rx[fin]))
+    peak_val = float(rx[fin[peak_pos]])
+    local_times = prog.times
+    for pos in range(peak_pos, -1, -1):
+        cur_idx = int(fin[pos])
+        if peak_val - float(rx[cur_idx]) < _PAD_ONSET_MIN_DISP:
+            continue
+        if pos < 2:
+            return float(times[lo + int(fin[0])])
+        prev_pos = pos - 2
+        while (
+            prev_pos > 0
+            and float(local_times[cur_idx] - local_times[int(fin[prev_pos])])
+            < _PAD_ONSET_PLATEAU_S - 1e-9
+        ):
+            prev_pos -= 1
+        seg = rx[fin[prev_pos : pos + 1]]
+        if (
+            float(rx[cur_idx] - rx[int(fin[prev_pos])]) <= _PAD_ONSET_PLATEAU_DELTA
+            and float(np.max(seg) - np.min(seg)) <= _PAD_ONSET_PLATEAU_PTP
+        ):
+            return float(times[lo + cur_idx])
+    return float(times[lo + int(fin[0])])
 
 
 def _select_start_stance(
@@ -240,7 +303,14 @@ def kick_combo_windows(
     min_frames = max(1, int(getattr(cfg, "min_valid", 3)))
 
     windows: dict[tuple[str, str], np.ndarray] = {}
-    start_win = _select_start_stance(times, motion_in, float(events[0]["t_start"]))
+    first_start_t = float(events[0]["t_start"])
+    pad_onset_t = (
+        _detect_pad_onset_time(series, stance, times, motion_in, int(events[0]["start_idx"]))
+        if has_pad
+        else None
+    )
+    start_ceiling_t = min(first_start_t, pad_onset_t) if pad_onset_t is not None else first_start_t
+    start_win = _select_start_stance(times, motion_in, start_ceiling_t)
     if start_win is not None:
         windows[("stance", "start")] = start_win
     end_win = _select_end_stance(times, motion_in, events[-1])
@@ -254,6 +324,8 @@ def kick_combo_windows(
     windows.update(rep_windows)
     incomplete = records.pop("incomplete")
     diagnostics.update(records)
+    if pad_onset_t is not None:
+        diagnostics["stanceStartBefore"] = float(start_ceiling_t)
     diagnostics["unpairedEventIds"] = []
     if incomplete:
         diagnostics["incompleteRecovery"] = incomplete

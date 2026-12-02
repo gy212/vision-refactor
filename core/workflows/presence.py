@@ -8,7 +8,6 @@
 
 from __future__ import annotations
 
-from collections import deque
 from dataclasses import dataclass
 import math
 from typing import Any, Literal
@@ -167,6 +166,40 @@ def _extract_landmark(landmarks: Any, idx: int) -> tuple[float, float, float] | 
         return None
 
 
+def _hip_anchor(
+    landmarks: Any,
+    *,
+    left_hip_idx: int = 23,
+    right_hip_idx: int = 24,
+    vis_thr: float = 0.3,
+) -> tuple[float, float] | None:
+    """计算有效髋部锚点：双髋可见取中点，侧身单髋遮挡退化为可见单髋，双髋不可见或非有限返回 None。"""
+    if landmarks is None:
+        return None
+    left = _extract_landmark(landmarks, left_hip_idx)
+    right = _extract_landmark(landmarks, right_hip_idx)
+    left_ok = (
+        left is not None
+        and left[2] >= vis_thr
+        and math.isfinite(left[0])
+        and math.isfinite(left[1])
+    )
+    right_ok = (
+        right is not None
+        and right[2] >= vis_thr
+        and math.isfinite(right[0])
+        and math.isfinite(right[1])
+    )
+    if left_ok and right_ok:
+        assert left is not None and right is not None
+        return 0.5 * (left[0] + right[0]), 0.5 * (left[1] + right[1])
+    if left_ok and left is not None:
+        return left[0], left[1]
+    if right_ok and right is not None:
+        return right[0], right[1]
+    return None
+
+
 def hip_midpoint_in_roi(
     landmarks: Any,
     roi: tuple[float, float, float, float],
@@ -180,26 +213,15 @@ def hip_midpoint_in_roi(
     双髋均可见时取髋中点；侧身或踢腿致远侧单髋暂时遮挡时退化为可见单髋坐标，
     避免动作过程中误判离场停录；双髋均不可见则返回 False。
     """
-    if landmarks is None:
-        return False
     x0, y0, x1, y1 = roi
     if x1 <= x0 or y1 <= y0:
         return False
-
-    left = _extract_landmark(landmarks, left_hip_idx)
-    right = _extract_landmark(landmarks, right_hip_idx)
-    left_ok = left is not None and left[2] >= vis_thr
-    right_ok = right is not None and right[2] >= vis_thr
-    if left_ok and right_ok:
-        assert left is not None and right is not None
-        mx = 0.5 * (left[0] + right[0])
-        my = 0.5 * (left[1] + right[1])
-    elif left_ok and left is not None:
-        mx, my = left[0], left[1]
-    elif right_ok and right is not None:
-        mx, my = right[0], right[1]
-    else:
+    anchor = _hip_anchor(
+        landmarks, left_hip_idx=left_hip_idx, right_hip_idx=right_hip_idx, vis_thr=vis_thr
+    )
+    if anchor is None:
         return False
+    mx, my = anchor
     return x0 <= mx <= x1 and y0 <= my <= y1
 
 
@@ -210,17 +232,17 @@ _STILLNESS_JOINTS = (*_STILLNESS_SHOULDERS, *_STILLNESS_HIPS, *_STILLNESS_LEGS)
 
 
 class PresenceStillnessProbe:
-    """实时站位与静止度探针：返回 ``(present, still)``，进场等稳期间拒绝走动/跨步穿框触发开录。"""
+    """实时站位与静止度探针：返回 ``(present, still)``，进场等稳期间拒绝走动/转肩/跨步穿框触发开录。"""
 
     def __init__(
         self,
         *,
         vis_thr: float = 0.3,
-        window_samples: int = 4,
         hip_step_ratio: float = 0.08,
         shoulder_step_ratio: float = 0.10,
         leg_step_ratio: float = 0.12,
         hip_span_ratio: float = 0.14,
+        shoulder_span_ratio: float = 0.16,
         leg_span_ratio: float = 0.18,
     ) -> None:
         self._vis_thr = float(vis_thr)
@@ -228,12 +250,54 @@ class PresenceStillnessProbe:
         self._shoulder_step_ratio = float(shoulder_step_ratio)
         self._leg_step_ratio = float(leg_step_ratio)
         self._hip_span_ratio = float(hip_span_ratio)
+        self._shoulder_span_ratio = float(shoulder_span_ratio)
         self._leg_span_ratio = float(leg_span_ratio)
-        self._history: deque[dict[int, tuple[float, float]]] = deque(maxlen=max(2, window_samples))
+        self._prev: dict[int, tuple[float, float]] | None = None
+        self._prev_hip: tuple[float, float] | None = None
+        self._bounds: dict[int, tuple[float, float, float, float]] = {}
+        self._hip_bounds: tuple[float, float, float, float] | None = None
 
     def reset(self) -> None:
-        """清空历史采样，避免跨学生或重新武装时残留旧姿态位移。"""
-        self._history.clear()
+        """清空连续静止段起算包络，避免跨学生或重新武装时残留旧姿态位移。"""
+        self._prev = None
+        self._prev_hip = None
+        self._bounds.clear()
+        self._hip_bounds = None
+
+    def _seed(self, cur: dict[int, tuple[float, float]], anchor: tuple[float, float]) -> None:
+        self._prev = cur
+        self._prev_hip = anchor
+        self._bounds = {idx: (x, x, y, y) for idx, (x, y) in cur.items()}
+        mx, my = anchor
+        self._hip_bounds = (mx, mx, my, my)
+
+    def _extend_envelope(
+        self, cur: dict[int, tuple[float, float]], anchor: tuple[float, float]
+    ) -> None:
+        self._prev = cur
+        self._prev_hip = anchor
+        for idx, (x, y) in cur.items():
+            if idx in self._bounds:
+                min_x, max_x, min_y, max_y = self._bounds[idx]
+                self._bounds[idx] = (
+                    min(min_x, x),
+                    max(max_x, x),
+                    min(min_y, y),
+                    max(max_y, y),
+                )
+            else:
+                self._bounds[idx] = (x, x, y, y)
+        mx, my = anchor
+        if self._hip_bounds is None:
+            self._hip_bounds = (mx, mx, my, my)
+        else:
+            h_min_x, h_max_x, h_min_y, h_max_y = self._hip_bounds
+            self._hip_bounds = (
+                min(h_min_x, mx),
+                max(h_max_x, mx),
+                min(h_min_y, my),
+                max(h_max_y, my),
+            )
 
     def _snapshot(self, landmarks: Any) -> dict[int, tuple[float, float]]:
         pts: dict[int, tuple[float, float]] = {}
@@ -272,36 +336,74 @@ class PresenceStillnessProbe:
                     return False
         return True
 
+    @staticmethod
+    def _span_within_limit(
+        cur: dict[int, tuple[float, float]],
+        bounds: dict[int, tuple[float, float, float, float]],
+        joints: tuple[int, ...],
+        limit: float,
+    ) -> bool:
+        for idx in joints:
+            if idx in cur and idx in bounds:
+                x, y = cur[idx]
+                min_x, max_x, min_y, max_y = bounds[idx]
+                if math.hypot(max(max_x, x) - min(min_x, x), max(max_y, y) - min(min_y, y)) > limit:
+                    return False
+        return True
+
     def __call__(self, landmarks: Any, roi: tuple[float, float, float, float]) -> tuple[bool, bool]:
-        present = hip_midpoint_in_roi(landmarks, roi, vis_thr=self._vis_thr)
+        x0, y0, x1, y1 = roi
+        anchor = _hip_anchor(landmarks, vis_thr=self._vis_thr) if (x1 > x0 and y1 > y0) else None
+        present = anchor is not None and x0 <= anchor[0] <= x1 and y0 <= anchor[1] <= y1
         if not present:
             self.reset()
             return False, False
+        assert anchor is not None
         cur = self._snapshot(landmarks)
-        if not self._history:
-            self._history.append(cur)
+        if self._prev is None or self._prev_hip is None or self._hip_bounds is None:
+            self._seed(cur, anchor)
             return True, True
         torso = self._torso_scale(cur)
-        prev = self._history[-1]
+        prev = self._prev
+        has_overlap = any(idx in prev for idx in cur)
+        common_hips = any(idx in prev and idx in cur for idx in _STILLNESS_HIPS)
         still = (
-            self._within_limit(cur, prev, _STILLNESS_HIPS, self._hip_step_ratio * torso)
+            has_overlap
+            and self._within_limit(cur, prev, _STILLNESS_HIPS, self._hip_step_ratio * torso)
             and self._within_limit(
                 cur, prev, _STILLNESS_SHOULDERS, self._shoulder_step_ratio * torso
             )
             and self._within_limit(cur, prev, _STILLNESS_LEGS, self._leg_step_ratio * torso)
         )
+        if still and not common_hips:
+            still = (
+                math.hypot(anchor[0] - self._prev_hip[0], anchor[1] - self._prev_hip[1])
+                <= self._hip_step_ratio * torso
+            )
         if still:
-            for older in self._history:
-                if not (
-                    self._within_limit(cur, older, _STILLNESS_HIPS, self._hip_span_ratio * torso)
-                    and self._within_limit(
-                        cur, older, _STILLNESS_LEGS, self._leg_span_ratio * torso
-                    )
-                ):
-                    still = False
-                    break
+            still = (
+                self._span_within_limit(
+                    cur, self._bounds, _STILLNESS_HIPS, self._hip_span_ratio * torso
+                )
+                and self._span_within_limit(
+                    cur, self._bounds, _STILLNESS_SHOULDERS, self._shoulder_span_ratio * torso
+                )
+                and self._span_within_limit(
+                    cur, self._bounds, _STILLNESS_LEGS, self._leg_span_ratio * torso
+                )
+            )
+        if still and not common_hips:
+            h_min_x, h_max_x, h_min_y, h_max_y = self._hip_bounds
+            still = (
+                math.hypot(
+                    max(h_max_x, anchor[0]) - min(h_min_x, anchor[0]),
+                    max(h_max_y, anchor[1]) - min(h_min_y, anchor[1]),
+                )
+                <= self._hip_span_ratio * torso
+            )
         if not still:
             # 停步后立即以当前静止帧重新起算，不被先前进框走动帧拖延。
-            self._history.clear()
-        self._history.append(cur)
+            self._seed(cur, anchor)
+        else:
+            self._extend_envelope(cur, anchor)
         return True, still

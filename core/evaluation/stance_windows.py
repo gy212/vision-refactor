@@ -161,6 +161,8 @@ def settled_stance_windows(
     repetitions: list[dict],
     cfg: FeedbackConfig,
     stable: Sequence[np.ndarray] | None = None,
+    *,
+    start_before: float | None = None,
 ) -> dict:
     """按本路画面的收敛稳定段选站姿，不读取任何检查项的对错。
 
@@ -181,6 +183,8 @@ def settled_stance_windows(
             )
     revised = dict(windows)
     start_times = [float(r["start"]) for r in repetitions if "start" in r]
+    if start_before is not None and math.isfinite(start_before):
+        start_times.append(float(start_before))
     end_times = [float(r["end"]) for r in repetitions if "end" in r]
     for phase in ("start", "end"):
         key = ("stance", phase)
