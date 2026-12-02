@@ -147,6 +147,7 @@ class SessionController:
             capture_size=self.cameras.capture_size(),
             capture_policy=self.cameras.capture_policy(),
             camera_names=self.cameras.camera_names(),
+            camera_device_ids=self.cameras.camera_device_ids(),
         )
 
     def start(self) -> None:
@@ -170,6 +171,7 @@ class SessionController:
         capture.stop_btn.configure(state="normal")
         self.status("启动中…（首次运行可能需要下载模型）")
         self.view.status.reset_for_start()
+        self.view.preview.clear()
         self.view.preview.set_dual_visible(config.dual)
         self.set_rotation(state.rotate, PRIMARY, announce=False)
         self.set_rotation(state.rotate2, SECONDARY, announce=False)
@@ -272,11 +274,16 @@ class SessionController:
         # 开考后主会话结束：考试中止；学生练习回到可重新「开始」
         self.workflows.session_ended(self.live.token, time.monotonic(), status=outcome.status or "")
         self._set_exam_mode(False)
+        self.view.preview.clear()
         self.set_running_controls(False)
+        rewarm = not outcome.failed or (config is not None and config.is_file)
         if outcome.status:
             self.status(outcome.status)
+        applied_pending = self.cameras.apply_pending_entries(rewarm=rewarm)
+        if outcome.failed and outcome.status:
+            self.status(outcome.status)
         # 新 reader 若遇到仍在退出的旧进程，会在后台等待真实释放后再打开，Tk 线程不等待驱动。
-        if not outcome.failed or (config is not None and config.is_file):
+        if not applied_pending and rewarm:
             try:
                 self.cameras.sync_warmup(allow_running=True)
             except Exception:
@@ -313,7 +320,7 @@ class SessionController:
         for combo in (capture.camera_combo, capture.camera_combo_2):
             if running:
                 combo.configure(state="disabled")
-            elif self.cameras.entries:
+            elif self.cameras.entries and not self.cameras.enumerating.is_set():
                 combo.configure(state="readonly")
         self.cameras.set_refresh_enabled()
         capture.model_combo.configure(state="disabled" if running else "readonly")

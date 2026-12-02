@@ -104,19 +104,80 @@ def _camera_index(value: Any) -> int | None:
     return value
 
 
-def _parse_camera_selection(raw: Any) -> tuple[int | None, int | None]:
-    if not isinstance(raw, dict):
-        return None, None
-    return _camera_index(raw.get("primary_index")), _camera_index(raw.get("secondary_index"))
+def normalize_camera_device_id(value: Any) -> str | None:
+    """规范化摄像头硬件标识（去首尾空白并统一小写）；非字符串或空串返回 None。"""
+    if not isinstance(value, str):
+        return None
+    text = value.strip().lower()
+    return text or None
 
 
-def _dump_camera_selection(
-    value: tuple[int | None, int | None],
-) -> dict[str, int | None]:
-    return {
-        "primary_index": _camera_index(value[0]),
-        "secondary_index": _camera_index(value[1]),
+def _camera_name(value: Any) -> str | None:
+    if not isinstance(value, str):
+        return None
+    text = value.strip()
+    return text or None
+
+
+@dataclass(frozen=True)
+class CameraEndpointPref:
+    """单路摄像头持久化身份：硬件标识优先，其次设备友好名，最后整数索引。"""
+
+    index: int | None = None
+    device_id: str | None = None
+    name: str | None = None
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "index", _camera_index(self.index))
+        object.__setattr__(self, "device_id", normalize_camera_device_id(self.device_id))
+        object.__setattr__(self, "name", _camera_name(self.name))
+
+    @property
+    def empty(self) -> bool:
+        return self.index is None and self.device_id is None and self.name is None
+
+
+@dataclass(frozen=True)
+class CameraSelectionPref:
+    """主/侧双路摄像头持久化选择，严格兼容旧版仅含整数索引的 ``camera_selection``。"""
+
+    primary: CameraEndpointPref = CameraEndpointPref()
+    secondary: CameraEndpointPref = CameraEndpointPref()
+
+
+def _parse_camera_selection(raw: Any) -> CameraSelectionPref:
+    if not isinstance(raw, Mapping):
+        return CameraSelectionPref()
+    return CameraSelectionPref(
+        primary=CameraEndpointPref(
+            index=raw.get("primary_index"),
+            device_id=raw.get("primary_device_id"),
+            name=raw.get("primary_name"),
+        ),
+        secondary=CameraEndpointPref(
+            index=raw.get("secondary_index"),
+            device_id=raw.get("secondary_device_id"),
+            name=raw.get("secondary_name"),
+        ),
+    )
+
+
+def _dump_camera_selection(value: CameraSelectionPref) -> dict[str, Any]:
+    if not isinstance(value, CameraSelectionPref):
+        raise TypeError("camera_selection 须为 CameraSelectionPref")
+    out: dict[str, Any] = {
+        "primary_index": value.primary.index,
+        "secondary_index": value.secondary.index,
     }
+    if value.primary.device_id is not None:
+        out["primary_device_id"] = value.primary.device_id
+    if value.primary.name is not None:
+        out["primary_name"] = value.primary.name
+    if value.secondary.device_id is not None:
+        out["secondary_device_id"] = value.secondary.device_id
+    if value.secondary.name is not None:
+        out["secondary_name"] = value.secondary.name
+    return out
 
 
 def _parse_text(raw: Any) -> str:
@@ -237,8 +298,11 @@ def _normalize_action_templates(raw: Any) -> dict[str, dict[str, str]]:
     return out
 
 
-CAMERA_SELECTION: PrefKey[tuple[int | None, int | None]] = PrefKey(
-    "camera_selection", (None, None), _parse_camera_selection, _dump_camera_selection
+CAMERA_SELECTION: PrefKey[CameraSelectionPref] = PrefKey(
+    "camera_selection",
+    CameraSelectionPref(),
+    _parse_camera_selection,
+    _dump_camera_selection,
 )
 RECORD_DIR: PrefKey[str] = PrefKey("record_dir", "", lambda raw: str(raw or ""), str)
 
@@ -324,14 +388,14 @@ EXAM_ACTION_TEMPLATES: PrefKey[dict[str, dict[str, str]]] = PrefKey(
 # --------------------------------------------------------------------------- #
 
 
-def load_camera_selection() -> tuple[int | None, int | None]:
-    """读取主/次摄像头索引；损坏或旧格式配置按未设置处理。"""
+def load_camera_selection() -> CameraSelectionPref:
+    """读取主/侧摄像头持久化身份；旧版仅含整数索引或损坏配置均可向下兼容解析。"""
     return PreferenceStore().get(CAMERA_SELECTION)
 
 
-def save_camera_selection(primary_index: int | None, secondary_index: int | None) -> None:
-    """持久化主/次摄像头索引并保留其他用户偏好。"""
-    PreferenceStore().set(CAMERA_SELECTION, (primary_index, secondary_index))
+def save_camera_selection(selection: CameraSelectionPref) -> None:
+    """持久化主/侧摄像头身份并保留其他用户偏好。"""
+    PreferenceStore().set(CAMERA_SELECTION, selection)
 
 
 def load_record_dir() -> Path:

@@ -47,6 +47,8 @@ class CapturePanel:
             row_2, textvariable=self.camera_choice_2, values=[NO_SECOND_CAMERA], state="readonly"
         )
         self.camera_combo_2.pack(side="left", fill="x", expand=True)
+        self.swap_btn = ttk.Button(row_2, text="互换正/侧", state="disabled")
+        self.swap_btn.pack(side="left", padx=(8, 0))
 
     def build_session(self, parent: Any) -> None:
         """预览姿态模型与开始/停止（教师操作块）。黑盒评分固定 heavy，模型只影响实时预览。"""
@@ -88,9 +90,12 @@ class CapturePanel:
         stop: Callable[[], None],
         camera_selected: Callable[[], None],
         camera_2_selected: Callable[[], None],
+        swap: Callable[[], None] | None = None,
     ) -> None:
         self.settings_btn.configure(command=settings)
         self.refresh_btn.configure(command=refresh)
+        if swap is not None:
+            self.swap_btn.configure(command=swap)
         self.start_btn.configure(command=start)
         self.stop_btn.configure(command=stop)
         self.camera_combo.bind("<<ComboboxSelected>>", lambda _event: camera_selected())

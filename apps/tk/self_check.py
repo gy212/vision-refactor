@@ -167,8 +167,9 @@ def check_templates_and_preferences(report: dict) -> None:
 
     templates = evaluation.load_template_library(foundation.templates_dir() / "online")
     assert len(templates) == 2
-    foundation.save_camera_selection(0, None)
-    assert foundation.load_camera_selection() == (0, None)
+    expected_camera = foundation.CameraSelectionPref(primary=foundation.CameraEndpointPref(index=0))
+    foundation.save_camera_selection(expected_camera)
+    assert foundation.load_camera_selection() == expected_camera
     foundation.save_record_dir(foundation.outputs_dir())
     assert foundation.load_record_dir() == foundation.outputs_dir()
     report["checks"].append("templates_and_persistent_preferences")

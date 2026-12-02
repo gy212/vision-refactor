@@ -444,3 +444,17 @@ def test_live_controls_are_shared_with_exam_rotation(root):
     app.session.set_rotation(270, PRIMARY, announce=False)
     assert app.exam.exam_primary_rotation() == 270
     assert isinstance(app.controls, LiveControls)
+
+
+def test_preview_headers_and_clear_on_session_end_in_real_tk(root):
+    app, store, _shown = _preview_app(root)
+    preview = app.window.preview
+    assert preview.role_headers[PRIMARY].cget("text") == "正面（主摄）"
+    assert preview.role_headers[SECONDARY].cget("text") == "侧面（侧摄）"
+    image = np.full((2, 3, 3), 7, dtype=np.uint8)
+    store.publish("raw", {PRIMARY: image, SECONDARY: image}, {})
+    app.ui.pump()
+    assert str(preview.labels[SECONDARY].cget("text")) == ""
+    app.session.live.state = "idle"
+    app.session.handle(SessionEvent("ended", 1, SessionOutcome("stopped", "已停止")))
+    assert "侧面（侧摄）" in str(preview.labels[SECONDARY].cget("text"))

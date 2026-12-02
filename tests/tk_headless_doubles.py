@@ -170,15 +170,16 @@ _PATCHABLE_TK_ATTRS = (
 _WATCHED_PARENT_PACKAGES = ("apps.tk", "apps.tk.controllers", "PIL")
 
 
-def _widget_factory(tcl_error: type[Exception] | None):
+def _widget_factory(tcl_error: type[Exception] | None) -> type[FakeWidget]:
     if tcl_error is None:
         return FakeWidget
 
-    def _build(*args: Any, **kwargs: Any) -> FakeWidget:
-        kwargs.setdefault("tcl_error", tcl_error)
-        return FakeWidget(*args, **kwargs)
+    class _BoundFakeWidget(FakeWidget):
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            kwargs.setdefault("tcl_error", tcl_error)
+            super().__init__(*args, **kwargs)
 
-    return _build
+    return _BoundFakeWidget
 
 
 def make_fake_tk(

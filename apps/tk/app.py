@@ -109,6 +109,7 @@ class DesktopApp:
         w.capture.connect(
             settings=self.open_settings,
             refresh=self.cameras.refresh,
+            swap=self.cameras.swap_cameras,
             start=s.start,
             stop=s.stop,
             camera_selected=self.cameras.primary_selected,

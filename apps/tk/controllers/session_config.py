@@ -58,16 +58,19 @@ class UiState:
     capture_size: tuple[int, int] = NORMAL.requirements.fmt.size
     capture_policy: str = NORMAL.requirements.fmt.policy  # 驱动给不出请求尺寸时的处理（D-6、D-17）
     camera_names: tuple[tuple[int, str], ...] = ()  # 按编号记下的设备名（V-3）
+    camera_device_ids: tuple[tuple[int, str], ...] = ()  # 按编号记下的规范化硬件标识
 
 
 def session_spec(state: UiState, source: str) -> CaptureSpec:
     width, height = state.capture_size
+    idx = int(source)
     return CaptureSpec(
-        int(source),
+        idx,
         int(width),
         int(height),
-        expected_name=dict(state.camera_names).get(int(source)),
+        expected_name=dict(state.camera_names).get(idx),
         policy=state.capture_policy,
+        device_id=dict(state.camera_device_ids).get(idx),
     )
 
 

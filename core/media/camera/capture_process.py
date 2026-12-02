@@ -2,9 +2,10 @@
 """``ProcessCamera``：每台摄像头一个 spawn 子进程执行原生 open/read/release，驱动卡死时可单独回收整个进程。
 
 子进程入口 ``_capture_worker`` 是模块顶层函数，参数都可 pickle，冻结 EXE 中由 ``freeze_support()`` 启动。
-打开时在子进程内复核设备名（V-3），``policy="require"`` 时驱动给不出请求尺寸即失败（D-6）。
+打开时在子进程内复核设备名与硬件标识（V-3），``policy="require"`` 时驱动给不出请求尺寸即失败（D-6）。
 采集时刻在子进程里 ``read()`` 返回后立即取（``capture_clock_ns``，跨进程可比），随帧元数据回传，不含管道往返与像素拷贝。
 """
+
 from __future__ import annotations
 
 import multiprocessing as mp
@@ -13,8 +14,8 @@ import time
 
 import numpy as np
 
-from core.foundation import diag
-from core.media.camera.devices import backend_candidates, device_name
+from core.foundation import diag, normalize_camera_device_id
+from core.media.camera.devices import backend_candidates, verify_camera_identity
 from core.media.camera.spec import DEFAULT_CAPTURE_SIZE
 from core.media.frames import capture_clock_ns, is_valid_bgr
 
@@ -27,18 +28,6 @@ def _read_frame(capture):
             return np.ascontiguousarray(frame)
         time.sleep(0.03)
     raise RuntimeError("连续读不到有效 BGR 画面，请检查设备连接后重试")
-
-
-def _check_device_name(index: int, expected_name: str | None) -> None:
-    """V-3：编号漂移（拔插、重启后顺序变化）时不静默打开另一台设备。"""
-    if not expected_name:
-        return
-    actual = device_name(index)
-    if actual is not None and actual.strip() != expected_name.strip():
-        raise RuntimeError(
-            f"摄像头 {index} 已不是所选设备（应为「{expected_name}」，实际为「{actual}」），"
-            "请刷新设备列表后重新选择"
-        )
 
 
 def _check_size(frame, width: int, height: int, policy: str) -> None:
@@ -74,16 +63,35 @@ def _open_native(index: int, width: int, height: int, policy: str = "prefer"):
     raise RuntimeError(f"摄像头 {index} 格式协商/首帧失败：{error}") from error
 
 
-def _capture_worker(connection, buffer, index, width, height, factory,
-                    expected_name=None, policy="prefer"):
+def _capture_worker(
+    connection,
+    buffer,
+    index,
+    width,
+    height,
+    factory,
+    expected_name=None,
+    policy="prefer",
+    expected_device_id=None,
+):
     capture = None
     phase = "open/first-frame"
     try:
         if factory is None:
-            _check_device_name(index, expected_name)
+            actual_name, actual_device_id = verify_camera_identity(
+                index,
+                expected_name=expected_name,
+                expected_device_id=expected_device_id,
+            )
             capture, first = _open_native(index, width, height, policy)
             first_ns = capture_clock_ns()
         else:
+            actual_name = (
+                expected_name.strip()
+                if isinstance(expected_name, str) and expected_name.strip()
+                else None
+            )
+            actual_device_id = normalize_camera_device_id(expected_device_id)
             capture = factory(index, width=width, height=height)
             first = _read_frame(capture)
             first_ns = capture_clock_ns()
@@ -91,8 +99,18 @@ def _capture_worker(connection, buffer, index, width, height, factory,
         storage = np.frombuffer(buffer, dtype=np.uint8)
         if first.size > storage.size:
             raise RuntimeError("设备返回的画面超过采集缓冲区，请降低摄像头分辨率")
-        connection.send(("ready", {3: first.shape[1], 4: first.shape[0],
-                                   5: float(capture.get(5) or 0.0)}))
+        connection.send(
+            (
+                "ready",
+                {
+                    3: first.shape[1],
+                    4: first.shape[0],
+                    5: float(capture.get(5) or 0.0),
+                    "device_name": actual_name,
+                    "device_id": actual_device_id,
+                },
+            )
+        )
         phase = "read"
         while True:
             command = connection.recv()
@@ -108,7 +126,7 @@ def _capture_worker(connection, buffer, index, width, height, factory,
             first = None
             if frame.size > storage.size:
                 raise RuntimeError("设备返回的画面超过采集缓冲区")
-            storage[:frame.size] = frame.reshape(-1)
+            storage[: frame.size] = frame.reshape(-1)
             connection.send(("frame", (frame.shape, captured_at_ns)))
     except (EOFError, BrokenPipeError):
         pass
@@ -128,10 +146,20 @@ def _capture_worker(connection, buffer, index, width, height, factory,
 class ProcessCamera:
     """只传递帧元数据；像素走固定共享内存，每次 read 返回独立连续数组。"""
 
-    def __init__(self, index: int, *, width: int = DEFAULT_CAPTURE_SIZE[0], height: int = DEFAULT_CAPTURE_SIZE[1],
-                 stop_event=None, startup_timeout: float = 12.0,
-                 read_timeout: float = 2.0, expected_name: str | None = None,
-                 policy: str = "prefer", _factory=None):
+    def __init__(
+        self,
+        index: int,
+        *,
+        width: int = DEFAULT_CAPTURE_SIZE[0],
+        height: int = DEFAULT_CAPTURE_SIZE[1],
+        stop_event=None,
+        startup_timeout: float = 12.0,
+        read_timeout: float = 2.0,
+        expected_name: str | None = None,
+        policy: str = "prefer",
+        expected_device_id: str | None = None,
+        _factory=None,
+    ):
         if index < 0 or width <= 0 or height <= 0:
             raise ValueError("摄像头编号和画面尺寸无效")
         self.index = index
@@ -144,18 +172,35 @@ class ProcessCamera:
         # ponytail: 单槽覆盖最高请求尺寸或 1080p；需要 4K 时按请求尺寸分配。
         self._buffer = context.RawArray("B", max(width * height, 1920 * 1080) * 3)
         self._connection, child = context.Pipe()
-        self._process = context.Process(target=_capture_worker,
-            args=(child, self._buffer, index, width, height, _factory, expected_name, policy),
-            name=f"camera-{index}", daemon=True)
+        self._process = context.Process(
+            target=_capture_worker,
+            args=(
+                child,
+                self._buffer,
+                index,
+                width,
+                height,
+                _factory,
+                expected_name,
+                policy,
+                expected_device_id,
+            ),
+            name=f"camera-{index}",
+            daemon=True,
+        )
         try:
             self._process.start()
             child.close()
             kind, self._properties = self._receive(startup_timeout, stop_event)
             if kind != "ready":
                 raise RuntimeError("摄像头启动响应无效")
-            diag.event("camera.open", device=index, requested=f"{width}x{height}",
-                       actual=f"{self._properties[3]}x{self._properties[4]}@{self._properties[5]}",
-                       policy=policy)
+            diag.event(
+                "camera.open",
+                device=index,
+                requested=f"{width}x{height}",
+                actual=f"{self._properties[3]}x{self._properties[4]}@{self._properties[5]}",
+                policy=policy,
+            )
         except BaseException:
             self.release()
             raise
@@ -187,6 +232,15 @@ class ProcessCamera:
     def get(self, prop):
         return self._properties.get(prop, 0.0)
 
+    @property
+    def device_name(self) -> str | None:
+        value = self._properties.get("device_name")
+        return value if isinstance(value, str) and value.strip() else None
+
+    @property
+    def device_id(self) -> str | None:
+        return normalize_camera_device_id(self._properties.get("device_id"))
+
     def read(self):
         ok, frame, _ = self.read_with_time()
         return ok, frame
@@ -207,8 +261,11 @@ class ProcessCamera:
                 height, width, _ = shape
                 if min(height, width) <= 0 or height * width * 3 > len(self._buffer):
                     raise RuntimeError("摄像头返回了无效帧尺寸")
-                frame = np.frombuffer(self._buffer, dtype=np.uint8,
-                                      count=height * width * 3).reshape(shape).copy()
+                frame = (
+                    np.frombuffer(self._buffer, dtype=np.uint8, count=height * width * 3)
+                    .reshape(shape)
+                    .copy()
+                )
                 self._properties.update({3: width, 4: height})
                 return True, frame, int(captured_at_ns)
             except BaseException:

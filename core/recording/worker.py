@@ -29,10 +29,12 @@ import math
 import threading
 import time
 from collections import deque
+from collections.abc import Mapping
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Callable, Protocol
 
+from core.foundation import normalize_camera_device_id
 from core.foundation.tasks import CancelToken, TaskGroup
 from core.foundation.timing import ms_summary
 from core.media import (
@@ -107,6 +109,25 @@ class _Command:
     result: ViewResult | None = None
 
 
+def _normalize_camera_meta(meta: Mapping[str, Any] | None) -> dict[str, Any]:
+    """规范化 ``capture.json`` 中单路的摄像头身份元数据，缺项统一写 ``None``。"""
+    if not isinstance(meta, Mapping):
+        return {"index": None, "device_name": None, "device_id": None}
+    raw_idx = meta.get("index")
+    index = (
+        int(raw_idx)
+        if isinstance(raw_idx, int) and not isinstance(raw_idx, bool) and raw_idx >= 0
+        else None
+    )
+    raw_name = meta.get("device_name")
+    name = raw_name.strip() if isinstance(raw_name, str) and raw_name.strip() else None
+    return {
+        "index": index,
+        "device_name": name,
+        "device_id": normalize_camera_device_id(meta.get("device_id")),
+    }
+
+
 class ViewWorker:
     """一路的录像线程；``start``/``pause``/``resume``/``request_stop`` 不等待，``wait_stop``/``stop`` 等这一段写完（最多 ``STOP_WAIT_S``）。"""
 
@@ -120,12 +141,14 @@ class ViewWorker:
         tasks: TaskGroup,
         writer_factory: ViewWriterFactory | None = None,
         capacity: int = QUEUE_CAPACITY,
+        camera_meta: Mapping[str, Any] | None = None,
     ) -> None:
         self.view = view
         self.role = role
         self._feed = feed
         self._fps = float(fps)
         self._capacity = int(capacity)
+        self._camera_meta = _normalize_camera_meta(camera_meta)
         self._writer_factory = writer_factory or _default_view_writer
         self._controller = RecordingController(
             writer_factory=_no_lazy_writer, path_provider=self._target_path
@@ -364,6 +387,9 @@ class ViewWorker:
         extra = {
             "role": self.role,
             "rotation": self._rotation,
+            "index": self._camera_meta["index"],
+            "device_name": self._camera_meta["device_name"],
+            "device_id": self._camera_meta["device_id"],
             "queue": {"capacity": self._capacity, "peak": self._queue.peak, "overflows": overflows},
             "frame_clock": self._clock.stats.as_dict(),
             "writer": self._writer_summary(),
