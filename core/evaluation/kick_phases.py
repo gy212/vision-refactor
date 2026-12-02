@@ -21,6 +21,7 @@ _EXPECTED_REPETITIONS = 2
 _PAD_CONTEXT_S = 1.5
 _PAD_POST_SETTLE_S = 0.15
 _PAD_ONSET_MIN_DISP = 0.15
+_PAD_ONSET_CLIMB_MAX = 0.05
 _PAD_ONSET_PLATEAU_S = 0.10
 _PAD_ONSET_PLATEAU_DELTA = 0.025
 _PAD_ONSET_PLATEAU_PTP = 0.04
@@ -85,6 +86,38 @@ def _pre_pad_plateau_onset(
     return None
 
 
+def _filter_pre_pad_stable(
+    pre_stable: list[np.ndarray],
+    rx: np.ndarray,
+    lo: int,
+    hi: int,
+    peak_val: float,
+) -> list[np.ndarray]:
+    """按时间重叠将垫步前稳定窗聚为连续段，过滤相对段基线已明显前移的攀升窗。"""
+    filtered: list[np.ndarray] = []
+    cur_end: int | None = None
+    grp_base: float | None = None
+    for ix in pre_stable:
+        if cur_end is None or int(ix[0]) > cur_end:
+            cur_end = int(ix[-1])
+            grp_base = None
+        else:
+            cur_end = max(cur_end, int(ix[-1]))
+        sub = ix[(ix >= lo) & (ix < hi)] - lo
+        if sub.size == 0:
+            continue
+        vals = rx[sub]
+        fin_vals = vals[np.isfinite(vals)]
+        if not fin_vals.size:
+            continue
+        med_val = float(np.median(fin_vals))
+        if grp_base is None:
+            grp_base = med_val
+        if peak_val - med_val >= _PAD_ONSET_MIN_DISP and med_val <= grp_base + _PAD_ONSET_CLIMB_MAX:
+            filtered.append(ix)
+    return filtered
+
+
 def _detect_pad_onset_time(
     series: dict,
     stance: str,
@@ -94,9 +127,10 @@ def _detect_pad_onset_time(
 ) -> float | None:
     """在首次起脚前回看区间内复用公共前推序列定位实质垫步起动时刻，排除进框走动并避开垫步后停顿。"""
     first_start_t = float(times[first_start_idx])
-    pre_stable = [
-        ix for ix in motion_in.stable if len(ix) > 0 and float(times[ix[-1]]) < first_start_t
-    ]
+    pre_stable = sorted(
+        (ix for ix in motion_in.stable if len(ix) > 0 and float(times[ix[-1]]) < first_start_t),
+        key=lambda ix: (int(ix[0]), int(ix[-1])),
+    )
     if not pre_stable:
         return None
     first_stable_start = int(pre_stable[0][0])
@@ -121,15 +155,13 @@ def _detect_pad_onset_time(
         peak_pos = int(np.argmax(rx[fin]))
     peak_val = float(rx[fin[peak_pos]])
     plateau_onset = _pre_pad_plateau_onset(rx, fin, prog.times, peak_pos, peak_val, lo)
-    pre_pad_stable: list[np.ndarray] = []
-    for ix in pre_stable:
-        sub = ix[(ix >= lo) & (ix < hi)] - lo
-        if sub.size == 0:
-            continue
-        vals = rx[sub]
-        fin_vals = vals[np.isfinite(vals)]
-        if fin_vals.size and peak_val - float(np.median(fin_vals)) >= _PAD_ONSET_MIN_DISP:
-            pre_pad_stable.append(ix)
+    pre_pad_stable = _filter_pre_pad_stable(pre_stable, rx, lo, hi, peak_val)
+    if (
+        plateau_onset is not None
+        and plateau_onset > first_stable_end
+        and not any(int(ix[0]) >= plateau_onset for ix in pre_pad_stable)
+    ):
+        return float(times[plateau_onset])
     if pre_pad_stable:
         last_win = max(pre_pad_stable, key=lambda ix: int(ix[-1]))
         stable_onset = min(first_start_idx, int(last_win[-1]) + 1)
@@ -140,8 +172,6 @@ def _detect_pad_onset_time(
         ):
             return float(times[plateau_onset])
         return float(times[stable_onset])
-    if plateau_onset is not None and plateau_onset > first_stable_end:
-        return float(times[plateau_onset])
     fallback_idx = lo + int(fin[0])
     if fallback_idx > first_stable_end:
         return float(times[fallback_idx])
