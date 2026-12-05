@@ -10,7 +10,7 @@ import numpy as np
 from core.evaluation.body_sides import facing_direction
 from core.evaluation.measures.arms import segment_lengths
 from core.evaluation.measures.torso import chain_torso, shoulder_width
-from core.evaluation.paired_torso import FRONTAL_PROJECTION_RATIO
+from core.evaluation.paired_torso import STEP_SIDE_VIEW_PROJECTION_RATIO
 from core.pose.landmarks import (
     L_FOOT_INDEX,
     L_HEEL,
@@ -418,7 +418,7 @@ def measure_step_feet_together(
     ratios, observed = paired_torso
     obs = observed[indices]
     ratio = ratios[indices]
-    side_facing = obs & np.isfinite(ratio) & (ratio <= FRONTAL_PROJECTION_RATIO)
+    side_facing = obs & np.isfinite(ratio) & (ratio <= STEP_SIDE_VIEW_PROJECTION_RATIO)
     side_sh = shoulder_width(lm)
     heel_dx = np.abs(lm[:, L_HEEL, 0] - lm[:, R_HEEL, 0])
     feet_ratio = heel_dx / np.maximum(side_sh, 1e-4)

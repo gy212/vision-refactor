@@ -180,18 +180,18 @@ def test_paired_measurement_declares_its_reference_view_separately_from_display_
 
 def test_shared_height_retains_the_two_existing_elbow_thresholds():
     lm = np.repeat(_base_pose()[None], 3, axis=0).astype(float)
-    lm[:, 13, 1] = lm[:, 11, 1] + np.array([-0.06, 0, 0.06])
+    lm[:, 13, 1] = lm[:, 11, 1] + np.array([-0.06, 0.045, 0.06])
     mask = np.ones(lm.shape[:2], bool)
     cfg = FeedbackConfig()
     ctx = RuleContext(view="side", action="step_straight_combo", stance="left", params=cfg)
     guard_bad, guard_valid, guard_details = measure_guard_elbow("front", lm, mask, ctx)
     teacher_bad, teacher_valid, teacher_details = measure_punch_preelbow("front", lm, mask, ctx)
-    np.testing.assert_allclose(guard_details["肘高于肩"][0], [0.2, 0, -0.2], atol=1e-7)
+    np.testing.assert_allclose(guard_details["肘高于肩"][0], [0.2, -0.15, -0.2], atol=1e-7)
     np.testing.assert_array_equal(
         guard_details["肘高于肩"][0], teacher_details["起动前肘高于肩"][0]
     )
-    assert guard_bad.tolist() == [True, False, False]
-    assert teacher_bad.tolist() == [True, True, False]
+    assert guard_bad.tolist() == [True, True, False]
+    assert teacher_bad.tolist() == [True, False, False]
     assert guard_valid.all() and teacher_valid.all()
 
 

@@ -7,7 +7,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Iterable, Sequence
 from contextlib import nullcontext
-from dataclasses import replace
+from dataclasses import asdict, replace
 from pathlib import Path
 from threading import Event
 from typing import Any
@@ -23,6 +23,7 @@ from core.evaluation.scoring.exam_config import (
     ExamScoringConfig,
     check_pair,
     check_template,
+    exam_rule_config_from_snapshot,
     usable_pools,
     usable_template,
     validate_exam_scoring_config,
@@ -52,6 +53,7 @@ from core.evaluation.scoring.exam_windows import (
     prepare_multi_action_pools,
     slice_raw_for_action,
 )
+from core.foundation.jsonable import to_jsonable
 from core.foundation.tasks import Cancelled, from_stopped
 from core.pose.extract import FORMAL, formal_engine, pose_cache
 from core.pose.pair_extract import ParallelFlag, extract_pose_pair
@@ -475,7 +477,13 @@ def score_exam(
     if exam_config.scoring_mode == "template_only":
         rule_cfg, rule_error = None, ""
     else:
-        rule_cfg, rule_error = _load_rule_cfg_for_exam(strict=True)
+        if exam_config.rule_config is not None:
+            rule_cfg, rule_error = (
+                exam_rule_config_from_snapshot(exam_config.rule_config),
+                "",
+            )
+        else:
+            rule_cfg, rule_error = _load_rule_cfg_for_exam(strict=True)
         if rule_cfg is not None:
             rule_cfg = replace(rule_cfg, pose_variant=POSE_VARIANT)
     front_items, side_items = collect_exam_template_items(exam_config)
@@ -508,6 +516,13 @@ def score_exam(
         rule_deductions=exam_config.rule_deductions,
         stance=exam_config.stance,
     )
+    if exam_config.scoring_mode != "template_only" and rule_cfg is not None:
+        snapshot = (
+            dict(exam_config.rule_config)
+            if exam_config.rule_config is not None
+            else asdict(rule_cfg)
+        )
+        exam_scoring["rule_config"] = to_jsonable(snapshot)
     return ExamPoolResult(
         front_score,
         side_score,

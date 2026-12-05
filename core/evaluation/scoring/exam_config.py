@@ -4,7 +4,7 @@
 from __future__ import annotations
 
 from collections.abc import Iterable, Mapping
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 import math
 from pathlib import Path
 from typing import Any, Literal
@@ -12,8 +12,13 @@ from typing import Any, Literal
 import numpy as np
 
 from core.evaluation.action_catalog import ACTIONS, STANCES
-from core.evaluation.rules.sanda_v5 import select_practice_checks
+from core.evaluation.rules.sanda_v5 import (
+    FeedbackConfig,
+    load_feedback_config,
+    select_practice_checks,
+)
 from core.evaluation.templates import EXAM_POOL, TemplateError, TemplateStore, load_template
+from core.foundation.jsonable import to_jsonable
 from core.foundation.prefs import (
     EXAM_ACTIONS,
     EXAM_ACTION_TEMPLATES,
@@ -181,9 +186,60 @@ def _coerce_disabled(raw: Any) -> tuple[str, ...]:
     return tuple(dict.fromkeys(cleaned))
 
 
+def _plain_json_value(value: Any) -> Any:
+    if isinstance(value, Mapping):
+        return {str(k): _plain_json_value(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_plain_json_value(v) for v in value]
+    return to_jsonable(value)
+
+
+def _coerce_rule_config(raw: Any) -> dict[str, Any] | None:
+    if raw is None:
+        return None
+    if not isinstance(raw, Mapping):
+        raise TypeError(f"rule_config 必须为 Mapping 或 None，实际 {type(raw).__name__}")
+    return _plain_json_value(raw)
+
+
+def _has_bool_value(value: Any) -> bool:
+    if isinstance(value, (bool, np.bool_)):
+        return True
+    if isinstance(value, Mapping):
+        return any(_has_bool_value(v) for v in value.values())
+    if isinstance(value, (list, tuple)):
+        return any(_has_bool_value(v) for v in value)
+    return False
+
+
+def exam_rule_config_from_snapshot(snapshot: Mapping[str, Any]) -> FeedbackConfig:
+    """将可序列化规则阈值字典恢复为 ``FeedbackConfig``；字段或约束非法时抛出 ``ValueError``。"""
+    if not isinstance(snapshot, Mapping):
+        raise ValueError("规则配置快照必须为映射对象")
+    plain = _plain_json_value(snapshot)
+    if _has_bool_value(plain):
+        raise ValueError("规则配置快照包含无效布尔值")
+    try:
+        return FeedbackConfig(**plain)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"规则配置快照无效：{exc}") from exc
+
+
+def freeze_exam_rule_config(
+    cfg: ExamScoringConfig, rule_cfg: FeedbackConfig | None = None
+) -> ExamScoringConfig:
+    """在非纯模板模式下冻结生效规则阈值快照到 ``ExamScoringConfig.rule_config``；已有快照时原样返回。"""
+    if cfg.scoring_mode == "template_only" or cfg.rule_config is not None:
+        return cfg
+    if rule_cfg is not None and not isinstance(rule_cfg, FeedbackConfig):
+        raise TypeError(f"rule_cfg 必须为 FeedbackConfig 或 None，实际 {type(rule_cfg).__name__}")
+    resolved = load_feedback_config() if rule_cfg is None else rule_cfg
+    return replace(cfg, rule_config=_plain_json_value(asdict(resolved)))
+
+
 @dataclass(frozen=True)
 class ExamScoringConfig:
-    """考试评分配置：动作序列、左右式、计分模式、权重、扣分值、共享禁用检查项与模板绑定。"""
+    """考试评分配置：动作序列、左右式、计分模式、权重、扣分值、共享禁用检查项、模板绑定与规则快照。"""
 
     actions: tuple[str, ...] = ()
     stance: str = "left"
@@ -194,6 +250,7 @@ class ExamScoringConfig:
     rule_deductions: Mapping[str, float] = field(default_factory=dict)
     disabled_checks: tuple[str, ...] = ()
     templates: Mapping[str, ActionTemplateBinding] = field(default_factory=dict)
+    rule_config: Mapping[str, Any] | None = None
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "actions", _coerce_actions(self.actions))
@@ -206,6 +263,7 @@ class ExamScoringConfig:
         object.__setattr__(self, "rule_deductions", dict(self.rule_deductions or {}))
         object.__setattr__(self, "disabled_checks", _coerce_disabled(self.disabled_checks))
         object.__setattr__(self, "templates", _coerce_templates(self.templates))
+        object.__setattr__(self, "rule_config", _coerce_rule_config(self.rule_config))
 
 
 def _is_valid_deduction(value: Any) -> bool:
@@ -274,6 +332,11 @@ def validate_exam_scoring_config(cfg: ExamScoringConfig) -> list[str]:
                 select_practice_checks(act, cfg.stance, disabled_checks=cfg.disabled_checks)
             except ValueError:
                 errors.append(f"动作「{ACTIONS[act]}」至少需要保留 1 个开启的检查项")
+    if cfg.scoring_mode != "template_only" and cfg.rule_config is not None:
+        try:
+            exam_rule_config_from_snapshot(cfg.rule_config)
+        except ValueError as exc:
+            errors.append(str(exc))
     return errors
 
 

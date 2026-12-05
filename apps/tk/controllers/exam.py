@@ -12,6 +12,7 @@ from pathlib import Path
 import time
 from typing import Any
 
+from core.evaluation import exam_config as exam_cfg_mod
 from core.foundation import EXAM_ROI, EXAM_ROSTER_PATH, PreferenceStore
 from core.workflows import (
     IDLE_PHASES,
@@ -237,6 +238,10 @@ class ExamController:
     def _commit_and_launch(self, run_id: str, exam_config: Any) -> None:
         if self.can_resume_session() and self.session.phase == "aborted":
             self.session.phase = "ready"
+        if (
+            self.scorebook is None or not getattr(self.scorebook, "exam_config", None)
+        ) and exam_config is not None:
+            exam_config = exam_cfg_mod.freeze_exam_rule_config(exam_config)
         self.exam_config = exam_config
         self._set_host_scoring_config(exam_config)
         self.scorebook, self.run_dir, resolved_id = snap.ensure_exam_scorebook(
@@ -249,7 +254,14 @@ class ExamController:
         )
         self._index_rows()
         self.host.set_exam_mode(True)
-        self.dispatch(self.session.handle("start_exam", now=time.monotonic(), run_id=resolved_id))
+        self.dispatch(
+            self.session.handle(
+                "start_exam",
+                now=time.monotonic(),
+                run_id=resolved_id,
+                exam_config=exam_config,
+            )
+        )
         self.refresh_rows()
         self.persist_session(force=True)
 

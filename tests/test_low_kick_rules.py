@@ -48,7 +48,6 @@ from core.evaluation.measures.kicks import (  # noqa: E402
 from core.evaluation.measures.posture import measure_body_lean  # noqa: E402
 from core.evaluation.rule_checks import ACTION_BY_NAME  # noqa: E402
 from core.evaluation.rules.kick_rules import kick_landmarks  # noqa: E402
-from core.evaluation.rules.rule_descriptions import KICK_PARAMS  # noqa: E402
 from core.evaluation.rules.sanda_v5 import build_checks  # noqa: E402
 from core.evaluation.scoring import exam_pool  # noqa: E402
 from core.pose.landmarks import (  # noqa: E402
@@ -796,28 +795,50 @@ def test_coderabbit_pr66_review_regressions():
     sparse_checks = [c for c in res_sp["checks"] if c["id"] in sparse_ids]
     assert len(sparse_checks) == 4 and all(c["status"] == "unable" for c in sparse_checks)
 
-    # CR-6：自定义踢腿参数不能绕过已标定参数，且 parameterOverrides 篡改时剥夺 enabled 资格
+    # 默认配置下前低鞭腿护肘后拉保持原判；放宽 kick_guard_back_side=1.0 实时生效且不影响拳法 guard_back
     lm_f_k, mf_k = _make_kick_sequence(stance="left", view="front", n_kicks=2)
     lm_s_k, ms_k = _make_kick_sequence(stance="left", view="side", n_kicks=2)
-    # 设后护手肘后退 0.50*torso：大于已标定 0.32，小于被调松的 1.0
+    # 设后护手肘后退 0.50*torso：大于默认 0.32，小于放宽后的 1.0
     for f0 in (39, 99):
         lm_s_k[f0 : f0 + 23, 14, 0] = 0.35
-    res_custom = evaluate_series(
+    kick_views = {
+        "front": series_from_raw(lm_f_k, mf_k),
+        "side": series_from_raw(lm_s_k, ms_k),
+    }
+    res_default_k = evaluate_series(
         "step_front_low_kick",
         "left",
-        {
-            "front": series_from_raw(lm_f_k, mf_k),
-            "side": series_from_raw(lm_s_k, ms_k),
-        },
-        FeedbackConfig(pose_variant="heavy", kick_guard_back_side=1.0),
+        kick_views,
+        FeedbackConfig(pose_variant="heavy"),
     )
+    gb_default = next(
+        c for c in res_default_k["checks"] if c["id"] == "front_low_kick:finish:rear:guard_back"
+    )
+    assert gb_default["status"] == "candidate"
+
+    custom_cfg = FeedbackConfig(pose_variant="heavy", kick_guard_back_side=1.0)
+    res_custom = evaluate_series("step_front_low_kick", "left", kick_views, custom_cfg)
     gb_chk = next(
         c for c in res_custom["checks"] if c["id"] == "front_low_kick:finish:rear:guard_back"
     )
-    assert gb_chk["status"] == "candidate"
-    assert gb_chk["parameterOverrides"]["kick_guard_back_side"] == pytest.approx(
-        KICK_PARAMS["kick_guard_back_side"]
+    assert gb_chk["status"] == "not_observed"
+
+    lm_f_h, mf_h = _make_hook_sequence(action="hook_combo", view="front")
+    lm_s_h, ms_h = _make_hook_sequence(action="hook_combo", view="side")
+    lm_s_h[35:56, 14, 0] = 0.38  # 前摆拳期间后侧护肘退到肩后 ~0.29*torso（>拳法 guard_back=0.18）
+    res_hook_custom = evaluate_series(
+        "hook_combo",
+        "left",
+        {
+            "front": series_from_raw(lm_f_h, mf_h),
+            "side": series_from_raw(lm_s_h, ms_h),
+        },
+        custom_cfg,
     )
+    hook_gb = next(
+        c for c in res_hook_custom["checks"] if c["id"] == "front_hook:finish:rear:guard_back"
+    )
+    assert hook_gb["status"] == "candidate"
 
 
 def _make_hook_sequence(

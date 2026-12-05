@@ -1,7 +1,8 @@
 # -*- coding: utf-8 -*-
-"""设置窗口的布局：当前模型汇总、MediaPipe 模型逐行状态与下载按钮、下载进度与状态区。
+"""设置窗口的双标签页布局：MediaPipe「模型管理」页签与动作规则「规则参数」微调页签。
 
-本期只提供 MediaPipe 模型下载；状态文字与下载任务在 ``SettingsController``。
+模型状态与下载任务在 ``SettingsController``；48 项规则阈值草稿、校验与差量落盘在
+``RuleThresholdsController`` / ``RuleThresholdsTab``。
 """
 
 from __future__ import annotations
@@ -13,16 +14,20 @@ from typing import Any
 from core.foundation import models_dir
 from core.pose import MEDIAPIPE_MODELS, ModelSpec, is_installed
 
+from apps.tk.controllers.rule_thresholds import RuleThresholdsController
 from apps.tk.controllers.settings import (
     SettingsController,
     active_model_keys,
     current_summary,
     model_state,
 )
+from apps.tk.views.rule_thresholds_tab import RuleThresholdsTab
 from apps.tk.views.widgets import focus_window, guarded_post, window_exists
 
 
 class SettingsDialog:
+    """应用设置弹窗：承载「模型管理」与「规则参数」两个标签页并处理关闭前保存确认。"""
+
     def __init__(
         self,
         parent: Tk,
@@ -30,11 +35,15 @@ class SettingsDialog:
         *,
         current_pose: str = "full",
         hands_enabled: bool = False,
+        rule_controller: RuleThresholdsController | None = None,
     ) -> None:
+        resolved_rule_ctrl = (
+            RuleThresholdsController() if rule_controller is None else rule_controller
+        )
         self._win = Toplevel(parent)
         self._win.title("设置")
-        self._win.geometry("560x560")
-        self._win.minsize(520, 500)
+        self._win.geometry("780x660")
+        self._win.minsize(680, 560)
 
         # 主界面当前选择：用于在模型列表中标注「当前使用」并在顶部汇总展示。
         self._current_pose = (current_pose or "full").strip().lower()
@@ -51,8 +60,27 @@ class SettingsDialog:
         self.controller = SettingsController(self, guarded_post(self._win, post))
         outer = ttk.Frame(self._win, padding=12)
         outer.pack(fill="both", expand=True)
-        self._build_models(outer)
-        self._build_status(outer)
+
+        self.notebook = ttk.Notebook(outer)
+        self.notebook.pack(fill="both", expand=True)
+
+        self.models_tab = ttk.Frame(self.notebook, padding=10)
+        self._build_models(self.models_tab)
+        self._build_status(self.models_tab)
+        self.notebook.add(self.models_tab, text="模型管理")
+
+        self.rule_thresholds_tab = RuleThresholdsTab(
+            self.notebook,
+            dialog_parent=self._win,
+            controller=resolved_rule_ctrl,
+        )
+        self.notebook.add(self.rule_thresholds_tab.frame, text="规则参数")
+
+        footer = ttk.Frame(outer)
+        footer.pack(fill="x", pady=(8, 0))
+        self.close_btn = ttk.Button(footer, text="关闭", width=10, command=self.request_close)
+        self.close_btn.pack(side="right")
+
         self.refresh_states()
         self._win.protocol("WM_DELETE_WINDOW", self._on_close)
 
@@ -62,16 +90,21 @@ class SettingsDialog:
     def focus(self) -> None:
         focus_window(self._win)
 
+    def select_rules_tab(self) -> None:
+        """将当前展示的页签切换为「规则参数」。"""
+        if self.is_open():
+            self.notebook.select(self.rule_thresholds_tab.frame)
+
     def _build_models(self, outer: ttk.Frame) -> None:
         current_frame = ttk.Labelframe(outer, text="当前模型", padding=10)
         current_frame.pack(fill="x")
-        ttk.Label(current_frame, textvariable=self.current_model_var, wraplength=510).pack(
+        ttk.Label(current_frame, textvariable=self.current_model_var, wraplength=680).pack(
             anchor="w"
         )
 
         mp_frame = ttk.Labelframe(outer, text="MediaPipe 模型", padding=10)
         mp_frame.pack(fill="x", pady=(12, 0))
-        ttk.Label(mp_frame, text="模型目录：" + str(models_dir()), wraplength=500).pack(
+        ttk.Label(mp_frame, text="模型目录：" + str(models_dir()), wraplength=680).pack(
             anchor="w", pady=(0, 8)
         )
         for spec in MEDIAPIPE_MODELS:
@@ -101,19 +134,19 @@ class SettingsDialog:
     def _build_status(self, outer: ttk.Frame) -> None:
         status_frame = ttk.Labelframe(outer, text="状态", padding=10)
         status_frame.pack(fill="both", expand=True, pady=(12, 0))
-        ttk.Label(status_frame, textvariable=self.status_var, wraplength=510).pack(anchor="w")
+        ttk.Label(status_frame, textvariable=self.status_var, wraplength=680).pack(anchor="w")
         self.progress_bar = ttk.Progressbar(
             status_frame, orient="horizontal", mode="determinate", maximum=100.0
         )
         self.progress_bar.pack(fill="x", pady=(8, 0))
-        ttk.Label(status_frame, textvariable=self.progress_text_var, wraplength=510).pack(
+        ttk.Label(status_frame, textvariable=self.progress_text_var, wraplength=680).pack(
             anchor="w", pady=(4, 0)
         )
         ttk.Label(
             status_frame,
             text="说明：模型从 Google 官方源下载。若长时间无进度或失败，通常是网络无法访问"
             " storage.googleapis.com，请自行配置代理后重试。",
-            wraplength=510,
+            wraplength=680,
             foreground="#666",
         ).pack(anchor="w", pady=(10, 0))
 
@@ -128,10 +161,36 @@ class SettingsDialog:
             return
         self.controller.download(missing)
 
-    def _on_close(self) -> None:
+    def request_close(self) -> bool:
+        """关闭前检查规则参数是否有未保存更改，返回是否已完成关闭。"""
+        if not self.is_open():
+            self.controller.close()
+            return True
+        if self.rule_thresholds_tab.is_dirty():
+            choice = messagebox.askyesnocancel(
+                "未保存的更改",
+                "规则参数有未保存的修改，是否先保存再关闭？",
+                parent=self._win,
+            )
+            if not self.is_open():
+                self.controller.close()
+                return True
+            if choice is None:
+                return False
+            if choice:
+                if not self.rule_thresholds_tab.save():
+                    if self.is_open():
+                        self.select_rules_tab()
+                    return False
+            else:
+                self.rule_thresholds_tab.discard_changes()
         self.controller.close()
         if self.is_open():
             self._win.destroy()
+        return True
+
+    def _on_close(self) -> None:
+        self.request_close()
 
     # ------------------------------------------------------------------ SettingsView
     def refresh_states(self) -> None:

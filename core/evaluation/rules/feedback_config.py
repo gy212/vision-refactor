@@ -1,14 +1,35 @@
-"""练习评估参数的读取与外部配置校验。"""
+"""练习评估参数的读取、48项判定阈值差量持久化与外部配置校验。"""
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import asdict, dataclass, field
 import json
 import math
+from pathlib import Path
+from typing import Any
 
 from core.evaluation.rules.rule_descriptions import PARAMS, RULES
+from core.evaluation.rules.threshold_catalog import (
+    RULE_THRESHOLD_SPECS,
+    customized_rule_thresholds,
+    validate_rule_threshold_values,
+)
 from core.evaluation.view_weights import check_front_weights
+from core.foundation.atomic_io import atomic_write_json
 from core.foundation.paths import repo_root
+
+_NON_POSITIVE_ALLOWED = frozenset(
+    {
+        "front_weights",
+        "pose_variant",
+        "sample_fps",
+        "elbow_raise",
+        "punch_elbow_raise",
+    }
+)
+_THRESHOLD_KEYS = frozenset(spec.key for spec in RULE_THRESHOLD_SPECS)
+_CLOSE_TOL = 1e-9
 
 
 def default_front_weights() -> dict:
@@ -45,7 +66,7 @@ def default_front_weights() -> dict:
 
 @dataclass(frozen=True)
 class FeedbackConfig:
-    """工程初始阈值，保留标定入口；除肘角范围外不冒充教师确认的标准。"""
+    """工程与动作规则配置，支持 48 项纯判定阈值通过 ``feedback_config.json`` 差量覆盖。"""
 
     sample_fps: float = 0.0  # 0=原帧率逐帧，不主动抽帧
     max_edge: int = 1920
@@ -56,9 +77,9 @@ class FeedbackConfig:
     motion_distance: float = 0.25  # 相对躯干长度
     guard_drop: float = 0.25
     guard_back: float = 0.18
-    shoulder_height: float = 0.20
+    shoulder_height: float = 0.17  # 后手直拳齐肩高度差上限（与摆拳分列）
     elbow_raise: float = (
-        0.10  # 肘高于肩超过该值（躯干长度）即算抬肘；负值表示肘低于肩不足该距离即算抬肘
+        -0.18  # 肘高于肩超过该值（躯干长度）即算抬肘；负值表示肘低于肩不足该距离即算抬肘
     )
     torso_front_ratio: float = 0.75
     foot_angle: float = 145.0
@@ -70,7 +91,7 @@ class FeedbackConfig:
     return_distance: float = 0.15
     max_gap_seconds: float = 0.10
     finish_window_seconds: float = 0.05
-    fist_height: float = 0.08  # 拳峰与鼻尖纵向差上限（躯干长度，原正式规则，暂定）
+    fist_height: float = 0.08  # 仅兼容旧配置；拳肩齐平已改用 shoulder_height / hook_shoulder_height
     stance_width_min: float = PARAMS["stance_width_min"]  # 较窄脚间距/较完整肩宽下限
     stance_width_max: float = PARAMS["stance_width_max"]  # 较窄脚间距/较完整肩宽上限
     punch_elbow: float = PARAMS["punch_elbow"]  # 每次直拳最伸展时的肘角下限（度）
@@ -100,6 +121,7 @@ class FeedbackConfig:
     kick_guard_back_front: float = 0.18  # 原地后低鞭腿护肘后拉阈值（正面，躯干长度）
     kick_guard_elbow_flare: float = 45.0  # 踢腿护手开肘大臂与躯干夹角锁定上限（正面，度）
     kick_guard_jaw_dist: float = 0.34  # 原地后低鞭腿前手护颚腕口距上限（正面，躯干长度）
+    hook_shoulder_height: float = 0.20  # 摆拳齐肩高度差上限（上身长）
     hook_bend_tight_ratio: float = 0.50  # 摆拳打到瞬间腕在肘后小臂投影/大臂长上限（防弯太紧）
     hook_bend_straight_ratio: float = (
         0.70  # 摆拳打到瞬间腕在肘前小臂投影/大臂长上限（防直臂甩大臂）
@@ -115,35 +137,48 @@ class FeedbackConfig:
     step_follow_min_disp: float = 0.25  # 上步组合后脚向前跟步位移下限（躯干长度）
     step_overtake_max: float = 0.02  # 上步组合跟步后脚越过前脚上限（躯干长度）
     front_weights: dict = field(default_factory=default_front_weights)
-    stance_elbow_min: float = 90.0  # 公共实战式与直拳容错由 PARAMS 覆盖
-    stance_knee_max: float = 170.0
-    punch_level_deviation: float = 5.0
+    stance_elbow_min: float = 80.0
+    stance_elbow_max: float = 135.0
+    stance_rear_guard_max: float = 0.50
+    stance_knee_max: float = 179.0
+    stance_torso_frontal_ratio: float = math.sqrt(3.0)
+    punch_level_deviation: float = 15.0
 
-    def __post_init__(self):
-        if any(
-            not math.isfinite(v) or v <= 0
-            for k, v in asdict(self).items()
-            if k
-            not in {
-                "front_weights",
-                "pose_variant",
-                "sample_fps",
-                "elbow_raise",
-                "punch_elbow_raise",
-            }
+    def __post_init__(self) -> None:
+        for k, v in asdict(self).items():
+            if k in _NON_POSITIVE_ALLOWED:
+                continue
+            if (
+                isinstance(v, bool)
+                or not isinstance(v, (int, float))
+                or not math.isfinite(v)
+                or v <= 0
+            ):
+                raise ValueError("规则参数必须是有限正数")
+        if (
+            isinstance(self.elbow_raise, bool)
+            or not isinstance(self.elbow_raise, (int, float))
+            or not math.isfinite(self.elbow_raise)
+            or not -1 < self.elbow_raise < 1
         ):
-            raise ValueError("规则参数必须是有限正数")
-        if not math.isfinite(self.elbow_raise) or not -1 < self.elbow_raise < 1:
             raise ValueError(
                 "抬肘阈值必须在-1～1倍躯干长之间（负值表示肘低于肩不足该距离即算抬肘）"
             )
-        if not math.isfinite(self.punch_elbow_raise) or not -1 < self.punch_elbow_raise < 1:
+        if (
+            isinstance(self.punch_elbow_raise, bool)
+            or not isinstance(self.punch_elbow_raise, (int, float))
+            or not math.isfinite(self.punch_elbow_raise)
+            or not -1 < self.punch_elbow_raise < 1
+        ):
             raise ValueError("出拳前抬肘阈值必须在-1～1倍躯干长之间")
         if (
-            not math.isfinite(self.sample_fps)
+            isinstance(self.sample_fps, bool)
+            or not isinstance(self.sample_fps, (int, float))
+            or not math.isfinite(self.sample_fps)
             or not 0 <= self.sample_fps <= 60
             or self.max_edge < 64
             or self.min_valid < 2
+            or isinstance(self.min_valid, bool)
             or not isinstance(self.min_valid, int)
         ):
             raise ValueError("采样频率为0（逐帧）或不超过60，分辨率至少64，有效帧数至少2")
@@ -153,12 +188,31 @@ class FeedbackConfig:
             raise ValueError("回收阈值必须小于动作起动阈值")
         if self.stance_width_min >= self.stance_width_max:
             raise ValueError("站距下限必须小于上限")
-        if (
-            self.stance_elbow_min >= 135
-            or self.stance_knee_max >= 180
-            or self.punch_level_deviation >= 90
+        if not 0 < self.stance_elbow_min < self.stance_elbow_max <= 180:
+            raise ValueError("站姿肘角须满足 0° < 下限 < 上限 <= 180°")
+        if self.stance_knee_max >= 180 or self.punch_level_deviation >= 90:
+            raise ValueError("膝角上限须小于180°，齐肩余量须小于90°")
+        if any(
+            v > 180
+            for v in (
+                self.punch_elbow,
+                self.foot_flexed_min_angle,
+                self.arm_swing_min_angle,
+                self.kick_guard_elbow_flare,
+            )
         ):
-            raise ValueError("站姿肘角下限须小于135°，膝角上限须小于180°，齐肩余量须小于90°")
+            raise ValueError("关节夹角阈值不能超过180°")
+        if any(
+            v >= 90
+            for v in (
+                self.body_lean_angle,
+                self.trunk_sagittal_lean_angle,
+                self.hook_forearm_level_angle,
+            )
+        ):
+            raise ValueError("倾角阈值须小于90°")
+        if self.stance_torso_frontal_ratio <= 0:
+            raise ValueError("实战式肩宽投影比必须大于0")
         if self.valid_ratio > 1 or self.trigger_ratio > 1:
             raise ValueError("比例参数不能大于1")
         if not 0.5 < self.fusion_support <= 1:
@@ -169,15 +223,81 @@ class FeedbackConfig:
         )
 
 
-def load_feedback_config() -> FeedbackConfig:
-    """练习 profile 的阈值：``repo_root()/feedback_config.json`` 存在时按其字段覆盖默认值。"""
-    path = repo_root() / "feedback_config.json"
+def feedback_config_path() -> Path:
+    """练习与规则阈值配置文件 ``feedback_config.json`` 的唯一路径入口。"""
+    return repo_root() / "feedback_config.json"
+
+
+def _read_raw_feedback_config(path: Path) -> dict[str, Any]:
     if not path.exists():
-        return FeedbackConfig()
+        return {}
     try:
         values = json.loads(path.read_text(encoding="utf-8-sig"))
         if not isinstance(values, dict):
             raise ValueError("配置应为JSON对象")
+        return dict(values)
+    except ValueError as exc:
+        raise ValueError(f"学生练习配置无效：{path}；{exc}") from exc
+
+
+def load_feedback_config() -> FeedbackConfig:
+    """练习 profile 的阈值：``feedback_config_path()`` 存在时按其字段覆盖默认值。"""
+    path = feedback_config_path()
+    values = _read_raw_feedback_config(path)
+    if not values:
+        return FeedbackConfig()
+    try:
         return FeedbackConfig(**values)
     except (TypeError, ValueError) as exc:
         raise ValueError(f"学生练习配置无效：{path}；{exc}") from exc
+
+
+def diff_rule_thresholds(
+    cfg: FeedbackConfig | Mapping[str, Any] | None = None,
+) -> dict[str, float]:
+    """返回相对默认值发生变化的阈值键及当前内部值。"""
+    effective = load_feedback_config() if cfg is None else cfg
+    return {
+        key: current for key, (current, _default) in customized_rule_thresholds(effective).items()
+    }
+
+
+def _commit_feedback_payload(path: Path, payload: dict[str, Any]) -> FeedbackConfig:
+    try:
+        result = FeedbackConfig(**payload)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"学生练习配置无效：{path}；{exc}") from exc
+    if not payload:
+        path.unlink(missing_ok=True)
+        return result
+    path.parent.mkdir(parents=True, exist_ok=True)
+    atomic_write_json(path, payload, trailing_newline=True)
+    return result
+
+
+def save_rule_threshold_overrides(overrides: Mapping[str, float]) -> FeedbackConfig:
+    """校验阈值并差量写入 ``feedback_config.json``；保留已有非阈值手工键，无覆盖时清理文件。"""
+    validated = validate_rule_threshold_values(overrides)
+    path = feedback_config_path()
+    existing = _read_raw_feedback_config(path)
+    preserved = {k: v for k, v in existing.items() if k not in _THRESHOLD_KEYS}
+    diff_overrides = {
+        spec.key: float(validated[spec.key])
+        for spec in RULE_THRESHOLD_SPECS
+        if spec.key in validated
+        and not math.isclose(
+            validated[spec.key],
+            spec.default_internal,
+            rel_tol=_CLOSE_TOL,
+            abs_tol=_CLOSE_TOL,
+        )
+    }
+    return _commit_feedback_payload(path, {**preserved, **diff_overrides})
+
+
+def reset_rule_threshold_overrides() -> FeedbackConfig:
+    """清除全部 48 项可调阈值覆盖并保留其他手工配置键；无剩余键时删除配置文件。"""
+    path = feedback_config_path()
+    existing = _read_raw_feedback_config(path)
+    preserved = {k: v for k, v in existing.items() if k not in _THRESHOLD_KEYS}
+    return _commit_feedback_payload(path, preserved)

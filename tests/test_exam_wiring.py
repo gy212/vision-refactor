@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 from contextlib import contextmanager
+from dataclasses import replace
 from pathlib import Path
 import sys
 from types import SimpleNamespace
@@ -565,7 +566,9 @@ def test_single_action_rules_only_auto_dual_and_frozen_config_snapshot(
         env.host.exam_panel.refresh()
         assert env.host.exam_panel.awaiting_dual_start is False
         assert env.host.exam_panel.session.phase == "calling"
-        assert env.recording.exam_config == cfg
+        assert env.recording.exam_config is not None
+        assert isinstance(env.recording.exam_config.rule_config, dict)
+        assert replace(env.recording.exam_config, rule_config=None) == cfg
 
         # 3) 验证 RecordingController.plan() → build_segment_plan 冻结 exam_config 透传 ScoreExamPool（忽略手动模板）
         from apps.tk.controllers.recording_status import SegmentIntent

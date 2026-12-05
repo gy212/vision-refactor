@@ -19,6 +19,7 @@ from core.reporting.practice_types import (
 )
 from core.reporting.saved_results import (
     MISSING_CHECKS_NOTE,
+    custom_threshold_summary,
     saved_checks,
     skipped_checks_note,
 )
@@ -133,6 +134,13 @@ def _check_labels(check: dict) -> tuple[str, str, str]:
     return seg_label, phase_label, body_part
 
 
+def _append_custom_threshold_lines(lines: list[str], note: str, items: tuple[str, ...]) -> None:
+    if not note:
+        return
+    lines.append(note)
+    lines.extend(f"  - {item}" for item in items)
+
+
 def format_report(record: dict) -> str:
     result = record.get("result") or {}
     checks = saved_checks(result)
@@ -150,9 +158,12 @@ def format_report(record: dict) -> str:
         f"记录时间：{record.get('createdAt', '未记录')}；保存至：{record.get('expiresAt', '未记录')}",
         f"规则版本：{result.get('ruleVersion', '未记录')}",
         method,
-        "",
-        result.get("summary", ""),
     ]
+    threshold_note, threshold_items = custom_threshold_summary(
+        result.get("config") if isinstance(result, Mapping) else None
+    )
+    _append_custom_threshold_lines(lines, threshold_note, threshold_items)
+    lines.extend(["", result.get("summary", "")])
     if not checks:
         lines.append(MISSING_CHECKS_NOTE)
     enabled_n = len({c["id"] for c in checks if c.get("id")})
@@ -297,6 +308,7 @@ def _format_exam_model_text(model: NormalizedReportModel) -> str:
         f"规则版本：{h.rule_version}",
         h.backend_description,
     ]
+    _append_custom_threshold_lines(lines, h.custom_threshold_note, h.custom_threshold_items)
     summary = model.exam_score_summary
     if summary is not None:
         sim_str = _fmt_opt_score(summary.similarity_percent, fallback="免模板（不计）")
@@ -339,12 +351,17 @@ def _format_practice_model_text(model: NormalizedReportModel) -> str:
         f"记录时间：{h.created_at_local}；记录版本：Rev {h.revision}",
         f"规则版本：{h.rule_version}",
         h.backend_description,
-        "",
-        model.headline.title,
-        model.headline.subtitle,
-        f"统计：疑似问题 {c.candidate_count} 项；未见异常 {c.not_observed_count} 项；"
-        f"暂无法判断 {c.unable_count} 项；已撤销 {c.revoked_count} 项",
     ]
+    _append_custom_threshold_lines(lines, h.custom_threshold_note, h.custom_threshold_items)
+    lines.extend(
+        [
+            "",
+            model.headline.title,
+            model.headline.subtitle,
+            f"统计：疑似问题 {c.candidate_count} 项；未见异常 {c.not_observed_count} 项；"
+            f"暂无法判断 {c.unable_count} 项；已撤销 {c.revoked_count} 项",
+        ]
+    )
     if model.candidate_checks:
         lines += ["", "动作问题："]
         for i, item in enumerate(model.candidate_checks, 1):

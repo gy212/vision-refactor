@@ -31,6 +31,7 @@ from core.reporting.evidence_selection import (
 )
 from core.reporting.html.exam_sections import exam_template_fields
 from core.reporting.html.icons import status_icon
+from core.reporting.html import sanitize
 from core.reporting.html.sanitize import format_audit_divs, safe_clean, safe_float
 from core.reporting.html.timeline import generate_phase_timeline_svg
 from core.reporting.issue_groups import group_action_issues
@@ -572,6 +573,7 @@ def render_model_html(
         headline_class=f"banner-{model.headline.status_tone}",
         headline_title=safe_clean(model.headline.title),
         headline_subtitle=safe_clean(model.headline.subtitle),
+        custom_threshold_section=sanitize.format_custom_threshold_section(header, _fill),
         **mode_fields,
     )
 
