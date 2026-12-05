@@ -6,15 +6,30 @@ from dataclasses import dataclass
 
 import numpy as np
 
-from core.evaluation.motion_events import EventPolicy, MotionEvent, excursion_events
 from core.evaluation.body_sides import sides_for_stance
 from core.evaluation.measures.motion import normalized_motion
+from core.evaluation.motion_events import (
+    PEAK_LEADING_SECONDS,
+    EventPolicy,
+    MotionEvent,
+    excursion_events,
+    is_nested_overlap_event,
+    nearest_valid_index,
+    point_to_segment_ratio,
+    trim_event_before_peak,
+)
 from core.evaluation.rules.feedback_config import FeedbackConfig
+from core.foundation.signal import contiguous_runs
 
 REAR_REACH = 0.30
 FRONT_REACH = 0.25
 RETURN_REACH = 0.12
 PUNCH_ONSET_MAX_SECONDS = 0.20
+_SIDE_WRIST_OVERLAP_RATIO = 0.25
+_SIDE_FOREARM_OVERLAP_RATIO = 0.16
+_SIDE_SWAP_SEP_RATIO = 0.22
+_SIDE_SWAP_COST_RATIO = 0.55
+_SIDE_SWAP_MAX_SECONDS = 0.25
 
 
 @dataclass(frozen=True)
@@ -130,18 +145,23 @@ def observe_straight(
     reference = straight_reference(lm, mask, torso, baseline, role, stance, view, cfg)
     if reference.reason:
         return PunchObservation(np.full(len(times), np.nan), float("nan"), [], reference.reason)
-    relative = normalized_motion(lm, mask, torso, *reference.motion_landmarks)
     if view == "front":
+        relative = normalized_motion(lm, mask, torso, *reference.motion_landmarks)
         return observe_projected_punch(relative, times, baseline, stable, role, cfg)
-    return observe_punch(
-        relative,
+    return observe_side_punch(
+        lm,
+        mask,
         times,
+        torso,
         baseline,
+        stable,
+        role,
+        stance,
         cfg,
         facing=reference.facing,
-        rise=FRONT_REACH if role == "front" else REAR_REACH,
+        front_rise=FRONT_REACH,
+        rear_rise=REAR_REACH,
         fall=RETURN_REACH,
-        stable=stable,
     )
 
 
@@ -152,30 +172,282 @@ def observe_projected_punch(
     stable: list[np.ndarray],
     role: str,
     cfg,
+    *,
+    rise: float | None = None,
+    fall: float = RETURN_REACH,
+    leading_peak_seconds: float | None = PEAK_LEADING_SECONDS,
 ) -> PunchObservation:
     """正面无法量向前距离，按肩腕投影离开护位识别；向下放手仍排除。"""
     visible = np.isfinite(relative[baseline]).all(axis=1)
     displacement = relative - np.median(relative[baseline][visible], axis=0)
     distance = np.linalg.norm(displacement, axis=1)
-    rise = FRONT_REACH if role == "front" else REAR_REACH
+    default_rise = FRONT_REACH if role == "front" else REAR_REACH
+    effective_rise = default_rise if rise is None else rise
     events = excursion_events(
         distance,
         times,
         baseline,
         cfg,
-        rise=rise,
-        fall=RETURN_REACH,
+        rise=effective_rise,
+        fall=fall,
         policy=EventPolicy(
             start_at_rest=True,
             max_gap_seconds=0.25,
             rearm_after_gap=True,
             max_onset_seconds=PUNCH_ONSET_MAX_SECONDS,
+            leading_peak_seconds=leading_peak_seconds,
         ),
         forward=np.abs(displacement[:, 0]),
         downward=displacement[:, 1],
+        base=0.0,
     )
-    events = settled_returns(events, distance, times, stable, cfg, rise=rise, fall=RETURN_REACH)
+    events = settled_returns(events, distance, times, stable, cfg, rise=effective_rise, fall=fall)
     return PunchObservation(distance, 0.0, events)
+
+
+@dataclass(frozen=True)
+class _SideArm:
+    el: int
+    wr: int
+    rise: float
+    fall: float
+    downward: np.ndarray
+    reach: np.ndarray
+    initial: float
+    ext: np.ndarray
+    mid_aligned: np.ndarray | None
+
+
+def _build_side_arm(
+    lm: np.ndarray,
+    mask: np.ndarray,
+    torso: np.ndarray,
+    baseline: np.ndarray,
+    role: str,
+    opp_role: str,
+    stance: str,
+    facing: float,
+    rise: float,
+    fall: float,
+) -> _SideArm:
+    sh, el, wr = sides_for_stance(role, stance)[:3]
+    opp_sh = sides_for_stance(opp_role, stance)[0]
+    relative = normalized_motion(lm, mask, torso, sh, wr)
+    reach = relative[:, 0] * facing
+    if np.isnan(reach[baseline]).all():
+        return _SideArm(el, wr, rise, fall, relative[:, 1], reach, float("nan"), reach, None)
+    initial = float(np.nanmedian(reach[baseline]))
+    valid = mask[:, [sh, opp_sh, wr]].all(axis=1) & (torso > 1e-4)
+    sh_mid_x = 0.5 * (lm[:, sh, 0] + lm[:, opp_sh, 0])
+    mid = np.where(valid, (lm[:, wr, 0] - sh_mid_x) * facing / np.maximum(torso, 1e-4), np.nan)
+    fin = mid[baseline][np.isfinite(mid[baseline])]
+    mid_aligned = None if fin.size == 0 else mid - float(np.median(fin)) + initial
+    return _SideArm(
+        el, wr, rise, fall, relative[:, 1], reach, initial, reach - initial, mid_aligned
+    )
+
+
+def _swap_label_mask(
+    lm: np.ndarray,
+    times: np.ndarray,
+    this: _SideArm,
+    opp: _SideArm,
+    wr_dist: np.ndarray,
+    both_valid: np.ndarray,
+) -> np.ndarray:
+    """识别侧面左右手腕在短暂帧段内的标签纯互换，输出须屏蔽互换帧。"""
+    swap_mask = np.zeros(len(times), dtype=bool)
+    seen: set[tuple[int, int]] = set()
+    for cond in (
+        both_valid & (this.ext > this.fall),
+        both_valid & (opp.ext > opp.fall),
+        both_valid & (this.ext <= this.fall),
+        both_valid & (opp.ext <= opp.fall),
+    ):
+        for run in contiguous_runs(np.flatnonzero(cond)):
+            a, b = int(run[0]), int(run[-1])
+            if (a, b) in seen or float(times[b]) - float(times[a]) > _SIDE_SWAP_MAX_SECONDS:
+                continue
+            seen.add((a, b))
+            a_prev = nearest_valid_index(both_valid, a, -1, times)
+            b_next = nearest_valid_index(both_valid, b, 1, times)
+            if (
+                a_prev is None
+                or b_next is None
+                or wr_dist[a_prev] < _SIDE_SWAP_SEP_RATIO
+                or wr_dist[b_next] < _SIDE_SWAP_SEP_RATIO
+            ):
+                continue
+            sub = np.arange(a, b + 1)[both_valid[a : b + 1]]
+            w_pts, o_pts = lm[sub, this.wr, :2], lm[sub, opp.wr, :2]
+            if all(
+                bool(
+                    (
+                        np.linalg.norm(w_pts - lm[ref, opp.wr, :2], axis=1)
+                        + np.linalg.norm(o_pts - lm[ref, this.wr, :2], axis=1)
+                        < _SIDE_SWAP_COST_RATIO
+                        * (
+                            np.linalg.norm(w_pts - lm[ref, this.wr, :2], axis=1)
+                            + np.linalg.norm(o_pts - lm[ref, opp.wr, :2], axis=1)
+                        )
+                    ).all()
+                )
+                for ref in (a_prev, b_next)
+            ):
+                swap_mask[a : b + 1] = True
+    return swap_mask
+
+
+def _arm_near_opposite(
+    lm: np.ndarray,
+    mask: np.ndarray,
+    torso: np.ndarray,
+    both_valid: np.ndarray,
+    wr_dist: np.ndarray,
+    this: _SideArm,
+    opp: _SideArm,
+) -> np.ndarray:
+    seg_valid = mask[:, [this.wr, opp.el, opp.wr]].all(axis=1) & (torso > 1e-4)
+    seg_valid &= np.isfinite(lm[:, [this.wr, opp.el, opp.wr], :2]).all(axis=(1, 2))
+    forearm_dist = point_to_segment_ratio(
+        lm[:, this.wr, :2], lm[:, opp.el, :2], lm[:, opp.wr, :2], torso, seg_valid
+    )
+    return both_valid & (
+        (wr_dist <= _SIDE_WRIST_OVERLAP_RATIO)
+        | ((forearm_dist <= _SIDE_FOREARM_OVERLAP_RATIO) & (opp.ext >= opp.rise))
+    )
+
+
+def _occlusion_drift_mask(
+    times: np.ndarray,
+    both_valid: np.ndarray,
+    this: _SideArm,
+    opp: _SideArm,
+    near_opp: np.ndarray,
+    swap_mask: np.ndarray,
+) -> np.ndarray:
+    """屏蔽遮挡臂短时漂移粘连到已伸出对侧臂上的虚高帧，不误伤正常主出拳臂。"""
+    drift = swap_mask.copy()
+    overlap = both_valid & (this.ext > this.fall) & (opp.ext > opp.fall) & near_opp
+    for run in contiguous_runs(np.flatnonzero(overlap)):
+        a, b = int(run[0]), int(run[-1])
+        a_prev = nearest_valid_index(both_valid, a, -1, times)
+        b_next = nearest_valid_index(both_valid, b, 1, times)
+        if a_prev is None or opp.ext[a_prev] <= opp.fall:
+            continue
+        if b_next is None:
+            if this.ext[a_prev] <= this.fall and opp.ext[a_prev] >= opp.rise:
+                drift[a : b + 1] = True
+            continue
+        if (
+            opp.ext[b_next] <= opp.fall
+            or this.ext[a_prev] >= this.rise
+            or this.ext[b_next] >= this.rise
+        ):
+            continue
+        if (
+            this.ext[a_prev] <= this.fall
+            or this.ext[b_next] <= this.fall
+            or opp.ext[a_prev] >= opp.rise
+            or opp.ext[b_next] >= opp.rise
+        ):
+            drift[a : b + 1] = True
+    return drift
+
+
+def _side_arm_events(
+    arm: _SideArm,
+    drift_mask: np.ndarray | None,
+    times: np.ndarray,
+    baseline: np.ndarray,
+    stable: list[np.ndarray],
+    cfg,
+) -> list[MotionEvent]:
+    reach = np.where(drift_mask, np.nan, arm.reach) if drift_mask is not None else arm.reach
+    rise, fall = arm.initial + arm.rise, arm.initial + arm.fall
+    events = reach_events(
+        reach,
+        arm.downward,
+        times,
+        baseline,
+        cfg,
+        rise=rise,
+        fall=fall,
+        return_signal=arm.mid_aligned,
+        drift_mask=drift_mask,
+    )
+    return settled_returns(events, reach, times, stable, cfg, rise=rise, fall=fall)
+
+
+def observe_side_punch(
+    lm: np.ndarray,
+    mask: np.ndarray,
+    times: np.ndarray,
+    torso: np.ndarray,
+    baseline: np.ndarray,
+    stable: list[np.ndarray],
+    role: str,
+    stance: str,
+    cfg,
+    *,
+    facing: float,
+    front_rise: float,
+    rear_rise: float,
+    fall: float,
+) -> PunchObservation:
+    """侧视前后手拳法共用识别：含前沿定峰、双肩中点防转肩拖尾、遮挡互换屏蔽与跨手嵌套过滤。"""
+    opp_role = "rear" if role == "front" else "front"
+    rise = front_rise if role == "front" else rear_rise
+    opp_rise = front_rise if opp_role == "front" else rear_rise
+    this = _build_side_arm(lm, mask, torso, baseline, role, opp_role, stance, facing, rise, fall)
+    if not np.isfinite(this.initial):
+        return PunchObservation(this.reach, float("nan"), [])
+    opp = _build_side_arm(lm, mask, torso, baseline, opp_role, role, stance, facing, opp_rise, fall)
+    if not np.isfinite(opp.initial):
+        return PunchObservation(
+            this.reach, this.initial, _side_arm_events(this, None, times, baseline, stable, cfg)
+        )
+    both_valid = np.isfinite(this.ext) & np.isfinite(opp.ext) & (torso > 1e-4)
+    wr_dist = np.full(len(lm), np.inf, dtype=float)
+    if both_valid.any():
+        wr_dist[both_valid] = (
+            np.linalg.norm(lm[both_valid, this.wr, :2] - lm[both_valid, opp.wr, :2], axis=1)
+            / torso[both_valid]
+        )
+    near_opp = _arm_near_opposite(lm, mask, torso, both_valid, wr_dist, this, opp)
+    near_this = _arm_near_opposite(lm, mask, torso, both_valid, wr_dist, opp, this)
+    swap_mask = _swap_label_mask(lm, times, this, opp, wr_dist, both_valid)
+    this_drift = _occlusion_drift_mask(times, both_valid, this, opp, near_opp, swap_mask)
+    opp_drift = _occlusion_drift_mask(times, both_valid, opp, this, near_this, swap_mask)
+    this_events = _side_arm_events(this, this_drift, times, baseline, stable, cfg)
+    opp_events = _side_arm_events(opp, opp_drift, times, baseline, stable, cfg)
+    overlap_any = near_opp | near_this | this_drift
+    filtered = [
+        trim_event_before_peak(
+            ev,
+            opp_events,
+            this.reach,
+            this.initial,
+            this.mid_aligned,
+            times,
+            cfg,
+            rise=rise,
+            fall=fall,
+        )
+        for ev in this_events
+        if not is_nested_overlap_event(
+            ev,
+            opp_events,
+            this.ext,
+            opp.ext,
+            rise=rise,
+            fall=fall,
+            near_opp=near_opp,
+            overlap_any=overlap_any,
+            drift=this_drift,
+        )
+    ]
+    return PunchObservation(this.reach, this.initial, filtered)
 
 
 def observe_punch(
@@ -238,14 +510,20 @@ def reach_events(
     *,
     rise: float,
     fall: float,
+    return_signal: np.ndarray | None = None,
+    drift_mask: np.ndarray | None = None,
 ) -> list[MotionEvent]:
     """完整往返沿用原边界；未回落但持续停住的事件保留为 held。
 
     向下位移大于向前位移的放手不作为直拳事件；此处不检查肘角、
     拳肩是否齐平或收回位置是否正确，质量交给各自的规则判断。
     """
-    forward = reach - float(np.nanmedian(reach[baseline]))
-    descent = downward - float(np.nanmedian(downward[baseline]))
+    base_valid = np.isfinite(reach[baseline])
+    initial = float(np.nanmedian(reach[baseline])) if base_valid.any() else 0.0
+    down_valid = np.isfinite(downward[baseline])
+    down_initial = float(np.nanmedian(downward[baseline])) if down_valid.any() else 0.0
+    forward = reach - initial
+    descent = downward - down_initial
     return excursion_events(
         reach,
         times,
@@ -258,9 +536,13 @@ def reach_events(
             max_gap_seconds=0.25,
             rearm_after_gap=True,
             max_onset_seconds=PUNCH_ONSET_MAX_SECONDS,
+            leading_peak_seconds=PEAK_LEADING_SECONDS,
         ),
         forward=forward,
         downward=descent,
+        return_signal=return_signal,
+        base=initial,
+        drift_mask=drift_mask,
     )
 
 
