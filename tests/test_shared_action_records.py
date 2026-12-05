@@ -17,6 +17,15 @@ from core.evaluation import (
     judge_views,
 )
 from core.evaluation import action_timing
+from core.evaluation.action_events import ActionEvent
+from core.evaluation.action_record import shared_action_record
+from core.evaluation.event_phases import (
+    combo_transition_windows,
+    combo_unpaired_event_ids,
+    filter_combo_events,
+    observed_phase_windows,
+)
+from core.evaluation.motion_events import MotionEvent
 from core.evaluation.scoring.exam_pool import rule_reports, score_exam_pools
 from core.foundation import to_jsonable
 from core.pose import Pose33RawSeries
@@ -24,7 +33,7 @@ from core.recording import write_result_json
 from core.recording.steps import result_payload
 from tests import golden_harness as H
 from tests.test_rule_evidence_entries import ACTION, FIXTURES, _batch, _paired_views
-from tests.test_step_straight_combo import _series
+from tests.test_step_straight_combo import _combo_with_nested_front_ghost, _series
 
 
 def _views(case):
@@ -187,3 +196,80 @@ def test_exam_repeated_actions_reference_their_own_record():
     reports = rule_reports(targets["front"], targets["side"], FeedbackConfig())
     assert [report["sharedActionRecordReport"] for report in reports] == [0, 1, 0, 1]
     assert ["sharedActionRecord" in report for report in reports] == [True, True, False, False]
+
+
+def test_shared_action_record_excludes_discarded_overlap_across_all_entries():
+    side = _combo_with_nested_front_ghost()
+    front = _series(1)
+    views = {"front": front, "side": side}
+
+    practice = evaluate_series(ACTION, "left", deepcopy(views))
+    judged = judge_views(deepcopy(views), ACTION, "left", FeedbackConfig())
+    exam = _exam_result(deepcopy(views))
+    batch = _batch(deepcopy(views))
+
+    record = to_jsonable(practice["sharedActionRecord"])
+    assert record["eventCounts"] == {"side": {"front_straight": 1, "rear_straight": 1}}
+    assert [ev["eventId"] for ev in record["eventDetails"]] == [
+        "front_straight:1",
+        "rear_straight:1",
+    ]
+    assert set(record["discardedOverlapEventIds"]) <= {"front_straight:2"}
+    assert record["unpairedEventIds"] == []
+    assert all(
+        inst["end"] <= 1.85
+        for inst in record["phaseInstances"]
+        if inst["segment"] == "front_straight" and inst["phase"] in {"motion", "finish"}
+    )
+    assert to_jsonable(judged["front"][1]["sharedActionRecord"]) == record
+    assert to_jsonable(result_payload(exam)["rule_checks"][0]["sharedActionRecord"]) == record
+    assert to_jsonable(batch.shared_action_records) == [record]
+
+
+def test_shared_action_record_tracks_second_line_filter_combo_discarded_overlap():
+    import numpy as np
+
+    times = np.arange(120) / 30.0
+    baseline = np.arange(15)
+    f_pair = ActionEvent("front_straight", MotionEvent(30, 35, 42, "returned"))
+    r_pair = ActionEvent("rear_straight", MotionEvent(44, 50, 62, "returned"))
+    f_ghost = ActionEvent("front_straight", MotionEvent(47, 50, 53, "returned"))
+    f_extra = ActionEvent("front_straight", MotionEvent(80, 84, 88, "returned"))
+    diag: dict = {"phaseInstances": [], "comboPairs": [], "unpairedEventIds": []}
+    kept = filter_combo_events(
+        [f_pair, r_pair, f_ghost, f_extra],
+        baseline,
+        times,
+        "front_straight",
+        "rear_straight",
+        diag,
+    )
+    wins = observed_phase_windows(kept, times, [baseline], FeedbackConfig(), diag)
+    combo_transition_windows(
+        kept, baseline, times, "front_straight", "rear_straight", FeedbackConfig(), diag
+    )
+    diag["unpairedEventIds"] = combo_unpaired_event_ids(diag, "rear_straight")
+
+    record = shared_action_record(
+        ACTION,
+        "left",
+        {"side": diag},
+        {"timingSource": "side", "phases": {}},
+        {"side": "own_view"},
+    )
+    assert record["eventCounts"] == {"side": {"front_straight": 2, "rear_straight": 1}}
+    assert record["discardedOverlapEventIds"] == ["front_straight:2"]
+    assert record["unpairedEventIds"] == ["front_straight:2"]
+    assert [ev["eventId"] for ev in record["eventDetails"]] == [
+        "front_straight:1",
+        "rear_straight:1",
+        "front_straight:2",
+    ]
+    assert set(wins[("front_straight", "finish")].tolist()).isdisjoint(range(44, 63))
+    assert not any(
+        inst["segment"] == "front_straight"
+        and inst["phase"] in {"motion", "finish"}
+        and inst["start"] >= float(times[44])
+        and inst["end"] <= float(times[62])
+        for inst in record["phaseInstances"]
+    )

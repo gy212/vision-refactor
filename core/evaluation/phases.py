@@ -10,6 +10,8 @@ from core.evaluation.action_catalog import action_segments, motion_segments
 from core.evaluation.action_events import action_events
 from core.evaluation.event_phases import (
     combo_transition_windows,
+    combo_unpaired_event_ids,
+    filter_combo_events,
     final_stance_window,
     observed_phase_windows,
 )
@@ -34,6 +36,8 @@ def phase_windows(
         eventDetails=[],
         phaseInstances=[],
         comboPairs=[],
+        unpairedEventIds=[],
+        discardedOverlapEventIds=[],
     )
     lm, mask = series["landmarks"], series["valid_mask"]
     prepared = prepared or prepare_motion_input(series, cfg)
@@ -50,13 +54,19 @@ def phase_windows(
     observed = action_events(
         lm, mask, times, torso, baseline, tuple(segments), stance, cfg, stable, diagnostics, view
     )
+    is_combo = "combo_transition" in all_segments and len(segments) >= 2
+    if is_combo:
+        observed = filter_combo_events(
+            observed, baseline, times, segments[0], segments[1], diagnostics
+        )
     windows.update(observed_phase_windows(observed, times, stable, cfg, diagnostics))
-    if "combo_transition" in all_segments and len(segments) >= 2:
+    if is_combo:
         windows.update(
             combo_transition_windows(
                 observed, baseline, times, segments[0], segments[1], cfg, diagnostics
             )
         )
+        diagnostics["unpairedEventIds"] = combo_unpaired_event_ids(diagnostics, segments[1])
     if not observed:
         return windows
     first_start = min(ev.motion.start for ev in observed)

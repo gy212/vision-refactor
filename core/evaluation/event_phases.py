@@ -3,15 +3,97 @@
 from __future__ import annotations
 
 from collections import Counter
+from collections.abc import Sequence
 
 import numpy as np
 
 from core.evaluation.action_events import ActionEvent
+from core.evaluation.motion_events import MotionEvent
 from core.evaluation.phase_instances import phase_instance
 from core.evaluation.punch_events import preceding_punch
 from core.evaluation.punch_phases import punch_detail_windows
 from core.evaluation.rules.feedback_config import FeedbackConfig
 from core.evaluation.stance_windows import select_settled_window
+
+
+def _overlaps_rear_punch(front: MotionEvent, rear_motions: Sequence[MotionEvent]) -> bool:
+    """判定未配对前手事件是否落入或大幅嵌套在任一后手出拳活动区间内。"""
+    front_len = max(1, front.end - front.start + 1)
+    for rear in rear_motions:
+        if rear.start <= front.peak <= rear.end:
+            return True
+        overlap = min(front.end, rear.end) - max(front.start, rear.start) + 1
+        if overlap > 0 and overlap * 2 >= front_len:
+            return True
+    return False
+
+
+def filter_combo_events(
+    observed: list[ActionEvent],
+    baseline: np.ndarray,
+    times: np.ndarray,
+    front_seg: str,
+    rear_seg: str,
+    diagnostics: dict,
+) -> list[ActionEvent]:
+    """先执行组合前后手配对，再剔除与后手冲突重叠的未配对前手伪影事件。"""
+    base_end = int(baseline[-1])
+    front_events = sorted(
+        (ev for ev in observed if ev.segment == front_seg and ev.motion.start > base_end),
+        key=lambda item: item.motion.peak,
+    )
+    rear_events = sorted(
+        (ev for ev in observed if ev.segment == rear_seg and ev.motion.start > base_end),
+        key=lambda item: item.motion.peak,
+    )
+    front_motions = [ev.motion for ev in front_events]
+    rear_motions = [ev.motion for ev in rear_events]
+    paired_front_pos: set[int] = set()
+    previous_end = base_end
+    for rear in rear_motions:
+        paired = preceding_punch(front_motions, previous_end + 1, rear.start, rear_peak=rear.peak)
+        if paired is not None:
+            for pos, motion in enumerate(front_motions):
+                if motion is paired:
+                    paired_front_pos.add(pos)
+                    break
+        previous_end = rear.end
+    kept = [ev for ev in observed if ev.segment not in {front_seg, rear_seg}]
+    kept.extend(rear_events)
+    discarded_ids: list[str] = []
+    discarded_events: list[dict] = []
+    for pos, ev in enumerate(front_events, 1):
+        if (pos - 1) in paired_front_pos or not _overlaps_rear_punch(ev.motion, rear_motions):
+            kept.append(ev)
+            continue
+        raw_id = f"{front_seg}:{pos}"
+        discarded_ids.append(raw_id)
+        discarded_events.append({**ev.to_record(times), "rawEventId": raw_id})
+    diagnostics["discardedOverlapEventIds"] = discarded_ids
+    if discarded_events:
+        diagnostics["discardedOverlapEvents"] = discarded_events
+    return sorted(kept, key=lambda item: item.motion.peak)
+
+
+def combo_unpaired_event_ids(
+    diagnostics: dict,
+    rear_seg: str,
+    *,
+    references: Sequence[dict] | None = None,
+) -> list[str]:
+    """汇总未配入组合的独立前手事件 ID；后手作为组合锚点保留。"""
+    records = diagnostics.get("comboPairs", []) if references is None else references
+    referenced = {
+        record[key]
+        for record in records
+        for key in ("frontEventId", "rearEventId")
+        if record.get(key) is not None
+    }
+    return [
+        event["eventId"]
+        for event in diagnostics.get("eventDetails", [])
+        if event["segment"] != rear_seg and event["eventId"] not in referenced
+    ]
 
 
 def observed_phase_windows(
@@ -60,6 +142,21 @@ def observed_phase_windows(
             if chunks:
                 windows[(segment, phase)] = np.unique(np.concatenate(chunks))
         if segment.endswith(("_straight", "_hook")):
+            preceding_ends = None
+            if segment.startswith("rear_"):
+                front_seg = "front_" + segment.removeprefix("rear_")
+                front_motions = [ev.motion for ev in grouped.get(front_seg, ())]
+                preceding_ends = [
+                    max(
+                        (
+                            front.end
+                            for front in front_motions
+                            if front.start <= ev.motion.start and front.peak < ev.motion.peak
+                        ),
+                        default=None,
+                    )
+                    for ev in events
+                ]
             windows.update(
                 punch_detail_windows(
                     times,
@@ -67,6 +164,7 @@ def observed_phase_windows(
                     stable,
                     segment=segment,
                     phase_instances=instances,
+                    preceding_ends=preceding_ends,
                 )
             )
     return windows
