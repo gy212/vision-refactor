@@ -11,6 +11,11 @@ from core.reporting import PhaseTimelineItem
 from apps.tk.views.practice_result.style import FONT, STYLE_A, label, toggle_colors
 
 
+def phase_filter_key(phase: PhaseTimelineItem) -> str:
+    """生成阶段按钮的筛选键：整段动作按具体 ``segment`` 筛选，起止站姿等单阶段按 ``phase`` 筛选。"""
+    return phase.segment if phase.phase == "segment" else phase.phase
+
+
 class PhaseBar:
     """点击阶段按钮时调用 ``on_select(phase)``；``None`` 表示全部阶段。"""
 
@@ -45,12 +50,13 @@ class PhaseBar:
     def render(
         self, phases: list[PhaseTimelineItem], total_checks: int, selected: str | None
     ) -> None:
-        """重建按钮：当前选中的阶段高亮。"""
+        """重建按钮：当前选中的阶段或动作段高亮。"""
         self.clear()
         self._button(f"全部 ({total_checks})", selected is None, None)
         for phase in phases:
             star = " ★" if phase.candidate_count > 0 else ""
-            self._button(f"{phase.title}{star}", selected == phase.phase, phase.phase)
+            key = phase_filter_key(phase)
+            self._button(f"{phase.title}{star}", selected == key, key)
 
     def clear(self) -> None:
         for child in self.buttons_frame.winfo_children():

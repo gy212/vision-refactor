@@ -1,8 +1,10 @@
 """报告层（L4）的公共 API：练习与考试报告模型、证据帧、文本报告与历史导出渲染器、图文报告。"""
 
 from core.reporting.evidence import (
+    annotate_evidence_frame,
     extract_evidence_frame,
     frame_to_data_uri,
+    iter_evidence_raw_frames,
     resolve_explicit_video_path,
     resolve_record_video_path,
 )
@@ -57,6 +59,7 @@ __all__ = [
     "STATUS_LABELS",
     "STATUS_STYLE",
     "StatusCounts",
+    "annotate_evidence_frame",
     "build_exam_report_model",
     "build_report_model",
     "desensitize_paths",
@@ -71,6 +74,7 @@ __all__ = [
     "get_headline_summary",
     "group_action_issues",
     "group_checks_by_reason",
+    "iter_evidence_raw_frames",
     "practice_report_renderers",
     "render_exam_html",
     "render_html_report",
