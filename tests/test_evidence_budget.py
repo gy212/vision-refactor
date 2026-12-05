@@ -13,6 +13,7 @@ from core.reporting import (
     render_html_report,
     select_evidence,
 )
+from core.reporting.evidence_selection import prioritize_evidence
 from tests.test_evidence_contract import _record_with_evidence, _render_requests
 
 
@@ -97,9 +98,16 @@ def test_every_repetition_gets_support_before_observation(monkeypatch):
     model = build_report_model(record)
     grouped = group_action_issues(model.candidate_checks, record["action"])[0]
     selected = select_evidence(grouped, model.evidence_catalog)
+    prioritized = prioritize_evidence(selected)
     requested, _ = _render_requests(monkeypatch, record, max_images=6)
 
-    assert {(item.check_id, item.repetition) for item in selected[:6]} == {
+    assert [(item.repetition, item.phase, item.view) for item in selected] == [
+        (rep, phase, view)
+        for rep in (1, 2, 3)
+        for phase in ("motion", "finish")
+        for view in ("front", "side")
+    ]
+    assert {(item.check_id, item.repetition) for item in prioritized[:6]} == {
         (check["id"], repetition)
         for check in record["result"]["checks"]
         for repetition in (1, 2, 3)
@@ -231,7 +239,7 @@ def _budget_failure_record(
     record["id"] = rec_id
     record["videos"] = videos
     check = record["result"]["checks"][0]
-    check["evidence"] = [f"front:{front_frame}", "side:5", "side:6"]
+    check["evidence"] = [f"front:{front_frame}", "side:5"]
     check["evidenceDetails"] = [
         {
             "ref": f"front:{front_frame}",
@@ -253,17 +261,25 @@ def _budget_failure_record(
             "repetition": 1,
             "weight": 0.9,
         },
+    ]
+    secondary = deepcopy(check)
+    secondary["id"] = "rear_straight:finish:front:guard_elbow_2"
+    secondary["phase"] = "finish"
+    secondary["phaseLabel"] = "动作结束瞬间"
+    secondary["evidence"] = ["side:6"]
+    secondary["evidenceDetails"] = [
         {
             "ref": "side:6",
-            "checkId": check["id"],
-            "phaseLabel": "动作过程",
+            "checkId": secondary["id"],
+            "phaseLabel": "动作结束瞬间",
             "view": "side",
             "highlightJoints": [12],
             "purpose": "observation",
             "repetition": 2,
             "weight": 0.5,
-        },
+        }
     ]
+    record["result"]["checks"].append(secondary)
     record["result"]["evidence"] = [
         {"id": f"front:{front_frame}", "view": "front", "frame": front_frame, "timeSeconds": 0.2},
         {"id": "side:5", "view": "side", "frame": 5, "timeSeconds": 0.2},
@@ -561,3 +577,56 @@ def test_engine_and_selection_pick_peak_deviation_frame_over_entry_edge():
     model = build_report_model(record)
     picked = select_evidence(model.all_checks[0], model.evidence_catalog)
     assert picked[0].ref == "side:5"
+
+
+def test_budget_prioritizes_distinct_segments_and_renders_cards_in_reading_order(monkeypatch):
+    """有限图额按 segment 分开计数防前/后手互抢，且渲染每张卡时仍恢复正侧阅读序。"""
+    record = _record_with_evidence(grouped=True)
+    front_1 = deepcopy(record["result"]["checks"][0])
+    front_1.update(
+        id="front_straight:motion:rear:guard_elbow",
+        segment="front_straight",
+        segmentLabel="前手直拳",
+        evidence=["front:10", "side:10"],
+    )
+    front_1["evidenceDetails"] = [
+        {**d, "checkId": front_1["id"], "segment": "front_straight"}
+        for d in front_1["evidenceDetails"]
+        if d["ref"] in {"front:10", "side:10"}
+    ]
+    front_2 = deepcopy(front_1)
+    front_2.update(
+        id="front_straight:motion:rear:guard_back",
+        code="guard_back",
+        evidence=["front:11", "side:11"],
+    )
+    for d in front_2["evidenceDetails"]:
+        d.update(ref=d["ref"].replace(":10", ":11"), checkId=front_2["id"])
+    rear_1 = deepcopy(front_1)
+    rear_1.update(
+        id="rear_straight:motion:front:guard_elbow",
+        segment="rear_straight",
+        segmentLabel="后手直拳",
+        evidence=["front:20", "side:20"],
+    )
+    for d in rear_1["evidenceDetails"]:
+        d.update(ref=d["ref"].replace(":10", ":20"), checkId=rear_1["id"], segment="rear_straight")
+    record["result"]["checks"] = [front_1, front_2, rear_1]
+
+    model = build_report_model(record)
+    ordered = prioritize_evidence(
+        [
+            selected
+            for check in model.candidate_checks
+            for selected in select_evidence(check, model.evidence_catalog)
+        ]
+    )
+    assert [(item.segment, item.view) for item in ordered[:2]] == [
+        ("front_straight", "side"),
+        ("rear_straight", "side"),
+    ]
+    requested, rendered = _render_requests(monkeypatch, record, max_images=2)
+    assert _decoded(requested) == [("side", 10), ("side", 20)]
+    assert rendered.index(
+        "前手直拳 · 动作过程 · 正面观测画面 · 0.333s · 第10帧（图片数量已达上限"
+    ) < rendered.index("前手直拳 · 动作过程 · 侧面问题依据 · 0.333s · 第10帧")

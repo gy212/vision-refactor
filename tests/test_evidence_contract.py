@@ -13,8 +13,9 @@ from core.evaluation import evaluate_series
 from core.evaluation.rules.spec import PhaseVerdict, RuleContext, RuleProfile, RuleSpec
 from core.reporting import (
     build_report_model,
-    group_action_issues,
+    evidence_caption,
     format_report,
+    group_action_issues,
     render_html_report,
     select_evidence,
 )
@@ -112,7 +113,7 @@ def test_final_html_uses_supporting_view_and_saved_measured_joints(monkeypatch):
     record = _record_with_evidence()
     requested, rendered = _render_requests(monkeypatch, record)
 
-    assert requested == [("side", 10, {11, 13, 15}), ("front", 10, {11, 13, 15})]
+    assert requested == [("front", 10, {11, 13, 15}), ("side", 10, {11, 13, 15})]
     assert "侧面问题依据" in rendered and "正面观测画面" in rendered
     assert "旧记录未保存测量部位" not in rendered
 
@@ -126,10 +127,10 @@ def test_grouped_phases_keep_each_members_views_and_review(monkeypatch):
     grouped = group_action_issues(model.candidate_checks, record["action"])
 
     assert [(view, frame) for view, frame, _ in requested] == [
-        ("side", 20),
+        ("front", 10),
         ("side", 10),
         ("front", 20),
-        ("front", 10),
+        ("side", 20),
     ]
     assert len(grouped[0].members) == 2
     assert [member.review for member in grouped[0].members] == ["confirmed", "pending"]
@@ -159,7 +160,7 @@ def test_legacy_saved_weights_select_views_without_current_rule_inference(monkey
     monkeypatch.setattr("core.evaluation.rules.sanda_v5.build_checks", unexpected)
     requested, rendered = _render_requests(monkeypatch, record)
 
-    assert [(view, frame) for view, frame, _ in requested] == [("side", 10), ("front", 10)]
+    assert [(view, frame) for view, frame, _ in requested] == [("front", 10), ("side", 10)]
     assert all(joints is None for _, _, joints in requested)
     assert "旧记录未保存测量部位，未加问题标记" in rendered
     assert record == original
@@ -344,10 +345,10 @@ def test_public_evaluation_to_html_keeps_side_judgment_and_correct_arm(monkeypat
 
     requested, rendered = _render_requests(monkeypatch, record)
 
-    assert [view for view, _, _ in requested] == ["side", "front"]
+    assert [view for view, _, _ in requested] == ["front", "side"]
     assert requested[0][1] == requested[1][1]
-    assert requested[0][2] == {11, 13, 15}
-    assert requested[1][2] is None
+    assert requested[0][2] is None
+    assert requested[1][2] == {11, 13, 15}
     assert "侧面问题依据" in rendered and "正面观测画面" in rendered
 
     # 单摄（仅侧面）不补造正面画面，保持侧面问题依据与高亮部位。
@@ -582,7 +583,7 @@ def test_companion_observation_matches_selected_primary_sample_across_html_and_t
     picked_all = select_evidence(model.all_checks[0], model.evidence_catalog)
     picked_front = select_evidence(model.all_checks[0], model.evidence_catalog, view="front")
     picked_side = select_evidence(model.all_checks[0], model.evidence_catalog, view="side")
-    assert [item.ref for item in picked_all] == ["side:11", "front:11"]
+    assert [item.ref for item in picked_all] == ["front:11", "side:11"]
     assert [item.ref for item in picked_side] == ["side:11"]
     assert [item.ref for item in picked_front] == ["front:11"]
 
@@ -612,7 +613,7 @@ def test_single_frame_companion_hiccup_picks_synchronized_pair_and_never_pairs_d
     picked = select_evidence(model.all_checks[0], model.evidence_catalog)
     front_pick = select_evidence(model.all_checks[0], model.evidence_catalog, view="front")[0]
     side_pick = select_evidence(model.all_checks[0], model.evidence_catalog, view="side")[0]
-    assert [item.ref for item in picked] == [side_pick.ref, front_pick.ref]
+    assert [item.ref for item in picked] == [front_pick.ref, side_pick.ref]
     assert side_pick.ref != f"side:{first_side_frame}"
     assert front_pick.reference_for == side_pick.ref
     assert (
@@ -791,3 +792,169 @@ def test_paired_rule_unable_keeps_companion_observation_and_prefers_reference():
         ("front:11", "violation"),
         ("side:11", "reference"),
     ]
+
+
+def _detail_entry(
+    check: dict,
+    ref: str,
+    purpose: str,
+    *,
+    rep: int | None = 1,
+    joints: list[int] | None = None,
+    ref_for: str = "",
+    weight: float = 1.0,
+    representative: bool = False,
+) -> dict:
+    return {
+        "ref": ref,
+        "checkId": check["id"],
+        "segment": check["segment"],
+        "phase": check["phase"],
+        "phaseLabel": check["phaseLabel"],
+        "view": ref.partition(":")[0],
+        "highlightJoints": [11, 13, 15] if joints is None else joints,
+        "purpose": purpose,
+        "repetition": rep,
+        "referenceFor": ref_for,
+        "weight": weight,
+        "representative": representative,
+    }
+
+
+def test_select_evidence_reading_order_dedup_and_normal_repetition_filtering(monkeypatch):
+    # 1) 合并卡按 repetition 升序（None 置末）-> 阶段时间序 -> front 在 side 前；跨成员同帧等价高亮去重且保留更强语义。
+    rec = _record_with_evidence(grouped=True)
+    motion, finish = rec["result"]["checks"]
+    motion.update(
+        segment="front_straight",
+        segmentLabel="前手直拳",
+        id="front_straight:motion:front:guard_elbow",
+        evidence=["side:10", "front:10", "side:11", "front:11", "side:12", "front:12"],
+    )
+    finish.update(
+        segment="front_straight",
+        segmentLabel="前手直拳",
+        id="front_straight:finish:front:guard_elbow",
+        evidence=["side:10", "front:10", "side:20", "front:20", "side:12"],
+    )
+    motion["evidenceDetails"] = [
+        _detail_entry(motion, "side:10", "observation", rep=1, joints=[11, 13, 15], weight=0.5),
+        _detail_entry(motion, "front:10", "violation", rep=1, joints=[11, 13, 15], weight=1.0),
+        _detail_entry(motion, "side:11", "violation", rep=2, weight=1.0),
+        _detail_entry(motion, "front:11", "reference", rep=2, ref_for="side:11", weight=0.8),
+        _detail_entry(motion, "side:12", "violation", rep=None, weight=1.0),
+        _detail_entry(motion, "front:12", "observation", rep=None, ref_for="side:12", weight=0.0),
+    ]
+    finish["evidenceDetails"] = [
+        # 与 motion 第1次同帧且等价高亮 [15, 13, 11]，去重后保留语义更强的 violation（side:10 取 finish 的 violation）
+        _detail_entry(finish, "side:10", "violation", rep=1, joints=[15, 13, 11], weight=1.0),
+        _detail_entry(finish, "front:10", "observation", rep=1, joints=[15, 13, 11], weight=0.5),
+        _detail_entry(finish, "side:20", "violation", rep=2, weight=1.0),
+        _detail_entry(finish, "front:20", "reference", rep=2, ref_for="side:20", weight=0.8),
+        # 同一 ref 但高亮关节集合不同时保留独立条目
+        _detail_entry(finish, "side:12", "violation", rep=None, joints=[23, 25], weight=1.0),
+    ]
+    rec["result"]["evidence"] = [
+        {"id": f"{v}:{f}", "view": v, "frame": f, "timeSeconds": f / 30.0}
+        for v in ("front", "side")
+        for f in (10, 11, 12, 20)
+    ]
+    model = build_report_model(rec)
+    grouped = group_action_issues(model.candidate_checks, "step_straight_combo")[0]
+    picked = select_evidence(grouped, model.evidence_catalog)
+    assert [(p.repetition, p.phase, p.view, p.ref, p.purpose) for p in picked] == [
+        (1, "motion", "front", "front:10", "violation"),
+        (1, "finish", "side", "side:10", "violation"),
+        (2, "motion", "front", "front:11", "reference"),
+        (2, "motion", "side", "side:11", "violation"),
+        (2, "finish", "front", "front:20", "reference"),
+        (2, "finish", "side", "side:20", "violation"),
+        (None, "motion", "front", "front:12", "observation"),
+        (None, "motion", "side", "side:12", "violation"),
+        (None, "finish", "side", "side:12", "violation"),
+    ]
+    requested, rendered = _render_requests(monkeypatch, rec)
+    assert [(v, f) for v, f, _ in requested] == [
+        ("front", 10),
+        ("side", 10),
+        ("front", 11),
+        ("side", 11),
+        ("front", 20),
+        ("side", 20),
+        ("front", 12),
+        ("side", 12),
+        ("side", 12),
+    ]
+    assert "前手直拳 · 第1次 · 动作过程 · 正面问题依据" in rendered
+
+    # 2) candidate 卡含违规次时过滤正常观测次（含仅服务正常观测的 reference）；unable/not_observed/全无 violation 时全保留。
+    filtered_rec = _record_with_evidence()
+    chk = filtered_rec["result"]["checks"][0]
+    chk["evidence"] = ["front:10", "side:10", "front:11", "side:11"]
+    chk["evidenceDetails"] = [
+        _detail_entry(chk, "side:10", "violation", rep=1, weight=1.0),
+        _detail_entry(chk, "front:10", "reference", rep=1, ref_for="side:10", weight=0.8),
+        _detail_entry(chk, "side:11", "observation", rep=2, weight=0.8),
+        _detail_entry(chk, "front:11", "reference", rep=2, ref_for="side:11", weight=0.8),
+    ]
+    fm = build_report_model(filtered_rec)
+    assert [p.ref for p in select_evidence(fm.all_checks[0], fm.evidence_catalog)] == [
+        "front:10",
+        "side:10",
+    ]
+    # 第1次仅有 side 违规时，按 view="front" 查询不得漏出第2次正常正面画面。
+    chk["evidenceDetails"] = [d for d in chk["evidenceDetails"] if d["ref"] != "front:10"]
+    fm_side_only = build_report_model(filtered_rec)
+    assert (
+        select_evidence(fm_side_only.all_checks[0], fm_side_only.evidence_catalog, view="front")
+        == []
+    )
+
+    for status, purpose in (
+        ("unable", "diagnostic"),
+        ("not_observed", "observation"),
+        ("candidate", "observation"),
+    ):
+        keep_rec = _record_with_evidence()
+        kc = keep_rec["result"]["checks"][0]
+        kc["status"] = status
+        kc["evidence"] = ["side:10", "side:11"]
+        kc["evidenceDetails"] = [
+            _detail_entry(kc, "side:10", purpose, rep=1),
+            _detail_entry(kc, "side:11", "observation", rep=2),
+        ]
+        km = build_report_model(keep_rec)
+        assert [p.repetition for p in select_evidence(km.all_checks[0], km.evidence_catalog)] == [
+            1,
+            2,
+        ]
+
+
+def test_representative_peak_not_downgraded_and_caption_includes_segment():
+    rec = _record_with_evidence()
+    chk = rec["result"]["checks"][0]
+    chk.update(segment="front_straight", segmentLabel="前手直拳")
+    chk["evidence"] = ["side:10", "front:10", "side:11"]
+    chk["evidenceDetails"] = [
+        _detail_entry(chk, "side:11", "violation", rep=1, weight=1.0, representative=True),
+        _detail_entry(chk, "side:10", "violation", rep=1, weight=1.0, representative=False),
+        _detail_entry(chk, "front:10", "observation", rep=1, ref_for="side:10", weight=0.0),
+    ]
+    model = build_report_model(rec)
+    picked = select_evidence(model.all_checks[0], model.evidence_catalog)
+    assert picked[0].ref == "side:11" and picked[0].representative is True
+    assert all(p.ref != "front:10" for p in picked)
+
+    cap_punch = evidence_caption(picked[0], model.evidence_catalog["side:11"])
+    assert cap_punch.startswith("前手直拳 · 第1次 · 动作过程 · 侧面问题依据")
+
+    stance_rec = _record_with_evidence()
+    sc = stance_rec["result"]["checks"][0]
+    sc.update(segment="stance", segmentLabel="实战式", phase="start", phaseLabel="开始实战式")
+    sc["evidence"] = ["front:10"]
+    sc["evidenceDetails"] = [_detail_entry(sc, "front:10", "violation", rep=None)]
+    stance_model = build_report_model(stance_rec)
+    stance_pick = select_evidence(stance_model.all_checks[0], stance_model.evidence_catalog)[0]
+    assert evidence_caption(stance_pick, stance_model.evidence_catalog["front:10"]).startswith(
+        "开始实战式 · 正面问题依据"
+    )
