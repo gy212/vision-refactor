@@ -41,6 +41,7 @@ class CheckBlueprint:
     trigger_ratio_override: float | None = None
     mask_filter: Callable[..., np.ndarray] | None = None
     settled_tail: float | None = None
+    standard_key: str | None = None
 
 
 def _stance_phase_blueprints(phase: str, doc_rows: str) -> tuple[CheckBlueprint, ...]:
@@ -121,22 +122,6 @@ def _stance_phase_blueprints(phase: str, doc_rows: str) -> tuple[CheckBlueprint,
     )
 
 
-_FRONT_GUARD_JAW_STD = (
-    "发力时前手要及时收回来护住下巴；手腕离嘴边超过约三分之一上身长"
-    f"（{KICK_PARAMS['kick_guard_jaw_dist']:.2f} 倍）算没护住"
-)
-_KICK_GUARD_DROP_STD = (
-    "踢腿时护脸的手不能明显往下掉；前低鞭腿手腕掉到肩下超过约三分之一上身长"
-    f"（{KICK_PARAMS['kick_guard_drop_side']:.2f} 倍）、"
-    f"后低鞭腿超过四分之一上身长（{KICK_PARAMS['kick_guard_drop_front']:.2f} 倍）算掉手"
-)
-_KICK_GUARD_BACK_STD = (
-    "踢腿时护手肘不能明显往背后拉；前低鞭腿退到背后超过约三分之一上身长"
-    f"（{KICK_PARAMS['kick_guard_back_side']:.2f} 倍）、"
-    f"后低鞭腿超过五分之一上身长（{KICK_PARAMS['kick_guard_back_front']:.2f} 倍）算后拉"
-)
-
-
 def _punch_guard_blueprints(
     guard_role: str,
     *,
@@ -176,7 +161,7 @@ def _punch_guard_blueprints(
                     source,
                     param_overrides,
                     name="前手未护住下颚",
-                    standard=_FRONT_GUARD_JAW_STD,
+                    standard_key="guard_jaw_front",
                 )
             )
     return tuple(items)
@@ -217,14 +202,7 @@ def _punch_posture_blueprints(att_role: str) -> tuple[CheckBlueprint, ...]:
     """全部 4 个拳法段共用的 10 项公共姿态与发力规则包。"""
     knee_params = {"stance_knee_max": PARAMS["stance_knee_max"]}
     hip_view = "front" if att_role == "front" else "side"
-    hip_std = (
-        None
-        if att_role == "front"
-        else (
-            "打后手拳要充分拧腰送胯；侧面看两胯宽度没比站好时收窄到 "
-            f"{KICK_PARAMS['hip_turn_width_ratio'] * 100:g}% 以内，算没充分转腰"
-        )
-    )
+    hip_std_key = None if att_role == "front" else "hip_turn_rear_punch"
     items: list[CheckBlueprint] = [
         CheckBlueprint(
             "punch_unrecovered",
@@ -268,7 +246,7 @@ def _punch_posture_blueprints(att_role: str) -> tuple[CheckBlueprint, ...]:
                     "frontal_hip_width_ratio",
                     HOOK_STEP_SOURCE,
                     name="出拳未充分转胯",
-                    standard=hip_std,
+                    standard_key=hip_std_key,
                     view=hip_view,
                 ),
             )
@@ -281,7 +259,7 @@ def _punch_posture_blueprints(att_role: str) -> tuple[CheckBlueprint, ...]:
             "punch_heel_lift_pivot",
             HOOK_STEP_SOURCE,
             name="出拳发力脚未蹬转提踵",
-            standard="出拳发力时同侧脚要蹬地提跟拧转；侧面看发力脚脚跟没比站好时明显抬起（提跟不足 0.05 倍上身长）算没蹬转",
+            standard_key="pivot_heel_punch",
         )
     )
     return tuple(items)
@@ -312,6 +290,8 @@ def _kick_guard_blueprints(
     *,
     guard_drop_key: str,
     guard_back_key: str,
+    guard_drop_std_key: str,
+    guard_back_std_key: str,
     include_jaw: bool,
 ) -> list[CheckBlueprint]:
     drop_params = {**KICK_PARAMS, "guard_shoulder_drop": KICK_PARAMS[guard_drop_key]}
@@ -325,7 +305,7 @@ def _kick_guard_blueprints(
             "wrist_shoulder_drop",
             KICK_SOURCE,
             drop_params,
-            standard=_KICK_GUARD_DROP_STD,
+            standard_key=guard_drop_std_key,
         ),
         CheckBlueprint(
             "guard_back",
@@ -334,7 +314,7 @@ def _kick_guard_blueprints(
             "elbow_behind_body",
             KICK_SOURCE,
             back_params,
-            standard=_KICK_GUARD_BACK_STD,
+            standard_key=guard_back_std_key,
         ),
         CheckBlueprint(
             "guard_elbow",
@@ -344,10 +324,7 @@ def _kick_guard_blueprints(
             KICK_SOURCE,
             KICK_PARAMS,
             name="护手开肘亮肋",
-            standard=(
-                "踢腿时护手大臂贴近上身护住肋部；正面看大臂和身体夹角张开超过 "
-                f"{KICK_PARAMS['kick_guard_elbow_flare']:g}° 算开肘亮肋"
-            ),
+            standard_key="guard_elbow_kick",
         ),
     ]
     if include_jaw:
@@ -360,7 +337,7 @@ def _kick_guard_blueprints(
                 KICK_SOURCE,
                 jaw_params,
                 name="前手未护住下颚",
-                standard=_FRONT_GUARD_JAW_STD,
+                standard_key="guard_jaw_front",
             )
         )
     return items
@@ -371,6 +348,8 @@ def _low_kick_blueprints(
     *,
     guard_drop_key: str,
     guard_back_key: str,
+    guard_drop_std_key: str,
+    guard_back_std_key: str,
     include_jaw: bool,
     include_retract: bool,
 ) -> tuple[CheckBlueprint, ...]:
@@ -383,6 +362,8 @@ def _low_kick_blueprints(
                 guard_role,
                 guard_drop_key=guard_drop_key,
                 guard_back_key=guard_back_key,
+                guard_drop_std_key=guard_drop_std_key,
+                guard_back_std_key=guard_back_std_key,
                 include_jaw=include_jaw,
             )
         )
@@ -439,16 +420,6 @@ def _low_kick_blueprints(
     return tuple(items)
 
 
-_FRONT_STRAIGHT_LEVEL_STD = (
-    "前手直拳平直往前打，手臂大约与身体成直角；侧面看手臂和身体夹角低于 "
-    f"{90 - PARAMS['punch_level_deviation']:g}°（打太低）或高于 "
-    f"{90 + PARAMS['punch_level_deviation']:g}°（打太高）算偏离肩平"
-)
-_HOOK_LEVEL_STD = (
-    "摆拳打到瞬间拳头要和肩膀大致齐平；手腕高于或低于肩膀超过约五分之一上身长"
-    f"（{HOOK_SHOULDER_PARAMS['shoulder_height']:.2f} 倍）算偏高或偏低"
-)
-
 STANCE_START_BLUEPRINTS: tuple[CheckBlueprint, ...] = _stance_phase_blueprints("start", "第3～9行")
 STANCE_END_BLUEPRINTS: tuple[CheckBlueprint, ...] = _stance_phase_blueprints("end", "第12～18行")
 
@@ -463,7 +434,7 @@ SEGMENT_CHECK_BLUEPRINTS: dict[str, tuple[CheckBlueprint, ...]] = {
             "arm_torso_angle",
             USER_20261106_SOURCE,
             PARAMS,
-            standard=_FRONT_STRAIGHT_LEVEL_STD,
+            standard_key="shoulder_level_front_straight",
         ),
         CheckBlueprint(
             "punch_extension",
@@ -511,7 +482,7 @@ SEGMENT_CHECK_BLUEPRINTS: dict[str, tuple[CheckBlueprint, ...]] = {
             "wrist_shoulder_height_gap",
             HOOK_STEP_SOURCE,
             HOOK_SHOULDER_PARAMS,
-            standard=_HOOK_LEVEL_STD,
+            standard_key="shoulder_level_hook",
             view="any",
         ),
         *_hook_private_blueprints("front"),
@@ -529,7 +500,7 @@ SEGMENT_CHECK_BLUEPRINTS: dict[str, tuple[CheckBlueprint, ...]] = {
             "wrist_shoulder_height_gap",
             HOOK_STEP_SOURCE,
             HOOK_SHOULDER_PARAMS,
-            standard=_HOOK_LEVEL_STD,
+            standard_key="shoulder_level_hook",
             view="any",
         ),
         *_hook_private_blueprints("rear"),
@@ -570,6 +541,8 @@ SEGMENT_CHECK_BLUEPRINTS: dict[str, tuple[CheckBlueprint, ...]] = {
         "front",
         guard_drop_key="kick_guard_drop_side",
         guard_back_key="kick_guard_back_side",
+        guard_drop_std_key="guard_shoulder_front_kick",
+        guard_back_std_key="guard_back_front_kick",
         include_jaw=False,
         include_retract=True,
     ),
@@ -577,6 +550,8 @@ SEGMENT_CHECK_BLUEPRINTS: dict[str, tuple[CheckBlueprint, ...]] = {
         "rear",
         guard_drop_key="kick_guard_drop_front",
         guard_back_key="kick_guard_back_front",
+        guard_drop_std_key="guard_shoulder_rear_kick",
+        guard_back_std_key="guard_back_rear_kick",
         include_jaw=True,
         include_retract=False,
     ),

@@ -19,7 +19,7 @@ from core.evaluation.rules.guard_rules import (
 from core.evaluation.rules.hook_rules import build_hook_check, hook_landmarks
 from core.evaluation.rules.kick_rules import build_kick_check, kick_landmarks
 from core.evaluation.rules.punch_rules import build_punch_check, punch_landmarks
-from core.evaluation.rules.rule_descriptions import RULES
+from core.evaluation.rules.rule_descriptions import RULES, format_rule_standard
 from core.evaluation.rules.segment_blueprints import (
     SEGMENT_CHECK_BLUEPRINTS,
     STANCE_END_BLUEPRINTS,
@@ -50,6 +50,7 @@ __all__ = [
     "resolve_blueprint",
     "resolve_rule",
     "describe_rule",
+    "format_rule_standard",
 ]
 
 RuleDomain = Literal["stance", "guard", "punch", "body_posture", "step", "straight", "hook", "kick"]
@@ -428,7 +429,25 @@ def _wrap_overrides(base_check: PhaseCheck, overrides: Mapping[str, float]) -> P
     return wrapped
 
 
-def resolve_blueprint(segment: str, bp: CheckBlueprint, stance: str) -> RuleDefinition:
+def _effective_params(
+    params: FeedbackConfig | Mapping[str, float] | None,
+    overrides: Mapping[str, float],
+) -> FeedbackConfig | Mapping[str, float]:
+    if params is None:
+        base = FeedbackConfig()
+        return replace(base, **overrides) if overrides else base
+    if isinstance(params, Mapping):
+        return {**params, **overrides} if overrides else params
+    return replace(params, **overrides) if overrides else params
+
+
+def resolve_blueprint(
+    segment: str,
+    bp: CheckBlueprint,
+    stance: str,
+    *,
+    params: FeedbackConfig | Mapping[str, float] | None = None,
+) -> RuleDefinition:
     """将一条声明式蓝图绑定为可执行定义，不分支判断动作家族。"""
     spec = STRATEGY_REGISTRY[bp.strategy]
     view = _resolve_view(spec, bp)
@@ -439,7 +458,17 @@ def resolve_blueprint(segment: str, bp: CheckBlueprint, stance: str) -> RuleDefi
     else:
         base_check = spec.build_check(bp.strategy, bp.role, scope)
     bound_check = _wrap_overrides(base_check, bp.param_overrides)
-    default_name, _, default_standard = RULES[bp.code]
+    default_name, _, _ = RULES[bp.code]
+    effective = _effective_params(params, bp.param_overrides)
+    standard = bp.standard or format_rule_standard(
+        bp.standard_key or bp.code,
+        effective,
+        overrides=bp.param_overrides,
+        segment=segment,
+        role=bp.role,
+        strategy=bp.strategy,
+        view=view,
+    )
     if spec.paired:
         other_view = "side" if view == "front" else "front"
         evidence_points = {view: required, other_view: (L_SHOULDER, R_SHOULDER)}
@@ -462,7 +491,7 @@ def resolve_blueprint(segment: str, bp: CheckBlueprint, stance: str) -> RuleDefi
         required=required,
         view=view,
         name=bp.name or default_name,
-        standard=bp.standard or default_standard,
+        standard=standard,
         source=bp.source,
         parameter_overrides=dict(bp.param_overrides),
         required_views=_required_views(view, spec.paired),
@@ -475,11 +504,16 @@ def resolve_blueprint(segment: str, bp: CheckBlueprint, stance: str) -> RuleDefi
     )
 
 
-def resolve_rule(check: dict, stance: str) -> RuleDefinition:
+def resolve_rule(
+    check: dict,
+    stance: str,
+    *,
+    params: FeedbackConfig | Mapping[str, float] | None = None,
+) -> RuleDefinition:
     """按检查字典主键查表并绑定为可执行定义，绑定过程不读取动作名或资格状态。"""
     key = (check["segment"], check["phase"], check["role"], check["code"])
     bp = _BLUEPRINT_INDEX[key]
-    return resolve_blueprint(check["segment"], bp, stance)
+    return resolve_blueprint(check["segment"], bp, stance, params=params)
 
 
 def describe_rule(check: dict, definition: RuleDefinition) -> None:
