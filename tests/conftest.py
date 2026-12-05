@@ -15,6 +15,7 @@ import sys
 import cv2
 import pytest
 
+from core.evaluation.rules import feedback_config as rule_feedback_config
 from core.foundation import prefs as user_prefs
 from core.pose import engine as pose_engine_mod
 from tests.tk_headless_doubles import headless_tk  # noqa: F401
@@ -29,6 +30,12 @@ _REAL_VIDEO_CAPTURE = cv2.VideoCapture
 def _isolate_user_prefs(tmp_path_factory, monkeypatch):
     prefs = tmp_path_factory.mktemp("user_prefs") / "user_prefs.json"
     monkeypatch.setattr(user_prefs, "_prefs_path", lambda: prefs)
+
+
+@pytest.fixture(autouse=True)
+def _isolate_feedback_config(tmp_path_factory, monkeypatch):
+    cfg_dir = tmp_path_factory.mktemp("feedback_config")
+    monkeypatch.setattr(rule_feedback_config, "repo_root", lambda: cfg_dir)
 
 
 @pytest.hookimpl(hookwrapper=True)

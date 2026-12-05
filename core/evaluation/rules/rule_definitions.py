@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from typing import Literal
 
 from core.evaluation.rules.body_posture_rules import (
@@ -72,6 +72,7 @@ class StrategySpec:
     valid_ratio_override: float | None = None
     trigger_ratio_override: float | None = None
     settled_tail: float | None = None
+    param_bindings: Mapping[str, str] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -93,6 +94,7 @@ class RuleDefinition:
     valid_ratio_override: float | None = None
     trigger_ratio_override: float | None = None
     settled_tail: float | None = None
+    param_bindings: Mapping[str, str] = field(default_factory=dict)
 
     @property
     def highlight_joints(self) -> tuple[int, ...]:
@@ -414,21 +416,27 @@ def _required_views(view: str, paired: bool) -> tuple[str, ...]:
     return (view,)
 
 
-def _wrap_overrides(base_check: PhaseCheck, overrides: Mapping[str, float]) -> PhaseCheck:
-    if not overrides:
+def _wrap_param_bindings(base_check: PhaseCheck, bindings: Mapping[str, str]) -> PhaseCheck:
+    remapped = {target: source for target, source in bindings.items() if target != source}
+    if not remapped:
         return base_check
-    frozen = dict(overrides)
 
     def wrapped(lm, mask, baseline, baseline_mask, ctx):
-        effective = (
-            replace(ctx, params=replace(ctx.params, **frozen)) if ctx.params is not None else ctx
-        )
+        if ctx.params is None:
+            return base_check(lm, mask, baseline, baseline_mask, ctx)
+        bound = {target: getattr(ctx.params, source) for target, source in remapped.items()}
+        effective = replace(ctx, params=replace(ctx.params, **bound))
         return base_check(lm, mask, baseline, baseline_mask, effective)
 
     return wrapped
 
 
-def resolve_blueprint(segment: str, bp: CheckBlueprint, stance: str) -> RuleDefinition:
+def resolve_blueprint(
+    segment: str,
+    bp: CheckBlueprint,
+    stance: str,
+    cfg: FeedbackConfig | None = None,
+) -> RuleDefinition:
     """将一条声明式蓝图绑定为可执行定义，不分支判断动作家族。"""
     spec = STRATEGY_REGISTRY[bp.strategy]
     view = _resolve_view(spec, bp)
@@ -438,7 +446,12 @@ def resolve_blueprint(segment: str, bp: CheckBlueprint, stance: str) -> RuleDefi
         base_check = spec.build_check(bp.strategy, bp.role, scope, mask_filter=bp.mask_filter)
     else:
         base_check = spec.build_check(bp.strategy, bp.role, scope)
-    bound_check = _wrap_overrides(base_check, bp.param_overrides)
+    bound_check = _wrap_param_bindings(base_check, bp.param_bindings)
+    effective_cfg = cfg if cfg is not None else FeedbackConfig()
+    parameter_overrides = {
+        target: float(getattr(effective_cfg, source))
+        for target, source in bp.param_bindings.items()
+    }
     default_name, _, default_standard = RULES[bp.code]
     if spec.paired:
         other_view = "side" if view == "front" else "front"
@@ -464,7 +477,7 @@ def resolve_blueprint(segment: str, bp: CheckBlueprint, stance: str) -> RuleDefi
         name=bp.name or default_name,
         standard=bp.standard or default_standard,
         source=bp.source,
-        parameter_overrides=dict(bp.param_overrides),
+        parameter_overrides=parameter_overrides,
         required_views=_required_views(view, spec.paired),
         evidence_joints_by_view=evidence_points,
         absence=spec.absence,
@@ -472,14 +485,19 @@ def resolve_blueprint(segment: str, bp: CheckBlueprint, stance: str) -> RuleDefi
         valid_ratio_override=valid_override,
         trigger_ratio_override=trigger_override,
         settled_tail=settled_tail,
+        param_bindings=dict(bp.param_bindings),
     )
 
 
-def resolve_rule(check: dict, stance: str) -> RuleDefinition:
+def resolve_rule(
+    check: dict,
+    stance: str,
+    cfg: FeedbackConfig | None = None,
+) -> RuleDefinition:
     """按检查字典主键查表并绑定为可执行定义，绑定过程不读取动作名或资格状态。"""
     key = (check["segment"], check["phase"], check["role"], check["code"])
     bp = _BLUEPRINT_INDEX[key]
-    return resolve_blueprint(check["segment"], bp, stance)
+    return resolve_blueprint(check["segment"], bp, stance, cfg=cfg)
 
 
 def describe_rule(check: dict, definition: RuleDefinition) -> None:
