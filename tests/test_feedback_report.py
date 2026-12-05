@@ -79,9 +79,7 @@ def make_synthetic_check(
         "fusion": {
             "method": "action_rule_quality_weighted_v1",
             "baseWeights": {"front": 0.5, "side": 0.5},
-            "effectiveWeights": {}
-            if status == "unable"
-            else {"front": 0.5, "side": 0.5},
+            "effectiveWeights": {} if status == "unable" else {"front": 0.5, "side": 0.5},
             "support": None if status == "unable" else 0.8,
             "threshold": 0.5,
             "calibrationStatus": "unvalidated",
@@ -227,9 +225,7 @@ def make_synthetic_record(
     }
 
 
-def make_dummy_video(
-    path: Path, width: int = 120, height: int = 120, frames: int = 5
-) -> Path:
+def make_dummy_video(path: Path, width: int = 120, height: int = 120, frames: int = 5) -> Path:
     """Create a minimal real OpenCV readable AVI/MP4 video file."""
     fourcc = cv2.VideoWriter_fourcc(*"MJPG")
     out = cv2.VideoWriter(str(path), fourcc, 10.0, (width, height))
@@ -261,6 +257,10 @@ def test_status_counts_conservation_law():
     assert c.not_observed_count == 1
     assert c.unable_count == 2
     assert c.verify_conservation()
+    cand = model.candidate_checks[0]
+    assert cand.essential_lines == ("肘角：中位 82.5°（范围 78.0°～88.0°）",)
+    assert cand.detail_lines == ("观察机位：正面", "有效帧 20/24，超标帧占比 80%")
+    assert cand.audit_lines == ()
 
     # 2. Teacher confirms the candidate
     rec["result"]["checks"][0]["review"] = "confirmed"
@@ -361,9 +361,7 @@ def test_status_counts_conservation_law():
         ),
     ],
 )
-def test_headline_priority_hierarchy(
-    checks, needs_rerecord, expected_title, expected_level
-):
+def test_headline_priority_hierarchy(checks, needs_rerecord, expected_title, expected_level):
     rec = make_synthetic_record(checks=checks, needs_rerecord=needs_rerecord)
     model = build_report_model(rec)
     assert model.headline.title == expected_title
@@ -460,9 +458,7 @@ def test_legacy_pending_rule_and_trial_degrade_to_unable_cleanly():
     """存量旧版 record.json 含 status=pending_rule 或 availability=trial 时无损归入 unable、清洗试用标签且守恒。"""
     legacy_checks = [
         {
-            **make_synthetic_check(
-                code="hip_turn", segment="rear_low_kick", phase="motion"
-            ),
+            **make_synthetic_check(code="hip_turn", segment="rear_low_kick", phase="motion"),
             "status": "pending_rule",
             "reason": "",
             "blockedReason": "旧版门禁未启用说明",
@@ -554,9 +550,7 @@ def test_phase_timeline_svg_conformance():
 
 def test_safe_evidence_frame_extraction(tmp_path):
     """Verify OpenCV frame reading, height-normalized landmark coordinates, and boundary safety."""
-    video_file = make_dummy_video(
-        tmp_path / "test_video.avi", width=160, height=120, frames=10
-    )
+    video_file = make_dummy_video(tmp_path / "test_video.avi", width=160, height=120, frames=10)
 
     landmarks = [[0.5, 0.4, 0.0, 1.0] for _ in range(33)]
     landmarks[13] = [0.3, 0.6, 0.0, 1.0]  # Elbow
@@ -751,7 +745,8 @@ def test_format_report_handles_unknown_status_missing_labels_and_timeline_empty_
     )
     assert "（试用）" not in text
     assert "未完成判断的项目" in text
-    assert "后手摆拳 / 动作过程 / 全身：非手护位偏低；旧状态提示" in text
+    assert "后手摆拳 / 动作过程 / 全身：非手护位偏低" in text
+    assert "依据：旧状态提示" in text
 
     svg = generate_phase_timeline_svg(
         [

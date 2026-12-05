@@ -16,6 +16,11 @@ from core.reporting.html import (
     render_model_html,
 )
 from core.reporting.issue_groups import group_action_issues
+from core.reporting.measurement_display import (
+    CheckMeasurementView,
+    build_check_measurement_view,
+    format_check_detail_text,
+)
 from core.reporting.practice_model import (
     build_report_model,
     get_headline_summary,
@@ -43,6 +48,7 @@ from core.reporting.timing_diagnostics import format_timing_diagnostics
 
 __all__ = [
     "ActionReportSection",
+    "CheckMeasurementView",
     "ExamScoreSummary",
     "GroupedReason",
     "HeadlineSummary",
@@ -57,12 +63,14 @@ __all__ = [
     "STATUS_LABELS",
     "STATUS_STYLE",
     "StatusCounts",
+    "build_check_measurement_view",
     "build_exam_report_model",
     "build_report_model",
     "desensitize_paths",
     "export_exam_html",
     "extract_evidence_frame",
     "evidence_caption",
+    "format_check_detail_text",
     "format_fusion",
     "format_local_datetime",
     "format_report",
