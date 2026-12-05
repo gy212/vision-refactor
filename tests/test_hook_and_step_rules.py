@@ -341,7 +341,8 @@ def test_rear_punch_hip_turn_uses_side_view_without_front_false_positive():
     )
     out_ok = evaluate_rules(lm_seq, mask_seq, profile, context=ctx)
     hip_out = next(o for o in out_ok if o.spec.code == "rear_straight:finish:rear:hip_turn")
-    assert hip_out.state == "pass" and hip_out.measurements[0]["name"] == "侧面两髋水平宽比值"
+    assert hip_out.state == "pass" and hip_out.measurements[0]["name"] == "侧面两胯收窄后宽度占比"
+    assert hip_out.measurements[0]["unit"] == "%"
 
     lm_bad = np.concatenate([base_s, base_s[:4]], axis=0)
     out_bad = evaluate_rules(lm_bad, mask_seq, profile, context=ctx)
@@ -353,7 +354,8 @@ def test_rear_punch_hip_turn_uses_side_view_without_front_false_positive():
     _, _, front_details = measure_hip_turn_width(
         base_s[:3], m3, chain_torso(base_s[:3], m3), base_s, m5, chain_torso(base_s, m5)
     )
-    assert "正面两髋水平宽比值" in front_details
+    assert "正面两胯收窄后宽度占比" in front_details
+    assert front_details["正面两胯收窄后宽度占比"][1] == "%"
 
 
 def test_c40_post_peak_recovery_handles_normal_held_and_delayed_drop():

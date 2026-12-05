@@ -26,26 +26,9 @@ from core.evaluation.rules.spec import (
     RuleProfile,
     RuleSpec,
 )
+from core.evaluation.rules.verdict_summary import build_verdict_metadata, verdict_mode_name
 from core.pose.validity import landmark_names, landmarks_missing_for_capabilities
 from core.foundation.signal import contiguous_runs
-
-
-def _measurement_summaries(details: dict, valid: np.ndarray) -> tuple[dict, ...]:
-    """测量值序列在有效且有限的帧上的中位数、最小、最大；没有可用帧的测量不列出。"""
-    summaries = []
-    for name, (values, unit) in details.items():
-        observed = values[valid & np.isfinite(values)]
-        if observed.size:
-            summaries.append(
-                {
-                    "name": name,
-                    "unit": unit,
-                    "median": float(np.median(observed)),
-                    "min": float(observed.min()),
-                    "max": float(observed.max()),
-                }
-            )
-    return tuple(summaries)
 
 
 def _preflight_unable(
@@ -55,6 +38,9 @@ def _preflight_unable(
     supported_capabilities,
 ) -> RuleOutcome | None:
     """前置检查：后端缺少所需关键点或阶段窗口帧数不足时提前返回 ``unable``。"""
+    agg = spec.aggregation
+    mode = verdict_mode_name(agg)
+    trigger_ratio = float(agg.trigger_ratio)
     backend_missing = landmarks_missing_for_capabilities(spec.required, supported_capabilities)
     if backend_missing:
         diag = () if indices is None else _diagnostic_evidence(indices, ctx, spec)
@@ -69,8 +55,9 @@ def _preflight_unable(
             missing_landmarks=tuple(backend_missing),
             evidence_frames=tuple(item.frame for item in diag),
             evidence_instances=diag,
+            verdict_mode=mode,
+            trigger_ratio=trigger_ratio,
         )
-    agg = spec.aggregation
     if indices is None or len(indices) < agg.min_valid:
         return RuleOutcome(
             spec,
@@ -84,6 +71,8 @@ def _preflight_unable(
             else f"阶段仅有{len(indices)}帧，至少需要{agg.min_valid}帧",
             evidence_frames=() if indices is None else tuple(int(i) for i in indices),
             evidence_instances=() if indices is None else _diagnostic_evidence(indices, ctx, spec),
+            verdict_mode=mode,
+            trigger_ratio=trigger_ratio,
         )
     return None
 
@@ -162,23 +151,51 @@ def _evaluate_phase(
     count = int(valid.sum())
     total = len(indices)
     instances = ctx.phase_instances.get(spec.scope, ())
+    groups = _instance_groups(indices, instances)
     issue, out_bad, violation, unable, summary_mask = _resolve_aggregation(
         indices, valid, bad, instances, agg, ctx
     )
-    measurements = _measurement_summaries(details, valid if unable else summary_mask)
     if unable:
+        diag_evidence = _diagnostic_evidence(indices, ctx, spec)
+        measurements, _ = build_verdict_metadata(
+            spec,
+            ctx,
+            indices,
+            valid,
+            out_bad,
+            valid,
+            details,
+            groups,
+            diag_evidence,
+            issue=False,
+            unable=True,
+        )
         return _insufficient_outcome(
             spec,
             valid_mask[indices],
-            indices,
             count,
             total,
             out_bad,
             valid,
             measurements,
+            diag_evidence,
             ctx,
         )
     evidence = _phase_evidence(indices, valid, out_bad, issue, instances, details=details, agg=agg)
+    measurements, inst_meta = build_verdict_metadata(
+        spec,
+        ctx,
+        indices,
+        valid,
+        out_bad,
+        summary_mask,
+        details,
+        groups,
+        evidence,
+        issue=issue,
+        unable=False,
+    )
+    settled_frames = int(summary_mask.sum()) if agg.settled_tail is not None else None
     return RuleOutcome(
         spec,
         RULE_STATE_VIOLATION if issue else RULE_STATE_PASS,
@@ -189,23 +206,26 @@ def _evaluate_phase(
         evidence_frames=tuple(dict.fromkeys(item.frame for item in evidence)),
         measurements=measurements,
         evidence_instances=evidence,
+        verdict_mode=verdict_mode_name(agg),
+        trigger_ratio=float(agg.trigger_ratio),
+        settled_frames=settled_frames,
+        instances=inst_meta,
     )
 
 
 def _insufficient_outcome(
     spec: RuleSpec,
     phase_mask: np.ndarray,
-    indices: np.ndarray,
     count: int,
     total: int,
     bad: np.ndarray,
     valid: np.ndarray,
     measurements: tuple[dict, ...],
+    evidence: tuple[RuleEvidence, ...],
     ctx: RuleContext,
 ) -> RuleOutcome:
     """构造有效帧或实例不足的 unable 结论，保留原始选帧与已测数据。"""
     violation = float((bad & valid).sum() / count) if count else 0.0
-    evidence = _diagnostic_evidence(indices, ctx, spec)
     return RuleOutcome(
         spec,
         RULE_STATE_UNABLE,
@@ -217,6 +237,8 @@ def _insufficient_outcome(
         evidence_frames=tuple(item.frame for item in evidence),
         measurements=measurements,
         evidence_instances=evidence,
+        verdict_mode=verdict_mode_name(spec.aggregation),
+        trigger_ratio=float(spec.aggregation.trigger_ratio),
     )
 
 

@@ -71,7 +71,7 @@ def measure_stance_height(
     sh, _, wr, *_ = sides_for_stance(role, ctx.stance)
     torso = chain_torso(lm, mask)
     values, valid = relative_height(lm, mask, wr, sh, torso)
-    return values > 0, valid, {"手腕低于肩": (values, "躯干长度")}
+    return values > 0, valid, {"前手腕低于肩距离": (values, "倍上身长")}
 
 
 def measure_stance_rear_guard(
@@ -81,7 +81,7 @@ def measure_stance_rear_guard(
     sh, el, _, hip, *_ = sides_for_stance(role, ctx.stance)
     torso = chain_torso(lm, mask)
     values, valid = elbow_body_distance(lm, mask, sh, el, hip, torso)
-    return values > 0.5, valid, {"肘离身体中部的距离": (values, "躯干长度")}
+    return values > 0.5, valid, {"后手肘离上身中段距离": (values, "倍上身长")}
 
 
 def measure_stance_knee(
@@ -133,7 +133,7 @@ def stance_width_check(scope: str) -> PhaseCheck:
         width = gap / np.maximum(shoulder, 1e-4) * np.minimum(1, ratio)
         valid = observed[indices] & mask[:, FEET].all(axis=1) & (shoulder > 1e-4)
         bad = (width < ctx.params.stance_width_min) | (width > ctx.params.stance_width_max)
-        return bad, valid, {"脚尖或脚跟间距与较完整肩宽之比": (width, "倍")}
+        return bad, valid, {"两脚站距与肩宽比": (width, "倍肩宽")}
 
     return check
 

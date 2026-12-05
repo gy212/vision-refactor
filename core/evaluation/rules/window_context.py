@@ -37,6 +37,14 @@ def resolve_window_facing(
     return 1.0 if sum(win_dirs) >= 0.0 else -1.0
 
 
+def resolve_window_times(win_orig: np.ndarray, ctx: RuleContext) -> np.ndarray:
+    """按窗口原始帧下标解析对应时间戳（优先读取序列 times，缺失时按采样帧率换算）。"""
+    fps = float(ctx.params.sample_fps) if ctx.params and ctx.params.sample_fps > 0 else 30.0
+    if ctx.times is not None and win_orig.size and int(np.max(win_orig)) < len(ctx.times):
+        return np.asarray(ctx.times[win_orig], dtype=float)
+    return np.asarray(win_orig, dtype=float) / fps
+
+
 def iter_labeled_instance_slices(
     n_frames: int,
     ctx: RuleContext,
@@ -50,11 +58,7 @@ def iter_labeled_instance_slices(
         win_orig = np.arange(n_frames, dtype=int)
     else:
         win_orig = np.asarray(win_orig, dtype=int)
-    fps = float(ctx.params.sample_fps) if ctx.params and ctx.params.sample_fps > 0 else 30.0
-    if ctx.times is not None and win_orig.size and int(np.max(win_orig)) < len(ctx.times):
-        win_times = np.asarray(ctx.times[win_orig], dtype=float)
-    else:
-        win_times = np.asarray(win_orig, dtype=float) / fps
+    win_times = resolve_window_times(win_orig, ctx)
     instances = ctx.phase_instances.get(scope, ())
     if not instances:
         return [(None, np.arange(n_frames, dtype=int), win_times)]

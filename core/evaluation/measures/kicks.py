@@ -76,13 +76,13 @@ def measure_kick_height(
     knee_margin: float = 0.08,
 ) -> tuple[np.ndarray, np.ndarray, dict]:
     """低鞭腿击打高度双边界：不高过支撑腿髋，且不明显低于支撑膝。"""
-    toe_hip_dy, valid_hip = relative_height(lm, safe_mask, kick_toe, sup_hip, torso)
-    toe_knee_dy, valid_knee = relative_height(lm, safe_mask, kick_toe, sup_knee, torso)
+    above_hip, valid_hip = relative_height(lm, safe_mask, sup_hip, kick_toe, torso)
+    below_knee, valid_knee = relative_height(lm, safe_mask, kick_toe, sup_knee, torso)
     valid = valid_hip & valid_knee
-    bad = (toe_hip_dy < -hip_margin) | (toe_knee_dy > knee_margin)
+    bad = (above_hip > hip_margin) | (below_knee > knee_margin)
     details = {
-        "脚尖相对支撑腿髋高度": (toe_hip_dy, "躯干长度"),
-        "脚尖相对支撑膝高度": (toe_knee_dy, "躯干长度"),
+        "脚尖高出支撑胯": (above_hip, "倍上身长"),
+        "脚尖低于支撑膝": (below_knee, "倍上身长"),
     }
     return bad, valid, details
 
@@ -102,12 +102,12 @@ def measure_kick_retract_segment(
         return (
             False,
             np.zeros(len(lm), dtype=bool),
-            {"落地前最小踝髋前伸": (float("nan"), "躯干长度")},
+            {"落地前最小踝髋前伸距离": (float("nan"), "倍上身长")},
         )
     safe_t = np.where(torso > 1e-4, torso, 1.0)
     xs = (lm[ok, kick_ankle, 0] - lm[ok, kick_hip, 0]) * float(facing) / safe_t[ok]
     min_x = float(np.min(xs))
-    return bool(min_x > retract_max_x), ok, {"落地前最小踝髋前伸": (min_x, "躯干长度")}
+    return bool(min_x > retract_max_x), ok, {"落地前最小踝髋前伸距离": (min_x, "倍上身长")}
 
 
 def measure_foot_flexed(
@@ -121,7 +121,7 @@ def measure_foot_flexed(
 ) -> tuple[np.ndarray, np.ndarray, dict]:
     """踢腿脚背绷直：踢腿侧膝-踝-脚尖夹角低于阈值判脚背未绷直。"""
     angles, valid = joint_angle(lm, safe_mask, (kick_knee, kick_ankle, kick_toe), torso)
-    return angles < min_angle, valid, {"踢腿踝背伸角": (angles, "度")}
+    return angles < min_angle, valid, {"脚背伸直角": (angles, "度")}
 
 
 def measure_arm_swing_down(
@@ -140,7 +140,7 @@ def measure_arm_swing_down(
     valid = valid_drop & valid_ang
     bad = (drop < min_drop) | (angles < min_angle)
     details = {
-        "踢腿侧腕相对肩下伸": (drop, "躯干长度"),
-        "踢腿侧臂伸展角": (angles, "度"),
+        "踢腿侧腕下伸距离": (drop, "倍上身长"),
+        "踢腿侧肘伸展角": (angles, "度"),
     }
     return bad, valid, details

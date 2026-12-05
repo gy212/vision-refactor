@@ -672,3 +672,23 @@ def test_side_punch_check_survives_an_unusable_front_view(front_state):
     assert all(ref.startswith("side:") for ref in check["evidence"])
     assert checks["rear_straight:motion:front:guard_shoulder"]["status"] == "unable"
     assert checks["stance:start::stance_torso"]["status"] == "unable"
+
+
+def test_multi_rep_per_instance_and_runtime_override_metadata():
+    """验证两次动作 per_instance 逐次元数据（step_follow_missing）与直白结论。"""
+    views = {"front": _series(2), "side": _series(2)}
+    result = evaluate_series(ACTION, "left", views)
+    checks = {c["id"]: c for c in result["checks"]}
+
+    gap = checks["step_footwork:motion:rear:step_follow_missing"]
+    assert gap["measurements"][0]["verdictMode"] == "per_instance"
+    assert len(gap["measurements"][0]["instances"]) == 2
+    assert [it["repetition"] for it in gap["measurements"][0]["instances"]] == [1, 2]
+    assert gap["measurements"][0]["values"][0]["targetText"] == "≥ 0.25 倍上身长"
+    assert "本项按" not in gap["reason"]
+
+    ext = checks["rear_straight:finish:rear:punch_extension"]
+    assert len(ext["measurements"][0]["instances"]) == 2
+    assert ext["measurements"][0]["values"][0]["name"] == "出拳手肘夹角"
+    assert ext["measurements"][0]["values"][0]["targetText"] == "≥ 168°"
+    assert "本项按" not in ext["reason"]

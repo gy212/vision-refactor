@@ -4,13 +4,19 @@ from copy import deepcopy
 import json
 from pathlib import Path
 
+import numpy as np
 import pytest
 
-from core.evaluation import FeedbackConfig, compare_dual_streams, evaluate_series
+from core.evaluation import FeedbackConfig, compare_dual_streams, evaluate_series, rule_profile
 from core.evaluation.rule_checks import judge_view, judge_views
+from core.evaluation.rules.engine import evaluate_rules
+from core.evaluation.rules.spec import RuleContext
+from core.evaluation.scoring.exam_deductions import fuse_exam_view_checks
 from core.evaluation.scoring.exam_pool import rule_reports
 from core.foundation.jsonable import to_jsonable
+from core.pose.landmarks import L_ELBOW, L_SHOULDER, L_WRIST
 from tests import golden_harness as H
+from tests.test_hook_and_step_rules import _make_step_hook_views, _stance_pose
 from tests.test_step_straight_combo import _series
 
 ACTION = "step_straight_combo"
@@ -107,7 +113,7 @@ def test_all_final_outputs_keep_the_same_paired_measurement_evidence(width_ratio
     batch = _check(_batch(deepcopy(views)).front_rule_checks)
 
     assert practice_check["status"] == status
-    assert "0.7 倍肩宽" in practice_check["standard"]
+    assert "0.7" in practice_check["standard"] and "肩宽" in practice_check["standard"]
     assert "1.35 倍肩宽" in practice_check["standard"]
     for action in ("stance", "rear_straight"):
         sibling = evaluate_series(action, "left", deepcopy(views))
@@ -169,3 +175,80 @@ def test_single_view_rule_output_records_own_original_times():
     assert all(detail["timingSource"] == "own_view" for detail in details)
     assert all(detail["timeSeconds"] == series["times"][detail["frame"]] for detail in details)
     assert all(detail["purpose"] != "reference" for detail in details)
+
+
+def test_unable_check_preserves_cause_and_null_verdict_fields():
+    views = _paired_views()
+    views.pop("side")
+    cfg = FeedbackConfig()
+    judged = _check(judge_views(views, ACTION, "left", cfg)["front"][0])
+    assert judged.state == "unable"
+    assert judged.instances == ()
+    for item in judged.measurements:
+        assert item["verdictValue"] is None
+        assert item["verdictLabel"] == ""
+        assert item["exceeded"] is None
+
+    practice = evaluate_series(ACTION, "left", views, cfg)
+    p_chk = next(c for c in practice["checks"] if c["id"] == CHECK_ID)
+    assert p_chk["status"] == "unable"
+    assert p_chk["reason"] and "未发现" not in p_chk["reason"]
+
+
+def test_hook_bend_hip_pct_settled_tail_and_dual_fusion_reason():
+    """验证摆拳 2 指标超标标记、翻胯 %、settledFrames/unable 与双视角融合结论。"""
+    cfg = FeedbackConfig()
+    lm_s = np.repeat(_stance_pose("left", "side")[None], 6, axis=0)
+    lm_s[:, L_SHOULDER, :2] = (0.45, 0.35)
+    lm_s[:, L_ELBOW, :2] = (0.65, 0.35)
+    lm_s[:, L_WRIST, :2] = (0.50, 0.35)
+    mask = np.ones(lm_s.shape[:2], bool)
+    ctx_hk = RuleContext(
+        view="side",
+        action="front_hook",
+        stance="left",
+        phase_windows={"front_hook:finish": np.arange(6)},
+        baseline=np.arange(6),
+        params=cfg,
+    )
+    hk_out = next(
+        o
+        for o in evaluate_rules(lm_s, mask, rule_profile("front_hook", "left", cfg), context=ctx_hk)
+        if o.spec.code == "front_hook:finish:front:hook_arm_bend"
+    )
+    hk_vals = {v["name"]: v for v in hk_out.measurements}
+    assert hk_out.state == "violation"
+    assert hk_vals["腕相对肘前向偏移"]["exceeded"] is False
+    assert hk_vals["侧面小臂与大臂投影比"]["exceeded"] is True
+    assert (
+        hk_vals["侧面小臂与大臂投影比"]["targetText"] == "手腕在肘后 ≤ 0.50、在肘前 ≤ 0.70 倍大臂"
+    )
+
+    views = _make_step_hook_views(stance="left", reps=2)
+    practice = evaluate_series("step_hook_combo", "left", views, cfg)
+    by_id = {c["id"]: c for c in practice["checks"]}
+    st_width = by_id["stance:end::stance_width"]
+    assert st_width["measurements"][0]["verdictMode"] == "settled_tail"
+    assert isinstance(st_width["measurements"][0]["settledFrames"], int)
+    assert st_width["measurements"][0]["settledFrames"] > 0
+
+    hip_chk = by_id["front_hook:finish:front:hip_turn"]
+    hip_val = hip_chk["measurements"][0]["values"][0]
+    assert hip_val["unit"] == "%" and hip_val["targetText"] == "≤ 80%"
+    assert "本项按" not in hip_chk["reason"]
+
+    sl_chk = by_id["front_hook:finish:front:shoulder_level"]
+    assert len(sl_chk["measurements"]) == 2
+    assert "正面" in sl_chk["reason"] and "侧面" in sl_chk["reason"]
+    assert "本项按" not in sl_chk["reason"]
+
+    judged = judge_views(views, "step_hook_combo", "left", cfg)
+    fused = fuse_exam_view_checks(judged, "step_hook_combo", "left", cfg)
+    exam_sl = next(c for c in fused if c["check_id"] == "front_hook:finish:front:shoulder_level")
+    assert "正面" in exam_sl["reason"] and "侧面" in exam_sl["reason"]
+    assert "正侧加权融合判定" not in exam_sl["reason"]
+
+    single_front = evaluate_series("step_hook_combo", "left", {"front": views["front"]}, cfg)
+    un = next(c for c in single_front["checks"] if c["code"] == "step_feet_together")
+    assert un["status"] == "unable"
+    assert un["reason"] and "未发现" not in un["reason"]

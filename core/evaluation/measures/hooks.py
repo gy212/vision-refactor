@@ -34,7 +34,7 @@ def measure_hook_arm_bend(
     valid = mask[:, [sh, el, wr]].all(axis=1) & (torso > 1e-4) & (upper > 1e-4) & bool(facing_ok)
     details = {
         "侧面小臂与大臂投影比": (ratio, "倍大臂"),
-        "腕相对肘前向偏移": (forward_dx / safe_torso, "躯干长度"),
+        "腕相对肘前向偏移": (forward_dx / safe_torso, "倍上身长"),
     }
     return bad, valid, details
 
@@ -53,7 +53,7 @@ def measure_hook_forearm_level(
     forearm = segment_lengths(lm, el, wr)
     angles = np.degrees(np.arctan2(dy, dx))
     valid = mask[:, [el, wr]].all(axis=1) & (forearm > 1e-4)
-    return angles > max_angle, valid, {"正面小臂与水平线夹角": (angles, "度")}
+    return angles > max_angle, valid, {"正面小臂水平倾角": (angles, "度")}
 
 
 def measure_hook_over_center(
@@ -73,4 +73,4 @@ def measure_hook_over_center(
     safe_width = np.where(sh_width > 1e-4, sh_width, 1.0)
     ratio = (lm[:, wr, 0] - mid_x) * inward_sign / safe_width
     valid = mask[:, [wr, att_sh, opp_sh]].all(axis=1) & (np.abs(sh_dx) > 1e-4) & (sh_width > 1e-4)
-    return ratio > max_ratio, valid, {"正面手腕越过两肩中点比例": (ratio, "倍肩宽")}
+    return ratio > max_ratio, valid, {"手腕越过两肩中点距离": (ratio, "倍肩宽")}

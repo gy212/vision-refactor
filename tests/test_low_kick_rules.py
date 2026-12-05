@@ -421,7 +421,7 @@ def test_kick_geometry_thresholds_and_anti_swap_masking():
     lm_h = lm.copy()
     lm_h[:, 31, 1] = 0.66  # 处于支撑腿髋 0.55 与支撑膝 0.75 之间
     bad_arr, val_arr, det_h = measure_kick_height(lm_h, mask, torso, 31, 24, 26)
-    assert val_arr.all() and not bad_arr.any() and "脚尖相对支撑腿髋高度" in det_h
+    assert val_arr.all() and not bad_arr.any() and "脚尖高出支撑胯" in det_h
     lm_h[:, 31, 1] = 0.50  # (0.50 - 0.55)/0.30 = -0.167 < -0.06
     assert measure_kick_height(lm_h, mask, torso, 31, 24, 26)[0].all()
     lm_h[:, 31, 1] = 0.80  # (0.80 - 0.75)/0.30 = +0.167 > +0.08

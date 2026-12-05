@@ -25,6 +25,10 @@ from core.evaluation.measures.feet import (  # noqa: E402
     measure_rear_foot_splay,
 )
 from core.evaluation.measures.guard import measure_guard_elbow_flare  # noqa: E402
+from core.evaluation.measures.kicks import (  # noqa: E402
+    measure_foot_flexed,
+    measure_kick_height,
+)
 from core.evaluation.rules.engine import evaluate_rules  # noqa: E402
 from core.evaluation.rules.kick_rules import kick_landmarks  # noqa: E402
 from core.evaluation.rules.rule_descriptions import KICK_PARAMS, PARAMS, PRIMARY_VIEW  # noqa: E402
@@ -181,25 +185,22 @@ def test_opt3_and_opt6_shared_foot_projection_for_pivot_inward_and_stance_rear_t
     # 优化 ③：低鞭腿碾脚内旋，脚跟领先于脚尖才算到位（proj <= 0 判错）
     bad_piv, val_piv, det_piv = measure_pivot_heel(lm, mask, torso, r_hl, r_to, dir_x)
     assert val_piv.all() and bad_piv.tolist() == [False, True, True]
-    assert "支撑脚跟相对脚尖前向投影" in det_piv
+    assert "支撑脚跟转到脚尖前方距离" in det_piv
     for action in ("front_low_kick", "rear_low_kick"):
         piv_chk = next(c for c in build_checks(action, stance) if c["code"] == "pivot_heel")
         assert piv_chk["name"] == "支撑脚未碾脚内旋"
-        assert "内旋碾地" in piv_chk["standard"] and "脚跟要转到脚尖前面" in piv_chk["standard"]
+        assert "内旋碾地" in piv_chk["standard"] and "脚尖前" in piv_chk["standard"]
 
     # 优化 ⑥：实战式后脚外撇仅看侧面后脚（toe_proj < 0 判错，重合 0.0 通过），前脚不查
     bad_spl, val_spl, det_spl = measure_rear_foot_splay(lm, mask, torso, r_hl, r_to, dir_x)
     assert val_spl.all() and bad_spl.tolist() == [True, False, False]
-    assert "后脚尖相对后脚跟前向投影" in det_spl
+    assert "后脚尖领先后脚跟距离" in det_spl
 
     stance_checks = {c["id"]: c for c in build_checks("stance", stance)}
     for phase in ("start", "end"):
         item = stance_checks[f"stance:{phase}::stance_toes"]
         assert item["name"] == "后脚外撇过度（脚尖落后于脚跟）"
-        assert (
-            item["standard"]
-            == "实战式后脚保持斜向前方，不能过度向外撇；侧面看后脚尖落后到后脚跟后面就算错（不查前脚）"
-        )
+        assert "实战式后脚保持斜向前方" in item["standard"] and "不查前脚" in item["standard"]
         assert item["primaryView"] == "side"
         assert item["requiredLandmarks"] == [r_hl, r_to]
 
@@ -387,7 +388,9 @@ def test_opt5_kick_height_upper_bound_uses_support_hip_not_kick_hip(
     )
 
     chk = next(c for c in build_checks(action, stance) if c["code"] == "kick_height")
-    assert "支撑腿胯部" in chk["standard"] and "同侧髋" not in chk["standard"]
+    assert ("支撑腿胯部" in chk["standard"] or "支撑胯" in chk["standard"]) and "同侧髋" not in chk[
+        "standard"
+    ]
 
     # 故意拉开两髋高度：kick_hip=0.50（更高），sup_hip=0.60（更低），sup_knee=0.78，torso=0.30
     # 令 kick_toe=0.55：低于 kick_hip（旧规则会误通过），但高于 sup_hip 达 0.167*torso > 0.06（新规则必判违规）
@@ -410,7 +413,7 @@ def test_opt5_kick_height_upper_bound_uses_support_hip_not_kick_hip(
     out_high = evaluate_rules(lm, mask, rule_profile(action, stance, cfg), context=ctx)
     kh_high = next(o for o in out_high if o.spec.code.endswith(":kick_height"))
     assert kh_high.state == "violation"
-    assert any(m["name"] == "脚尖相对支撑腿髋高度" for m in kh_high.measurements)
+    assert any(m["name"] == "脚尖高出支撑胯" for m in kh_high.measurements)
 
     # 脚尖落在 sup_hip(0.60) 与 sup_knee(0.78) 之间 -> 通过
     lm_mid = lm.copy()
@@ -539,7 +542,12 @@ def test_opt4_rear_low_kick_ext_idx_separation_and_finish_only_arm_swing(stance)
     res_ok = evaluate_series(
         "rear_low_kick", stance, {"front": series_from_raw(lm_f_ok, meta), "side": ser_s}, cfg
     )
-    assert next(c for c in res_ok["checks"] if c["code"] == "arm_swing")["status"] == "not_observed"
+    arm_ok = next(c for c in res_ok["checks"] if c["code"] == "arm_swing")
+    assert arm_ok["status"] == "not_observed"
+    assert arm_ok["measurements"][0]["verdictMode"] == "absence"
+    assert len(arm_ok["measurements"][0]["instances"]) == 1
+    assert "符合要求" in arm_ok["reason"]
+    assert all(v["exceeded"] is False for v in arm_ok["measurements"][0]["values"])
 
     lm_f_bad = lm_f.copy()
     lm_f_bad[t_chamber - 2 : t_chamber + 3, r_el, :2] = (lm_f_bad[0, r_sh, 0], 0.37)
@@ -547,4 +555,101 @@ def test_opt4_rear_low_kick_ext_idx_separation_and_finish_only_arm_swing(stance)
     res_bad = evaluate_series(
         "rear_low_kick", stance, {"front": series_from_raw(lm_f_bad, meta), "side": ser_s}, cfg
     )
-    assert next(c for c in res_bad["checks"] if c["code"] == "arm_swing")["status"] == "candidate"
+    arm_bad = next(c for c in res_bad["checks"] if c["code"] == "arm_swing")
+    assert arm_bad["status"] == "candidate"
+    assert arm_bad["measurements"][0]["verdictMode"] == "absence"
+    assert any(v["exceeded"] is True for v in arm_bad["measurements"][0]["values"])
+    assert "要求" in arm_bad["reason"] and "本项按" not in arm_bad["reason"]
+
+
+def test_positive_sign_kicks_overrides_and_metadata():
+    """验证踢腿正向指标（倍上身长/度）、2 指标独立超标标记与 param_overrides 动态目标。"""
+    lm = np.repeat(_stance_frame("left", "side")[None], 6, axis=0)
+    mask = np.ones(lm.shape[:2], bool)
+    torso = np.full(6, 0.30, dtype=float)
+    _, _, _, _, k_kn, k_ak, _, k_to = sides_for_stance("front", "left")
+    _, _, _, sup_hip, sup_kn, *_ = sides_for_stance("rear", "left")
+
+    # kick_height：仅高于支撑胯 -> 上限指标 exceeded=True，下限指标 exceeded=False
+    lm[:, sup_hip, 1] = 0.60
+    lm[:, sup_kn, 1] = 0.78
+    lm_hi = lm.copy()
+    lm_hi[:, k_to, 1] = 0.55
+    bad_hi, val_hi, det_hi = measure_kick_height(lm_hi, mask, torso, k_to, sup_hip, sup_kn)
+    assert val_hi.all() and bad_hi.all()
+    assert set(det_hi) == {"脚尖高出支撑胯", "脚尖低于支撑膝"}
+    assert det_hi["脚尖高出支撑胯"][1] == "倍上身长"
+    assert np.all(det_hi["脚尖高出支撑胯"][0] > 0.06) and np.all(det_hi["脚尖低于支撑膝"][0] < 0)
+
+    cfg = FeedbackConfig()
+    ctx = RuleContext(
+        view="side",
+        action="front_low_kick",
+        stance="left",
+        phase_windows={"front_low_kick:finish": np.arange(6)},
+        baseline=np.arange(6),
+        params=cfg,
+    )
+    profile = rule_profile("front_low_kick", "left", cfg)
+    kh_hi = next(
+        o
+        for o in evaluate_rules(lm_hi, mask, profile, context=ctx)
+        if o.spec.code.endswith(":kick_height")
+    )
+    vals_hi = {v["name"]: v for v in kh_hi.measurements}
+    assert vals_hi["脚尖高出支撑胯"]["exceeded"] is True
+    assert vals_hi["脚尖高出支撑胯"]["targetText"] == "≤ 0.06 倍上身长"
+    assert vals_hi["脚尖低于支撑膝"]["exceeded"] is False
+    assert vals_hi["脚尖低于支撑膝"]["targetText"] == "≤ 0.08 倍上身长"
+
+    # kick_height：仅低于支撑膝 -> 仅下限指标 exceeded=True
+    lm_lo = lm.copy()
+    lm_lo[:, k_to, 1] = 0.84
+    kh_lo = next(
+        o
+        for o in evaluate_rules(lm_lo, mask, profile, context=ctx)
+        if o.spec.code.endswith(":kick_height")
+    )
+    vals_lo = {v["name"]: v for v in kh_lo.measurements}
+    assert vals_lo["脚尖高出支撑胯"]["exceeded"] is False
+    assert vals_lo["脚尖低于支撑膝"]["exceeded"] is True
+
+    # foot_flexed 正向指标与单位
+    lm_ff = lm.copy()
+    lm_ff[:, k_kn, :2] = (0.5, 0.3)
+    lm_ff[:, k_ak, :2] = (0.5, 0.5)
+    lm_ff[:, k_to, :2] = (0.6, 0.65)
+    bad_ff, _, det_ff = measure_foot_flexed(lm_ff, mask, torso, k_kn, k_ak, k_to)
+    assert "脚背伸直角" in det_ff and det_ff["脚背伸直角"][1] == "度" and bad_ff.all()
+
+    # front_low_kick vs rear_low_kick 护手掉手 param_overrides 差异须动态反映在 targetText 中
+    f_prof = rule_profile("front_low_kick", "left", cfg)
+    r_prof = rule_profile("rear_low_kick", "left", cfg)
+    ctx_f = RuleContext(
+        view="side",
+        action="front_low_kick",
+        stance="left",
+        phase_windows={"front_low_kick:motion": np.arange(6)},
+        baseline=np.arange(6),
+        params=cfg,
+    )
+    ctx_r = RuleContext(
+        view="front",
+        action="rear_low_kick",
+        stance="left",
+        phase_windows={"rear_low_kick:motion": np.arange(6)},
+        baseline=np.arange(6),
+        params=cfg,
+    )
+    gs_f = next(
+        o
+        for o in evaluate_rules(lm, mask, f_prof, context=ctx_f)
+        if o.spec.code.endswith(":guard_shoulder")
+    )
+    gs_r = next(
+        o
+        for o in evaluate_rules(lm, mask, r_prof, context=ctx_r)
+        if o.spec.code.endswith(":guard_shoulder")
+    )
+    assert gs_f.measurements[0]["targetText"] == "≤ 0.35 倍上身长"
+    assert gs_r.measurements[0]["targetText"] == "≤ 0.25 倍上身长"

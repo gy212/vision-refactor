@@ -187,9 +187,9 @@ def test_shared_height_retains_the_two_existing_elbow_thresholds():
     ctx = RuleContext(view="side", action="step_straight_combo", stance="left", params=cfg)
     guard_bad, guard_valid, guard_details = measure_guard_elbow("front", lm, mask, ctx)
     teacher_bad, teacher_valid, teacher_details = measure_punch_preelbow("front", lm, mask, ctx)
-    np.testing.assert_allclose(guard_details["肘高于肩"][0], [0.2, 0, -0.2], atol=1e-7)
+    np.testing.assert_allclose(guard_details["肘在肩下距离"][0], [-0.2, 0, 0.2], atol=1e-7)
     np.testing.assert_array_equal(
-        guard_details["肘高于肩"][0], teacher_details["起动前肘高于肩"][0]
+        guard_details["肘在肩下距离"][0], teacher_details["起动前肘在肩下距离"][0]
     )
     assert guard_bad.tolist() == [True, False, False]
     assert teacher_bad.tolist() == [True, True, False]
@@ -212,7 +212,7 @@ def test_shared_displacement_retains_distinct_baseline_and_facing_requirements()
     bad, valid, measured = measure_punch_prepull("front", lm, mask, baseline, mask, ctx)
     assert not guard_valid.any()  # 公共护手后拉要求明确侧身朝向，预摆仅要求方向非零。
     assert valid.all() and bad.all()
-    np.testing.assert_allclose(measured["起动前向后预摆距离"][0], 0.3, atol=1e-7)
+    np.testing.assert_allclose(measured["起动前向后拉手距离"][0], 0.3, atol=1e-7)
 
     baseline[:, 0, 0] = baseline[:, 23, 0] + 0.06
     baseline_mask = mask.copy()

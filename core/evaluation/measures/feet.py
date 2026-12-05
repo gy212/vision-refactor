@@ -70,7 +70,7 @@ def measure_rear_foot_splay(
         lm, mask, torso, rear_heel, rear_toe, facing
     )
     toe_proj = -heel_proj + 0.0
-    return toe_proj < 0.0, valid, {"后脚尖相对后脚跟前向投影": (toe_proj, "躯干长度")}
+    return toe_proj < 0.0, valid, {"后脚尖领先后脚跟距离": (toe_proj, "倍上身长")}
 
 
 def measure_pivot_heel(
@@ -83,7 +83,7 @@ def measure_pivot_heel(
 ) -> tuple[np.ndarray, np.ndarray, dict]:
     """支撑脚内旋碾脚：以前脚掌为轴内旋，脚跟未领先于脚尖（投影 <= 0）判未达成帧。"""
     proj, valid = foot_heel_toe_forward_projection(lm, safe_mask, torso, sup_heel, sup_toe, facing)
-    return proj <= 0.0, valid, {"支撑脚跟相对脚尖前向投影": (proj, "躯干长度")}
+    return proj <= 0.0, valid, {"支撑脚跟转到脚尖前方距离": (proj, "倍上身长")}
 
 
 def measure_punch_heel_pivot(
@@ -114,7 +114,7 @@ def measure_punch_heel_pivot(
     )
     safe_t = np.where(torso > 1e-4, torso, 1.0)
     delta = (lm[:, toe, 1] - lm[:, heel, 1]) / safe_t - base_med
-    return delta < min_lift, cur_ok, {"发力脚相对基线提踵增量": (delta, "躯干长度")}
+    return delta < min_lift, cur_ok, {"发力脚提跟高度增量": (delta, "倍上身长")}
 
 
 def _resolve_times(n_frames: int, times_or_dt: np.ndarray | float | None) -> np.ndarray:
@@ -325,11 +325,11 @@ def measure_foot_forward_displacement(
     """公共步法推进测量（垫步缺失与上步跟步共用）：净推进低于 min_disp 判违规。"""
     prog = foot_forward_progression(lm, mask, times_or_dt, ankle, facing, min_points=min_points)
     if not prog.ok:
-        return False, prog.valid_mask, {label: (float("nan"), "躯干长度")}
+        return False, prog.valid_mask, {label: (float("nan"), "倍上身长")}
     return (
         bool(prog.displacement < min_disp),
         prog.valid_mask,
-        {label: (prog.displacement, "躯干长度")},
+        {label: (prog.displacement, "倍上身长")},
     )
 
 
@@ -353,7 +353,7 @@ def measure_rear_foot_overtake_frames(
     invalid = np.zeros(n, dtype=bool)
     dir_x = _infer_facing(lm, mask) if facing is None else facing
     if n == 0 or dir_x is None or dir_x == 0:
-        return invalid, invalid.copy(), {label: (float("nan"), "躯干长度")}
+        return invalid, invalid.copy(), {label: (float("nan"), "倍上身长")}
     full_torso = chain_torso(lm, mask)
     full_ok = mask[:, rear_ankle] & mask[:, front_ankle] & (full_torso > 1e-4)
     lo = max(0, n - OVERTAKE_TAIL_FRAMES)
@@ -362,7 +362,7 @@ def measure_rear_foot_overtake_frames(
     tail_valid = int(ok.sum())
     need_valid = min(max(1, int(min_tail_valid)), tail_len)
     if tail_valid < need_valid or (tail_valid / tail_len) < min_tail_ratio:
-        return invalid, invalid.copy(), {label: (float("nan"), "躯干长度")}
+        return invalid, invalid.copy(), {label: (float("nan"), "倍上身长")}
     torso = full_torso[lo:]
     diff = (
         (lm[lo:, rear_ankle, 0] - lm[lo:, front_ankle, 0])
@@ -374,7 +374,7 @@ def measure_rear_foot_overtake_frames(
     bad_mask = np.zeros(n, dtype=bool)
     if metric > overtake_max:
         bad_mask[lo:] = ok & (diff > overtake_max)
-    return bad_mask, full_ok, {label: (metric, "躯干长度")}
+    return bad_mask, full_ok, {label: (metric, "倍上身长")}
 
 
 def measure_rear_foot_overtake(
@@ -427,7 +427,7 @@ def measure_step_feet_together(
         & mask[:, [L_HEEL, R_HEEL, L_SHOULDER, R_SHOULDER]].all(axis=1)
         & (side_sh > 1e-4)
     )
-    return feet_ratio < min_ratio, valid, {"侧身帧两脚跟水平距与侧肩宽比": (feet_ratio, "倍侧肩宽")}
+    return feet_ratio < min_ratio, valid, {"侧身帧两脚跟前后距": (feet_ratio, "倍侧肩宽")}
 
 
 def _single_foot_lag(
