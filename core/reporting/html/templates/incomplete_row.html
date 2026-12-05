@@ -1,4 +1,7 @@
-            <li class="item-row" style="flex-wrap: wrap;">
-              <div>${icon} <strong>${segment}/${phase}</strong> · ${name} (${body_part})</div>
-              <div style="color: var(--color-subtle);">${status}：${reason}</div>${extras}
+            <li class="item-row incomplete-row">
+              <div class="incomplete-head">
+                <div>${icon} <strong>${segment}/${phase}</strong> · ${name} (${body_part})</div>
+                <div class="incomplete-status">${status}</div>
+              </div>${standard_block}
+              <div class="incomplete-reason">暂无法判断：${reason}</div>${extras}
             </li>

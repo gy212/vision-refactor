@@ -133,6 +133,7 @@
     }
     .tag-confirmed { background: #DCFCE7; color: #166534; border: 1px solid #BBF7D0; }
     .tag-pending { background: #FEF3C7; color: #92400E; border: 1px solid #FED7AA; }
+    .tag-unable { background: var(--color-unable-bg); color: var(--color-unable); border: 1px solid #E2E8F0; }
     .issue-standard { font-size: 13px; color: var(--color-muted); margin-bottom: 6px; }
     .issue-reason { font-size: 13px; color: var(--color-warn); font-weight: 500; margin-bottom: 12px; }
     .evidence-grid {
@@ -198,6 +199,85 @@
       font-size: 13px;
     }
     .item-row:last-child { border-bottom: none; }
+    .measurement-tabs {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: flex-end;
+      gap: 0 6px;
+      width: 100%;
+    }
+    .tab-radio {
+      position: absolute;
+      opacity: 0;
+      width: 0;
+      height: 0;
+      pointer-events: none;
+    }
+    .tab-label {
+      display: inline-block;
+      padding: 5px 14px;
+      font-size: 12px;
+      font-weight: 600;
+      color: var(--color-muted);
+      background: #EEF2F7;
+      border: 1px solid var(--color-border);
+      border-bottom: none;
+      border-radius: 6px 6px 0 0;
+      cursor: pointer;
+      user-select: none;
+      position: relative;
+      top: 1px;
+    }
+    .tab-radio:checked + .tab-label {
+      color: var(--color-primary);
+      background: #FFFFFF;
+      border-color: var(--color-border);
+      padding-bottom: 6px;
+    }
+    .tab-radio:focus-visible + .tab-label {
+      outline: 2px solid var(--color-primary);
+      outline-offset: 1px;
+    }
+    .tab-panels {
+      flex-basis: 100%;
+      width: 100%;
+      background: #FFFFFF;
+      border: 1px solid var(--color-border);
+      border-radius: 0 6px 6px 6px;
+      padding: 10px 12px;
+    }
+    .tab-panel { display: none; }
+    .tab-radio-essential:checked ~ .tab-panels > .tab-panel-essential { display: block; }
+    .tab-radio-detail:checked ~ .tab-panels > .tab-panel-detail { display: block; }
+    .measure-row { padding: 2px 0; line-height: 1.65; color: var(--color-ink); }
+    .measure-row-group { font-weight: 600; color: var(--color-ink); margin-top: 6px; }
+    .measure-row-group:first-child { margin-top: 0; }
+    .measure-row-nested { padding-left: 16px; color: var(--color-muted); }
+    .measure-note { color: var(--color-subtle); }
+    .audit-log-block {
+      margin-top: 8px;
+      padding-top: 8px;
+      border-top: 1px dashed var(--color-border);
+    }
+    .audit-log-title { font-weight: 600; color: var(--color-ink); margin-bottom: 4px; }
+    .row-audit-block {
+      flex-basis: 100%;
+      margin-top: 6px;
+      font-size: 12px;
+      color: var(--color-muted);
+    }
+    .incomplete-row { display: block; padding: 12px 0; }
+    .incomplete-head {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 8px;
+      flex-wrap: wrap;
+      margin-bottom: 6px;
+    }
+    .incomplete-status { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+    .incomplete-standard { font-size: 12px; color: var(--color-muted); margin-bottom: 4px; }
+    .incomplete-reason { font-size: 12px; color: var(--color-subtle); margin-bottom: 8px; }
     .footer-note {
       margin-top: 32px;
       padding-top: 16px;
@@ -216,6 +296,19 @@
       details { display: block !important; border: 1px solid #E2E8F0 !important; }
       summary { display: none !important; }
       .details-content { display: block !important; }
+      .tab-radio, .tab-label { display: none !important; }
+      .measurement-tabs { display: block !important; }
+      .tab-panels { border: none !important; padding: 0 !important; background: transparent !important; }
+      .tab-panel { display: block !important; margin-top: 6px; }
+      .tab-panel + .tab-panel { margin-top: 10px; padding-top: 8px; border-top: 1px dashed #CBD5E1; }
+      .tab-panel::before {
+        content: attr(data-print-title);
+        display: block;
+        font-weight: 600;
+        font-size: 9pt;
+        color: #334155;
+        margin-bottom: 4px;
+      }
     }
   </style>
 </head>
@@ -326,10 +419,21 @@
         <details>
           <summary>查看测量数据与复核日志</summary>
           <div class="details-content">
-            <div>视角基础权重：正面50% / 侧面50%（工程初值，待标定）</div>
-            <div>正面：有效帧20/24，问题帧占比80%</div>
-            <div>  肘角：中位82.50，范围78.00～88.00 °</div>
-            <div>实际权重：正面50% / 侧面50%；问题支持度80%（非成绩、非准确率）</div>
+            <div class="measurement-tabs">
+              <input class="tab-radio tab-radio-essential" type="radio" name="detail-tab-1" id="detail-tab-1-essential" checked>
+              <label class="tab-label" for="detail-tab-1-essential">必要数据</label>
+              <input class="tab-radio tab-radio-detail" type="radio" name="detail-tab-1" id="detail-tab-1-detail">
+              <label class="tab-label" for="detail-tab-1-detail">详细</label>
+              <div class="tab-panels">
+                <div class="tab-panel tab-panel-essential" data-print-title="必要数据">
+                  <div class="measure-row">肘角：中位 82.5°（范围 78.0°～88.0°）</div>
+                </div>
+                <div class="tab-panel tab-panel-detail" data-print-title="详细">
+                  <div class="measure-row">观察机位：正面</div>
+                  <div class="measure-row">有效帧 20/24，超标帧占比 80%</div>
+                </div>
+              </div>
+            </div>
           </div>
         </details>
       </div>
@@ -347,6 +451,7 @@
       </details>
     </section>
     <footer class="footer-note">
+      <div>注：报告中“1 倍上身长”指肩到胯的躯干长度。</div>
       <div>武术散打动作识别系统 · 报告生成时间：时间未记录 · 记录ID：0123456789abcdef0123456789abcdef</div>
       <div>声明：本报告由规则与几何算法辅助生成，不计算成绩分值，评定结论需由专业教师核实。</div>
     </footer>

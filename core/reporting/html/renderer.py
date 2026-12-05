@@ -8,7 +8,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 import logging
 from functools import lru_cache
 from pathlib import Path
@@ -31,13 +31,19 @@ from core.reporting.evidence_selection import (
 )
 from core.reporting.html.exam_sections import exam_template_fields
 from core.reporting.html.icons import status_icon
-from core.reporting.html.sanitize import format_audit_divs, safe_clean, safe_float
+from core.reporting.html.measurement_tabs import (
+    check_has_details,
+    make_tab_id_allocator,
+    render_incomplete_row,
+    render_issue_details,
+    render_revoked_row,
+)
+from core.reporting.html.sanitize import safe_clean, safe_float
 from core.reporting.html.timeline import generate_phase_timeline_svg
 from core.reporting.issue_groups import group_action_issues
 from core.reporting.timing_diagnostics import format_timing_diagnostics
 from core.reporting.practice_model import build_report_model
 from core.reporting.practice_types import (
-    AUDIT_LABELS,
     REVIEW_LABELS,
     NormalizedCheck,
     NormalizedReportModel,
@@ -301,37 +307,17 @@ def _evidence_grid(check: NormalizedCheck, embedder: _EvidenceEmbedder) -> str:
     return _fill("evidence_grid", boxes="\n".join(boxes))
 
 
-_AUDIT_LABELS = AUDIT_LABELS
-
-
-def _issue_details(check: NormalizedCheck, *, exam_mode: bool = False) -> str:
-    lines = []
-    for member in check.members:
-        if exam_mode:
-            review = member.review_display or "机判违规"
-            ded = f"{member.applied_deduction:.1f}".rstrip("0").rstrip(".")
-            lines.append(
-                f"<div>{safe_clean(member.phase_label)}：{safe_clean(review)}（扣 {ded} 分）</div>"
-            )
-        else:
-            review = member.review_display or "待教师复核"
-            lines.append(f"<div>{safe_clean(member.phase_label)}：{safe_clean(review)}</div>")
-    if check.measurements_summary:
-        lines.extend(
-            f"<div>{safe_clean(line)}</div>" for line in check.measurements_summary.split("\n")
-        )
-    if check.audit_logs:
-        lines.append('<div style="margin-top: 8px; font-weight: 600;">复核历史记录：</div>')
-        lines.extend(format_audit_divs(check.audit_logs))
-    return _fill("issue_details", lines="".join(f"\n            {line}" for line in lines))
-
-
-def _issue_card(idx: int, check: NormalizedCheck, embedder: _EvidenceEmbedder) -> str:
+def _issue_card(
+    idx: int,
+    check: NormalizedCheck,
+    embedder: _EvidenceEmbedder,
+    next_tab_id: Callable[[], str],
+) -> str:
     extras = []
     if check.evidence_refs:
         extras.append(_evidence_grid(check, embedder))
-    if check.measurements_summary or check.audit_logs or check.members:
-        extras.append(_issue_details(check))
+    if check_has_details(check):
+        extras.append(render_issue_details(check, fill_fn=_fill, next_tab_id=next_tab_id))
     review_badge = (
         f'<span class="issue-tag tag-confirmed">{REVIEW_LABELS["confirmed"]}</span>'
         if check.review == "confirmed"
@@ -352,10 +338,14 @@ def _issue_card(idx: int, check: NormalizedCheck, embedder: _EvidenceEmbedder) -
     )
 
 
-def _candidate_section(model: NormalizedReportModel, embedder: _EvidenceEmbedder) -> str:
+def _candidate_section(
+    model: NormalizedReportModel,
+    embedder: _EvidenceEmbedder,
+    next_tab_id: Callable[[], str],
+) -> str:
     issues = group_action_issues(model.candidate_checks, model.header.action)
     if issues:
-        cards = "\n".join(_issue_card(i, c, embedder) for i, c in enumerate(issues, 1))
+        cards = "\n".join(_issue_card(i, c, embedder, next_tab_id) for i, c in enumerate(issues, 1))
     else:
         cards = _fill("no_candidates")
     return _fill("candidate_section", count=len(issues), cards=cards)
@@ -369,34 +359,21 @@ def _row_names(c: NormalizedCheck) -> dict[str, str]:
     }
 
 
-def _incomplete_details(check: NormalizedCheck, embedder: _EvidenceEmbedder) -> str:
-    """无法判断仍展示原始取帧和已得到的测量，不冒充问题证据。"""
-    if not check.evidence_refs and not check.measurements_summary and not check.audit_logs:
-        return ""
-    images = _evidence_grid(check, embedder) if check.evidence_refs else ""
-    measurements = _issue_details(check) if (check.measurements_summary or check.audit_logs) else ""
-    return (
-        "\n              "
-        + '<details style="flex-basis: 100%;"><summary>查看所选画面与测量</summary>'
-        + images
-        + measurements
-        + "</details>"
-    )
-
-
-def _status_sections(model: NormalizedReportModel, embedder: _EvidenceEmbedder) -> list[str]:
+def _status_sections(
+    model: NormalizedReportModel,
+    embedder: _EvidenceEmbedder,
+    next_tab_id: Callable[[], str],
+) -> list[str]:
     """暂无法判断、已检查未发现、教师已撤销三个折叠区，各自只在有项目时输出。"""
     sections = []
     if model.unable_checks:
         rows = [
-            _fill(
-                "incomplete_row",
-                icon=status_icon("unable", 14),
-                body_part=safe_clean(c.body_part),
-                status=safe_clean(c.status_display),
-                reason=safe_clean(c.reason),
-                extras=_incomplete_details(c, embedder),
-                **_row_names(c),
+            render_incomplete_row(
+                c,
+                fill_fn=_fill,
+                evidence_grid_fn=lambda chk: _evidence_grid(chk, embedder),
+                next_tab_id=next_tab_id,
+                exam_mode=False,
             )
             for c in model.unable_checks
         ]
@@ -426,7 +403,7 @@ def _status_sections(model: NormalizedReportModel, embedder: _EvidenceEmbedder) 
         )
     if model.revoked_checks:
         rows = [
-            _fill("revoked_row", icon=status_icon("revoked", 14), **_row_names(c))
+            render_revoked_row(c, fill_fn=_fill, status_text="已由教师撤销")
             for c in model.revoked_checks
         ]
         sections.append(
@@ -501,14 +478,16 @@ def _prepare_embedder(model: NormalizedReportModel, embedder: _EvidenceEmbedder)
 
 
 def _practice_template_fields(
-    model: NormalizedReportModel, embedder: _EvidenceEmbedder
+    model: NormalizedReportModel,
+    embedder: _EvidenceEmbedder,
+    next_tab_id: Callable[[], str],
 ) -> dict[str, object]:
     header = model.header
     student_id = safe_clean(header.student_id, "未登记学号")
     svg = generate_phase_timeline_svg(model.phases, model.counts)
     sections = [
-        _candidate_section(model, embedder),
-        *_status_sections(model, embedder),
+        _candidate_section(model, embedder, next_tab_id),
+        *_status_sections(model, embedder, next_tab_id),
         _diagnostics_section(model),
     ]
     return {
@@ -552,17 +531,17 @@ def render_model_html(
     student_display = (
         f"{student_id} · {safe_clean(header.student_name)}" if header.student_name else student_id
     )
+    next_tab_id = make_tab_id_allocator()
     if model.report_mode == "exam":
         mode_fields = exam_template_fields(
             model,
             fill_fn=_fill,
             evidence_grid_fn=lambda c: _evidence_grid(c, embedder),
-            issue_details_fn=lambda c: _issue_details(c, exam_mode=True),
-            incomplete_details_fn=lambda c: _incomplete_details(c, embedder),
             diagnostics_section_html=_diagnostics_section(model),
+            next_tab_id=next_tab_id,
         )
     else:
-        mode_fields = _practice_template_fields(model, embedder)
+        mode_fields = _practice_template_fields(model, embedder, next_tab_id)
     return _fill(
         "report",
         student_display=student_display,
