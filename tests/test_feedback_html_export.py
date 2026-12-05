@@ -619,3 +619,181 @@ def test_hybrid_non_unit_weights_rendered_as_normalized_percent(sim_w: float, ru
         if k not in {"effective_similarity_weight", "effective_rule_weight"}
     }
     assert "权重 相似度 40% / 规则 60%" in render_exam_html(no_eff)
+
+
+def test_html_subpages_pure_css_tabs_unit_legend_and_flattened_unable():
+    """验证纯 CSS 必要/详细子页、压平 unable 层级、revoked 复核记录与上身长页脚注释（练习+考试）。"""
+    from core.reporting import render_exam_html
+
+    def _guard_chk(phase: str, phase_label: str, review: str, median: float) -> dict[str, Any]:
+        return {
+            "id": f"front_straight:{phase}:front:guard_elbow",
+            "code": "guard_elbow",
+            "name": "护手肘抬高",
+            "bodyPart": "护手臂肘（右）",
+            "segment": "front_straight",
+            "segmentLabel": "前手直拳",
+            "phase": phase,
+            "phaseLabel": phase_label,
+            "standard": "护手侧手肘自然下垂护肋；判定：肘在肩下距离 ≥ 0.18 倍上身长",
+            "status": "candidate",
+            "review": review,
+            "reason": f"肘在肩下距离实测中位 {median:.2f} 倍上身长（要求 ≥ 0.18 倍上身长）",
+            "measurements": [
+                {
+                    "view": "front",
+                    "verdictMode": "frame_ratio",
+                    "triggerRatio": 0.3,
+                    "validFrames": 10,
+                    "totalFrames": 15,
+                    "violationRatio": 0.5,
+                    "values": [
+                        {
+                            "name": "肘在肩下距离",
+                            "unit": "倍上身长",
+                            "median": median,
+                            "min": 0.05,
+                            "max": 0.22,
+                            "targetText": "≥ 0.18 倍上身长",
+                            "representativeValue": 0.08,
+                            "verdictValue": median,
+                            "verdictLabel": "实测中位",
+                            "exceeded": True,
+                        }
+                    ],
+                }
+            ],
+            "evidence": ["front:10"],
+        }
+
+    record = make_html_test_record(action="front_straight")
+    record["result"]["checks"] = [
+        _guard_chk("motion", "动作过程", "pending", 0.10),
+        _guard_chk("finish", "动作结束瞬间", "confirmed", 0.11),
+        {
+            "id": "stance:start:side:stance_elbow",
+            "code": "stance_elbow",
+            "name": "前手肘角",
+            "bodyPart": "前侧臂肘（左）",
+            "segment": "stance",
+            "segmentLabel": "实战式",
+            "phase": "start",
+            "phaseLabel": "开始实战式",
+            "standard": "前手肘角保持在 80°～135°",
+            "status": "candidate",
+            "review": "revoked",
+            "reason": "前手肘角实测中位 76.0°",
+        },
+        {
+            "id": "front_straight:finish:front:pivot_heel",
+            "code": "pivot_heel",
+            "name": "出拳未提跟蹬转",
+            "bodyPart": "支撑脚（左）",
+            "segment": "front_straight",
+            "segmentLabel": "前手直拳",
+            "phase": "finish",
+            "phaseLabel": "动作结束瞬间",
+            "standard": "发力脚提跟高度增量 ≥ 0.05 倍上身长",
+            "status": "unable",
+            "reason": "侧面：有效帧不足（0/5帧）",
+            "measurements": [
+                {
+                    "view": "side",
+                    "verdictMode": "absence",
+                    "validFrames": 0,
+                    "totalFrames": 5,
+                    "violationRatio": None,
+                    "values": [],
+                }
+            ],
+            "evidence": ["front:10"],
+        },
+    ]
+    record["result"]["reviewHistory"] = [
+        {
+            "checkId": "stance:start:side:stance_elbow",
+            "teacher": "李教练",
+            "after": "revoked",
+            "at": "",
+            "reason": "镜头斜视角误差",
+        }
+    ]
+
+    practice_html = render_html_report(record)
+    assert "<script" not in practice_html
+    assert "注：报告中“1 倍上身长”指肩到胯的躯干长度。" in practice_html
+    assert "查看所选画面与测量" not in practice_html
+    assert "视角基础权重" not in practice_html and "不能称为双视角一致" not in practice_html
+    assert ".tab-radio, .tab-label { display: none !important; }" in practice_html
+    assert 'name="detail-tab-1" id="detail-tab-1-essential" checked' in practice_html
+    assert 'name="detail-tab-2" id="detail-tab-2-essential" checked' in practice_html
+    assert "measure-row-nested" in practice_html
+    assert "未采集到有效物理测量值（详见无法判断原因）" in practice_html
+    assert "镜头斜视角误差" in practice_html
+    incomplete_block = practice_html.split('<section class="incomplete-section">', 1)[1].split(
+        "</section>", 1
+    )[0]
+    assert incomplete_block.count("<details") == 1
+    assert "<strong>标准：</strong>发力脚提跟高度增量 ≥ 0.05 倍上身长" in incomplete_block
+    assert "暂无法判断：侧面：有效帧不足（0/5帧）" in incomplete_block
+
+    exam_html = render_exam_html(
+        {
+            "scoring_mode": "rules_only",
+            "combined_percent": 95,
+            "actions": [
+                {
+                    "action": "front_straight",
+                    "action_label": "前手直拳",
+                    "final_score": 0.95,
+                    "checks": [
+                        {
+                            "check_id": "stance:start:side:stance_elbow",
+                            "action": "front_straight",
+                            "phase": "start",
+                            "name": "前手肘角",
+                            "standard": "前手肘角保持在 80°～135°",
+                            "view": "side",
+                            "machine_status": "violation",
+                            "effective_status": "pass",
+                            "deduction_points": 5.0,
+                            "applied_deduction": 0.0,
+                            "review": {
+                                "status": "revoked",
+                                "reviewer": "张考官",
+                                "note": "考官核对录像已撤销",
+                            },
+                        },
+                        {
+                            "check_id": "front_straight:finish:side:pivot_heel",
+                            "action": "front_straight",
+                            "phase": "finish",
+                            "name": "提跟蹬转",
+                            "standard": "提跟高度增量 ≥ 0.05 倍上身长",
+                            "view": "side",
+                            "machine_status": "unable",
+                            "effective_status": "unable",
+                            "needs_review": True,
+                            "skip_reason": "insufficient_valid_frames",
+                            "measurements": [
+                                {
+                                    "view": "side",
+                                    "verdictMode": "absence",
+                                    "validFrames": 0,
+                                    "totalFrames": 5,
+                                    "violationRatio": None,
+                                    "values": [],
+                                }
+                            ],
+                        },
+                    ],
+                }
+            ],
+        }
+    )
+    assert "<script" not in exam_html
+    assert "注：报告中“1 倍上身长”指肩到胯的躯干长度。" in exam_html
+    assert "查看所选画面与测量" not in exam_html
+    assert "张考官" in exam_html and "考官核对录像已撤销" in exam_html
+    assert "未采集到有效物理测量值（详见无法判断原因）" in exam_html
+    assert 'name="detail-tab-1" id="detail-tab-1-essential" checked' in exam_html

@@ -9,6 +9,7 @@ from core.reporting import (
     format_report,
     format_timing_diagnostics,
     render_html_report,
+    render_report_text,
 )
 from tests.test_feedback_html_export import make_html_test_record
 
@@ -257,3 +258,27 @@ def test_phase_windows_from_shared_record_merges_phases_and_real_judge_views():
     assert any(item["segment"] == "stance" for item in merged["side"])
     assert any(item["segment"] == "front_straight" for item in merged["side"])
     assert build_phase_timeline("front_straight", [], merged)[0].time_range_text == "0.00s ～ 0.35s"
+
+
+def test_text_reports_unify_standard_reason_and_layered_measurements():
+    """format_report 与 render_report_text(model) 统一输出标准/依据/必要测量数据/详细数据/复核记录。"""
+    diagnostic, alignment = _diagnostics()
+    record = _record(diagnostic, alignment)
+    record["result"]["reviewHistory"] = [
+        {
+            "checkId": record["result"]["checks"][0]["id"],
+            "at": "2026-10-01T08:00:00Z",
+            "teacher": "张老师",
+            "after": "confirmed",
+            "reason": "核对无误",
+        }
+    ]
+    model = build_report_model(record)
+    for out in (format_report(record), render_report_text(model)):
+        assert "标准：" in out
+        assert "依据：" in out
+        assert "详细数据：" in out
+        assert "复核记录：" in out
+        assert "2026-10-01T08:00:00Z" not in out
+        assert "视角基础权重" not in out
+        assert "不能称为双视角一致" not in out

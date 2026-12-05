@@ -11,35 +11,52 @@
 
 from __future__ import annotations
 
-from queue import Queue
-from threading import Event, Lock
 from types import SimpleNamespace
-from unittest.mock import Mock, call
+from unittest.mock import Mock
 import pytest
 
-tk = pytest.importorskip("tkinter")
-from tkinter import ttk  # noqa: E402
-
-from apps.tk.controllers import practice as practice_mod
-from apps.tk.views import practice_controls as controls_mod
 from core.evaluation import ACTIONS
 from core.reporting import practice_report_renderers
 from core.services import HistoryStore
-from tests.tk_app_doubles import practice_app
-from tests.tk_app_doubles import root  # noqa: F401
-from core.live import LiveControls
-from core.workflows import (
-    PRACTICE,
-    CommandExecutor,
-    ModeManager,
-    PracticeSegment,
-    PracticeSession,
-    ScorebookRegistry,
-    WorkflowHost,
-    WorkflowPorts,
-)
+from core.workflows import PracticeSegment
+from tests.tk_headless_doubles import headless_tk_modules
 
-from apps.tk.views.practice_result import FeedbackResultPanel
+
+def _tk_deps():
+    tk = pytest.importorskip("tkinter")
+    from tkinter import ttk
+
+    from apps.tk.views import practice_controls as controls_mod
+    from apps.tk.views.practice_result import FeedbackResultPanel
+    from tests.tk_app_doubles import practice_app
+
+    return tk, ttk, controls_mod, FeedbackResultPanel, practice_app
+
+
+@pytest.fixture(name="root")
+def _tk_root_fixture():
+    tk = pytest.importorskip("tkinter")
+    from tests.tk_app_doubles import tk_root
+
+    window = tk_root()
+    try:
+        yield window
+    finally:
+        try:
+            window.destroy()
+        except tk.TclError:
+            pass
+
+
+@pytest.fixture(name="tk_win")
+def _hidden_tk_fixture():
+    tk = pytest.importorskip("tkinter")
+    win = tk.Tk()
+    win.withdraw()
+    try:
+        yield win
+    finally:
+        win.destroy()
 
 
 # ---------------------------------------------------------------------------
@@ -161,6 +178,7 @@ def make_dummy_record(
 
 def make_test_app(root):
     """已进入练习、最近片段可评判的应用；结果页、左侧控制区与预览面换成 Mock 以断言切换。"""
+    _, _, _, _, practice_app = _tk_deps()
     app = practice_app(
         root,
         identity=lambda: {"studentId": app.window.practice.controls.student_id.get()},
@@ -190,78 +208,64 @@ def dispatch_analysis(app, token, student_id):
 # ===========================================================================
 
 
-def test_result_panel_instantiation_and_style_a_structure():
+def test_result_panel_instantiation_and_style_a_structure(tk_win):
     """验证 FeedbackResultPanel 能在真实 Tk 环境中无报错实例化并构建核心子部件。"""
-    root = tk.Tk()
-    root.withdraw()
-    try:
-        on_practice_again = Mock()
-        on_export_report = Mock()
-        on_view_history = Mock()
-        on_review_toggle = Mock()
+    _, _, _, FeedbackResultPanel, _ = _tk_deps()
+    on_practice_again = Mock()
+    on_export_report = Mock()
+    on_view_history = Mock()
+    on_review_toggle = Mock()
 
-        panel = FeedbackResultPanel(
-            root,
-            on_practice_again=on_practice_again,
-            on_export_report=on_export_report,
-            on_view_history=on_view_history,
-            on_review_toggle=on_review_toggle,
-        )
-        assert panel is not None
+    panel = FeedbackResultPanel(
+        tk_win,
+        on_practice_again=on_practice_again,
+        on_export_report=on_export_report,
+        on_view_history=on_view_history,
+        on_review_toggle=on_review_toggle,
+    )
+    assert panel is not None
+    assert hasattr(panel, "set_record") and hasattr(panel, "clear")
 
-        # 验证核心接口存在
-        assert hasattr(panel, "set_record")
-        assert hasattr(panel, "clear")
+    record = make_dummy_record()
+    panel.set_record(record)
+    assert set(panel.overview.count_labels) == {"candidate", "not_observed", "unable"}
+    assert panel.overview.revoked_var.get() == ""
+    assert "pending_rule" not in panel.check_list.filter_buttons
+    assert panel.evidence.detail_expanded is False
 
-        # 验证能设置记录并不抛出异常
-        record = make_dummy_record()
-        panel.set_record(record)
-        assert set(panel.overview.count_labels) == {
-            "candidate",
-            "not_observed",
-            "unable",
-        }
-        assert panel.overview.revoked_var.get() == ""
-        assert "pending_rule" not in panel.check_list.filter_buttons
+    record["result"]["checks"][0]["review"] = "revoked"
+    panel.set_record(record)
+    assert "教师已撤销 1 项" in panel.overview.revoked_var.get()
 
-        # 教师撤销后按需显示撤销说明
-        record["result"]["checks"][0]["review"] = "revoked"
-        panel.set_record(record)
-        assert "教师已撤销 1 项" in panel.overview.revoked_var.get()
-
-        # 验证清空无异常
-        panel.clear()
-        assert panel.overview.revoked_var.get() == ""
-    finally:
-        root.destroy()
+    panel.clear()
+    assert panel.overview.revoked_var.get() == ""
 
 
-def test_history_view_handles_legacy_pending_rule_without_keyerror(tmp_path):
+def test_history_view_handles_legacy_pending_rule_without_keyerror(monkeypatch, tmp_path):
     """存量历史记录含旧版 pending_rule 或（试用）后缀时，历史弹窗辅助函数自动归入 unable 且不抛 KeyError。"""
-    from apps.tk.views.practice_history import check_detail_text, check_state_text
     from core.evaluation import STATE_LABELS
 
-    legacy_check = {
-        "id": "rear_low_kick:motion:rear:hip_turn",
-        "name": "未充分翻胯（试用）",
-        "standard": "充分翻胯转髋",
-        "source": "低鞭腿标准",
-        "status": "pending_rule",
-        "review": "pending",
-        "reason": "",
-        "blockedReason": "旧门禁拦截原因",
-    }
-    record = {"result": {"reviewHistory": []}}
-    assert check_state_text(legacy_check) == STATE_LABELS["unable"]
-    detail = check_detail_text(record, legacy_check)
-    assert "未充分翻胯\n" in detail
-    assert "（试用）" not in detail
-    assert "旧门禁拦截原因" in detail
+    with headless_tk_modules(monkeypatch, "apps.tk.views.practice_history") as ((hist_mod,), _):
+        legacy_check = {
+            "id": "rear_low_kick:motion:rear:hip_turn",
+            "name": "未充分翻胯（试用）",
+            "standard": "充分翻胯转髋",
+            "source": "低鞭腿标准",
+            "status": "pending_rule",
+            "review": "pending",
+            "reason": "",
+            "blockedReason": "旧门禁拦截原因",
+        }
+        record = {"result": {"reviewHistory": []}}
+        assert hist_mod.check_state_text(legacy_check) == STATE_LABELS["unable"]
+        detail = hist_mod.check_detail_text(record, legacy_check)
+        assert "未充分翻胯\n" in detail
+        assert "（试用）" not in detail
+        assert "依据：旧门禁拦截原因" in detail
+        no_history_detail = hist_mod.check_detail_text({"result": {}}, {"status": "unable"})
+        assert "未命名检查项\n" in no_history_detail
 
-    # 缺少 reviewHistory / name 时不抛 KeyError 且安全降级
-    no_history_detail = check_detail_text({"result": {}}, {"status": "unable"})
-    assert "未命名检查项\n" in no_history_detail
-
+    tk = pytest.importorskip("tkinter")
     win_root = tk.Tk()
     win_root.withdraw()
     try:
@@ -280,33 +284,28 @@ def test_history_view_handles_legacy_pending_rule_without_keyerror(tmp_path):
         win_root.destroy()
 
 
-def test_result_panel_clear_resets_content():
+def test_result_panel_clear_resets_content(tk_win):
     """验证 clear() 能干净重置面板内容与内部状态。"""
-    root = tk.Tk()
-    root.withdraw()
-    try:
-        panel = FeedbackResultPanel(
-            root,
-            on_practice_again=Mock(),
-            on_export_report=Mock(),
-            on_view_history=Mock(),
-            on_review_toggle=Mock(),
-        )
-        record = make_dummy_record()
-        panel.set_record(record)
-        assert panel.record is record
-        assert len(panel.check_tree.get_children()) > 0
-        panel.clear()
-        assert panel.record is None
-        assert panel.check_tree.get_children() == ()
-        assert panel.photo_count == 0
-        assert panel.actions.status_var.get() == ""
-        # 清空后再次调用 clear 也应安全且状态不变
-        panel.clear()
-        assert panel.record is None
-        assert panel.check_tree.get_children() == ()
-    finally:
-        root.destroy()
+    _, _, _, FeedbackResultPanel, _ = _tk_deps()
+    panel = FeedbackResultPanel(
+        tk_win,
+        on_practice_again=Mock(),
+        on_export_report=Mock(),
+        on_view_history=Mock(),
+        on_review_toggle=Mock(),
+    )
+    record = make_dummy_record()
+    panel.set_record(record)
+    assert panel.record is record
+    assert len(panel.check_tree.get_children()) > 0
+    panel.clear()
+    assert panel.record is None
+    assert panel.check_tree.get_children() == ()
+    assert panel.photo_count == 0
+    assert panel.actions.status_var.get() == ""
+    panel.clear()
+    assert panel.record is None
+    assert panel.check_tree.get_children() == ()
 
 
 # ===========================================================================
@@ -351,40 +350,32 @@ def test_view_switching_restores_preview(root, monkeypatch):
 # ===========================================================================
 
 
-def test_camera_tick_continues_when_preview_hidden(monkeypatch):
+def test_camera_tick_continues_when_preview_hidden(tk_win):
     """验证当 preview 控件所在的 Frame 被 grid_remove 隐藏时，_tick() 持续运行绝不抛出 TclError。"""
-    root = tk.Tk()
-    root.withdraw()
-    try:
-        container = ttk.Frame(root)
-        container.pack()
-        preview_label = ttk.Label(container)
-        preview_label.pack()
+    _, ttk, _, _, _ = _tk_deps()
+    container = ttk.Frame(tk_win)
+    container.pack()
+    preview_label = ttk.Label(container)
+    preview_label.pack()
 
-        # 隐藏宿主容器（模拟 grid_remove）
-        container.pack_forget()
-        assert container.winfo_manager() == ""
+    container.pack_forget()
+    assert container.winfo_manager() == ""
 
-        # 构造单帧测试图像并转为 PhotoImage
-        import numpy as np
-        from PIL import Image, ImageTk
+    import numpy as np
+    from PIL import Image, ImageTk
 
-        img = Image.fromarray(np.zeros((100, 100, 3), dtype=np.uint8))
-        photo = ImageTk.PhotoImage(image=img, master=root)
+    img = Image.fromarray(np.zeros((100, 100, 3), dtype=np.uint8))
+    photo = ImageTk.PhotoImage(image=img, master=tk_win)
 
-        # 核心断言：在隐藏控件上配置新画面绝不抛出任何异常，且图像引用已生效
-        preview_label.configure(image=photo)
-        root.update_idletasks()
-        assert str(photo) in str(preview_label.cget("image"))
+    preview_label.configure(image=photo)
+    tk_win.update_idletasks()
+    assert str(photo) in str(preview_label.cget("image"))
 
-        # 重新显示后继续配置，亦无异常且管理器恢复为 pack
-        container.pack()
-        preview_label.configure(image=photo)
-        root.update_idletasks()
-        assert container.winfo_manager() == "pack"
-        assert str(photo) in str(preview_label.cget("image"))
-    finally:
-        root.destroy()
+    container.pack()
+    preview_label.configure(image=photo)
+    tk_win.update_idletasks()
+    assert container.winfo_manager() == "pack"
+    assert str(photo) in str(preview_label.cget("image"))
 
 
 # ===========================================================================
@@ -490,15 +481,16 @@ def test_practice_again_does_not_autostart_recording(root, monkeypatch):
     app.window.preview.frame.grid.assert_called_once()
 
 
-def _buttons_with_text(widget, text):
+def _buttons_with_text(tk, widget, text):
     found = [widget] if isinstance(widget, tk.Button) and text in str(widget.cget("text")) else []
     for child in widget.winfo_children():
-        found.extend(_buttons_with_text(child, text))
+        found.extend(_buttons_with_text(tk, child, text))
     return found
 
 
 def test_assembled_result_page_returns_to_preview_without_resetting_segment(root):
     """组装后的主窗口结果页有「返回录制预览」按钮；点击只切回预览，保留当前片段，仍可再次评判。"""
+    tk, _, _, _, practice_app = _tk_deps()
     app = practice_app(root)
     session = app.practice.practice
     session.segment = PracticeSegment("record_0", None, ready=True, terminal=True)
@@ -508,7 +500,7 @@ def test_assembled_result_page_returns_to_preview_without_resetting_segment(root
     app.window.result_panel.set_record = Mock()  # 只验证导航，不渲染记录
     app.practice.show_result_view({"id": "rec1"})
 
-    buttons = _buttons_with_text(app.window.result_panel, "返回录制预览")
+    buttons = _buttons_with_text(tk, app.window.result_panel, "返回录制预览")
     assert len(buttons) == 1
     buttons[0].invoke()
 
@@ -527,50 +519,37 @@ def test_assembled_result_page_returns_to_preview_without_resetting_segment(root
 # ===========================================================================
 
 
-def test_result_panel_phase_filtering():
+def test_result_panel_phase_filtering(tk_win):
     """验证阶段导航栏切换能够正确过滤左侧检查项列表。"""
-    root = tk.Tk()
-    root.withdraw()
+    _, _, _, FeedbackResultPanel, _ = _tk_deps()
+    panel = FeedbackResultPanel(tk_win)
     try:
-        panel = FeedbackResultPanel(root)
         record = make_dummy_record()
         panel.set_record(record)
-
-        # 初始时为全部 (4项)
         assert len(panel.check_tree.get_children()) == 4
-
-        # 切换到 "start" (开始实战式: 1项)
         panel.select_phase("start")
         children = panel.check_tree.get_children()
         assert len(children) == 1
         assert "chk:start:front:stance_elbow" in children
-
-        # 切换回全部
         panel.select_phase(None)
         assert len(panel.check_tree.get_children()) == 4
     finally:
         panel.destroy()
-        root.destroy()
 
 
-def test_result_panel_review_action_triggers_callback():
+def test_result_panel_review_action_triggers_callback(tk_win):
     """验证教师复核确认/撤销按钮能够正确调用回调。"""
-    root = tk.Tk()
-    root.withdraw()
+    _, _, _, FeedbackResultPanel, _ = _tk_deps()
+    on_review_toggle = Mock()
+    panel = FeedbackResultPanel(tk_win, on_review_toggle=on_review_toggle)
     try:
-        on_review_toggle = Mock()
-        panel = FeedbackResultPanel(root, on_review_toggle=on_review_toggle)
         record = make_dummy_record()
         panel.set_record(record)
-
-        # 选中第一项
         panel.select_check("chk:start:front:stance_elbow")
-
         panel.teacher_entry.delete(0, "end")
         panel.teacher_entry.insert(0, "王老师")
         panel.reason_entry.delete(0, "end")
         panel.reason_entry.insert(0, "动作幅度符合标准")
-
         panel.review("confirmed")
         on_review_toggle.assert_called_once_with(
             record["id"],
@@ -581,43 +560,37 @@ def test_result_panel_review_action_triggers_callback():
         )
     finally:
         panel.destroy()
-        root.destroy()
 
 
-def test_result_panel_bottom_actions_trigger_callbacks():
+def test_result_panel_bottom_actions_trigger_callbacks(tk_win):
     """验证底部操作按钮（再练一次、导出、历史）正确触发回调。"""
-    root = tk.Tk()
-    root.withdraw()
+    _, _, _, FeedbackResultPanel, _ = _tk_deps()
+    on_practice_again = Mock()
+    on_export_report = Mock()
+    on_view_history = Mock()
+    panel = FeedbackResultPanel(
+        tk_win,
+        on_practice_again=on_practice_again,
+        on_export_report=on_export_report,
+        on_view_history=on_view_history,
+    )
     try:
-        on_practice_again = Mock()
-        on_export_report = Mock()
-        on_view_history = Mock()
-
-        panel = FeedbackResultPanel(
-            root,
-            on_practice_again=on_practice_again,
-            on_export_report=on_export_report,
-            on_view_history=on_view_history,
-        )
         record = make_dummy_record()
         panel.set_record(record)
-
         panel.practice_again()
         on_practice_again.assert_called_once()
-
         panel.export()
         on_export_report.assert_called_once_with(record)
-
         panel.view_history()
         on_view_history.assert_called_once()
     finally:
         panel.destroy()
-        root.destroy()
 
 
 @pytest.mark.parametrize("entry", ["toolbar", "history", "result"])
 def test_practice_export_entries_write_html_only(root, monkeypatch, tmp_path, entry):
     """三个入口均输出离线图文报告，只提供 HTML，且导出用户选中的记录。"""
+    _, _, controls_mod, _, _ = _tk_deps()
     app = make_test_app(root)
     controls = app.window.practice.controls
     history = HistoryStore(
@@ -699,6 +672,7 @@ def test_practice_export_entries_write_html_only(root, monkeypatch, tmp_path, en
 
 def test_practice_export_cancel_and_failure(root, monkeypatch, tmp_path):
     """取消不写文件；导出失败留在界面提示，不报告成功。"""
+    _, _, controls_mod, _, _ = _tk_deps()
     app = make_test_app(root)
     controls = app.window.practice.controls
     controls.set_current(make_dummy_record())
@@ -733,12 +707,13 @@ def test_practice_export_cancel_and_failure(root, monkeypatch, tmp_path):
 
 def test_result_panel_exam_mode_switch_filter_review_and_practice_roundtrip():
     """真 Tk 环境下验证考试模式概览、多动作切换、三态筛选、改判回调与切回练习零回归。"""
+    tk, _, _, FeedbackResultPanel, _ = _tk_deps()
     from apps.tk.views.practice_result import ExamActionTab, ExamScoreBanner
     from tests.test_exam_result_panel import _exam_check, _exam_model
 
-    root = tk.Tk()
-    root.withdraw()
-    panel = FeedbackResultPanel(root, on_switch_to_preview=lambda: None)
+    tk_win = tk.Tk()
+    tk_win.withdraw()
+    panel = FeedbackResultPanel(tk_win, on_switch_to_preview=lambda: None)
     try:
         c1 = _exam_check(
             "stance:start:front:elbow",
@@ -794,4 +769,4 @@ def test_result_panel_exam_mode_switch_filter_review_and_practice_roundtrip():
         assert panel.check_tree.get_children() == ()
     finally:
         panel.destroy()
-        root.destroy()
+        tk_win.destroy()

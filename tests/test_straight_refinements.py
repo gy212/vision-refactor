@@ -6,15 +6,18 @@ from dataclasses import replace
 import numpy as np
 import pytest
 
+from core.evaluation.measures.guard import measure_guard_elbow_height
+from core.evaluation.rules.engine import evaluate_rules
 from core.evaluation.rules.guard_rules import measure_guard_back
 from core.evaluation.rules.rule_descriptions import PARAMS
-from core.evaluation.rules.sanda_v5 import FeedbackConfig
+from core.evaluation.rules.sanda_v5 import FeedbackConfig, rule_profile
 from core.evaluation.rules.spec import RuleContext
 from core.evaluation.rules.stance_rules import measure_stance_height
 from core.evaluation.rules.straight_rules import (
     measure_arm_torso_angle,
     measure_extension_at_peak,
     measure_punch_extension,
+    measure_punch_preelbow,
 )
 from core.evaluation.stance_windows import settled_stance_windows
 from core.reporting import (
@@ -310,3 +313,71 @@ def test_straight_tolerance_accepts_small_deviation_and_keeps_clear_errors(code,
             actual, observed, _ = same.check(lm, np.ones_like(mask), lm, np.ones_like(mask), ctx)
             np.testing.assert_array_equal(actual, bad)
             assert observed.all()
+
+
+def test_positive_sign_guard_preelbow_and_two_metric_stance_knee() -> None:
+    """肘在肩下距离正向反转判定等价、运行时阈值动态更新、以及 stance_knee 单脚超标隔离。"""
+    lm = np.repeat(_base_pose()[None], 4, axis=0)
+    mask = np.ones(lm.shape[:2], bool)
+    torso = np.ones(4, dtype=float)
+    lm[:, 12, 1] = 0.50
+    lm[:, 14, 1] = [0.75, 0.68, 0.67, 0.45]
+
+    bad_ge, val_ge, det_ge = measure_guard_elbow_height(
+        lm, mask, torso, 12, 14, PARAMS["elbow_raise"]
+    )
+    assert val_ge.all() and bad_ge.tolist() == [False, False, True, True]
+    assert det_ge["肘在肩下距离"][1] == "倍上身长"
+    np.testing.assert_allclose(det_ge["肘在肩下距离"][0], [0.25, 0.18, 0.17, -0.05], atol=1e-6)
+
+    # 后手起动前抬肘：默认 punch_elbow_raise=-0.10（要求 ≥ 0.10）；覆盖 -0.15 时动态升至 ≥ 0.15
+    lm_pre = lm.copy()
+    lm_pre[:, [11, 12], :2] = (0.50, 0.30)
+    lm_pre[:, [23, 24], :2] = (0.50, 0.60)
+    lm_pre[:, 14, 1] = [0.36, 0.33, 0.32, 0.25]
+    ctx_def = RuleContext(view="side", action=ACTION, stance="left", params=FeedbackConfig())
+    bad_p0, _, det_p0 = measure_punch_preelbow("rear", lm_pre, mask, ctx_def)
+    assert "起动前肘在肩下距离" in det_p0 and det_p0["起动前肘在肩下距离"][1] == "倍上身长"
+    assert bad_p0.tolist() == [False, False, True, True]
+
+    cfg_strict = FeedbackConfig(punch_elbow_raise=-0.15)
+    ctx_st = RuleContext(
+        view="side",
+        action="rear_straight",
+        stance="left",
+        phase_windows={"rear_straight:prepare": np.arange(4)},
+        baseline=np.arange(4),
+        params=cfg_strict,
+    )
+    out_pre = evaluate_rules(
+        lm_pre, mask, rule_profile("rear_straight", "left", cfg_strict), context=ctx_st
+    )
+    pre_item = next(o for o in out_pre if o.spec.code.endswith(":punch_preelbow"))
+    assert pre_item.state == "violation"
+    assert pre_item.measurements[0]["targetText"] == "≥ 0.15 倍上身长"
+    assert pre_item.measurements[0]["representativeValue"] is not None
+
+    # stance_knee：仅右膝偏直（>179°），左膝合规 -> 仅右膝角 exceeded=True
+    lm_k = np.repeat(_base_pose()[None], 4, axis=0)
+    lm_k[:, 23, :2], lm_k[:, 25, :2], lm_k[:, 27, :2] = (0.4, 0.6), (0.45, 0.75), (0.35, 0.90)
+    lm_k[:, 24, :2], lm_k[:, 26, :2], lm_k[:, 28, :2] = (0.5, 0.6), (0.50, 0.75), (0.50, 0.90)
+    ctx_kn = RuleContext(
+        view="side",
+        action="stance",
+        stance="left",
+        phase_windows={"stance:start": np.arange(4)},
+        baseline=np.arange(4),
+        params=FeedbackConfig(),
+    )
+    kn_out = next(
+        o
+        for o in evaluate_rules(
+            lm_k, mask, rule_profile("stance", "left", FeedbackConfig()), context=ctx_kn
+        )
+        if o.spec.code == "stance:start::stance_knee"
+    )
+    kn_vals = {v["name"]: v for v in kn_out.measurements}
+    assert kn_out.state == "violation"
+    assert kn_vals["左膝角"]["exceeded"] is False
+    assert kn_vals["右膝角"]["exceeded"] is True
+    assert kn_vals["右膝角"]["targetText"] == "≤ 179°"

@@ -133,6 +133,8 @@ def test_grouped_phases_keep_each_members_views_and_review(monkeypatch):
     ]
     assert len(grouped[0].members) == 2
     assert [member.review for member in grouped[0].members] == ["confirmed", "pending"]
+    assert grouped[0].detail_lines.count("观察机位：双视角融合（正面、侧面）") == 1
+    assert "动作过程" in grouped[0].detail_lines and "动作结束瞬间" in grouped[0].detail_lines
     assert "动作过程：教师已确认" in rendered and "动作结束瞬间：待教师复核" in rendered
     assert "正面测量参照" in rendered
     assert model.counts.candidate_count == 2

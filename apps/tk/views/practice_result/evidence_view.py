@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""结果页右栏的证据区：选中检查项的标题与元数据、正侧两路代表帧（含点击放大看图）、以及标准与依据。
+"""结果页右栏的证据区：选中检查项的标题与元数据、正侧两路代表帧（含点击放大看图）、标准依据与分层测量数据。
 
 证据帧经 ``core.reporting.extract_evidence_frame`` 截取；录像按显式路径或片段目录定位，
 PhotoImage 与高清放大底图均有界缓存 30 张。
@@ -8,6 +8,7 @@ PhotoImage 与高清放大底图均有界缓存 30 张。
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping
+from dataclasses import dataclass
 import logging
 from pathlib import Path
 import tkinter as tk
@@ -19,8 +20,10 @@ from PIL import Image, ImageTk
 
 from core.media import VIEW_LABELS as _VIEW_LABELS, SegmentLayout
 from core.reporting import (
+    CheckMeasurementView,
     EvidenceSelection,
     NormalizedCheck,
+    build_check_measurement_view,
     evidence_caption,
     extract_evidence_frame,
     select_evidence,
@@ -31,16 +34,78 @@ from apps.tk.views.practice_result.exam_view_types import (
     ExamCheckViewInfo,
     format_points,
 )
-from apps.tk.views.practice_result.style import STYLE_A, card, label
+from apps.tk.views.practice_result.style import FONT, STYLE_A, card, label
 
 logger = logging.getLogger(__name__)
 
 _PHOTO_CACHE_LIMIT = 30
+_DETAIL_EXPAND_TEXT = "▶ 展开详细数据与复核日志"
+_DETAIL_COLLAPSE_TEXT = "▼ 收起详细数据与复核日志"
+_UNIT_LEGEND = "注：报告中“1 倍上身长”指肩到胯的躯干长度。"
 _STATUS_TEXT = {
     "violation": "违规扣分",
     "pass": "通过",
     "unable": "暂无法判断",
 }
+
+
+@dataclass(frozen=True)
+class EvidenceDisplayContent:
+    """右栏证据区文字的分层视图模型（标准、依据、必要测量、按需详细与复核日志）。"""
+
+    standard_text: str
+    reason_text: str
+    essential_text: str
+    detail_text: str
+    unit_note: str
+    has_details: bool
+
+
+def resolve_check_measurement_view(check: NormalizedCheck) -> CheckMeasurementView:
+    """优先复用单条检查项已生成的三层视图；缺少预建视图或含合并项时委托共享构建器。"""
+    if (
+        not check.members
+        and not (check.measurements or check.fusion or check.audit_logs)
+        and (check.essential_lines or check.detail_lines or check.audit_lines)
+    ):
+        return CheckMeasurementView(
+            essential_lines=check.essential_lines,
+            detail_lines=check.detail_lines,
+            audit_lines=check.audit_lines,
+        )
+    return build_check_measurement_view(check)
+
+
+def build_evidence_display_content(check: NormalizedCheck) -> EvidenceDisplayContent:
+    """将检查项规整为标准、依据、默认可见必要测量与折叠区详细/复核文本。"""
+    standard = str(check.standard or "").strip() or "未提供"
+    source = str(check.source or "").strip()
+    source_suffix = f"（出处：{source}）" if source else ""
+    standard_text = f"动作标准：{standard}{source_suffix}"
+    reason_text = f"判定依据：{str(check.reason or '').strip() or '未记录'}"
+
+    mview = resolve_check_measurement_view(check)
+    essential_text = (
+        "必要测量数据：\n" + "\n".join(f"  {line}" for line in mview.essential_lines)
+        if mview.essential_lines
+        else ""
+    )
+    detail_blocks: list[str] = []
+    if mview.detail_lines:
+        detail_blocks.append("详细数据：\n" + "\n".join(f"  {line}" for line in mview.detail_lines))
+    if mview.audit_lines:
+        detail_blocks.append("复核记录：\n" + "\n".join(f"  {line}" for line in mview.audit_lines))
+    detail_text = "\n".join(detail_blocks)
+    combined = "\n".join((standard_text, reason_text, essential_text, detail_text))
+    unit_note = _UNIT_LEGEND if "倍上身长" in combined else ""
+    return EvidenceDisplayContent(
+        standard_text=standard_text,
+        reason_text=reason_text,
+        essential_text=essential_text,
+        detail_text=detail_text,
+        unit_note=unit_note,
+        has_details=bool(detail_text),
+    )
 
 
 class _FrameBox:
@@ -118,11 +183,18 @@ class EvidenceView:
         }
         basis = tk.Frame(self.frame, bg=STYLE_A["bg_card"])
         basis.pack(fill="x", pady=(0, 6))
-        self.standard_var = StringVar(value="标准：-")
+        self._build_basis_section(basis)
+        self._photo_cache: dict[str, ImageTk.PhotoImage] = {}
+        self._raw_cache: dict[str, Any] = {}
+        self._active_zoom: dict[str, tuple[str, Any]] = {}
+        self._zoom_windows: list[Any] = []
+
+    def _build_basis_section(self, basis: tk.Frame) -> None:
+        self.standard_var = StringVar(value="动作标准：-")
         label(
             basis, textvariable=self.standard_var, anchor="w", justify="left", wraplength=480
         ).pack(fill="x")
-        self.reason_var = StringVar(value="依据：-")
+        self.reason_var = StringVar(value="判定依据：-")
         label(
             basis,
             fg=STYLE_A["text_secondary"],
@@ -131,10 +203,63 @@ class EvidenceView:
             justify="left",
             wraplength=480,
         ).pack(fill="x", pady=(2, 0))
-        self._photo_cache: dict[str, ImageTk.PhotoImage] = {}
-        self._raw_cache: dict[str, Any] = {}
-        self._active_zoom: dict[str, tuple[str, Any]] = {}
-        self._zoom_windows: list[Any] = []
+
+        essential_slot = tk.Frame(basis, bg=STYLE_A["bg_card"])
+        essential_slot.pack(fill="x")
+        self.essential_var = StringVar(value="")
+        self.essential_label = label(
+            essential_slot,
+            textvariable=self.essential_var,
+            anchor="w",
+            justify="left",
+            wraplength=480,
+        )
+
+        unit_slot = tk.Frame(basis, bg=STYLE_A["bg_card"])
+        unit_slot.pack(fill="x")
+        self.unit_note_var = StringVar(value="")
+        self.unit_note_label = label(
+            unit_slot,
+            size=8,
+            fg=STYLE_A["text_secondary"],
+            textvariable=self.unit_note_var,
+            anchor="w",
+            justify="left",
+            wraplength=480,
+        )
+
+        detail_host = tk.Frame(basis, bg=STYLE_A["bg_card"])
+        detail_host.pack(fill="x", pady=(4, 0))
+        btn_slot = tk.Frame(detail_host, bg=STYLE_A["bg_card"])
+        btn_slot.pack(fill="x")
+        self.detail_expanded = False
+        self.detail_toggle_btn = tk.Button(
+            btn_slot,
+            text=_DETAIL_EXPAND_TEXT,
+            font=(FONT, 8),
+            bg=STYLE_A["bg_page"],
+            fg=STYLE_A["accent_blue"],
+            relief="flat",
+            bd=1,
+            padx=6,
+            pady=2,
+            anchor="w",
+            cursor="hand2",
+            command=self.toggle_details,
+        )
+        self.detail_box = tk.Frame(detail_host, bg=STYLE_A["bg_page"], padx=6, pady=4)
+        self.detail_var = StringVar(value="")
+        self.detail_label = label(
+            self.detail_box,
+            size=8,
+            bg=STYLE_A["bg_page"],
+            fg=STYLE_A["text_secondary"],
+            textvariable=self.detail_var,
+            anchor="w",
+            justify="left",
+            wraplength=468,
+        )
+        self.detail_label.pack(fill="x")
 
     @property
     def photo_count(self) -> int:
@@ -143,17 +268,51 @@ class EvidenceView:
     def has_zoomable_frames(self) -> bool:
         return bool(self._active_zoom)
 
+    def _collapse_details(self) -> None:
+        self.detail_expanded = False
+        self.detail_toggle_btn.configure(text=_DETAIL_EXPAND_TEXT)
+        self.detail_box.pack_forget()
+
+    def toggle_details(self) -> None:
+        """展开或收起当前检查项的详细测量数据与复核日志。"""
+        if not self.detail_var.get():
+            self._collapse_details()
+            return
+        if self.detail_expanded:
+            self._collapse_details()
+            return
+        self.detail_expanded = True
+        self.detail_toggle_btn.configure(text=_DETAIL_COLLAPSE_TEXT)
+        self.detail_box.pack(fill="x", pady=(4, 0))
+
+    def _apply_check_display(self, check: NormalizedCheck) -> None:
+        content = build_evidence_display_content(check)
+        self.standard_var.set(content.standard_text)
+        self.reason_var.set(content.reason_text)
+        self._collapse_details()
+        self.essential_var.set(content.essential_text)
+        if content.essential_text:
+            self.essential_label.pack(fill="x", pady=(4, 0))
+        else:
+            self.essential_label.pack_forget()
+        self.unit_note_var.set(content.unit_note)
+        if content.unit_note:
+            self.unit_note_label.pack(fill="x", pady=(2, 0))
+        else:
+            self.unit_note_label.pack_forget()
+        self.detail_var.set(content.detail_text)
+        if content.has_details:
+            self.detail_toggle_btn.pack(anchor="w")
+        else:
+            self.detail_toggle_btn.pack_forget()
+
     def show_check(self, check: NormalizedCheck) -> None:
         self.name_var.set(check.name)
         rev_tag = f"【{check.review_display}】" if check.review_display else ""
         self.meta_var.set(
             f"阶段：{check.segment_label} / {check.phase_label} · 部位：{check.body_part} · 状态：{check.status_display} {rev_tag}"
         )
-        self.standard_var.set(f"动作标准：{check.standard}（出处：{check.source}）")
-        self.reason_var.set(
-            f"检查依据：{check.reason}"
-            + (f"\n{check.measurements_summary}" if check.measurements_summary else "")
-        )
+        self._apply_check_display(check)
 
     def show_exam_check(self, check: NormalizedCheck, info: ExamCheckViewInfo) -> None:
         self.name_var.set(check.name)
@@ -171,19 +330,22 @@ class EvidenceView:
             f"{action_part}阶段：{check.segment_label} / {check.phase_label} · "
             f"部位：{check.body_part} · 状态：{status_text}{ded_text} {rev_tag}"
         )
-        self.standard_var.set(f"动作标准：{check.standard}（出处：{check.source}）")
-        self.reason_var.set(
-            f"检查依据：{check.reason}"
-            + (f"\n{check.measurements_summary}" if check.measurements_summary else "")
-        )
+        self._apply_check_display(check)
 
     def show_empty(self, message: str) -> None:
         """没有可显示的检查项时的占位文字。"""
         self.reset_frames()
         self.name_var.set(message)
         self.meta_var.set("")
-        self.standard_var.set("标准：-")
-        self.reason_var.set("依据：-")
+        self.standard_var.set("动作标准：-")
+        self.reason_var.set("判定依据：-")
+        self.essential_var.set("")
+        self.essential_label.pack_forget()
+        self.unit_note_var.set("")
+        self.unit_note_label.pack_forget()
+        self.detail_var.set("")
+        self._collapse_details()
+        self.detail_toggle_btn.pack_forget()
 
     def reset_frames(self) -> None:
         self._active_zoom.clear()

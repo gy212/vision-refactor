@@ -30,6 +30,7 @@ from core.evaluation.rules.sanda_v5 import (
     FeedbackConfig,
     build_checks,
     catalog_checks,
+    format_rule_standard,
     rule_profile,
 )
 from core.evaluation.rules.spec import RuleContext
@@ -186,9 +187,9 @@ def test_shared_height_retains_the_two_existing_elbow_thresholds():
     ctx = RuleContext(view="side", action="step_straight_combo", stance="left", params=cfg)
     guard_bad, guard_valid, guard_details = measure_guard_elbow("front", lm, mask, ctx)
     teacher_bad, teacher_valid, teacher_details = measure_punch_preelbow("front", lm, mask, ctx)
-    np.testing.assert_allclose(guard_details["肘高于肩"][0], [0.2, 0, -0.2], atol=1e-7)
+    np.testing.assert_allclose(guard_details["肘在肩下距离"][0], [-0.2, 0, 0.2], atol=1e-7)
     np.testing.assert_array_equal(
-        guard_details["肘高于肩"][0], teacher_details["起动前肘高于肩"][0]
+        guard_details["肘在肩下距离"][0], teacher_details["起动前肘在肩下距离"][0]
     )
     assert guard_bad.tolist() == [True, False, False]
     assert teacher_bad.tolist() == [True, True, False]
@@ -211,7 +212,7 @@ def test_shared_displacement_retains_distinct_baseline_and_facing_requirements()
     bad, valid, measured = measure_punch_prepull("front", lm, mask, baseline, mask, ctx)
     assert not guard_valid.any()  # 公共护手后拉要求明确侧身朝向，预摆仅要求方向非零。
     assert valid.all() and bad.all()
-    np.testing.assert_allclose(measured["起动前向后预摆距离"][0], 0.3, atol=1e-7)
+    np.testing.assert_allclose(measured["起动前向后拉手距离"][0], 0.3, atol=1e-7)
 
     baseline[:, 0, 0] = baseline[:, 23, 0] + 0.06
     baseline_mask = mask.copy()
@@ -361,23 +362,74 @@ def test_hook_common_guard_issues_group_across_motion_and_finish():
 
 
 def test_catalog_standards_are_plain_language_and_paired_torso_label_simplified():
-    """护栏：全量 144 条目录标准均为大白话（零程序黑话，46 条唯一共享标准），且双摄肩宽比显示名已简化。"""
+    """护栏：全量 144 条目录标准均为两段式大白话（48 条唯一共享标准，零黑话与模糊分数），且双摄肩宽比显示名已简化。"""
     from core.evaluation.paired_torso import paired_torso_check
     from core.evaluation.rules.spec import RuleContext
 
     forbidden_jargon = ("躯干长", "正交机位", "垂向位置", "归一肩宽比", "锁定角")
+    vague_fractions = (
+        "约五分之一",
+        "五分之一",
+        "四分之一",
+        "三分之一",
+        "一成",
+        "半个",
+        "半拳",
+        "一拳",
+    )
     left_catalog = catalog_checks("left")
     right_catalog = catalog_checks("right")
     assert len(left_catalog) == 144
     for item in (*left_catalog, *right_catalog):
         std = item["standard"]
         assert std, f"{item['id']} 缺少标准文案"
-        for term in forbidden_jargon:
-            assert term not in std, f"{item['id']} 的标准仍含程序黑话 {term!r}: {std}"
+        assert std.count("；判定：") == 1, f"{item['id']} 未采用两段式写法: {std}"
+        cue, verdict = std.split("；判定：", 1)
+        assert cue.strip() and verdict.strip(), f"{item['id']} 两段式存在空段: {std}"
+        for term in (*forbidden_jargon, *vague_fractions):
+            assert term not in std, f"{item['id']} 的标准仍含禁用词 {term!r}: {std}"
 
     unique_standards = {item["standard"] for item in left_catalog}
     assert unique_standards == {item["standard"] for item in right_catalog}
-    assert len(unique_standards) == 46
+    assert len(unique_standards) == 48
+
+    # 前/后低鞭腿护手标准独立拆分，互不串写另一动作的阈值。
+    by_id = {item["id"]: item for item in left_catalog}
+    front_drop = by_id["front_low_kick:motion:rear:guard_shoulder"]["standard"]
+    rear_drop = by_id["rear_low_kick:motion:front:guard_shoulder"]["standard"]
+    front_back = by_id["front_low_kick:motion:rear:guard_back"]["standard"]
+    rear_back = by_id["rear_low_kick:motion:front:guard_back"]["standard"]
+    assert "前低鞭腿" in front_drop and "0.35 倍上身长" in front_drop
+    assert "后低鞭腿" not in front_drop and "0.25" not in front_drop
+    assert "后低鞭腿" in rear_drop and "0.25 倍上身长" in rear_drop
+    assert "前低鞭腿" not in rear_drop and "0.35" not in rear_drop
+    assert "前低鞭腿" in front_back and "0.32 倍上身长" in front_back
+    assert "后低鞭腿" not in front_back and "0.18" not in front_back
+    assert "后低鞭腿" in rear_back and "0.18 倍上身长" in rear_back
+    assert "前低鞭腿" not in rear_back and "0.32" not in rear_back
+
+    # 4 处原不符事实的标准、正向翻转指标与百分比/解剖词口径均已同步纠偏。
+    assert "相对站姿基线" in by_id["rear_straight:prepare:rear:punch_prepull"]["standard"]
+    assert "肩膀后面" not in by_id["rear_straight:prepare:rear:punch_prepull"]["standard"]
+    unrec_std = by_id["front_straight:motion:front:punch_unrecovered"]["standard"]
+    assert "0.45 秒" in unrec_std and "无法判断" in unrec_std
+    assert "一直伸着不收回都算错" not in unrec_std
+    pad_over_std = by_id["pad_step:prepare:rear:pad_step_overtake"]["standard"]
+    assert "不大幅超过前脚" in pad_over_std and "0.20 倍上身长" in pad_over_std
+    assert "0.70～1.35 倍肩宽" in by_id["stance:start::stance_width"]["standard"]
+    assert (
+        "肘在肩下距离 ≥ 0.18 倍上身长"
+        in by_id["front_straight:motion:rear:guard_elbow"]["standard"]
+    )
+    assert (
+        "起动前肘在肩下距离 ≥ 0.10 倍上身长"
+        in by_id["rear_straight:prepare:rear:punch_preelbow"]["standard"]
+    )
+    kick_h_std = by_id["front_low_kick:finish:front:kick_height"]["standard"]
+    assert "脚尖高出支撑胯 ≤ 0.06 倍上身长" in kick_h_std
+    assert "脚尖低于支撑膝 ≤ 0.08 倍上身长" in kick_h_std
+    assert "≤ 80%" in by_id["front_straight:motion:front:hip_turn"]["standard"]
+    assert "脚背伸直角 ≥ 165°" in by_id["front_low_kick:finish:front:foot_flexed"]["standard"]
 
     # 验证 paired_torso 测量项显示名与单位同步简化（不再出现“双视角归一肩宽比/正交机位近似”）
     lm = np.zeros((4, 33, 4), dtype=float)
@@ -393,3 +445,53 @@ def test_catalog_standards_are_plain_language_and_paired_torso_label_simplified(
     assert bad.all() and valid.all()
     assert list(details.keys()) == ["正面与侧面肩宽比"]
     assert details["正面与侧面肩宽比"][1] == "倍"
+
+
+def test_format_rule_standard_supports_dynamic_thresholds_and_context_variants():
+    """纯渲染助手支持按有效 FeedbackConfig/字典插值，且不破坏 blueprint 参数覆盖与旧签名。"""
+    stance_checks = {c["id"]: c for c in build_checks("stance", "left")}
+    assert (
+        format_rule_standard("stance_elbow")
+        == stance_checks["stance:start:front:stance_elbow"]["standard"]
+    )
+
+    custom_cfg = FeedbackConfig(
+        punch_unrecovered_hold_seconds=0.60,
+        step_late_landing_max=0.30,
+        hook_forearm_level_angle=12.0,
+        punch_elbow_raise=-0.12,
+        kick_guard_drop_side=0.30,
+    )
+    assert "≤ 0.60 秒" in format_rule_standard("punch_unrecovered", custom_cfg)
+    assert "0.60 秒内结束则记为无法判断" in format_rule_standard("punch_unrecovered", custom_cfg)
+    assert "≤ 0.30 秒" in format_rule_standard("step_late_landing", custom_cfg)
+    assert "≤ 12°" in format_rule_standard("hook_forearm_level", custom_cfg)
+    assert "≥ 0.12 倍上身长" in format_rule_standard("punch_preelbow", custom_cfg)
+    assert "≤ 0.30 倍上身长" in format_rule_standard(
+        "guard_shoulder", custom_cfg, segment="front_low_kick"
+    )
+
+    # 通过 build_checks(..., params=...) 传递自定义配置时，非覆盖项随配置更新，blueprint 覆盖项仍保持已批准阈值。
+    step_checks = {c["id"]: c for c in build_checks("step_hook_combo", "left", params=custom_cfg)}
+    assert "≤ 0.30 秒" in step_checks["step_footwork:motion::step_late_landing"]["standard"]
+    assert "≤ 12°" in step_checks["front_hook:finish:front:hook_forearm_level"]["standard"]
+    assert "0.70～1.35 倍肩宽" in step_checks["stance:start::stance_width"]["standard"]
+
+    old_cfg = FeedbackConfig(stance_width_min=0.8, stance_width_max=1.2)
+    guarded_stance = {c["id"]: c for c in build_checks("stance", "left", params=old_cfg)}
+    assert "0.70～1.35 倍肩宽" in guarded_stance["stance:start::stance_width"]["standard"]
+
+    # 字典参数与同 code 多语境解析
+    assert "85°～135°" in format_rule_standard("stance_elbow", {"stance_elbow_min": 85.0})
+    assert "0.035 倍上身长" in format_rule_standard("head_down", {"head_down_drop": 0.035})
+    assert "75°～105°" in format_rule_standard("shoulder_level", segment="front_straight")
+    assert "0.20 倍上身长" in format_rule_standard("shoulder_level", segment="front_hook")
+    assert "0.17 倍上身长" in format_rule_standard("shoulder_level", segment="rear_straight")
+    assert "侧面两胯" in format_rule_standard("hip_turn", segment="rear_straight", role="rear")
+    assert "提跟高度增量" in format_rule_standard("pivot_heel", segment="front_straight")
+    assert "支撑脚内旋碾地" in format_rule_standard("pivot_heel", segment="front_low_kick")
+
+    with pytest.raises(KeyError):
+        format_rule_standard("unknown_rule_code")
+    with pytest.raises(ValueError):
+        format_rule_standard("stance_elbow", {"stance_elbow_min": float("nan")})

@@ -13,6 +13,7 @@ from core.evaluation import (
     evaluate_series,
 )
 from core.evaluation.rule_checks import judge_views
+from core.evaluation.scoring.exam_deductions import fuse_exam_view_checks
 from core.evaluation.scoring.exam_pool import rule_reports
 from core.foundation.jsonable import to_jsonable
 from tests import golden_harness as H
@@ -85,12 +86,8 @@ def _batch(views, action):
         ("step_straight_combo", "rear"),
     ],
 )
-@pytest.mark.parametrize(
-    ("angle", "status"), [(168.10, "not_observed"), (167.01, "candidate")]
-)
-def test_visible_punch_is_judged_in_every_composition_and_public_entry(
-    action, role, angle, status
-):
+@pytest.mark.parametrize(("angle", "status"), [(168.10, "not_observed"), (167.01, "candidate")])
+def test_visible_punch_is_judged_in_every_composition_and_public_entry(action, role, angle, status):
     views = _visible_side_punch(role, angle)
     check_id = f"{role}_straight:finish:{role}:punch_extension"
     practice = evaluate_series(action, "left", deepcopy(views))
@@ -158,3 +155,45 @@ def test_review_cases_keep_the_same_events_and_verdicts_in_every_output(case):
             "candidate" if check.state == "violation" else "not_observed"
         )
         assert check.evidence_details
+
+
+@pytest.mark.parametrize("angle,status", [(150, "candidate"), (174, "not_observed")])
+def test_l3_l4_metadata_and_factual_reason_in_practice_and_exam(angle, status):
+    views = _visible_side_punch("rear", angle)
+    cfg = FeedbackConfig()
+    action, stance = "rear_straight", "left"
+    check_id = "rear_straight:finish:rear:punch_extension"
+
+    practice = evaluate_series(action, stance, deepcopy(views), cfg)
+    p_chk = next(c for c in practice["checks"] if c["id"] == check_id)
+    assert p_chk["status"] == status
+    m = p_chk["measurements"][0]
+    assert m["verdictMode"] == "frame_ratio"
+    assert isinstance(m["triggerRatio"], float)
+    assert m["settledFrames"] is None
+    assert len(m["instances"]) == 1
+    assert m["instances"][0]["repetition"] == 1
+    assert m["instances"][0]["passed"] is (status == "not_observed")
+    assert m["instances"][0]["startTime"] < m["instances"][0]["endTime"]
+
+    val = m["values"][0]
+    assert val["name"] == "出拳手肘夹角" and val["unit"] == "度"
+    assert val["targetText"] == "≥ 168°"
+    assert val["representativeValue"] is not None
+    assert val["verdictValue"] is not None
+    assert val["exceeded"] is (status == "candidate")
+    assert val["verdictLabel"] == ("最高仅" if status == "candidate" else "最高达")
+
+    # 练习 reason 须为直白实测结论，不得出现旧样板套话
+    assert "出拳手肘夹角" in p_chk["reason"] and "168°" in p_chk["reason"]
+    assert "本项按" not in p_chk["reason"] and "按动作与检查项权重" not in p_chk["reason"]
+
+    # 考试 RuleCheck 保留 detail=""（golden 不变量），并在 fuse_exam_view_checks 产出同样直白 reason
+    judged = judge_views(deepcopy(views), action, stance, cfg)
+    raw_side = next(c for c in judged["side"][0] if c.check_id == check_id)
+    assert raw_side.detail == ""
+    assert raw_side.verdict_mode == "frame_ratio" and len(raw_side.instances) == 1
+    fused_exam = fuse_exam_view_checks(judged, action, stance, cfg)
+    e_chk = next(c for c in fused_exam if c["check_id"] == check_id)
+    assert "出拳手肘夹角" in e_chk["reason"] and "168°" in e_chk["reason"]
+    assert "正侧加权融合判定" not in e_chk["reason"]

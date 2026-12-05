@@ -9,6 +9,7 @@ from typing import Any
 
 from core.evaluation.action_catalog import ACTIONS, STANCES
 from core.evaluation.rules.adapters import RuleCheck
+from core.evaluation.rules.verdict_summary import summarize_check_verdict
 from core.evaluation.rules.sanda_v5 import (
     FeedbackConfig,
     check_view_weights,
@@ -78,6 +79,10 @@ def _collect_evidence(
             "violationRatio": float(rc.violation_ratio) if rc.valid_frames else None,
             "baseWeight": float(weights[view]),
             "values": to_jsonable(rc.measurements),
+            "verdictMode": rc.verdict_mode,
+            "triggerRatio": float(rc.trigger_ratio),
+            "settledFrames": rc.settled_frames,
+            "instances": to_jsonable(rc.instances),
         }
         if rc.state != "unable":
             entry["issueObserved"] = rc.state == "violation"
@@ -100,6 +105,7 @@ def _fuse_single_view(
     cid: str,
     weights: Mapping[str, float],
     cfg: FeedbackConfig,
+    measurements: Sequence[Mapping[str, Any]],
 ) -> tuple[str, str | None, str, dict[str, Any]]:
     fusion = {
         "method": "primary_view",
@@ -111,13 +117,10 @@ def _fuse_single_view(
     rc = by_view.get(view, {}).get(cid)
     if view not in by_view or rc is None:
         return "unable", "phase_not_found", f"缺少{VIEW_LABELS[view]}视频，无法检查这一项", fusion
-    detail = rc.detail
-    if not detail:
-        if rc.state == "pass":
-            detail = "已检查未发现违规"
-        elif rc.state == "violation":
-            detail = "已检出违规"
-    return rc.state, rc.skip_reason, detail, fusion
+    if rc.state == "unable":
+        return rc.state, rc.skip_reason, rc.detail or "暂无法判断", fusion
+    reason = summarize_check_verdict(status=rc.state, measurements=measurements, fusion=fusion)
+    return rc.state, rc.skip_reason, reason, fusion
 
 
 def _fuse_multi_view(
@@ -126,6 +129,7 @@ def _fuse_multi_view(
     cid: str,
     weights: Mapping[str, float],
     cfg: FeedbackConfig,
+    measurements: Sequence[Mapping[str, Any]],
 ) -> tuple[str, str | None, str, dict[str, Any]]:
     fusion: dict[str, Any] = {
         "method": "weighted_support",
@@ -170,10 +174,11 @@ def _fuse_multi_view(
 
     fusion["effectiveWeights"] = fused.effective_weights
     fusion["support"] = fused.support
-    if fused.decision == "violation":
-        return "violation", None, "正侧加权融合判定违规", fusion
-    if fused.decision == "pass":
-        return "pass", None, "正侧加权融合判定通过", fusion
+    if fused.decision in ("violation", "pass"):
+        reason = summarize_check_verdict(
+            status=fused.decision, measurements=measurements, fusion=fusion
+        )
+        return fused.decision, None, reason, fusion
     return "unable", None, "正侧加权证据接近，暂不能确定，请考官复核", fusion
 
 
@@ -215,12 +220,12 @@ def fuse_exam_view_checks(
         if len(required_views) == 1:
             row_view = required_views[0]
             machine_status, skip_reason, reason, fusion = _fuse_single_view(
-                row_view, by_view, cid, weights, cfg
+                row_view, by_view, cid, weights, cfg, measurements
             )
         else:
             row_view = "any"
             machine_status, skip_reason, reason, fusion = _fuse_multi_view(
-                required_views, by_view, cid, weights, cfg
+                required_views, by_view, cid, weights, cfg, measurements
             )
 
         deduction_points = float(deduction_map.get(cid, default_ded))

@@ -11,7 +11,17 @@ import numpy as np
 import pytest
 
 from core.evaluation import ACTIONS, analyze_practice as analyze_feedback, build_checks
-from core.reporting import format_fusion, format_report
+from core.reporting import (
+    CheckMeasurementView,
+    build_check_measurement_view,
+    build_exam_report_model,
+    build_report_model,
+    format_check_detail_text,
+    format_fusion,
+    format_report,
+    group_action_issues,
+    render_report_text,
+)
 from core.evaluation import (
     FeedbackConfig,
     create_practice_engine as _pipeline,
@@ -207,7 +217,11 @@ def test_action_profiles_and_primary_view_limit_are_explicit():
     check = _check(result("stance"), "stance_torso")
     assert check["fusion"]["method"] == "primary_view"
     assert check["fusion"]["baseWeights"] == {"front": 1, "side": 0}
-    assert "不能称为双视角一致" in format_fusion(check)
+    formatted = format_fusion(check)
+    assert "正面与侧面肩宽比：中位" in formatted
+    assert "观察机位：正面" in formatted
+    for noise in ("视角基础权重", "实际权重", "问题支持度", "不能称为双视角一致", "工程初值"):
+        assert noise not in formatted
 
 
 def test_weight_configuration_validation_and_report(tmp_path, monkeypatch):
@@ -233,8 +247,16 @@ def test_weight_configuration_validation_and_report(tmp_path, monkeypatch):
         "expiresAt": "later",
     }
     report = format_report(record)
-    assert "实际权重" in report and "已检查未发现的问题项" in report
-    assert "非成绩、非准确率" in report
+    assert "已检查未发现的问题项" in report
+    assert "必要测量数据：" in report and "详细数据：" in report
+    for noise in (
+        "视角基础权重",
+        "实际权重",
+        "问题支持度",
+        "不能称为双视角一致",
+        "非成绩、非准确率",
+    ):
+        assert noise not in report
 
 
 def test_same_video_cannot_be_used_as_both_cameras(tmp_path):
@@ -912,3 +934,412 @@ def test_front_only_check_does_not_require_the_other_view(other_state, low):
     assert all(ref.startswith("front:") for ref in check["evidence"])
     front["valid_mask"][:] = False
     assert _check(evaluate_series("stance", "left", views), "stance_height")["status"] == "unable"
+
+
+def test_measurement_display_strict_essential_detail_separation_and_modes():
+    """必要测量数据只含物理量，详细数据含口径/帧率/范围/轮次；覆盖四种判定口径与多指标超标。"""
+    # 1. frame_ratio + representativeValue + targetText
+    elbow_check = {
+        "id": "stance:start:front:stance_elbow",
+        "code": "stance_elbow",
+        "name": "前手肘角不在80°～135°",
+        "standard": "前手自然架起微屈；判定：前手肘角保持在 80°～135°",
+        "status": "candidate",
+        "reason": "前手肘角实测中位 78.5°（要求 80°～135°）",
+        "fusion": {"method": "primary_view", "baseWeights": {"front": 0.0, "side": 1.0}},
+        "measurements": [
+            {
+                "view": "side",
+                "validFrames": 18,
+                "totalFrames": 20,
+                "violationRatio": 0.72,
+                "verdictMode": "frame_ratio",
+                "triggerRatio": 0.30,
+                "values": [
+                    {
+                        "name": "前手肘角",
+                        "unit": "度",
+                        "median": 78.5,
+                        "min": 74.0,
+                        "max": 85.0,
+                        "targetText": "80°～135°",
+                        "representativeValue": 76.2,
+                        "verdictValue": 78.5,
+                        "verdictLabel": "实测中位",
+                        "exceeded": True,
+                    }
+                ],
+            }
+        ],
+    }
+    view = build_check_measurement_view(elbow_check)
+    assert isinstance(view, CheckMeasurementView)
+    assert view.essential_lines == ("前手肘角：78.5°（截图帧 76.2°；要求 80°～135°）",)
+    assert view.detail_lines == (
+        "观察机位：侧面",
+        "判定口径：按有效帧超标占比判定（超标帧占比 ≥ 30% 判未达标）",
+        "有效帧 18/20，超标帧占比 72%",
+        "前手肘角：中位 78.5°，范围 74.0°～85.0°",
+    )
+    essential_only = format_check_detail_text(elbow_check, include_detail=False)
+    assert "前手肘角：78.5°（截图帧 76.2°；要求 80°～135°）" in essential_only
+    for forbidden in ("观察机位", "判定口径", "有效帧", "超标帧占比", "权重", "复核"):
+        assert forbidden not in essential_only
+
+    # 2. per_instance multi-rep: failing rep surfaces in essential, full rep list in detail
+    unrecovered = {
+        "id": "rear_straight:motion:side:punch_unrecovered",
+        "code": "punch_unrecovered",
+        "status": "candidate",
+        "fusion": {"method": "primary_view", "baseWeights": {"front": 0.0, "side": 1.0}},
+        "measurements": [
+            {
+                "view": "side",
+                "validFrames": 30,
+                "totalFrames": 30,
+                "violationRatio": 0.33,
+                "verdictMode": "per_instance",
+                "triggerRatio": 0.50,
+                "instances": [
+                    {
+                        "repetition": 1,
+                        "passed": True,
+                        "startTime": 0.50,
+                        "endTime": 1.10,
+                        "values": [
+                            {
+                                "name": "出拳峰值后滞留时长",
+                                "unit": "秒",
+                                "value": 0.10,
+                                "targetText": "≤ 0.45 秒",
+                                "exceeded": False,
+                            }
+                        ],
+                    },
+                    {
+                        "repetition": 2,
+                        "passed": False,
+                        "startTime": 1.80,
+                        "endTime": 2.65,
+                        "values": [
+                            {
+                                "name": "出拳峰值后滞留时长",
+                                "unit": "秒",
+                                "value": 0.65,
+                                "targetText": "≤ 0.45 秒",
+                                "exceeded": True,
+                            }
+                        ],
+                    },
+                ],
+                "values": [
+                    {
+                        "name": "出拳峰值后滞留时长",
+                        "unit": "秒",
+                        "median": 0.10,
+                        "min": 0.10,
+                        "max": 0.65,
+                        "targetText": "≤ 0.45 秒",
+                        "verdictValue": 0.65,
+                        "verdictLabel": "超标轮次",
+                        "exceeded": True,
+                    }
+                ],
+            }
+        ],
+    }
+    uview = build_check_measurement_view(unrecovered)
+    assert uview.essential_lines == ("出拳峰值后滞留时长：第 2 次 0.65 秒（要求 ≤ 0.45 秒）",)
+    assert "第 1 次（0.50s–1.10s）：0.10 秒（达标）" in uview.detail_lines
+    assert "第 2 次（1.80s–2.65s）：0.65 秒（未达标）" in uview.detail_lines
+    assert any("按每次动作单独统计" in line for line in uview.detail_lines)
+
+    # 3. settled_tail + settledFrames & absence + multi-metric exceeded
+    tail_check = {
+        "id": "stance:end:front:guard_elbow",
+        "code": "guard_elbow",
+        "measurements": [
+            {
+                "view": "front",
+                "validFrames": 20,
+                "totalFrames": 20,
+                "violationRatio": 0.70,
+                "verdictMode": "settled_tail",
+                "triggerRatio": 0.30,
+                "settledFrames": 10,
+                "values": [
+                    {
+                        "name": "肘在肩下距离",
+                        "unit": "倍上身长",
+                        "median": 0.10,
+                        "min": 0.06,
+                        "max": 0.14,
+                        "targetText": "≥ 0.18 倍上身长",
+                        "verdictValue": 0.10,
+                    }
+                ],
+            }
+        ],
+    }
+    tview = build_check_measurement_view(tail_check)
+    assert tview.essential_lines == ("肘在肩下距离：0.10 倍上身长（要求 ≥ 0.18 倍上身长）",)
+    assert any("稳定段 10 帧" in line for line in tview.detail_lines)
+    assert any("稳定尾段 10 帧" in line for line in tview.detail_lines)
+
+    knee_absence = {
+        "id": "stance:start:side:stance_knee",
+        "measurements": [
+            {
+                "view": "side",
+                "validFrames": 12,
+                "totalFrames": 12,
+                "violationRatio": 1.0,
+                "verdictMode": "absence",
+                "values": [
+                    {
+                        "name": "左膝角",
+                        "unit": "度",
+                        "median": 165.0,
+                        "min": 162.0,
+                        "max": 168.0,
+                        "targetText": "≤ 179°",
+                        "verdictValue": 165.0,
+                        "exceeded": False,
+                    },
+                    {
+                        "name": "右膝角",
+                        "unit": "度",
+                        "median": 179.5,
+                        "min": 179.2,
+                        "max": 179.8,
+                        "targetText": "≤ 179°",
+                        "verdictValue": 179.5,
+                        "exceeded": True,
+                    },
+                ],
+            }
+        ],
+    }
+    kview = build_check_measurement_view(knee_absence)
+    assert kview.essential_lines == (
+        "左膝角：165.0°（要求 ≤ 179°）",
+        "右膝角：179.5°（要求 ≤ 179°；未达标）",
+    )
+    assert any("单次动作内至少须出现 1 帧达标" in line for line in kview.detail_lines)
+
+
+def test_measurement_display_dual_view_legacy_unable_grouped_and_exam_parity():
+    """双视角权重只进详细页；修复无 fusion 时丢失测量；合并检查项去重样板；考试复用同一 SSOT。"""
+    dual_check = {
+        "id": "front_hook:finish:front:shoulder_level",
+        "code": "shoulder_level",
+        "name": "摆拳高度未与肩平",
+        "bodyPart": "前拳",
+        "segment": "front_hook",
+        "segmentLabel": "前手摆拳",
+        "phase": "finish",
+        "phaseLabel": "动作结束瞬间",
+        "standard": "拳头与肩大致齐平；判定：拳肩高度差 ≤ 0.20 倍上身长",
+        "status": "candidate",
+        "reason": "正面与侧面均高于 0.20 倍上身长",
+        "fusion": {
+            "method": "weighted_support",
+            "baseWeights": {"front": 0.6, "side": 0.4},
+            "effectiveWeights": {"front": 0.6, "side": 0.4},
+            "support": 1.0,
+            "threshold": 0.5,
+        },
+        "measurements": [
+            {
+                "view": "front",
+                "validFrames": 12,
+                "totalFrames": 12,
+                "violationRatio": 1.0,
+                "values": [
+                    {
+                        "name": "拳肩高度差",
+                        "unit": "倍上身长",
+                        "median": 0.25,
+                        "min": 0.21,
+                        "max": 0.29,
+                        "targetText": "≤ 0.20 倍上身长",
+                        "verdictValue": 0.25,
+                    }
+                ],
+            },
+            {
+                "view": "side",
+                "validFrames": 10,
+                "totalFrames": 10,
+                "violationRatio": 0.90,
+                "values": [
+                    {
+                        "name": "拳肩高度差",
+                        "unit": "倍上身长",
+                        "median": 0.22,
+                        "min": 0.18,
+                        "max": 0.25,
+                        "targetText": "≤ 0.20 倍上身长",
+                        "verdictValue": 0.22,
+                    }
+                ],
+            },
+        ],
+    }
+    dview = build_check_measurement_view(dual_check)
+    assert dview.essential_lines == (
+        "拳肩高度差（正面）：0.25 倍上身长（要求 ≤ 0.20 倍上身长）",
+        "拳肩高度差（侧面）：0.22 倍上身长（要求 ≤ 0.20 倍上身长）",
+    )
+    assert all("权重" not in line and "支持度" not in line for line in dview.essential_lines)
+    assert any("视角权重：基础 正面 60% / 侧面 40%" in line for line in dview.detail_lines)
+    assert any(
+        "实际权重：正面 60% / 侧面 40%；问题支持度 100%" in line for line in dview.detail_lines
+    )
+    assert all("工程初值" not in line and "非成绩" not in line for line in dview.detail_lines)
+
+    # 旧版 schemaVersion=1 且 fusion=None：不丢 measurements，且无单视角权重套话；unable 无物理值时 essential 为空。
+    motion_legacy = {
+        "id": "rear_straight:motion:front:guard_back",
+        "code": "guard_back",
+        "name": "护手肘退到身后",
+        "bodyPart": "前护手",
+        "segment": "rear_straight",
+        "segmentLabel": "后手直拳",
+        "phase": "motion",
+        "phaseLabel": "动作过程",
+        "standard": "护手肘退到身后距离 ≤ 0.18 倍上身长",
+        "status": "candidate",
+        "review": "confirmed",
+        "reason": "后拉过深",
+        "fusion": None,
+        "measurements": [
+            {
+                "view": "front",
+                "validFrames": 14,
+                "totalFrames": 16,
+                "violationRatio": 0.75,
+                "values": [
+                    {
+                        "name": "护手肘退到身后距离",
+                        "unit": "倍上身长",
+                        "median": 0.25,
+                        "min": 0.15,
+                        "max": 0.31,
+                    }
+                ],
+            }
+        ],
+    }
+    finish_legacy = {
+        **motion_legacy,
+        "id": "rear_straight:finish:front:guard_back",
+        "phase": "finish",
+        "phaseLabel": "动作结束瞬间",
+        "review": "pending",
+    }
+    unable_legacy = {
+        "id": "stance:end:front:stance_width",
+        "code": "stance_width",
+        "name": "站距",
+        "segment": "stance",
+        "phase": "end",
+        "status": "unable",
+        "reason": "左脚尖有效帧不足",
+        "measurements": [
+            {
+                "view": "front",
+                "validFrames": 0,
+                "totalFrames": 7,
+                "violationRatio": None,
+                "values": [],
+            }
+        ],
+    }
+    record = {
+        "id": "a" * 32,
+        "studentId": "S1",
+        "action": "rear_straight",
+        "stance": "left",
+        "createdAt": "2026-10-01T10:00:00Z",
+        "result": {
+            "schemaVersion": 1,
+            "backend": "mediapipe",
+            "checks": [motion_legacy, finish_legacy, unable_legacy],
+            "reviewHistory": [
+                {
+                    "checkId": motion_legacy["id"],
+                    "at": "2026-10-01T10:05:00Z",
+                    "teacher": "李老师",
+                    "after": "confirmed",
+                    "reason": r"复核确认 D:\private\clip.mp4",
+                }
+            ],
+        },
+    }
+    model = build_report_model(record)
+    m0 = model.candidate_checks[0]
+    assert m0.essential_lines == ("护手肘退到身后距离：中位 0.25（范围 0.15～0.31）倍上身长",)
+    assert m0.detail_lines == ("观察机位：正面", "有效帧 14/16，超标帧占比 75%")
+    assert m0.audit_lines and "2026-10-01T10:05:00Z" not in m0.audit_lines[0]
+    assert "[已脱敏路径]" in m0.audit_lines[0] and r"D:\private" not in m0.audit_lines[0]
+    assert model.unable_checks[0].essential_lines == ()
+    assert model.unable_checks[0].detail_lines == (
+        "观察机位：正面",
+        "有效帧 0/7，超标帧占比 不可用",
+    )
+
+    grouped = group_action_issues(model.candidate_checks, "rear_straight")
+    assert len(grouped) == 1
+    assert grouped[0].detail_lines.count("观察机位：正面") == 1
+    assert "动作过程" in grouped[0].essential_lines and "动作结束瞬间" in grouped[0].essential_lines
+    assert grouped[0].audit_lines[0].startswith("动作过程：")
+
+    # 文本模型与记录字典入口统一输出标准/依据/必要测量数据/详细数据/复核记录
+    model_text = render_report_text(model)
+    dict_text = format_report(record)
+    for txt in (model_text, dict_text):
+        assert "标准：" in txt and "依据：" in txt
+        assert "必要测量数据：" in txt and "详细数据：" in txt and "复核记录：" in txt
+
+    # 考试模型直接复用 build_check_measurement_view()
+    exam_model = build_exam_report_model(
+        {
+            "scoring_mode": "rules_only",
+            "combined_percent": 95,
+            "actions": [
+                {
+                    "action": "front_hook",
+                    "action_label": "前手摆拳",
+                    "final_score": 0.95,
+                    "checks": [
+                        {
+                            "check_id": dual_check["id"],
+                            "action": "front_hook",
+                            "action_label": "前手摆拳",
+                            "phase": "finish",
+                            "name": dual_check["name"],
+                            "body_part": dual_check["bodyPart"],
+                            "standard": dual_check["standard"],
+                            "view": "any",
+                            "machine_status": "violation",
+                            "effective_status": "violation",
+                            "deduction_points": 5.0,
+                            "applied_deduction": 5.0,
+                            "reason": dual_check["reason"],
+                            "fusion": dual_check["fusion"],
+                            "measurements": dual_check["measurements"],
+                        }
+                    ],
+                }
+            ],
+        }
+    )
+    exam_chk = exam_model.candidate_checks[0]
+    assert (exam_chk.essential_lines, exam_chk.detail_lines) == (
+        dview.essential_lines,
+        dview.detail_lines,
+    )
+    exam_text = render_report_text(exam_model)
+    assert "拳肩高度差（正面）：0.25 倍上身长（要求 ≤ 0.20 倍上身长）" in exam_text
+    assert "实际权重：正面 60% / 侧面 40%；问题支持度 100%" in exam_text

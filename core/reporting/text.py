@@ -10,12 +10,12 @@ from core.evaluation.action_catalog import SEGMENT_LABELS
 from core.evaluation.rules.sanda_v5 import ACTIONS, PHASES, STANCES, STATE_LABELS
 from core.media import VIEW_LABELS
 from core.reporting.exam_model import build_exam_report_model
+from core.reporting.measurement_display import format_check_detail_text
 from core.reporting.practice_types import (
     REVIEW_LABELS,
     ActionReportSection,
     NormalizedCheck,
     NormalizedReportModel,
-    audit_log_parts,
 )
 from core.reporting.saved_results import (
     MISSING_CHECKS_NOTE,
@@ -25,29 +25,128 @@ from core.reporting.saved_results import (
 from core.reporting.timing_diagnostics import format_timing_diagnostics
 
 
-def format_fusion(check: dict) -> str:
-    fusion = check.get("fusion")
-    if not fusion:
-        return ""
-    base = " / ".join(f"{VIEW_LABELS[v]}{w:.0%}" for v, w in fusion["baseWeights"].items())
-    lines = [f"视角基础权重：{base}（工程初值，待标定）"]
-    for m in check.get("measurements", []):
-        ratio = "不可用" if m["violationRatio"] is None else f"{m['violationRatio']:.0%}"
-        lines.append(
-            f"{VIEW_LABELS[m['view']]}：有效帧{m['validFrames']}/{m['totalFrames']}，问题帧占比{ratio}"
+def format_fusion(check: Mapping[str, Any] | NormalizedCheck) -> str:
+    """单条检查项测量数据与复核信息格式化（统一委托 ``measurement_display``）。"""
+    return format_check_detail_text(check)
+
+
+def _append_check_entry(
+    lines: list[str],
+    header: str,
+    *,
+    standard: str,
+    reason: str,
+    check: Mapping[str, Any] | NormalizedCheck,
+    indent: str = "  ",
+) -> None:
+    lines.append(header)
+    if standard:
+        lines.append(f"{indent}标准：{standard}")
+    if reason:
+        lines.append(f"{indent}依据：{reason}")
+    detail_text = format_check_detail_text(check)
+    if detail_text:
+        lines.extend(f"{indent}{sub_line}" for sub_line in detail_text.splitlines())
+
+
+def _append_practice_dict_sections(
+    lines: list[str], checks: list[dict], result: Mapping[str, Any]
+) -> None:
+    issues = [
+        c for c in checks if _effective_status(c) == "candidate" and c.get("review") != "revoked"
+    ]
+    lines += ["", "动作问题："]
+    for i, c in enumerate(issues, 1):
+        state = REVIEW_LABELS["confirmed"] if c.get("review") == "confirmed" else "待教师确认"
+        seg_label, phase_label, body_part = _check_labels(c)
+        _append_check_entry(
+            lines,
+            f"{i}. {seg_label} / {phase_label} / {body_part}：{_check_name(c)}（{state}）",
+            standard=str(c.get("standard") or "").strip(),
+            reason=str(c.get("reason") or c.get("blockedReason") or "").strip(),
+            check=_attach_audit_logs(c, result),
         )
-        for value in m.get("values", []):
-            lines.append(
-                f"  {value['name']}：中位{value['median']:.2f}，范围{value['min']:.2f}～{value['max']:.2f} {value['unit']}"
+    if not issues:
+        lines.append("当前没有未撤销的候选问题；不代表所有项目均合格。")
+
+    bucket_specs = (
+        (
+            "未完成判断的项目：",
+            [c for c in checks if _effective_status(c) == "unable"],
+            "",
+            "暂无法判断",
+        ),
+        (
+            "已撤销的候选项目：",
+            [
+                c
+                for c in checks
+                if _effective_status(c) == "candidate" and c.get("review") == "revoked"
+            ],
+            "[已撤销] ",
+            "",
+        ),
+    )
+    for title, bucket, prefix, default_reason in bucket_specs:
+        if not bucket:
+            continue
+        lines += ["", title]
+        for c in bucket:
+            seg_label, phase_label, body_part = _check_labels(c)
+            _append_check_entry(
+                lines,
+                f"- {prefix}{seg_label} / {phase_label} / {body_part}：{_check_name(c)}",
+                standard=str(c.get("standard") or "").strip(),
+                reason=str(c.get("reason") or c.get("blockedReason") or default_reason).strip(),
+                check=_attach_audit_logs(c, result),
             )
-    if fusion["effectiveWeights"]:
-        actual = " / ".join(
-            f"{VIEW_LABELS[v]}{w:.0%}" for v, w in fusion["effectiveWeights"].items()
-        )
-        lines.append(f"实际权重：{actual}；问题支持度{fusion['support']:.0%}（非成绩、非准确率）")
-    if fusion["method"] == "primary_view":
-        lines.append("本项只使用指定画面的检查结果，不要求另一面也单独判一次；不能称为双视角一致。")
-    return "\n".join(lines)
+
+    if result.get("needsRerecord"):
+        lines += [
+            "",
+            "请重新录制：全身及拳脚入画、光线充足、减少遮挡，保留开始和结束实战式。",
+        ]
+    not_observed = [c for c in checks if _effective_status(c) == "not_observed"]
+    if result.get("fusionMethod") or not_observed:
+        lines += ["", "已检查未发现的问题项（不代表全部动作合格）："]
+        for c in not_observed:
+            seg_label, phase_label, _ = _check_labels(c)
+            _append_check_entry(
+                lines,
+                f"- {seg_label} / {phase_label}：{_check_name(c)}",
+                standard=str(c.get("standard") or "").strip(),
+                reason=str(c.get("reason") or "").strip(),
+                check=_attach_audit_logs(c, result),
+            )
+
+
+def _attach_audit_logs(check: dict, result: Mapping[str, Any]) -> Mapping[str, Any]:
+    cid = check.get("id")
+    history = result.get("reviewHistory")
+    if not cid or not isinstance(history, list):
+        return check
+    logs = [e for e in history if isinstance(e, Mapping) and e.get("checkId") == cid]
+    return {**check, "audit_logs": logs} if logs else check
+
+
+def _effective_status(check: dict) -> str:
+    """将不在当前三态标签中的历史旧状态统一归入 ``unable``。"""
+    status = check.get("status")
+    return status if status in STATE_LABELS else "unable"
+
+
+def _check_name(check: dict) -> str:
+    return str(check.get("name") or "未命名检查项").removesuffix("（试用）")
+
+
+def _check_labels(check: dict) -> tuple[str, str, str]:
+    parts = str(check.get("id") or "").split(":")
+    seg = check.get("segment") or (parts[0] if parts else "")
+    phase = check.get("phase") or (parts[1] if len(parts) > 1 else "")
+    seg_label = check.get("segmentLabel") or SEGMENT_LABELS.get(seg) or ACTIONS.get(seg, seg)
+    phase_label = check.get("phaseLabel") or PHASES.get(phase, phase)
+    body_part = check.get("bodyPart") or "全身"
+    return seg_label, phase_label, body_part
 
 
 def _diagnostic_lines(result: dict) -> list[str]:
@@ -113,26 +212,6 @@ def _diagnostic_lines(result: dict) -> list[str]:
     return lines
 
 
-def _effective_status(check: dict) -> str:
-    """将不在当前三态标签中的历史旧状态统一归入 ``unable``。"""
-    status = check.get("status")
-    return status if status in STATE_LABELS else "unable"
-
-
-def _check_name(check: dict) -> str:
-    return str(check.get("name") or "未命名检查项").removesuffix("（试用）")
-
-
-def _check_labels(check: dict) -> tuple[str, str, str]:
-    parts = str(check.get("id") or "").split(":")
-    seg = check.get("segment") or (parts[0] if parts else "")
-    phase = check.get("phase") or (parts[1] if len(parts) > 1 else "")
-    seg_label = check.get("segmentLabel") or SEGMENT_LABELS.get(seg) or ACTIONS.get(seg, seg)
-    phase_label = check.get("phaseLabel") or PHASES.get(phase, phase)
-    body_part = check.get("bodyPart") or "全身"
-    return seg_label, phase_label, body_part
-
-
 def format_report(record: dict) -> str:
     result = record.get("result") or {}
     checks = saved_checks(result)
@@ -169,41 +248,7 @@ def format_report(record: dict) -> str:
         ]
     if result.get("diagnostics"):
         lines += _diagnostic_lines(result)
-    lines += ["", "动作问题："]
-    issues = [
-        c for c in checks if _effective_status(c) == "candidate" and c.get("review") != "revoked"
-    ]
-    for i, c in enumerate(issues, 1):
-        state = REVIEW_LABELS["confirmed"] if c.get("review") == "confirmed" else "待教师确认"
-        seg_label, phase_label, body_part = _check_labels(c)
-        lines.append(f"{i}. {seg_label} / {phase_label} / {body_part}：{_check_name(c)}（{state}）")
-        if c.get("fusion"):
-            lines.append(format_fusion(c))
-    if not issues:
-        lines.append("当前没有未撤销的候选问题；不代表所有项目均合格。")
-    incomplete = [c for c in checks if _effective_status(c) == "unable"]
-    if incomplete:
-        lines += ["", "未完成判断的项目："]
-        for c in incomplete:
-            reason = c.get("reason") or c.get("blockedReason") or "暂无法判断"
-            seg_label, phase_label, body_part = _check_labels(c)
-            lines.append(f"- {seg_label} / {phase_label} / {body_part}：{_check_name(c)}；{reason}")
-            if c.get("measurements"):
-                lines.append(format_fusion(c))
-    if result.get("needsRerecord"):
-        lines += [
-            "",
-            "请重新录制：全身及拳脚入画、光线充足、减少遮挡，保留开始和结束实战式。",
-        ]
-    if result.get("fusionMethod"):
-        lines += ["", "已检查未发现的问题项（不代表全部动作合格）："]
-        for c in checks:
-            if _effective_status(c) == "not_observed":
-                seg_label, phase_label, _ = _check_labels(c)
-                lines += [
-                    f"- {seg_label} / {phase_label}：{_check_name(c)}",
-                    format_fusion(c),
-                ]
+    _append_practice_dict_sections(lines, checks, result)
     return "\n".join(lines) + "\n"
 
 
@@ -213,14 +258,6 @@ def _fmt_pts(points: float) -> str:
 
 def _fmt_opt_score(score: float | None, *, fallback: str) -> str:
     return fallback if score is None else f"{score:.1f} 分"
-
-
-def _append_exam_audit_lines(
-    lines: list[str], audit_logs: list[dict[str, Any]], *, indent: str = "    "
-) -> None:
-    for audit in audit_logs:
-        when, teacher, decision, reason = audit_log_parts(audit)
-        lines.append(f"{indent}复核记录：{when} 由 {teacher} 复核为「{decision}」；原因：{reason}")
 
 
 def _append_exam_action_lines(lines: list[str], index: int, sec: ActionReportSection) -> None:
@@ -241,28 +278,36 @@ def _append_exam_action_lines(lines: list[str], index: int, sec: ActionReportSec
 
     for c in violations:
         rev_note = f"；{c.review_display}" if c.review_display else ""
-        lines.append(
+        _append_check_entry(
+            lines,
             f"  - [违规 -{_fmt_pts(c.applied_deduction)}分{rev_note}] "
-            f"{c.segment_label} / {c.phase_label} / {c.body_part}：{c.name}；依据：{c.reason}"
+            f"{c.segment_label} / {c.phase_label} / {c.body_part}：{c.name}",
+            standard=c.standard,
+            reason=c.reason,
+            check=c,
+            indent="    ",
         )
-        if c.measurements_summary:
-            lines.extend(f"    {m}" for m in c.measurements_summary.split("\n"))
-        _append_exam_audit_lines(lines, c.audit_logs)
     for c in unable:
         review_tag = " · 待复核" if c.needs_review else ""
-        lines.append(
+        _append_check_entry(
+            lines,
             f"  - [暂无法判断{review_tag}] "
-            f"{c.segment_label} / {c.phase_label} / {c.body_part}：{c.name}；原因：{c.reason}"
+            f"{c.segment_label} / {c.phase_label} / {c.body_part}：{c.name}",
+            standard=c.standard,
+            reason=c.reason,
+            check=c,
+            indent="    ",
         )
-        if c.measurements_summary:
-            lines.extend(f"    {m}" for m in c.measurements_summary.split("\n"))
-        _append_exam_audit_lines(lines, c.audit_logs)
     for c in revoked:
-        lines.append(
+        _append_check_entry(
+            lines,
             f"  - [已撤销（原扣 -{_fmt_pts(c.deduction_points)}分 → 0分）] "
-            f"{c.segment_label} / {c.phase_label}：{c.name}"
+            f"{c.segment_label} / {c.phase_label}：{c.name}",
+            standard=c.standard,
+            reason=c.reason,
+            check=c,
+            indent="    ",
         )
-        _append_exam_audit_lines(lines, c.audit_logs)
     if passed:
         adjudicated = [c for c in passed if c.review_display]
         lines.append(
@@ -273,8 +318,14 @@ def _append_exam_action_lines(lines: list[str], index: int, sec: ActionReportSec
             if not c.review_display and not c.audit_logs:
                 continue
             tag = f"（{c.review_display}）" if c.review_display else ""
-            lines.append(f"    · {c.segment_label} / {c.phase_label}：{c.name}{tag}")
-            _append_exam_audit_lines(lines, c.audit_logs, indent="      ")
+            _append_check_entry(
+                lines,
+                f"    · {c.segment_label} / {c.phase_label}：{c.name}{tag}",
+                standard=c.standard,
+                reason=c.reason,
+                check=c,
+                indent="      ",
+            )
     if sec.timing_diagnostics:
         lines.append("  动作时序诊断：")
         lines.extend(f"    {line}" for line in sec.timing_diagnostics)
@@ -324,8 +375,12 @@ def _format_exam_model_text(model: NormalizedReportModel) -> str:
 def _append_synthetic_exam_checks(lines: list[str], checks: list[NormalizedCheck]) -> None:
     lines.append("")
     for c in checks:
-        lines.append(
-            f"- [{c.status_display}] {c.segment_label} / {c.phase_label}：{c.name}；{c.reason}"
+        _append_check_entry(
+            lines,
+            f"- [{c.status_display}] {c.segment_label} / {c.phase_label}：{c.name}",
+            standard=c.standard,
+            reason=c.reason,
+            check=c,
         )
 
 
@@ -349,16 +404,29 @@ def _format_practice_model_text(model: NormalizedReportModel) -> str:
         lines += ["", "动作问题："]
         for i, item in enumerate(model.candidate_checks, 1):
             state = item.review_display or "待教师确认"
-            lines.append(
-                f"{i}. {item.segment_label} / {item.phase_label} / {item.body_part}：{item.name}（{state}）"
+            _append_check_entry(
+                lines,
+                f"{i}. {item.segment_label} / {item.phase_label} / {item.body_part}：{item.name}（{state}）",
+                standard=item.standard,
+                reason=item.reason,
+                check=item,
             )
-            if item.measurements_summary:
-                lines.append(item.measurements_summary)
-    if model.unable_checks:
-        lines += ["", "未完成判断的项目："]
-        for item in model.unable_checks:
-            lines.append(
-                f"- {item.segment_label} / {item.phase_label} / {item.body_part}：{item.name}；{item.reason}"
+    for title, bucket, prefix, with_part in (
+        ("未完成判断的项目：", model.unable_checks, "", True),
+        ("已撤销的候选项目：", model.revoked_checks, "[已撤销] ", True),
+        ("已检查未发现的问题项（不代表全部动作合格）：", model.not_observed_checks, "", False),
+    ):
+        if not bucket:
+            continue
+        lines += ["", title]
+        for item in bucket:
+            part = f" / {item.body_part}" if with_part else ""
+            _append_check_entry(
+                lines,
+                f"- {prefix}{item.segment_label} / {item.phase_label}{part}：{item.name}",
+                standard=item.standard,
+                reason=item.reason,
+                check=item,
             )
     return "\n".join(lines) + "\n"
 

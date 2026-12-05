@@ -235,6 +235,60 @@ class TestPathDesensitization:
         assert RAW_WINDOWS_SECRET_PATH not in out
         assert "[已脱敏路径]" in out
 
+    def test_measurement_subpages_and_revoked_audit_xss_and_paths_sanitized(self):
+        """必要/详细子页字段、unable 标准及 revoked 复核记录均须防 XSS 与本地路径泄漏。"""
+        record = make_html_test_record()
+        c0 = record["result"]["checks"][0]
+        c0["measurements"] = [
+            {
+                "view": "front",
+                "verdictMode": "per_instance",
+                "validFrames": 10,
+                "totalFrames": 12,
+                "violationRatio": 0.5,
+                "values": [
+                    {
+                        "name": f"<script>alert(1)</script> {RAW_WINDOWS_SECRET_PATH}",
+                        "unit": "度",
+                        "median": 75.0,
+                        "min": 70.0,
+                        "max": 80.0,
+                        "targetText": f"≥ 80° <img src=x onerror=alert(1)> {RAW_UNIX_PATH}",
+                        "representativeValue": 74.0,
+                        "verdictValue": 75.0,
+                        "verdictLabel": "最低",
+                        "exceeded": True,
+                    }
+                ],
+                "instances": [
+                    {
+                        "repetition": 1,
+                        "passed": False,
+                        "startTime": 0.2,
+                        "endTime": 0.5,
+                        "reason": f"<svg onload=alert(1)> {RAW_UNC_PATH}",
+                    }
+                ],
+            }
+        ]
+        record["result"]["checks"][2]["standard"] = f"<b>标准</b> {RAW_WINDOWS_USER_PATH}"
+        rev_chk = {**c0, "id": "front_straight:start:side:rev_probe", "review": "revoked"}
+        record["result"]["checks"].append(rev_chk)
+        record["result"]["reviewHistory"] = [
+            {
+                "checkId": "front_straight:start:side:rev_probe",
+                "teacher": f"<script>t</script> {RAW_WINDOWS_SECRET_PATH}",
+                "after": "revoked",
+                "at": "",
+                "reason": f'"><svg onload=alert(1)> {RAW_UNIX_PATH}',
+            }
+        ]
+        out = render_html_report(record)
+        assert_no_xss_in_html(out)
+        for p in (RAW_WINDOWS_SECRET_PATH, RAW_WINDOWS_USER_PATH, RAW_UNC_PATH, RAW_UNIX_PATH):
+            assert p not in out
+        assert "[已脱敏路径]" in out
+
 
 # ===========================================================================
 # 3. Offline Zero-Network Compliance

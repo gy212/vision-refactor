@@ -209,6 +209,9 @@ class NormalizedCheck:
     action_label: str = ""
     skip_reason: str = ""
     view: str = ""
+    essential_lines: tuple[str, ...] = ()
+    detail_lines: tuple[str, ...] = ()
+    audit_lines: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)

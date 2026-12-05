@@ -3,17 +3,21 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Mapping
+from dataclasses import replace
 from typing import Any
 
 from core.evaluation.action_catalog import ACTIONS, PHASES, SEGMENT_LABELS
 from core.media.segment_layout import VIEW_LABELS
+from core.reporting.measurement_display import (
+    build_check_measurement_view,
+    format_check_detail_text,
+)
 from core.reporting.practice_types import (
     REVIEW_LABELS,
     STATUS_LABELS,
     NormalizedCheck,
     finite_float,
-    parse_nonneg_int,
 )
 
 _EXAM_STATUSES = frozenset({"violation", "pass", "unable"})
@@ -49,45 +53,6 @@ def collect_evidence_catalog(raw: Any, target: dict[str, dict]) -> list[str]:
             target[ev_id] = dict(item)
             refs.append(ev_id)
     return refs
-
-
-def _format_scalar_measurement(value: Mapping[str, Any], *, indent: str = "") -> str | None:
-    name = value.get("name")
-    median = finite_float(value.get("median"), allow_str=True)
-    lo = finite_float(value.get("min"), allow_str=True)
-    hi = finite_float(value.get("max"), allow_str=True)
-    if not name or median is None or lo is None or hi is None:
-        return None
-    unit = str(value.get("unit") or "")
-    return f"{indent}{name}：中位{median:.2f}，范围{lo:.2f}～{hi:.2f} {unit}".rstrip()
-
-
-def format_exam_measurements(measurements: Sequence[Any]) -> str:
-    """将考试规则项的测量摘要（分视角或标量列表）格式化为多行文本。"""
-    lines: list[str] = []
-    for item in measurements:
-        if not isinstance(item, Mapping):
-            continue
-        if "view" in item and ("validFrames" in item or "values" in item):
-            view = str(item.get("view") or "")
-            view_label = VIEW_LABELS.get(view, view or "视角")
-            valid = parse_nonneg_int(item.get("validFrames")) or 0
-            total = parse_nonneg_int(item.get("totalFrames")) or 0
-            ratio = finite_float(item.get("violationRatio"), allow_str=True)
-            ratio_str = "不可用" if ratio is None else f"{ratio:.0%}"
-            lines.append(f"{view_label}：有效帧{valid}/{total}，异常帧占比{ratio_str}")
-            values = item.get("values")
-            if isinstance(values, (list, tuple)):
-                for sub in values:
-                    if isinstance(sub, Mapping):
-                        formatted = _format_scalar_measurement(sub, indent="  ")
-                        if formatted:
-                            lines.append(formatted)
-        else:
-            formatted = _format_scalar_measurement(item)
-            if formatted:
-                lines.append(formatted)
-    return "\n".join(lines)
 
 
 def _infer_review_code(raw: Mapping[str, Any], machine_status: str) -> str:
@@ -190,9 +155,11 @@ def normalize_exam_check(
     ]
     catalog_refs = collect_evidence_catalog(check.get("evidence_catalog"), evidence_catalog)
     measurements = [dict(m) for m in (check.get("measurements") or ()) if isinstance(m, Mapping)]
+    raw_fusion = check.get("fusion")
+    fusion = dict(raw_fusion) if isinstance(raw_fusion, Mapping) else None
     view = str(check.get("view") or "")
 
-    return NormalizedCheck(
+    normalized = NormalizedCheck(
         id=scoped_id,
         code=code,
         name=str(check.get("name") or "未命名检查项").removesuffix("（试用）"),
@@ -216,9 +183,8 @@ def normalize_exam_check(
         review_display=review_display,
         reason=raw_reason or desc_reason or default_reason,
         evidence_refs=_extract_evidence_refs(check, evidence_details, catalog_refs),
-        measurements_summary=format_exam_measurements(measurements),
         measurements=measurements,
-        fusion=None,
+        fusion=fusion,
         audit_logs=audit_logs,
         evidence_details=evidence_details,
         machine_status=machine,
@@ -229,4 +195,12 @@ def normalize_exam_check(
         action_label=action_label,
         skip_reason=skip_reason,
         view=view,
+    )
+    mview = build_check_measurement_view(normalized)
+    return replace(
+        normalized,
+        essential_lines=mview.essential_lines,
+        detail_lines=mview.detail_lines,
+        audit_lines=mview.audit_lines,
+        measurements_summary=format_check_detail_text(normalized),
     )

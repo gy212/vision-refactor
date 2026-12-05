@@ -6,7 +6,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any
 
 from core.evaluation.rules.sanda_v5 import (
@@ -31,7 +31,10 @@ from core.reporting.saved_results import (
     saved_checks,
     skipped_checks_note,
 )
-from core.reporting.text import format_fusion
+from core.reporting.measurement_display import (
+    build_check_measurement_view,
+    format_check_detail_text,
+)
 from core.reporting.timing_diagnostics import build_phase_timeline
 
 _RERECORD_HINT = " 请重新录制：全身及拳脚入画、光线充足、减少遮挡，保留开始和结束实战式。"
@@ -224,7 +227,7 @@ def _normalize_check(cid: str, c: dict, audit_logs: list[dict]) -> NormalizedChe
     fusion = c.get("fusion")
     if not isinstance(fusion, dict):
         fusion = None
-    return NormalizedCheck(
+    check = NormalizedCheck(
         id=cid,
         code=str(c.get("code") or ""),
         name=_text_or(c.get("name"), "未命名检查项").removesuffix("（试用）"),
@@ -246,10 +249,18 @@ def _normalize_check(cid: str, c: dict, audit_logs: list[dict]) -> NormalizedChe
         evidence_details=(
             c.get("evidenceDetails", []) if isinstance(c.get("evidenceDetails"), list) else []
         ),
-        measurements_summary=format_fusion(c) if fusion or measurements else "",
         measurements=measurements,
         fusion=fusion,
         audit_logs=audit_logs,
+        view=str(c.get("view") or ""),
+    )
+    mview = build_check_measurement_view(check)
+    return replace(
+        check,
+        essential_lines=mview.essential_lines,
+        detail_lines=mview.detail_lines,
+        audit_lines=mview.audit_lines,
+        measurements_summary=format_check_detail_text(check),
     )
 
 

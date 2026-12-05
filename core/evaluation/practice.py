@@ -27,6 +27,7 @@ from core.evaluation.rules.sanda_v5 import (
     select_practice_checks,
 )
 from core.evaluation.rules.spec import RuleOutcome
+from core.evaluation.rules.verdict_summary import summarize_check_verdict
 from core.evaluation.view_weights import fuse_weighted_support
 from core.foundation.geometry import torso_length
 from core.foundation.paths import models_dir
@@ -247,11 +248,11 @@ def _fuse(
     else:
         c["reason"] = "正侧加权证据接近，暂不能确定，请教师复核"
         return
-    if c["fusion"]["method"] == "weighted_support":
-        c["reason"] = "按动作与检查项权重、有效帧比例融合；权重待标定"
-    else:
-        primary_label = "正面" if weights["front"] else "侧面"
-        c["reason"] = f"本项按{primary_label}的检查结果判断；不要求另一面也单独判断这一项"
+    c["reason"] = summarize_check_verdict(
+        status=c["status"],
+        measurements=c["measurements"],
+        fusion=c["fusion"],
+    )
 
 
 def _evaluate_check(
