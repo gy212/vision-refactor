@@ -383,6 +383,7 @@ def build_row_report_model(
         exam_run_id=_resolve_exam_run_id(scorebook),
         attempt_index=row.attempt_index,
         created_at_utc=row.record_ended_at or row.record_started_at or row.called_at or "",
+        exam_config=getattr(scorebook, "exam_config", None) if scorebook is not None else None,
     )
 
 

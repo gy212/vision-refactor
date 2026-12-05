@@ -28,6 +28,7 @@ from core.reporting.practice_types import (
 )
 from core.reporting.saved_results import (
     MISSING_CHECKS_NOTE,
+    custom_threshold_summary,
     saved_checks,
     skipped_checks_note,
 )
@@ -182,6 +183,7 @@ def _build_header(record: dict, result: dict) -> ReportHeader:
         if backend == "mediapipe"
         else "旧版规则检查记录；可重新分析生成MediaPipe规则结果。"
     )
+    threshold_note, threshold_items = custom_threshold_summary(result.get("config"))
     return ReportHeader(
         student_id=_text_or(record.get("studentId"), "未登记学号"),
         student_name=_text_or(record.get("studentName"), ""),
@@ -195,6 +197,8 @@ def _build_header(record: dict, result: dict) -> ReportHeader:
         revision=revision,
         rule_version=_text_or(result.get("ruleVersion"), "sanda-feedback-mediapipe-legacy"),
         backend_description=backend_desc,
+        custom_threshold_note=threshold_note,
+        custom_threshold_items=threshold_items,
     )
 
 
