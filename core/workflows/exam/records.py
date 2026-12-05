@@ -14,6 +14,7 @@ from core.evaluation import (
     ACTIONS,
     ActionTemplateBinding,
     ExamScoringConfig,
+    exam_config as eval_exam_config,
     recalculate_exam_scores,
 )
 from core.foundation.atomic_io import atomic_write_json
@@ -143,6 +144,23 @@ def _normalize_template_entry(raw: Any) -> dict[str, str | None]:
     raise TypeError("模板绑定必须是 ActionTemplateBinding 或 Mapping")
 
 
+def _plain_json(value: Any) -> Any:
+    if isinstance(value, Mapping):
+        return {str(k): _plain_json(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_plain_json(v) for v in value]
+    return to_jsonable(value)
+
+
+def _normalize_rule_config(raw: Any) -> dict[str, Any] | None:
+    if raw is None:
+        return None
+    if not isinstance(raw, Mapping):
+        raise TypeError("exam_config.rule_config 必须是 Mapping")
+    eval_exam_config.exam_rule_config_from_snapshot(raw)
+    return _plain_json(raw)
+
+
 def exam_config_to_dict(
     cfg: ExamScoringConfig | Mapping[str, Any] | None,
 ) -> dict[str, Any] | None:
@@ -150,7 +168,7 @@ def exam_config_to_dict(
     if cfg is None:
         return None
     if isinstance(cfg, ExamScoringConfig):
-        return {
+        out: dict[str, Any] = {
             "actions": list(cfg.actions),
             "stance": str(cfg.stance),
             "scoring_mode": str(cfg.scoring_mode),
@@ -163,6 +181,9 @@ def exam_config_to_dict(
                 act: _normalize_template_entry(binding) for act, binding in cfg.templates.items()
             },
         }
+        if cfg.rule_config is not None:
+            out["rule_config"] = _normalize_rule_config(cfg.rule_config)
+        return out
     if not isinstance(cfg, Mapping):
         raise TypeError("exam_config 必须是 ExamScoringConfig 或 Mapping")
     raw_templates = cfg.get("templates")
@@ -186,7 +207,7 @@ def exam_config_to_dict(
         if isinstance(raw_ded, Mapping)
         else {}
     )
-    return {
+    out = {
         "actions": _require_str_seq(cfg.get("actions"), "actions"),
         "stance": str(cfg.get("stance") or "left").strip(),
         "scoring_mode": str(cfg.get("scoring_mode") or "hybrid").strip(),
@@ -201,6 +222,10 @@ def exam_config_to_dict(
         "disabled_checks": _require_str_seq(cfg.get("disabled_checks"), "disabled_checks"),
         "templates": templates,
     }
+    rule_cfg = _normalize_rule_config(cfg.get("rule_config"))
+    if rule_cfg is not None:
+        out["rule_config"] = rule_cfg
+    return out
 
 
 def exam_config_from_dict(raw: Mapping[str, Any] | None) -> ExamScoringConfig | None:
@@ -225,6 +250,7 @@ def exam_config_from_dict(raw: Mapping[str, Any] | None) -> ExamScoringConfig | 
         rule_deductions=normalized["rule_deductions"],
         disabled_checks=normalized["disabled_checks"],
         templates=bindings,
+        rule_config=normalized.get("rule_config"),
     )
 
 
@@ -530,6 +556,7 @@ def apply_row_review_override(
         "evidence",
         "rule_version",
         "needs_rerecord",
+        "rule_config",
     ):
         if extra_key in old_scoring and extra_key not in updated_scoring:
             updated_scoring[extra_key] = deepcopy(old_scoring[extra_key])

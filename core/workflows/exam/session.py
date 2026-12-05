@@ -11,6 +11,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Any, Literal
 
+from core.evaluation.scoring import ExamScoringConfig, freeze_exam_rule_config
 from core.workflows.commands import Command, CommandKind
 from core.workflows.exam.boundary import parse_session_config
 from core.workflows.exam.persistence import LoadedExamSession
@@ -63,6 +64,8 @@ class ExamSession:
     run_active: bool = False
     # 最近一次站位样本，供界面显示
     present: bool | None = None
+    exam_config: ExamScoringConfig | None = None
+    _resumed_snapshot: bool = field(default=False, init=False, repr=False)
     presence: PresenceRecordingCycle = field(init=False, repr=False)
 
     def __post_init__(self) -> None:
@@ -113,6 +116,8 @@ class ExamSession:
                     row.error_message = None
         self.rows = source_rows
         self.run_id = str(loaded.run_id or "")
+        self.exam_config = loaded.exam_config
+        self._resumed_snapshot = True
         self.run_active = False
         self._reset_transient_state()
         first_pending = self._next_pending_index(0)
@@ -134,6 +139,8 @@ class ExamSession:
         self.pointer = 0
         self.phase = "ready" if self.rows else "idle"
         self.run_id = ""
+        self.exam_config = None
+        self._resumed_snapshot = False
         self.run_active = False
         self._reset_transient_state()
         return []
@@ -187,12 +194,24 @@ class ExamSession:
             return nxt
         return self._next_pending_index(0)
 
-    def _on_start_exam(self, *, now: float, run_id: str = "", **_: Any) -> list[ExamCommand]:
+    def _on_start_exam(
+        self,
+        *,
+        now: float,
+        run_id: str = "",
+        exam_config: ExamScoringConfig | None = None,
+        **_: Any,
+    ) -> list[ExamCommand]:
         if self.phase != "ready" or not self.rows:
             return []
         start_at = self._first_pending_index()
         if start_at is None:
             return []
+        if exam_config is not None:
+            if not (self._resumed_snapshot and exam_config == self.exam_config):
+                self.exam_config = freeze_exam_rule_config(exam_config)
+        elif self.exam_config is not None and not self._resumed_snapshot:
+            self.exam_config = freeze_exam_rule_config(self.exam_config)
         if run_id:
             self.run_id = run_id
         elif not self.run_id:
@@ -261,9 +280,10 @@ class ExamSession:
         # 若与 BEGIN_SEGMENT 同批且 BEGIN 失败触发 begin_failed，外层后续
         # UPDATE_ROW(recording) 会把 failed 盖回 recording。
         # "考试开始"等两路写出首帧（record_started）后才播报（D-27）。
-        return [
-            ExamCommand("BEGIN_SEGMENT", {"row_id": row.row_id, "exam": self._segment_meta(row)})
-        ]
+        payload: dict[str, Any] = {"row_id": row.row_id, "exam": self._segment_meta(row)}
+        if self.exam_config is not None:
+            payload["exam_config"] = self.exam_config
+        return [ExamCommand("BEGIN_SEGMENT", payload)]
 
     def _segment_meta(self, row: ExamResultRow) -> dict[str, Any]:
         """写入片段结果 JSON 的考生信息（``ResultSpec.exam``），录后结果按其中的 run_id 回填台账。"""
