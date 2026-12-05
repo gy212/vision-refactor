@@ -6,12 +6,18 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from pathlib import Path
 from tkinter import StringVar, Text, Toplevel, messagebox, ttk
 from typing import Any
 
 from core.evaluation import ACTIONS, STATE_LABELS
-from core.reporting import REVIEW_LABELS, format_fusion, format_report
+from core.reporting import (
+    REVIEW_LABELS,
+    format_check_detail_text,
+    format_local_datetime,
+    format_report,
+)
 
 from apps.tk.views.widgets import focus_window, window_exists
 
@@ -25,25 +31,41 @@ def check_state_text(check: dict) -> str:
     return REVIEW_LABELS.get(check.get("review"), default_label)
 
 
-def check_detail_text(record: dict, check: dict) -> str:
-    """检查项的标准、出处、原因、融合说明与复核记录。"""
+def _check_with_audit(record: Mapping[str, Any], check: Mapping[str, Any]) -> Mapping[str, Any]:
     check_id = check.get("id")
-    audit = [
+    result = record.get("result")
+    history = result.get("reviewHistory") if isinstance(result, Mapping) else None
+    if not check_id or not isinstance(history, list):
+        return check
+    logs = [
         entry
-        for entry in (record.get("result") or {}).get("reviewHistory", [])
-        if check_id and entry.get("checkId") == check_id
+        for entry in history
+        if isinstance(entry, Mapping) and entry.get("checkId") == check_id
     ]
+    return {**check, "audit_logs": logs} if logs else check
+
+
+def check_detail_text(record: Mapping[str, Any], check: Mapping[str, Any]) -> str:
+    """检查项的标准、出处、依据、分层测量数据与本地时间复核记录。"""
     name = str(check.get("name") or "未命名检查项").removesuffix("（试用）")
-    standard = check.get("standard") or "未记录"
-    source = check.get("source") or "未记录"
-    reason = check.get("reason") or check.get("blockedReason") or "暂无法判断"
-    return (
-        f"{name}\n标准：{standard}\n出处：{source}\n{reason}\n{format_fusion(check)}\n"
-        + "\n".join(
-            f"{e['at']} {e['teacher']}：{'确认' if e['after'] == 'confirmed' else '撤销'} {e['reason']}"
-            for e in audit
-        )
+    standard = str(check.get("standard") or "未记录")
+    source = str(check.get("source") or "未记录")
+    reason = str(check.get("reason") or check.get("blockedReason") or "暂无法判断")
+    measurement_block = format_check_detail_text(
+        _check_with_audit(record, check),
+        include_detail=True,
     )
+    lines = [
+        name,
+        f"标准：{standard}",
+        f"出处：{source}",
+        f"依据：{reason}",
+    ]
+    if measurement_block:
+        lines.append(measurement_block)
+    if "倍上身长" in "\n".join(lines):
+        lines.append("注：报告中“1 倍上身长”指肩到胯的躯干长度。")
+    return "\n".join(lines)
 
 
 class HistoryWindow:
@@ -150,7 +172,7 @@ class HistoryWindow:
                     "end",
                     iid=record["id"],
                     values=(
-                        record["createdAt"][:19].replace("T", " ") + " UTC",
+                        format_local_datetime(str(record.get("createdAt") or "")),
                         ACTIONS[record["action"]],
                         record["result"]["summary"],
                     ),
