@@ -101,3 +101,65 @@ def test_real_sampling_boundaries_cover_the_same_instances(stride, offset):
     assert practice["alignment"]["phases"]["rear_straight:finish"]["reliable"]
     projected = practice["diagnostics"]["front"]["projectedPhaseInstances"]
     assert projected == practice["diagnostics"]["side"]["phaseInstances"]
+
+
+@pytest.mark.parametrize("action", ["rear_straight", "straight_combo"])
+def test_boundary_tolerance_avoids_phantom_none_repetition_and_false_unable(action):
+    side = _series(1, seconds=5)
+    front = deepcopy(side)
+    # 制造 < 1e-6 秒的边界时间戳抖动：确保与 project_windows 保持同一 ±1e-6 边界容差。
+    front["times"] = [
+        float(t) - 5e-7 if i % 2 == 0 else float(t) + 5e-7 for i, t in enumerate(front["times"])
+    ]
+    # 确保正侧站好且前手/后手各检查项有有效点（仅关注切片与实例归属，不产 repetition=None 幽灵帧）。
+    views = {"front": front, "side": side}
+    practice = evaluate_series(action, "left", views)
+    judged = judge_views(views, action, "left", FeedbackConfig())
+
+    dynamic_checks = [c for c in practice["checks"] if c["segment"] != "stance"]
+    for chk in dynamic_checks:
+        assert all(d["repetition"] is not None for d in chk.get("evidenceDetails", [])), chk["id"]
+    for chk in judged["front"][0]:
+        if chk.segment != "stance":
+            assert all(d["repetition"] is not None for d in chk.evidence_details), chk.check_id
+
+    # 正面有效帧全满且在容差内时，recover（settled_tail）与 hip_turn（absence）不得误降 unable。
+    recover_check = next(
+        c for c in practice["checks"] if c["id"] == "rear_straight:recovered:rear:punch_recover"
+    )
+    assert recover_check["status"] != "unable"
+    hip_check = next(
+        c for c in practice["checks"] if c["id"] == "rear_straight:finish:rear:hip_turn"
+    )
+    assert hip_check["status"] != "unable"
+
+    # 同级验证 per_instance（front_hook 以正面为计时源，侧面为投影机位）。
+    hook_front = _series(0, seconds=4)
+    hook_t = np.asarray(hook_front["times"])
+    inside = (hook_t >= 1.5) & (hook_t <= 2.1)
+    hook_front["landmarks"][inside, 15, 0] += 0.2 * (
+        1 - np.abs(2 * (hook_t[inside] - 1.5) / 0.6 - 1)
+    )
+    hook_side = deepcopy(hook_front)
+    hook_side["times"] = [
+        float(t) - 5e-7 if i % 2 == 0 else float(t) + 5e-7 for i, t in enumerate(hook_side["times"])
+    ]
+    hook_practice = evaluate_series("front_hook", "left", {"front": hook_front, "side": hook_side})
+    unrec = next(
+        c for c in hook_practice["checks"] if c["id"] == "front_hook:motion:front:punch_unrecovered"
+    )
+    assert unrec["status"] != "unable"
+    assert all(d["repetition"] is not None for d in unrec["evidenceDetails"])
+
+    # 负向对照：真缺帧（后手动作过程内缺失 1 帧）仍必须被实例门控拦截为 unable。
+    rear_peak = next(
+        e["peak"]
+        for e in practice["diagnostics"]["side"]["eventDetails"]
+        if e["segment"] == "rear_straight"
+    )
+    mid_rear = int(np.searchsorted(side["times"], rear_peak))
+    keep_idx = np.setdiff1d(np.arange(len(side["times"])), [mid_rear])
+    res_gap = evaluate_series(
+        "rear_straight", "left", {"front": _select(side, keep_idx), "side": side}
+    )
+    assert not res_gap["alignment"]["phases"]["rear_straight:motion"]["reliable"]

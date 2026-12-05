@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 import math
+from typing import Literal
 
 import numpy as np
 from numpy.lib.stride_tricks import sliding_window_view
@@ -12,6 +13,9 @@ from core.evaluation.rules.feedback_config import FeedbackConfig
 from core.foundation.geometry import torso_length
 
 _GUARD_ARMS = ((11, 15, 23), (12, 16, 24))
+_EXTENDED_ARM_CHAINS = ((11, 13, 15), (12, 14, 16))
+_EXTENDED_PUNCH_ELBOW_COS = math.cos(math.radians(145.0))
+_EXTENDED_PUNCH_HORIZ_RATIO = 0.80
 _HIP_STILLNESS_RATIO = 0.08
 _BODY_STILLNESS_GROUPS: tuple[tuple[tuple[int, ...], float], ...] = (
     ((13, 14), 0.10),  # 左右肘
@@ -42,6 +46,40 @@ def _apply_joint_stillness(
         )
         # 严格按德摩根律保留窗口，避免 NaN 比较翻转语义。
         keep[vis] &= ~(dev > ratio_limit * t_med)
+
+
+def _reject_extended_arms(
+    lm: np.ndarray,
+    mask: np.ndarray,
+    torso: np.ndarray,
+    edge: int,
+    keep: np.ndarray,
+) -> None:
+    """排除任意可见手臂处于平直前伸（出拳定格）状态的窗口，保留屈肘护位与遮挡/NaN 德摩根语义。"""
+    torso_f = np.asarray(torso, dtype=np.float64)
+    for sh, el, wr in _EXTENDED_ARM_CHAINS:
+        if not keep.any():
+            break
+        sh_xy = np.asarray(lm[:, sh, :2], dtype=np.float64)
+        el_xy = np.asarray(lm[:, el, :2], dtype=np.float64)
+        wr_xy = np.asarray(lm[:, wr, :2], dtype=np.float64)
+        ba = sh_xy - el_xy
+        bc = wr_xy - el_xy
+        norm_ba = np.hypot(ba[:, 0], ba[:, 1])
+        norm_bc = np.hypot(bc[:, 0], bc[:, 1])
+        cos_el = (ba[:, 0] * bc[:, 0] + ba[:, 1] * bc[:, 1]) / (norm_ba * norm_bc)
+        # 严格按德摩根律拒绝伸直前伸帧，确保 NaN/遮挡不误杀正常窗口。
+        extended_frame = (
+            mask[:, sh]
+            & mask[:, el]
+            & mask[:, wr]
+            & (torso_f > 1e-4)
+            & (norm_ba > 1e-4)
+            & (norm_bc > 1e-4)
+            & (cos_el <= _EXTENDED_PUNCH_ELBOW_COS)
+            & (np.abs(wr_xy[:, 0] - sh_xy[:, 0]) >= _EXTENDED_PUNCH_HORIZ_RATIO * torso_f)
+        )
+        keep &= ~sliding_window_view(extended_frame, edge, axis=0).any(axis=1)
 
 
 def stance_window_edge(times: np.ndarray, cfg: FeedbackConfig) -> int | None:
@@ -111,6 +149,7 @@ def stable_guard_windows(
             any_raised[vis] |= arm_ok & (wr_y <= sh_y + cfg.guard_wrist_height * t_w).all(axis=1)
         # 至少一只手抬到护位：直立双手下垂不算实战式（D-3，考生先直立再摆实战式）；单手掉低仍算，交给检查项判定。
         keep = all_arms_ok & any_visible & any_raised
+        _reject_extended_arms(lm, mask, torso, edge, keep)
         for joints, ratio_limit in _BODY_STILLNESS_GROUPS:
             if not keep.any():
                 break
@@ -123,12 +162,18 @@ def stable_guard_windows(
     return tuple(stable)
 
 
-def select_settled_window(candidates: Sequence[np.ndarray]) -> np.ndarray | None:
-    """从候选稳定滑窗中选出收敛后的最终稳定段中段，不按嘴/腕可见数拉向边缘。
+def select_settled_window(
+    candidates: Sequence[np.ndarray],
+    *,
+    prefer: Literal["last", "first"] = "last",
+) -> np.ndarray | None:
+    """从候选稳定滑窗中选出收敛后的稳定段中段，不按嘴/腕可见数拉向边缘。
 
     相邻候选窗按时间重叠关系聚成连续稳定段（容忍单帧抖动，不合并彼此分离的姿态段）；
-    若存在明显更长的定型段，过滤偶发的极短过渡停顿，再取最后一段的时间居中滑窗。
+    若存在明显更长的定型段，过滤偶发的极短过渡停顿，再按 ``prefer`` 取首段或末段的时间居中滑窗。
     """
+    if prefer not in ("first", "last"):
+        raise ValueError(f"不支持的稳定段选取方向：{prefer!r}")
     if not candidates:
         return None
     ordered = sorted(candidates, key=lambda ix: (int(ix[0]), int(ix[-1])))
@@ -146,12 +191,14 @@ def select_settled_window(candidates: Sequence[np.ndarray]) -> np.ndarray | None
     max_span = max(spans)
     min_substantial = min(int(math.ceil(1.5 * edge)), max(edge, int(math.ceil(0.5 * max_span))))
     substantial = [group for group, span in zip(groups, spans) if span >= min_substantial]
-    chosen_group = substantial[-1] if substantial else groups[-1]
+    pool = substantial or groups
+    chosen_group = pool[0] if prefer == "first" else pool[-1]
     run = np.unique(np.concatenate(chosen_group))
     middle = float(np.median(run))
+    tie = 1 if prefer == "first" else -1
     return min(
         chosen_group,
-        key=lambda ix: (abs(float(np.median(ix)) - middle), -int(ix[0])),
+        key=lambda ix: (abs(float(np.median(ix)) - middle), tie * int(ix[0])),
     )
 
 
@@ -193,9 +240,14 @@ def settled_stance_windows(
         if not stable:
             revised.pop(key)
             continue
+        prefer: Literal["first", "last"] = "last"
         if phase == "start":
-            ceiling = int(np.searchsorted(times, min(start_times))) if start_times else len(times)
-            candidates = [ix for ix in stable if int(ix[-1]) < ceiling]
+            if start_times:
+                ceiling = int(np.searchsorted(times, min(start_times)))
+                candidates = [ix for ix in stable if int(ix[-1]) < ceiling]
+            else:
+                candidates = list(stable)
+                prefer = "first"
         else:
             if end_times:
                 floor = int(np.searchsorted(times, max(end_times)))
@@ -205,7 +257,7 @@ def settled_stance_windows(
                 candidates = [ix for ix in stable if int(ix[0]) >= floor]
             else:
                 candidates = list(stable)
-        chosen = select_settled_window(candidates)
+        chosen = select_settled_window(candidates, prefer=prefer)
         if chosen is None:
             revised.pop(key)
         else:

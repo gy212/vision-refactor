@@ -19,6 +19,16 @@ _PHASE_LABELS = {
     "prepare": "准备",
     "recovered": "收回",
 }
+TIME_BOUNDARY_TOLERANCE_SECONDS = 1e-6
+
+
+def indices_in_time_range(times, start: float, end: float) -> np.ndarray:
+    """按统一边界容差返回落入 ``[start, end]`` 时段内的帧下标，确保投影与实例切片一致。"""
+    arr = np.asarray(times, dtype=float)
+    return np.flatnonzero(
+        (arr >= float(start) - TIME_BOUNDARY_TOLERANCE_SECONDS)
+        & (arr <= float(end) + TIME_BOUNDARY_TOLERANCE_SECONDS)
+    )
 
 
 def _expected_instances(windows: dict, source_times, instances: Sequence[PhaseInstance]) -> dict:
@@ -46,15 +56,15 @@ def _expected_instances(windows: dict, source_times, instances: Sequence[PhaseIn
 def _instance_coverage(instance: dict, times: np.ndarray, interval: float) -> dict:
     """只使用本实例时间范围内的样本，采样误差不能代替缺失的一帧或另一整次。"""
     start, end = instance["start"], instance["end"]
-    samples = times[(times >= start - 1e-6) & (times <= end + 1e-6)]
+    samples = times[indices_in_time_range(times, start, end)]
     covered = bool(len(samples))
     if covered:
         # 差一个完整采样周期，意味着该机位本应有的帧缺失；不足一个周期才是边界取样误差。
-        edge = max(interval - 1e-6, 1e-6)
+        edge = max(interval - TIME_BOUNDARY_TOLERANCE_SECONDS, TIME_BOUNDARY_TOLERANCE_SECONDS)
         covered = bool(
             samples[0] - start <= edge
             and end - samples[-1] <= edge
-            and np.all(np.diff(samples) <= interval + 1e-6)
+            and np.all(np.diff(samples) <= interval + TIME_BOUNDARY_TOLERANCE_SECONDS)
         )
     return {
         **instance,
@@ -138,17 +148,14 @@ def project_windows(
     windows: dict, source_times, target_times, instances: Sequence[PhaseInstance] = ()
 ) -> dict:
     """逐来源阶段读取目标机位同一时段的帧；保留已有画面，完整性另按同次阶段检查。"""
-    target_times = np.asarray(target_times)
+    target_times = np.asarray(target_times, dtype=float)
     projected = {}
     for key, phases in _expected_instances(windows, source_times, instances).items():
         chunks = [
-            np.flatnonzero(
-                (target_times >= instance["start"] - 1e-6)
-                & (target_times <= instance["end"] + 1e-6)
-            )
+            indices_in_time_range(target_times, instance["start"], instance["end"])
             for instance in phases
         ]
-        indices = np.unique(np.concatenate(chunks))
+        indices = np.unique(np.concatenate(chunks)) if chunks else np.array([], dtype=int)
         if len(indices):
             projected[key] = indices
     return projected
