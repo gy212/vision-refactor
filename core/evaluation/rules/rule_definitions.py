@@ -19,7 +19,7 @@ from core.evaluation.rules.guard_rules import (
 from core.evaluation.rules.hook_rules import build_hook_check, hook_landmarks
 from core.evaluation.rules.kick_rules import build_kick_check, kick_landmarks
 from core.evaluation.rules.punch_rules import build_punch_check, punch_landmarks
-from core.evaluation.rules.rule_descriptions import RULES
+from core.evaluation.rules.rule_descriptions import render_rule_meta
 from core.evaluation.rules.segment_blueprints import (
     SEGMENT_CHECK_BLUEPRINTS,
     STANCE_END_BLUEPRINTS,
@@ -452,7 +452,13 @@ def resolve_blueprint(
         target: float(getattr(effective_cfg, source))
         for target, source in bp.param_bindings.items()
     }
-    default_name, _, default_standard = RULES[bp.code]
+    default_name, _, default_standard = render_rule_meta(bp.code, effective_cfg)
+    if bp.standard_renderer is not None:
+        standard = bp.standard_renderer(effective_cfg)
+    elif bp.standard is not None:
+        standard = bp.standard
+    else:
+        standard = default_standard
     if spec.paired:
         other_view = "side" if view == "front" else "front"
         evidence_points = {view: required, other_view: (L_SHOULDER, R_SHOULDER)}
@@ -475,7 +481,7 @@ def resolve_blueprint(
         required=required,
         view=view,
         name=bp.name or default_name,
-        standard=bp.standard or default_standard,
+        standard=standard,
         source=bp.source,
         parameter_overrides=parameter_overrides,
         required_views=_required_views(view, spec.paired),
