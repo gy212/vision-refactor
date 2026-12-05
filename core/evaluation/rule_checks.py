@@ -19,6 +19,7 @@ import numpy as np
 from core.evaluation.action_timing import shared_timeline
 from core.evaluation.action_record import shared_action_record
 from core.evaluation.paired_torso import paired_torso_measurements
+from core.evaluation.phase_alignment import indices_in_time_range
 from core.evaluation.rules.adapters import RuleCheck, to_rule_check
 from core.evaluation.rules.engine import evaluate_rules
 from core.evaluation.rules.sanda_v5 import (
@@ -119,11 +120,10 @@ def view_outcomes(
 
 def _phase_instance_frames(times, instances) -> dict:
     """把已检测阶段的原始时间转换为本路帧下标，保留明确的次数身份。"""
-    times = np.asarray(times)
     grouped = {}
     for instance in instances:
         scope = f"{instance['segment']}:{instance['phase']}"
-        frames = np.flatnonzero((times >= instance["start"]) & (times <= instance["end"]))
+        frames = indices_in_time_range(times, instance["start"], instance["end"])
         grouped.setdefault(scope, []).append((instance["repetition"], frames))
     return {scope: tuple(values) for scope, values in grouped.items()}
 

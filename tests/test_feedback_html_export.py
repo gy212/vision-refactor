@@ -619,3 +619,47 @@ def test_hybrid_non_unit_weights_rendered_as_normalized_percent(sim_w: float, ru
         if k not in {"effective_similarity_weight", "effective_rule_weight"}
     }
     assert "权重 相似度 40% / 规则 60%" in render_exam_html(no_eff)
+
+
+def test_html_report_candidate_heading_shows_raw_and_grouped_counts():
+    """同段同规则合并后卡片数少于检查项数时，问题区标题须同时标明组数与合并前项数。"""
+    record = make_html_test_record(action="step_straight_combo")
+    motion = dict(record["result"]["checks"][0])
+    motion.update(
+        id="front_straight:motion:rear:guard_elbow",
+        code="guard_elbow",
+        name="非出拳侧抬肘",
+        bodyPart="后手（右）",
+        segment="front_straight",
+        segmentLabel="前手直拳",
+        phase="motion",
+        phaseLabel="动作过程",
+        status="candidate",
+        evidence=["front:10"],
+    )
+    finish = dict(motion)
+    finish.update(
+        id="front_straight:finish:rear:guard_elbow",
+        phase="finish",
+        phaseLabel="动作结束瞬间",
+    )
+    standalone = dict(motion)
+    standalone.update(
+        id="rear_straight:motion:front:guard_jaw",
+        code="guard_jaw",
+        name="收手护颌偏低",
+        bodyPart="前手（左）",
+        segment="rear_straight",
+        segmentLabel="后手直拳",
+    )
+    record["result"]["checks"] = [motion, finish, standalone]
+
+    model = build_report_model(record)
+    assert model.counts.candidate_count == 3
+    grouped_html = render_html_report(record)
+    assert "发现疑似问题：<strong>3</strong>项" in grouped_html
+    assert "需要关注的问题项 (2 组 / 含 3 项)" in grouped_html
+
+    record["result"]["checks"] = [motion, standalone]
+    ungrouped_html = render_html_report(record)
+    assert "需要关注的问题项 (2项)" in ungrouped_html

@@ -381,7 +381,7 @@ class FeedbackResultPanel(ttk.Frame):
         self._refresh_checks()
 
     def select_phase(self, phase: str | None) -> None:
-        """切换阶段筛选；``None`` 为全部阶段。"""
+        """切换阶段或动作段筛选；``None`` 为全部阶段。"""
         self._phase = phase
         if self._model:
             if self._mode == "exam":

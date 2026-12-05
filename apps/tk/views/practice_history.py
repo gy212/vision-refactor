@@ -6,12 +6,25 @@
 
 from __future__ import annotations
 
+from numbers import Integral
 from pathlib import Path
 from tkinter import StringVar, Text, Toplevel, messagebox, ttk
 from typing import Any
 
 from core.evaluation import ACTIONS, STATE_LABELS
-from core.reporting import REVIEW_LABELS, format_fusion, format_report
+from core.media import SegmentLayout
+from core.reporting import (
+    REVIEW_LABELS,
+    EvidenceSelection,
+    NormalizedCheck,
+    annotate_evidence_frame,
+    build_report_model,
+    evidence_caption,
+    format_fusion,
+    format_report,
+    iter_evidence_raw_frames,
+    select_evidence,
+)
 
 from apps.tk.views.widgets import focus_window, window_exists
 
@@ -250,68 +263,151 @@ class HistoryWindow:
             )
 
 
+def _nonneg_frame_index(value: object) -> int | None:
+    if isinstance(value, bool) or not isinstance(value, Integral):
+        return None
+    idx = int(value)
+    return idx if idx >= 0 else None
+
+
+def _resolve_model_and_check(record: dict, check: dict) -> tuple[NormalizedCheck, dict[str, dict]]:
+    """通过公共报告模型归一检查项与证据目录（兼容缺少 id/checks 的旧测试载荷）。"""
+    check_id = check.get("id")
+    result = record.get("result") if isinstance(record.get("result"), dict) else {}
+    raw_checks = result.get("checks")
+    if isinstance(raw_checks, list) and check_id:
+        model = build_report_model(record)
+        found = next((c for c in model.all_checks if c.id == check_id), None)
+        if found is not None:
+            return found, model.evidence_catalog
+    fallback_id = str(check_id or "__selected__")
+    synthetic = {
+        **record,
+        "result": {
+            **result,
+            "checks": [{**check, "id": fallback_id}],
+        },
+    }
+    model = build_report_model(synthetic)
+    return model.all_checks[0], model.evidence_catalog
+
+
+def _resolve_history_video(directory: Path, record: dict, view: str) -> Path | None:
+    videos = record.get("videos")
+    name = videos.get(view) if isinstance(videos, dict) else None
+    if not isinstance(name, str) or not name:
+        return None
+    return SegmentLayout.resolve_contained(directory, name)
+
+
+def _prefetch_history_frames(
+    selections: list[EvidenceSelection],
+    catalog: dict[str, dict],
+    record: dict,
+    directory: Path,
+) -> tuple[dict[tuple[Path, int], Any], dict[str, Path | None]]:
+    """按视频路径聚合所需帧号后升序单趟顺序抽帧，避免随机寻帧偏移与重复打开视频。"""
+    resolved_paths: dict[str, Path | None] = {}
+    by_path: dict[Path, set[int]] = {}
+    for sel in selections:
+        ev = catalog.get(sel.ref)
+        if ev is None:
+            continue
+        frame_idx = _nonneg_frame_index(ev.get("frame", 0))
+        if frame_idx is None:
+            continue
+        view = str(ev.get("view", sel.view))
+        if view not in resolved_paths:
+            resolved_paths[view] = _resolve_history_video(directory, record, view)
+        video_path = resolved_paths[view]
+        if video_path is not None:
+            by_path.setdefault(video_path, set()).add(frame_idx)
+    raw_frames: dict[tuple[Path, int], Any] = {}
+    for video_path, indices in by_path.items():
+        for pos, raw_bgr in iter_evidence_raw_frames(video_path, sorted(indices)):
+            raw_frames[(video_path, pos)] = raw_bgr
+    return raw_frames, resolved_paths
+
+
+def _grid_slots(selections: list[EvidenceSelection]) -> list[tuple[int, int, EvidenceSelection]]:
+    """按 ``(repetition, phase_label)`` 成对排布（左列正面、右列侧面），保持公共选图顺序。"""
+    groups: dict[tuple[int | None, str], list[EvidenceSelection]] = {}
+    for sel in selections:
+        groups.setdefault((sel.repetition, sel.phase_label), []).append(sel)
+    slots: list[tuple[int, int, EvidenceSelection]] = []
+    row = 0
+    for group in groups.values():
+        fronts = [s for s in group if s.view == "front"]
+        sides = [s for s in group if s.view != "front"]
+        rows_needed = max(len(fronts), len(sides))
+        for offset in range(rows_needed):
+            if offset < len(fronts):
+                slots.append((row + offset, 0, fronts[offset]))
+            if offset < len(sides):
+                slots.append((row + offset, 1, sides[offset]))
+        row += rows_needed
+    return slots
+
+
 class EvidenceWindow:
-    """检查项的证据帧：正/侧各取前三帧，画上有效关键点。"""
+    """检查项的证据帧：复用公共报告模型选图、顺序抽帧并高亮测量关节。"""
 
     def __init__(self, root: Any, record: dict, check: dict, directory: Path) -> None:
-        refs = set(check["evidence"])
-        items = [e for e in record["result"]["evidence"] if e["id"] in refs]
+        norm_check, catalog = _resolve_model_and_check(record, check)
+        selections = [sel for sel in select_evidence(norm_check, catalog) if sel.ref in catalog]
         window = self.window = Toplevel(root)
-        clean_name = str(check.get("name") or "未命名检查项").removesuffix("（试用）")
-        window.title("证据帧 · " + clean_name)
+        window.title("证据帧 · " + (norm_check.name or "未命名检查项"))
         window._photos = []
-        if not items:
+        if not selections:
             ttk.Label(
                 window,
                 text="该项没有足够有效证据帧，不能据此判断动作对错。",
                 padding=20,
             ).pack()
             return
-        for row, view in enumerate(("front", "side")):
-            for col, item in enumerate([e for e in items if e["view"] == view][:3]):
-                self._frame_panel(window, record, view, item, directory, row, col)
+        raw_frames, resolved_paths = _prefetch_history_frames(
+            selections, catalog, record, directory
+        )
+        for row, col, selected in _grid_slots(selections):
+            ev = catalog[selected.ref]
+            view = str(ev.get("view", selected.view))
+            frame_idx = _nonneg_frame_index(ev.get("frame", 0))
+            video_path = resolved_paths.get(view)
+            raw_bgr = (
+                raw_frames.get((video_path, frame_idx))
+                if video_path is not None and frame_idx is not None
+                else None
+            )
+            self._frame_panel(window, selected, ev, raw_bgr, row, col)
 
     @staticmethod
     def _frame_panel(
         window: Toplevel,
-        record: dict,
-        view: str,
-        item: dict,
-        directory: Path,
+        selected: EvidenceSelection,
+        ev: dict,
+        raw_bgr: Any,
         row: int,
         col: int,
     ) -> None:
         import cv2
         from PIL import Image, ImageTk
 
-        from core.media import read_frame_at
-
-        frame = None
-        name = record["videos"].get(view)
-        path = directory / name if name else None
-        if path and path.resolve().parent == directory and path.is_file() and not path.is_symlink():
-            frame = read_frame_at(path, item["frame"])
-        title = (
-            "正面" if view == "front" else "侧面"
-        ) + f" {item['timeSeconds']:.3f}s · 帧{item['frame']}"
+        caption = evidence_caption(selected, ev)
         panel = ttk.Frame(window, padding=5)
         panel.grid(row=row, column=col)
-        ttk.Label(panel, text=title).pack()
-        if frame is None:
+        ttk.Label(panel, text=caption).pack()
+        if raw_bgr is None:
             ttk.Label(panel, text="原视频已不可用").pack()
             return
-        h = frame.shape[0]
-        points, valid = item.get("landmarks", []), item.get("validMask", [])
-        for index, point in enumerate(points):
-            if index < len(valid) and valid[index]:
-                cv2.circle(
-                    frame,
-                    (round(point[0] * h), round(point[1] * h)),
-                    max(2, h // 300),
-                    (0, 230, 100),
-                    -1,
-                )
-        image = Image.fromarray(cv2.cvtColor(frame, cv2.COLOR_BGR2RGB))
+        annotated = annotate_evidence_frame(
+            raw_bgr,
+            landmarks=ev.get("landmarks"),
+            valid_mask=ev.get("validMask"),
+            highlight_joints=(
+                set(selected.highlight_joints) if selected.highlight_joints else None
+            ),
+        )
+        image = Image.fromarray(cv2.cvtColor(annotated, cv2.COLOR_BGR2RGB))
         image.thumbnail((340, 260))
         photo = ImageTk.PhotoImage(image, master=window)
         window._photos.append(photo)

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections import Counter
 from copy import deepcopy
 
 
@@ -15,6 +16,12 @@ def shared_action_record(
     """
     source = alignment.get("timingSource")
     source_diagnostics = diagnostics.get(source, {})
+    event_details = source_diagnostics.get("eventDetails", [])
+    default_counts = (
+        {source: dict(Counter(event["segment"] for event in event_details))}
+        if source in diagnostics
+        else {}
+    )
     # 投影机位中的事件副本属于同一次识别，不再作为另一份动作记录保存。
     shared_fields = {
         "events",
@@ -30,11 +37,13 @@ def shared_action_record(
             "stance": stance,
             "inputViews": sorted(diagnostics),
             "timingSource": source,
-            "eventCounts": {},
+            "eventCounts": default_counts,
             **alignment,
             "events": source_diagnostics.get("events", []),
-            "eventDetails": source_diagnostics.get("eventDetails", []),
+            "eventDetails": event_details,
             "phaseInstances": source_diagnostics.get("phaseInstances", []),
+            "unpairedEventIds": source_diagnostics.get("unpairedEventIds", []),
+            "discardedOverlapEventIds": source_diagnostics.get("discardedOverlapEventIds", []),
             "views": {
                 view: {
                     **{key: value for key, value in data.items() if key not in shared_fields},

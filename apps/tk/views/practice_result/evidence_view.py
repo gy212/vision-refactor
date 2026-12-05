@@ -1,14 +1,15 @@
 # -*- coding: utf-8 -*-
 """结果页右栏的证据区：选中检查项的标题与元数据、正侧两路代表帧（含点击放大看图）、以及标准与依据。
 
-证据帧经 ``core.reporting.extract_evidence_frame`` 截取；录像按显式路径或片段目录定位，
-PhotoImage 与高清放大底图均有界缓存 30 张。
+证据帧经 ``core.reporting.iter_evidence_raw_frames`` 顺序抽帧并由 ``annotate_evidence_frame`` 绘制；
+录像按显式路径或片段目录定位，PhotoImage 与高清放大底图均有界缓存 30 张。
 """
 
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 import logging
+from numbers import Integral
 from pathlib import Path
 import tkinter as tk
 from tkinter import StringVar, Toplevel
@@ -21,8 +22,9 @@ from core.media import VIEW_LABELS as _VIEW_LABELS, SegmentLayout
 from core.reporting import (
     EvidenceSelection,
     NormalizedCheck,
+    annotate_evidence_frame,
     evidence_caption,
-    extract_evidence_frame,
+    iter_evidence_raw_frames,
     select_evidence,
 )
 
@@ -41,6 +43,39 @@ _STATUS_TEXT = {
     "pass": "通过",
     "unable": "暂无法判断",
 }
+
+
+def _nonneg_frame_index(value: object) -> int | None:
+    if isinstance(value, bool) or not isinstance(value, Integral):
+        return None
+    idx = int(value)
+    return idx if idx >= 0 else None
+
+
+def pair_view_selections(
+    selections: Sequence[EvidenceSelection],
+    catalog: Mapping[str, Mapping[str, Any]],
+    views: Sequence[str] = ("front", "side"),
+) -> tuple[dict[str, EvidenceSelection], dict[str, int]]:
+    """从单次 ``select_evidence`` 结果中按同 ``(repetition, phase_label)`` 组配对正侧帧。
+
+    同组同阶段既有正面又有侧面时成对展示，杜绝把不同次或不同阶段的画面拼在一起；
+    若首组仅有单视角有效图，则如实只返回该单视角，同时统计各视角在其余选图中的总张数。
+    """
+    view_set = set(views)
+    valid = [s for s in selections if s.view in view_set and catalog.get(s.ref) is not None]
+    view_counts = {view: sum(1 for s in valid if s.view == view) for view in views}
+    if not valid:
+        return {}, view_counts
+    groups: dict[tuple[int | None, str], dict[str, EvidenceSelection]] = {}
+    first_key: tuple[int | None, str] | None = None
+    for sel in valid:
+        key = (sel.repetition, sel.phase_label)
+        if first_key is None:
+            first_key = key
+        groups.setdefault(key, {}).setdefault(sel.view, sel)
+    assert first_key is not None
+    return groups[first_key], view_counts
 
 
 class _FrameBox:
@@ -225,6 +260,48 @@ class EvidenceView:
         setattr(win, "zoom_photo", photo)
         return win
 
+    def _cache_key(
+        self,
+        box: _FrameBox,
+        record: dict,
+        selected: EvidenceSelection,
+        frame_idx: int,
+        cache_prefix: str,
+    ) -> str:
+        prefix = cache_prefix or str(record.get("id") or "exam")
+        return f"{prefix}_{box.view}_{frame_idx}_{selected.highlight_joints}"
+
+    def _prefetch_raw_frames(
+        self,
+        picked: Mapping[str, EvidenceSelection],
+        record: dict,
+        catalog: Mapping[str, dict],
+        video_dir: Path | None,
+        *,
+        video_paths: Mapping[str, Path | str] | None = None,
+        cache_prefix: str = "",
+    ) -> dict[tuple[Path, int], Any]:
+        by_path: dict[Path, set[int]] = {}
+        for view, selected in picked.items():
+            box = self.boxes.get(view)
+            ev = catalog.get(selected.ref)
+            if box is None or ev is None:
+                continue
+            frame_idx = _nonneg_frame_index(ev.get("frame", 0))
+            if frame_idx is None:
+                continue
+            cache_key = self._cache_key(box, record, selected, frame_idx, cache_prefix)
+            if cache_key in self._photo_cache:
+                continue
+            video_path = self._resolve_video_path(record, box.view, video_dir, video_paths)
+            if video_path is not None:
+                by_path.setdefault(video_path, set()).add(frame_idx)
+        raw_frames: dict[tuple[Path, int], Any] = {}
+        for video_path, indices in by_path.items():
+            for pos, raw_bgr in iter_evidence_raw_frames(video_path, sorted(indices)):
+                raw_frames[(video_path, pos)] = raw_bgr
+        return raw_frames
+
     def load_frames(
         self,
         record: dict,
@@ -235,29 +312,63 @@ class EvidenceView:
         video_paths: Mapping[str, Path | str] | None = None,
         cache_prefix: str = "",
     ) -> None:
-        """使用报告层共同选择的本项代表画面，不借用其他检查的证据。"""
+        """使用报告层共同选择的本项代表画面，优先同次同阶段正侧配对，不跨次或跨项拼凑。"""
         self.reset_frames()
-        for view, box in self.boxes.items():
-            selections = select_evidence(check, catalog, view=view)
-            selected = selections[0] if selections else None
-            ev = catalog.get(selected.ref) if selected is not None else None
-            if ev is None:
-                box.title_var.set(f"{box.view_label}视角（未关联证据帧）")
-                box.show_text(f"该项无{box.view_label}有效证据帧")
-                continue
-            self._show_evidence(
-                box,
+        selections = select_evidence(check, catalog)
+        picked, view_counts = pair_view_selections(selections, catalog, tuple(self.boxes))
+        is_self = isinstance(self, EvidenceView)
+        prefetched = (
+            self._prefetch_raw_frames(
+                picked,
                 record,
-                selected,
-                ev,
+                catalog,
                 video_dir,
                 video_paths=video_paths,
                 cache_prefix=cache_prefix,
             )
-            if len(selections) > 1:
-                box.title_var.set(
-                    box.title_var.get() + f"（其余{len(selections) - 1}张代表画面见导出报告）"
+            if is_self
+            else None
+        )
+        for view, box in self.boxes.items():
+            selected = picked.get(view)
+            ev = catalog.get(selected.ref) if selected is not None else None
+            if selected is None or ev is None:
+                extra = view_counts.get(view, 0)
+                if extra > 0:
+                    box.title_var.set(
+                        f"{box.view_label}视角（本次未关联，其余{extra}张代表画面见导出报告）"
+                    )
+                    box.show_text(f"本次无{box.view_label}有效证据帧")
+                else:
+                    box.title_var.set(f"{box.view_label}视角（未关联证据帧）")
+                    box.show_text(f"该项无{box.view_label}有效证据帧")
+                continue
+            if is_self:
+                self._show_evidence(
+                    box,
+                    record,
+                    selected,
+                    ev,
+                    video_dir,
+                    video_paths=video_paths,
+                    cache_prefix=cache_prefix,
+                    prefetched_raw=prefetched,
                 )
+            elif video_paths is not None or cache_prefix:
+                self._show_evidence(
+                    box,
+                    record,
+                    selected,
+                    ev,
+                    video_dir,
+                    video_paths=video_paths,
+                    cache_prefix=cache_prefix,
+                )
+            else:
+                self._show_evidence(box, record, selected, ev, video_dir)
+            extra = view_counts.get(view, 0) - 1
+            if extra > 0:
+                box.title_var.set(box.title_var.get() + f"（其余{extra}张代表画面见导出报告）")
 
     def _resolve_video_path(
         self,
@@ -291,12 +402,15 @@ class EvidenceView:
         *,
         video_paths: Mapping[str, Path | str] | None = None,
         cache_prefix: str = "",
+        prefetched_raw: Mapping[tuple[Path, int], Any] | None = None,
     ) -> None:
-        frame_idx = ev.get("frame", 0)
+        frame_idx = _nonneg_frame_index(ev.get("frame", 0))
         caption = evidence_caption(selected, ev)
         box.title_var.set(caption)
-        prefix = cache_prefix or str(record.get("id") or "exam")
-        cache_key = f"{prefix}_{box.view}_{frame_idx}_{selected.highlight_joints}"
+        if frame_idx is None:
+            box.show_text("原视频不可用或无法解码")
+            return
+        cache_key = self._cache_key(box, record, selected, frame_idx, cache_prefix)
         if cache_key in self._photo_cache:
             box.show_photo(self._photo_cache[cache_key])
             if cache_key in self._raw_cache:
@@ -306,16 +420,22 @@ class EvidenceView:
         if video_path is None:
             box.show_text("原视频不可用")
             return
-        frame_bgr = extract_evidence_frame(
-            video_path,
-            frame_idx,
-            landmarks=ev.get("landmarks"),
-            valid_mask=ev.get("validMask"),
-            highlight_joints=set(selected.highlight_joints),
-        )
-        if frame_bgr is None:
+        if prefetched_raw is not None:
+            raw_bgr = prefetched_raw.get((video_path, frame_idx))
+        else:
+            raw_bgr = next(
+                (bgr for _pos, bgr in iter_evidence_raw_frames(video_path, [frame_idx])),
+                None,
+            )
+        if raw_bgr is None:
             box.show_text("原视频不可用或无法解码")
             return
+        frame_bgr = annotate_evidence_frame(
+            raw_bgr,
+            landmarks=ev.get("landmarks"),
+            valid_mask=ev.get("validMask"),
+            highlight_joints=set(selected.highlight_joints) if selected.highlight_joints else None,
+        )
         try:
             pil_img = Image.fromarray(cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2RGB))
             pil_img.thumbnail((320, 240))
