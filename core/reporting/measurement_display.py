@@ -161,11 +161,10 @@ def _failing_reps_for_metric(
             continue
         rep_num = _rep_number(inst, idx)
         inst_vals = _mapping_seq(inst.get("values"))
-        has_explicit_exceeded = any(item.get("exceeded") is True for item in inst_vals)
         for item in inst_vals:
             if str(item.get("name") or "") != metric_name:
                 continue
-            if len(inst_vals) > 1 and has_explicit_exceeded and item.get("exceeded") is False:
+            if len(inst_vals) > 1 and item.get("exceeded") is False:
                 continue
             num = finite_float(item.get("value"), allow_str=True)
             if num is not None:
