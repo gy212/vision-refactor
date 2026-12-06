@@ -10,8 +10,10 @@ from collections import Counter
 from collections.abc import Mapping, Sequence
 from typing import Any
 
+from core.evaluation import ExamScoringConfig, FeedbackConfig
 from core.evaluation.action_catalog import ACTIONS, STANCES
 from core.evaluation.rules.sanda_v5 import RULE_VERSION
+from core.reporting.saved_results import custom_threshold_summary
 from core.reporting.exam_checks import collect_evidence_catalog, normalize_exam_check
 from core.reporting.issue_groups import group_checks_by_reason
 from core.reporting.practice_types import (
@@ -371,10 +373,38 @@ def _build_exam_summary(
     )
 
 
+def _rule_cfg_from_exam_config(cfg_obj: Any) -> Mapping[str, Any] | FeedbackConfig | None:
+    if isinstance(cfg_obj, ExamScoringConfig):
+        return cfg_obj.rule_config
+    if isinstance(cfg_obj, Mapping):
+        raw = cfg_obj.get("rule_config")
+        return raw if isinstance(raw, (Mapping, FeedbackConfig)) else None
+    return None
+
+
+def _extract_exam_rule_config(
+    exam_scoring: Mapping[str, Any],
+    scoring_mode: str,
+    exam_config: Mapping[str, Any] | ExamScoringConfig | None,
+) -> Mapping[str, Any] | FeedbackConfig | None:
+    if scoring_mode == "template_only":
+        return None
+    raw = exam_scoring.get("rule_config")
+    if isinstance(raw, (Mapping, FeedbackConfig)):
+        return raw
+    for candidate in (exam_config, exam_scoring.get("exam_config")):
+        found = _rule_cfg_from_exam_config(candidate)
+        if found is not None:
+            return found
+    return None
+
+
 def _build_exam_header(
     exam_scoring: Mapping[str, Any],
     sections: Sequence[ActionReportSection],
     *,
+    scoring_mode: str,
+    exam_config: Mapping[str, Any] | ExamScoringConfig | None,
     student_id: str,
     student_name: str,
     student_class: str,
@@ -394,6 +424,9 @@ def _build_exam_header(
         header_label = "、".join(s.action_label for s in sections)
     else:
         header_action, header_label = "", "未配置动作"
+    threshold_note, threshold_items = custom_threshold_summary(
+        _extract_exam_rule_config(exam_scoring, scoring_mode, exam_config)
+    )
     return ReportHeader(
         student_id=str(student_id) if student_id else "未登记学号",
         student_name=str(student_name or ""),
@@ -412,6 +445,8 @@ def _build_exam_header(
         student_class=str(student_class or ""),
         exam_run_id=str(exam_run_id or ""),
         attempt_index=safe_attempt,
+        custom_threshold_note=threshold_note,
+        custom_threshold_items=threshold_items,
     )
 
 
@@ -446,6 +481,7 @@ def build_exam_report_model(
     created_at_utc: str = "",
     rule_version: str = "",
     backend_description: str = "",
+    exam_config: Mapping[str, Any] | ExamScoringConfig | None = None,
 ) -> NormalizedReportModel:
     """将考试评分与规则融合结果（``exam_scoring``）归一为共享报告模型。"""
     if not isinstance(exam_scoring, Mapping):
@@ -483,6 +519,8 @@ def build_exam_report_model(
     header = _build_exam_header(
         exam_scoring,
         sections,
+        scoring_mode=summary.scoring_mode,
+        exam_config=exam_config,
         student_id=student_id,
         student_name=student_name,
         student_class=student_class,

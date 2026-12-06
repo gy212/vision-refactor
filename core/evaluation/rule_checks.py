@@ -161,7 +161,7 @@ def _view_checks(
     effective_checks = (
         checks
         if checks is not None
-        else build_checks(action, stance, pose_variant=cfg.pose_variant)
+        else build_checks(action, stance, pose_variant=cfg.pose_variant, cfg=cfg)
     )
     outcomes = view_outcomes(
         view,
@@ -233,6 +233,7 @@ def judge_views(
         stance,
         pose_variant=cfg.pose_variant,
         disabled_checks=tuple(disabled_checks or ()),
+        cfg=cfg,
     )
     windows, diagnostics, alignment, sources = synchronized_windows(views, action, stance, cfg)
     record = shared_action_record(action, stance, diagnostics, alignment, sources)

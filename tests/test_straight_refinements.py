@@ -1,7 +1,6 @@
 """直拳逐项改进的站稳取帧、独立姿势判断与提醒合并契约。"""
 
 from copy import deepcopy
-from dataclasses import replace
 
 import numpy as np
 import pytest
@@ -13,7 +12,6 @@ from core.evaluation.measures.torso import chain_torso
 from core.evaluation.motion_events import leading_arc_mask, leading_plateau_peak
 from core.evaluation.punch_events import observe_straight
 from core.evaluation.rules.guard_rules import measure_guard_back
-from core.evaluation.rules.rule_descriptions import PARAMS
 from core.evaluation.rules.sanda_v5 import FeedbackConfig
 from core.evaluation.rules.spec import RuleContext
 from core.evaluation.rules.stance_rules import measure_stance_height
@@ -90,7 +88,7 @@ def test_straight_arm_does_not_automatically_mean_shoulder_height() -> None:
         view="side",
         action=ACTION,
         stance="left",
-        params=replace(FeedbackConfig(), **PARAMS),
+        params=FeedbackConfig(),
     )
 
     extension, valid, _ = measure_punch_extension("front", lm, mask, ctx)
@@ -214,7 +212,7 @@ def test_punch_extension_checks_each_punch_at_its_fullest_reach() -> None:
         view="side",
         action=ACTION,
         stance="left",
-        params=replace(FeedbackConfig(), **PARAMS),
+        params=FeedbackConfig(),
         phase_windows={"front_straight:finish": np.array([10, 11, 12, 30, 31, 32])},
     )
     bad, valid, _ = measure_extension_at_peak("front", lm, mask, ctx)

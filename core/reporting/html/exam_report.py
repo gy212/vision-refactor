@@ -7,6 +7,7 @@ from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
+from core.evaluation import ExamScoringConfig
 from core.foundation.atomic_io import atomic_write_text
 from core.reporting.exam_model import build_exam_report_model
 from core.reporting.html.renderer import render_model_html
@@ -26,6 +27,7 @@ def render_exam_html(
     created_at_utc: str = "",
     rule_version: str = "",
     backend_description: str = "",
+    exam_config: Mapping[str, Any] | ExamScoringConfig | None = None,
     max_image_edge: int = 480,
     max_images: int | None = None,
 ) -> str:
@@ -43,6 +45,7 @@ def render_exam_html(
             created_at_utc=created_at_utc,
             rule_version=rule_version,
             backend_description=backend_description,
+            exam_config=exam_config,
         )
     else:
         raise TypeError("source 必须是 NormalizedReportModel 或 exam_scoring Mapping")
@@ -69,6 +72,7 @@ def export_exam_html(
     created_at_utc: str = "",
     rule_version: str = "",
     backend_description: str = "",
+    exam_config: Mapping[str, Any] | ExamScoringConfig | None = None,
     max_image_edge: int = 480,
     max_images: int | None = None,
 ) -> Path:
@@ -97,6 +101,7 @@ def export_exam_html(
         created_at_utc=created_at_utc,
         rule_version=rule_version,
         backend_description=backend_description,
+        exam_config=exam_config,
         max_image_edge=max_image_edge,
         max_images=max_images,
     )

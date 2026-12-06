@@ -4,22 +4,33 @@
 from __future__ import annotations
 
 from copy import deepcopy
+import logging
 
 import numpy as np
 import pytest
 
 from core import evaluation as ev
 from core.evaluation import (
+    FeedbackConfig,
     analyze_practice,
     build_checks,
     catalog_checks,
     evaluate_series,
+    feedback_config_path,
+    load_feedback_config,
+    save_rule_threshold_overrides,
     select_practice_checks,
 )
 from core.evaluation.rule_checks import rule_series
 from core.foundation import load_practice_disabled_checks, save_practice_disabled_checks
 from core.reporting import build_report_model, format_report
 from core.reporting.html import render_html_report
+from apps.tk.controllers.practice_checks import (
+    build_check_groups,
+    check_item_label,
+    checks_button_text,
+    count_catalog_enabled_checks,
+)
 from tests.eval_diff import synth_practice as sp
 
 
@@ -276,3 +287,138 @@ def test_phase_windows_preserved_and_reports_lock_saved_scope_counts():
     fallback_rec["result"]["totalCatalogChecks"] = "invalid"
     assert expected_note in build_report_model(fallback_rec).headline.subtitle
     assert f"检查项范围：{expected_note}" in format_report(fallback_rec)
+
+
+def _find_group_item(groups, check_id: str) -> dict:
+    for group in groups:
+        for item in group.items:
+            if item["id"] == check_id:
+                return item
+    raise AssertionError(f"未在检查组中找到检查项：{check_id}")
+
+
+def _find_check_item(checks: list[dict], check_id: str) -> dict:
+    for item in checks:
+        if item["id"] == check_id:
+            return item
+    raise AssertionError(f"未在检查清单中找到检查项：{check_id}")
+
+
+def _collect_widget_texts(widget) -> list[str]:
+    texts = [widget.text] if getattr(widget, "text", "") else []
+    for child in getattr(widget, "children", ()):
+        texts.extend(_collect_widget_texts(child))
+    return texts
+
+
+def test_build_check_groups_uses_effective_and_explicit_rule_configs(headless_tk):
+    target_id = "stance:start:front:stance_elbow"
+    save_rule_threshold_overrides({"stance_elbow_min": 70.0, "stance_elbow_max": 145.0})
+
+    # 1) 未显式传 cfg 时读取当前生效的 feedback_config.json
+    groups = build_check_groups("left")
+    assert len(groups) == 11
+    assert sum(len(g.items) for g in groups) == 144
+    item = _find_group_item(groups, target_id)
+    expected = _find_check_item(
+        build_checks("stance", "left", cfg=load_feedback_config()), target_id
+    )
+    assert "70°～145°" in item["name"]
+    assert item["name"] == expected["name"]
+    assert item["standard"] == expected["standard"]
+    assert "70°～145°" in check_item_label(item)
+    assert checks_button_text() == "检查项设置（已开 144/144 项）"
+    assert count_catalog_enabled_checks() == (144, 144)
+
+    # 2) 显式传入 cfg 时优先使用显式参数，不受磁盘配置覆盖
+    explicit_cfg = FeedbackConfig(stance_elbow_min=85.0, stance_elbow_max=130.0)
+    explicit_groups = build_check_groups("left", cfg=explicit_cfg)
+    explicit_item = _find_group_item(explicit_groups, target_id)
+    explicit_expected = _find_check_item(
+        build_checks("stance", "left", cfg=explicit_cfg), target_id
+    )
+    assert "85°～130°" in explicit_item["name"]
+    assert "70°～145°" not in explicit_item["name"]
+    assert explicit_item["standard"] == explicit_expected["standard"]
+
+    # 共享弹窗（练习模式 & 考试扣分模式）同步展示生效动态文案与显式参数透传
+    with headless_tk.modules("apps.tk.views.practice_checks_dialog", "apps.tk.views.widgets") as (
+        (dlg_mod, widgets_mod),
+        tcl_error,
+    ):
+        headless_tk.patch_widgets(dlg_mod, widgets_mod, tcl_error=tcl_error)
+        for show_deductions in (False, True):
+            dlg = dlg_mod.PracticeChecksDialog(
+                headless_tk.widget(tcl_error=tcl_error),
+                stance="left",
+                show_deductions=show_deductions,
+            )
+            try:
+                dlg_item = _find_group_item(dlg.groups, target_id)
+                assert dlg_item["name"] == expected["name"]
+                assert dlg_item["standard"] == expected["standard"]
+                rendered_texts = [
+                    t for frame in dlg.group_frames for t in _collect_widget_texts(frame)
+                ]
+                assert check_item_label(expected) in rendered_texts
+            finally:
+                dlg.close()
+
+        dlg_explicit = dlg_mod.PracticeChecksDialog(
+            headless_tk.widget(tcl_error=tcl_error),
+            stance="left",
+            show_deductions=True,
+            cfg=explicit_cfg,
+        )
+        try:
+            dlg_exp_item = _find_group_item(dlg_explicit.groups, target_id)
+            assert "85°～130°" in dlg_exp_item["name"]
+            assert dlg_exp_item["standard"] == explicit_expected["standard"]
+        finally:
+            dlg_explicit.close()
+
+
+def test_build_check_groups_falls_back_gracefully_on_corrupted_config(caplog, headless_tk):
+    target_id = "stance:start:front:stance_elbow"
+    default_expected = _find_check_item(
+        build_checks("stance", "left", cfg=FeedbackConfig()), target_id
+    )
+    cfg_path = feedback_config_path()
+
+    for bad_payload in (
+        "{broken json",
+        '{"stance_elbow_min": 170.0, "stance_elbow_max": 80.0}',
+    ):
+        cfg_path.write_text(bad_payload, encoding="utf-8")
+        caplog.clear()
+        with caplog.at_level(logging.WARNING, logger="apps.tk.controllers.practice_checks"):
+            groups = build_check_groups("left")
+        assert len(groups) == 11
+        assert sum(len(g.items) for g in groups) == 144
+        item = _find_group_item(groups, target_id)
+        assert "80°～135°" in item["name"]
+        assert item["standard"] == default_expected["standard"]
+        assert any("回退默认值" in rec.message for rec in caplog.records)
+        assert checks_button_text() == "检查项设置（已开 144/144 项）"
+        assert count_catalog_enabled_checks() == (144, 144)
+
+    # 磁盘损坏时显式 cfg 仍可正常透传，共享弹窗也不崩溃
+    explicit_cfg = FeedbackConfig(stance_elbow_min=85.0, stance_elbow_max=130.0)
+    explicit_item = _find_group_item(build_check_groups("left", cfg=explicit_cfg), target_id)
+    assert "85°～130°" in explicit_item["name"]
+
+    with headless_tk.modules("apps.tk.views.practice_checks_dialog", "apps.tk.views.widgets") as (
+        (dlg_mod, widgets_mod),
+        tcl_error,
+    ):
+        headless_tk.patch_widgets(dlg_mod, widgets_mod, tcl_error=tcl_error)
+        dlg = dlg_mod.PracticeChecksDialog(
+            headless_tk.widget(tcl_error=tcl_error),
+            stance="left",
+            show_deductions=True,
+        )
+        try:
+            assert len(dlg.groups) == 11
+            assert "80°～135°" in _find_group_item(dlg.groups, target_id)["name"]
+        finally:
+            dlg.close()

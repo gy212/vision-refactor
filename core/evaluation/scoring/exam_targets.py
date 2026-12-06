@@ -3,9 +3,9 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterable, Sequence
 from copy import deepcopy
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import inspect
 from pathlib import Path
 from threading import Event
@@ -15,13 +15,14 @@ import numpy as np
 
 from core.evaluation.action_catalog import ACTIONS
 from core.evaluation.rule_checks import ACTION_BY_NAME, judge_views
-from core.evaluation.rules.sanda_v5 import FeedbackConfig, load_feedback_config
+from core.evaluation.rules.sanda_v5 import DEFAULT_STANCE, FeedbackConfig, load_feedback_config
 from core.evaluation.scoring.exam_config import ExamScoringConfig, usable_template
 from core.evaluation.scoring.exam_deductions import fuse_exam_view_checks
 from core.evaluation.step_reps import EXPECTED_REPETITIONS
 from core.evaluation.templates import base_action_name
 from core.foundation.jsonable import to_jsonable
 
+POSE_VARIANT = "heavy"  # 黑盒检测统一走精度最高的 heavy + pose33_v3 链路
 RULE_MARGIN_SECONDS = 1.0  # 相位检测前后各放宽 1 秒看完整实战式
 REP_MARGIN_SECONDS = 0.5  # 逐次 DTW 前后各放宽 0.5 秒
 
@@ -133,6 +134,35 @@ def pack_rule_reports(targets: list[dict], judged: dict[int, tuple], stance: str
         report["sharedActionRecordReport"] = record_reports[id(record)]
         reports.append(report)
     return reports
+
+
+def rule_reports(
+    front_targets: list[dict],
+    side_targets: list[dict],
+    cfg: FeedbackConfig,
+    *,
+    stance: str = DEFAULT_STANCE,
+    disabled_checks: Iterable[str] | None = None,
+) -> list[dict]:
+    """两池的规则目录动作按指定左右式判定；同一动作的正侧匹配按出现顺序成对，经 ``judge_views`` 共用同步相位。"""
+    cfg = replace(cfg, pose_variant=POSE_VARIANT)
+    judged: dict[int, tuple] = {}
+    unpaired = list(side_targets)
+    for front in front_targets:
+        side = next((t for t in unpaired if t["action"] == front["action"]), None)
+        views = {"front": front["series"]}
+        if side is not None:
+            views["side"] = side["series"]
+        result = judge_views(views, front["action"], stance, cfg, disabled_checks=disabled_checks)
+        judged[id(front)] = result["front"]
+        if side is not None:
+            unpaired.remove(side)
+            judged[id(side)] = result["side"]
+    for side in unpaired:
+        judged[id(side)] = judge_views(
+            {"side": side["series"]}, side["action"], stance, cfg, disabled_checks=disabled_checks
+        )["side"]
+    return pack_rule_reports(front_targets + side_targets, judged, stance)
 
 
 def load_rule_cfg_for_exam(

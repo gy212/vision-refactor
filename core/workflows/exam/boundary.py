@@ -3,7 +3,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 import math
 from pathlib import Path
 from typing import Any
@@ -161,6 +161,23 @@ def safe_seq_checked(
     if warnings is not None:
         warnings.append(f"{field_name} 字段格式无效，已忽略")
     return [], False
+
+
+def require_nonneg_float(value: Any, label: str, *, max_val: float | None = None) -> float:
+    """要求外部数值为有限非负浮点数；非法时抛出 ``ValueError``。"""
+    parsed = parse_finite_float(value, min_val=0.0, max_val=max_val)
+    if parsed is None:
+        raise ValueError(f"{label} 必须为有效的非负有限数字：{value!r}")
+    return parsed
+
+
+def require_str_seq(raw: Any, label: str) -> list[str]:
+    """要求外部容器为非字符串的可迭代序列并提取非空字符串列表。"""
+    if raw is None:
+        return []
+    if isinstance(raw, (str, bytes, bytearray, Mapping)) or not isinstance(raw, Iterable):
+        raise TypeError(f"{label} 必须为字符串序列")
+    return [str(item).strip() for item in raw if str(item).strip()]
 
 
 def sanitize_session_config(

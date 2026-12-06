@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import logging
 import math
 from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass
@@ -11,12 +12,15 @@ from typing import Any
 from core.evaluation import (
     ACTIONS,
     DEFAULT_STANCE,
+    FeedbackConfig,
     catalog_checks,
+    load_feedback_config,
     select_practice_checks,
 )
 from core.foundation import load_practice_disabled_checks, save_practice_disabled_checks
 
 DEFAULT_RULE_DEDUCTION = 5.0
+_logger = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
@@ -40,10 +44,23 @@ def _group_meta(check: Mapping[str, Any]) -> tuple[str, str]:
     return segment, str(check.get("segmentLabel") or segment)
 
 
-def build_check_groups(stance: str = DEFAULT_STANCE) -> list[CheckGroup]:
-    """调用目录接口将全系统全部检查项按基础动作段统一归组。"""
+def _resolve_feedback_config(cfg: FeedbackConfig | None = None) -> FeedbackConfig:
+    if cfg is not None:
+        return cfg
+    try:
+        return load_feedback_config()
+    except (ValueError, OSError) as exc:
+        _logger.warning("读取规则阈值配置失败，检查项展示回退默认值：%s", exc, exc_info=True)
+        return FeedbackConfig()
+
+
+def build_check_groups(
+    stance: str = DEFAULT_STANCE, cfg: FeedbackConfig | None = None
+) -> list[CheckGroup]:
+    """调用目录接口将全系统全部检查项按基础动作段统一归组，并透传生效规则配置。"""
+    effective_cfg = _resolve_feedback_config(cfg)
     grouped: dict[str, tuple[str, list[dict[str, Any]]]] = {}
-    for item in catalog_checks(stance):
+    for item in catalog_checks(stance, cfg=effective_cfg):
         key, title = _group_meta(item)
         if key not in grouped:
             grouped[key] = (title, [])
@@ -69,10 +86,24 @@ def count_enabled_checks(
     return enabled, len(all_ids)
 
 
-def checks_button_text(disabled_ids: Collection[str] | None = None) -> str:
+def count_catalog_enabled_checks(
+    disabled_ids: Collection[str] | None = None,
+    *,
+    cfg: FeedbackConfig | None = None,
+) -> tuple[int, int]:
+    """统计全系统目录检查项中当前已开启的数量与总数量，并透传生效规则配置。"""
+    effective_cfg = _resolve_feedback_config(cfg)
+    all_ids = [item["id"] for item in catalog_checks(cfg=effective_cfg)]
+    return count_enabled_checks(all_ids, disabled_ids)
+
+
+def checks_button_text(
+    disabled_ids: Collection[str] | None = None,
+    *,
+    cfg: FeedbackConfig | None = None,
+) -> str:
     """生成控制面板上的检查项设置按钮文案。"""
-    all_ids = [item["id"] for item in catalog_checks()]
-    enabled, total = count_enabled_checks(all_ids, disabled_ids)
+    enabled, total = count_catalog_enabled_checks(disabled_ids, cfg=cfg)
     return f"检查项设置（已开 {enabled}/{total} 项）"
 
 

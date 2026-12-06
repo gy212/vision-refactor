@@ -7,8 +7,8 @@
   "motion_distance": 0.25,
   "guard_drop": 0.25,
   "guard_back": 0.18,
-  "shoulder_height": 0.2,
-  "elbow_raise": 0.1,
+  "shoulder_height": 0.17,
+  "elbow_raise": -0.18,
   "torso_front_ratio": 0.75,
   "foot_angle": 145.0,
   "hip_rotation": 20.0,
@@ -47,6 +47,7 @@
   "kick_guard_back_front": 0.18,
   "kick_guard_elbow_flare": 45.0,
   "kick_guard_jaw_dist": 0.34,
+  "hook_shoulder_height": 0.2,
   "hook_bend_tight_ratio": 0.5,
   "hook_bend_straight_ratio": 0.7,
   "hook_forearm_level_angle": 10.0,
@@ -87,7 +88,10 @@
       "arm_swing": 0.6
     }
   },
-  "stance_elbow_min": 90.0,
-  "stance_knee_max": 170.0,
-  "punch_level_deviation": 5.0
+  "stance_elbow_min": 80.0,
+  "stance_elbow_max": 135.0,
+  "stance_rear_guard_max": 0.5,
+  "stance_knee_max": 179.0,
+  "stance_torso_frontal_ratio": 1.7320508075688772,
+  "punch_level_deviation": 15.0
 }

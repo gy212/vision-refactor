@@ -8,11 +8,15 @@ from types import SimpleNamespace
 
 import pytest
 
+from core.evaluation import load_feedback_config
+
 from apps.tk.controllers import settings as settings_mod
 from apps.tk.controllers.compare import CompareController, compare_report
 from apps.tk.controllers.settings import (
     SettingsController,
     active_model_keys,
+    close_open_dialogs,
+    close_settings_for_mode_switch,
     current_summary,
     model_state,
 )
@@ -599,3 +603,197 @@ def test_compare_dialog_aborts_when_closed_during_file_dialogs(monkeypatch, head
         assert errors == []
         with pytest.raises(tcl_error):
             cmp_tpl.template_listbox.get(0, "end")
+
+
+def _headless_overrides(headless_tk, tcl_error):
+    base_cls = type(headless_tk.widget(tcl_error=tcl_error))
+
+    class _FakeNotebook(base_cls):
+        def __init__(self, *args, **kwargs) -> None:
+            super().__init__(*args, **kwargs)
+            self.tabs, self.selected = [], None
+
+        def add(self, child, *, text: str = "", **_kw) -> None:
+            self.tabs.append((child, text))
+            if self.selected is None:
+                self.selected = child
+
+        def select(self, tab_id=None):
+            if tab_id is None:
+                return self.selected
+            self.selected = tab_id
+
+    class _FakeTree(base_cls):
+        def selection(self) -> tuple[str, ...]:
+            return ()
+
+        def item(self, *_a, **_kw):
+            return {"values": ()}
+
+    return {
+        "Notebook": _FakeNotebook,
+        "Treeview": _FakeTree,
+        "Separator": lambda *a, **kw: headless_tk.widget(*a, tcl_error=tcl_error, **kw),
+        "Style": lambda *_a, **_k: SimpleNamespace(theme_use=lambda _t: None),
+    }
+
+
+def _patch_blocking_download(mp, ms):
+    started, stop_seen = threading.Event(), threading.Event()
+    dlg_mod, ctrl_mod = ms["apps.tk.views.settings_dialog"], ms["apps.tk.controllers.settings"]
+
+    def fake_download(_spec, *, progress_cb, should_stop):
+        progress_cb(1, 10)
+        started.set()
+        while not should_stop():
+            threading.Event().wait(0.01)
+        stop_seen.set()
+        raise InterruptedError("cancelled")
+
+    mp(
+        dlg_mod,
+        "SettingsController",
+        lambda v, p: ctrl_mod.SettingsController(v, p, download=fake_download),
+    )
+    return started, stop_seen
+
+
+def test_settings_lifecycle_helpers_cover_open_closed_and_cancel():
+    calls: list[str] = []
+
+    def stub(name: str, opened: bool, ok: bool = True):
+        st = {"open": opened}
+
+        def req() -> bool:
+            calls.append(f"req:{name}")
+            if ok:
+                st["open"] = False
+            return ok
+
+        def close() -> None:
+            calls.append(f"close:{name}")
+            st["open"] = False
+
+        return SimpleNamespace(is_open=lambda: st["open"], request_close=req, close=close)
+
+    assert close_settings_for_mode_switch({}) is True
+    assert close_settings_for_mode_switch({"settings": stub("s", False, False)}) and calls == []
+    cancel_dlg = stub("settings", True, False)
+    assert not close_settings_for_mode_switch({"settings": cancel_dlg}) and cancel_dlg.is_open()
+    ok_dlg = stub("settings", True, True)
+    assert close_settings_for_mode_switch({"settings": ok_dlg}) and not ok_dlg.is_open()
+    dlgs = {"b": stub("b", False), "c": stub("c", True), "settings": stub("settings", True)}
+    close_open_dialogs(dlgs, ("b", "c", "missing", "settings"))
+    assert calls == ["req:settings", "req:settings", "close:c", "close:settings"]
+    assert not dlgs["c"].is_open() and not dlgs["settings"].is_open()
+
+
+def test_desktop_app_settings_lifecycle_mode_switch_guard_and_close(
+    monkeypatch, headless_tk, tmp_path
+):
+    views = (
+        "widgets capture_panel status_panel recording_panel practice_controls "
+        "practice_checks_dialog practice_block preview_surface roi_overlay "
+        "exam_workspace.setup_section exam_workspace.run_section exam_workspace.history_dialog "
+        "exam_workspace.panel practice_result main_window rule_thresholds_tab settings_dialog "
+        "compare_dialog template_builder_dialog benchmark_dialog"
+    )
+    mod_names = (
+        "apps.tk.controllers.settings",
+        "apps.tk.controllers.cameras",
+        *(f"apps.tk.views.{n}" for n in views.split()),
+        "apps.tk.app",
+    )
+    with headless_tk.modules(*mod_names) as (loaded, tcl_error):
+        ms, mp = dict(zip(mod_names, loaded)), monkeypatch.setattr
+        dlg_mod, app_mod = ms["apps.tk.views.settings_dialog"], ms["apps.tk.app"]
+        headless_tk.patch_widgets(
+            *loaded[2:],
+            tcl_error=tcl_error,
+            ttk_overrides=_headless_overrides(headless_tk, tcl_error),
+        )
+        spy_res = headless_tk.widget(tcl_error=tcl_error)
+        mp(ms["apps.tk.views.main_window"], "FeedbackResultPanel", lambda *_a, **_k: spy_res)
+        mp(ms["apps.tk.controllers.cameras"].CameraController, "start_enumeration", lambda _s: None)
+        mp(app_mod, "load_record_dir", lambda: tmp_path / "records")
+        started, stop_seen = _patch_blocking_download(mp, ms)
+        created, orig_cls = [], dlg_mod.SettingsDialog
+        mp(
+            app_mod,
+            "SettingsDialog",
+            lambda *a, **k: created.append(orig_cls(*a, **k)) or created[-1],
+        )
+        cam_svc = SimpleNamespace(prepare=lambda _s: None, close=lambda _t=0.0: True)
+        app = app_mod.DesktopApp(headless_tk.widget(tcl_error=tcl_error), camera_service=cam_svc)
+        prompts, mb = [], dlg_mod.messagebox
+
+        def set_choice(val):
+            prompts.clear()
+            mp(mb, "askyesnocancel", lambda *a, **_k: prompts.append(a) or val, raising=False)
+
+        def assert_close_stops_download(dlg, close_fn):
+            started.clear()
+            stop_seen.clear()
+            set_choice(None)
+            dlg.rule_thresholds_tab.set_value("stance_elbow_min", "69")
+            assert dlg.controller.download([SimpleNamespace(key="pose_lite", label="Pose Lite")])
+            assert started.wait(2.0) and dlg.controller.busy
+            close_fn()
+            assert prompts == [] and not dlg.is_open() and stop_seen.wait(2.0)
+            while dlg.controller.busy:
+                threading.Event().wait(0.01)
+
+        # 4) SettingsDialog.close() 直关路径：停止下载且不弹未保存确认，重复调用幂等安全
+        app.open_settings()
+        assert_close_stops_download(created[0], created[0].close)
+        created[0].close()
+
+        # 1) 设置存在未保存修改时切入练习或考试：取消/保存失败阻止切换，保存/放弃则放行并收口弹窗
+        app.open_settings()
+        dlg1 = created[1]
+        dlg1.rule_thresholds_tab.set_value("stance_elbow_min", "999")
+        set_choice(None)
+        to_practice = app.window.student_practice_btn.cget("command")
+        to_practice()
+        assert app.modes.is_active("normal") and app.practice.practice is None and dlg1.is_open()
+        app.window.exam_btn.cget("command")()
+        assert app.modes.is_active("normal") and app.exam.exam_panel is None and dlg1.is_open()
+
+        set_choice(True)
+        mp(
+            ms["apps.tk.views.rule_thresholds_tab"].messagebox,
+            "showerror",
+            lambda *_a, **_k: None,
+            raising=False,
+        )
+        to_practice()
+        assert app.modes.is_active("normal") and dlg1.is_open()
+        dlg1.rule_thresholds_tab.set_value("stance_elbow_min", "74")
+        to_practice()
+        assert not dlg1.is_open() and app.modes.is_active("practice")
+        assert app.practice.practice is not None
+        assert load_feedback_config().stance_elbow_min == pytest.approx(74.0)
+
+        # 2) 练习模式下调用 open_settings() 被拦截不创建新弹窗；考试工作台与开考后同理
+        app.open_settings()
+        assert len(created) == 2
+        app.practice.exit()
+        app.open_settings()
+        dlg2 = created[2]
+        dlg2.rule_thresholds_tab.set_value("stance_elbow_min", "71")
+        set_choice(False)
+        app.window.exam_btn.cget("command")()
+        assert not dlg2.is_open() and app.exam.exam_panel is not None
+        assert load_feedback_config().stance_elbow_min == pytest.approx(74.0)
+        app.open_settings()
+        app.exam.set_exam_mode(True)
+        assert not app.modes.is_active("normal")
+        app.open_settings()
+        assert len(created) == 3
+        app.exam.set_exam_mode(False)
+        app.exam.exit()
+
+        # 3) 主窗关窗时直接收口关闭已打开的设置弹窗（不弹确认、停止下载并销毁窗口）
+        app.open_settings()
+        assert_close_stops_download(created[3], app.close)
+        app.shutdown.join_release(5.0)

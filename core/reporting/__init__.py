@@ -41,6 +41,7 @@ from core.reporting.practice_types import (
     parse_nonneg_int,
 )
 from core.reporting.renderers import ReportRenderer, practice_report_renderers
+from core.reporting.saved_results import custom_threshold_summary
 from core.reporting.text import format_fusion, format_report, render_report_text
 from core.reporting.timing_diagnostics import format_timing_diagnostics
 
@@ -63,6 +64,7 @@ __all__ = [
     "annotate_evidence_frame",
     "build_exam_report_model",
     "build_report_model",
+    "custom_threshold_summary",
     "desensitize_paths",
     "export_exam_html",
     "extract_evidence_frame",

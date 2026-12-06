@@ -29,7 +29,12 @@ from core.evaluation.matching.repetition import (
 )
 from core.evaluation.rule_checks import judge_view, judge_views, series_from_raw
 from core.evaluation.rules.adapters import RuleCheck
-from core.evaluation.rules.sanda_v5 import DEFAULT_STANCE, build_checks, load_feedback_config
+from core.evaluation.rules.sanda_v5 import (
+    DEFAULT_STANCE,
+    FeedbackConfig,
+    build_checks,
+    load_feedback_config,
+)
 from core.evaluation.scoring.cost import POSE33_BASELINE
 from core.evaluation.segmentation import split_front_side
 from core.evaluation.templates import COMPARE, Template, load_template, normalizer_for
@@ -121,11 +126,13 @@ def _rules(
     action: str,
     stance: str,
     pose_variant: str,
+    rule_cfg: FeedbackConfig | None = None,
 ) -> tuple[tuple[RuleCheck, ...], dict]:
     """一段（``seg=None`` 为整段）在 ``view`` 视角上按统一规则目录的逐项结论。"""
     s, e = (None, None) if seg is None else (int(seg[0]), int(seg[1]))
     raw, raw_meta = raw_slice(s, e)
-    cfg = replace(load_feedback_config(), pose_variant=pose_variant)
+    base_cfg = load_feedback_config() if rule_cfg is None else rule_cfg
+    cfg = replace(base_cfg, pose_variant=pose_variant)
     checks, diagnostics = judge_view(series_from_raw(raw, raw_meta), view, action, stance, cfg)
     return checks, diagnostics["sharedActionRecord"]
 
@@ -138,21 +145,29 @@ def _synchronized_rules(
     stance: str,
     pose_variant: str,
     stop_evt: Event,
+    rule_cfg: FeedbackConfig | None = None,
 ) -> tuple[tuple, tuple, tuple[dict, ...]]:
     """同步录制的正、侧两路整段按统一规则目录的逐项结论；相位经 ``judge_views`` 与练习同样跨机位准备。"""
     views = {}
     for view, raw_slice in (("front", raw_front), ("side", raw_side)):
         views[view] = series_from_raw(*raw_slice(None, None))
         raise_if_cancelled(stop_evt)
-    cfg = replace(load_feedback_config(), pose_variant=pose_variant)
+    base_cfg = load_feedback_config() if rule_cfg is None else rule_cfg
+    cfg = replace(base_cfg, pose_variant=pose_variant)
     judged = judge_views(views, action, stance, cfg)
     return judged["front"][0], judged["side"][0], (judged["front"][1]["sharedActionRecord"],)
 
 
-def _rule_target(enable_rules: bool, rule_action: str, rule_stance: str) -> tuple[str, str]:
+def _rule_target(
+    enable_rules: bool,
+    rule_action: str,
+    rule_stance: str,
+    *,
+    cfg: FeedbackConfig | None = None,
+) -> tuple[str, str]:
     """开启规则时先校验动作与左右式，避免比对跑完才报错。"""
     if enable_rules:
-        build_checks(rule_action, rule_stance)
+        build_checks(rule_action, rule_stance, cfg=cfg)
     return rule_action, rule_stance
 
 
@@ -228,6 +243,7 @@ def compare_dual_templates(
     is_static: bool = False,
     progress_cb: ProgressCb | None = None,
     stop_evt: Event | None = None,
+    rule_cfg: FeedbackConfig | None = None,
 ) -> DualCompareResult:
     """一段同时含正面与侧面的学员视频对正/侧两个模板（``DUAL_TEMPLATE``）。
 
@@ -237,7 +253,7 @@ def compare_dual_templates(
     """
     stop_evt = stop_evt or Event()
     video_path = Path(video_path)
-    rule_action, rule_stance = _rule_target(enable_rules, rule_action, rule_stance)
+    rule_action, rule_stance = _rule_target(enable_rules, rule_action, rule_stance, cfg=rule_cfg)
     pair = _load_pair(Path(front_template_path), Path(side_template_path), pose_variant, workers)
     seq, fps, view_scores = extract_features(
         video_path,
@@ -264,6 +280,7 @@ def compare_dual_templates(
             action=rule_action,
             stance=rule_stance,
             pose_variant=pair.pose_variant,
+            rule_cfg=rule_cfg,
         )
         side_checks, side_record = _rules(
             raw_slice,
@@ -272,6 +289,7 @@ def compare_dual_templates(
             action=rule_action,
             stance=rule_stance,
             pose_variant=pair.pose_variant,
+            rule_cfg=rule_cfg,
         )
         rules = front_checks, side_checks, (front_record, side_record)
 
@@ -346,12 +364,13 @@ def compare_dual_streams(
     progress_cb: ProgressCb | None = None,
     stop_evt: Event | None = None,
     parallel: bool = True,
+    rule_cfg: FeedbackConfig | None = None,
 ) -> DualCompareResult:
     """正、侧两路已知视角的同步视频分别对正/侧模板（``DUAL_STREAM``，``batch --paired``）；每路整段参与，不切分。"""
     stop_evt = stop_evt or Event()
     raise_if_cancelled(stop_evt)
     front_video, side_video = Path(front_video_path), Path(side_video_path)
-    rule_action, rule_stance = _rule_target(enable_rules, rule_action, rule_stance)
+    rule_action, rule_stance = _rule_target(enable_rules, rule_action, rule_stance, cfg=rule_cfg)
     pair = _load_pair(Path(front_template_path), Path(side_template_path), pose_variant, workers)
     _warm_dual_streams(
         front_video,
@@ -395,6 +414,7 @@ def compare_dual_streams(
             stance=rule_stance,
             pose_variant=pair.pose_variant,
             stop_evt=stop_evt,
+            rule_cfg=rule_cfg,
         )
 
     raise_if_cancelled(stop_evt)

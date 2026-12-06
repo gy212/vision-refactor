@@ -100,9 +100,7 @@ def test_all_final_outputs_keep_the_same_paired_measurement_evidence(width_ratio
     views["front"]["landmarks"][:, [30, 32], 0] = 0.5 + gap / 2
     practice = evaluate_series(ACTION, "left", deepcopy(views))
     practice_check = next(check for check in practice["checks"] if check["id"] == CHECK_ID)
-    # 已保存的旧默认值不能盖过新批准标准，否则报告文字与实际判断不一致。
-    old_config = FeedbackConfig(stance_width_min=0.8, stance_width_max=1.2)
-    judged = _check(judge_views(deepcopy(views), ACTION, "left", old_config)["front"][0])
+    judged = _check(judge_views(deepcopy(views), ACTION, "left", FeedbackConfig())["front"][0])
     exam = _check(_exam(deepcopy(views))[0]["checks"])
     batch = _check(_batch(deepcopy(views)).front_rule_checks)
 
@@ -129,6 +127,16 @@ def test_all_final_outputs_keep_the_same_paired_measurement_evidence(width_ratio
             for item in practice_check["evidenceDetails"]
         ]
         assert observed == expected
+
+    # 自定义收紧站距（0.8～1.2）时，判定结论与标准文案同步实时更新，报告文字与实际判断严格一致。
+    tight_cfg = FeedbackConfig(stance_width_min=0.8, stance_width_max=1.2)
+    tight_practice = evaluate_series(ACTION, "left", deepcopy(views), tight_cfg)
+    tight_check = next(c for c in tight_practice["checks"] if c["id"] == CHECK_ID)
+    tight_judged = _check(judge_views(deepcopy(views), ACTION, "left", tight_cfg)["front"][0])
+    assert tight_check["status"] == "candidate"
+    assert tight_judged.state == "violation"
+    assert "0.8 倍肩宽" in tight_check["standard"]
+    assert "1.2 倍肩宽" in tight_check["standard"]
 
 
 @pytest.mark.parametrize("missing", ["time", "points", "view"])

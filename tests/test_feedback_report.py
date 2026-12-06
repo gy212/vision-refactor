@@ -79,9 +79,7 @@ def make_synthetic_check(
         "fusion": {
             "method": "action_rule_quality_weighted_v1",
             "baseWeights": {"front": 0.5, "side": 0.5},
-            "effectiveWeights": {}
-            if status == "unable"
-            else {"front": 0.5, "side": 0.5},
+            "effectiveWeights": {} if status == "unable" else {"front": 0.5, "side": 0.5},
             "support": None if status == "unable" else 0.8,
             "threshold": 0.5,
             "calibrationStatus": "unvalidated",
@@ -227,9 +225,7 @@ def make_synthetic_record(
     }
 
 
-def make_dummy_video(
-    path: Path, width: int = 120, height: int = 120, frames: int = 5
-) -> Path:
+def make_dummy_video(path: Path, width: int = 120, height: int = 120, frames: int = 5) -> Path:
     """Create a minimal real OpenCV readable AVI/MP4 video file."""
     fourcc = cv2.VideoWriter_fourcc(*"MJPG")
     out = cv2.VideoWriter(str(path), fourcc, 10.0, (width, height))
@@ -361,9 +357,7 @@ def test_status_counts_conservation_law():
         ),
     ],
 )
-def test_headline_priority_hierarchy(
-    checks, needs_rerecord, expected_title, expected_level
-):
+def test_headline_priority_hierarchy(checks, needs_rerecord, expected_title, expected_level):
     rec = make_synthetic_record(checks=checks, needs_rerecord=needs_rerecord)
     model = build_report_model(rec)
     assert model.headline.title == expected_title
@@ -460,9 +454,7 @@ def test_legacy_pending_rule_and_trial_degrade_to_unable_cleanly():
     """存量旧版 record.json 含 status=pending_rule 或 availability=trial 时无损归入 unable、清洗试用标签且守恒。"""
     legacy_checks = [
         {
-            **make_synthetic_check(
-                code="hip_turn", segment="rear_low_kick", phase="motion"
-            ),
+            **make_synthetic_check(code="hip_turn", segment="rear_low_kick", phase="motion"),
             "status": "pending_rule",
             "reason": "",
             "blockedReason": "旧版门禁未启用说明",
@@ -554,9 +546,7 @@ def test_phase_timeline_svg_conformance():
 
 def test_safe_evidence_frame_extraction(tmp_path):
     """Verify OpenCV frame reading, height-normalized landmark coordinates, and boundary safety."""
-    video_file = make_dummy_video(
-        tmp_path / "test_video.avi", width=160, height=120, frames=10
-    )
+    video_file = make_dummy_video(tmp_path / "test_video.avi", width=160, height=120, frames=10)
 
     landmarks = [[0.5, 0.4, 0.0, 1.0] for _ in range(33)]
     landmarks[13] = [0.3, 0.6, 0.0, 1.0]  # Elbow
@@ -791,3 +781,95 @@ def test_format_report_handles_unknown_status_missing_labels_and_timeline_empty_
     assert "#F8FAFC" in svg
     assert ">—<" in svg
     assert ">✓<" in svg
+
+
+def test_custom_threshold_notice_in_practice_model_and_text_equivalence_classes():
+    """练习报告仅在存在有效自定义判定阈值偏离时显示换算后的中文摘要，默认/旧记录/坏载荷静默兼容。"""
+    from dataclasses import asdict
+    from core.evaluation import FeedbackConfig, evaluate_series, threshold_spec
+    from core.evaluation.rules.sanda_v5 import default_front_weights
+    from core.reporting import custom_threshold_summary, render_report_text
+    from tests.test_action_feedback import pose_series
+
+    # 1. 默认 / 无 config / 仅改非阈值字段 / 坏类型：均不展示自定义参数提示
+    base_rec = make_synthetic_record()
+    assert build_report_model(base_rec).header.custom_threshold_note == ""
+    assert build_report_model(base_rec).header.custom_threshold_items == ()
+    assert "自定义规则参数" not in format_report(base_rec)
+
+    non_threshold_rec = make_synthetic_record()
+    non_threshold_rec["result"]["config"] = asdict(
+        FeedbackConfig(sample_fps=15.0, pose_variant="lite", min_valid=2)
+    )
+    assert build_report_model(non_threshold_rec).header.custom_threshold_note == ""
+    assert "自定义规则参数" not in format_report(non_threshold_rec)
+
+    # 2. Issue #81 之前落盘的完整旧默认快照（缺 4 个新键且仅含旧未使用类默认值）不误报
+    legacy_full = asdict(FeedbackConfig())
+    for new_key in (
+        "hook_shoulder_height",
+        "stance_elbow_max",
+        "stance_rear_guard_max",
+        "stance_torso_frontal_ratio",
+    ):
+        legacy_full.pop(new_key)
+    legacy_full.update(
+        {
+            "stance_elbow_min": 90.0,
+            "stance_knee_max": 170.0,
+            "elbow_raise": 0.10,
+            "punch_level_deviation": 5.0,
+            "shoulder_height": 0.20,
+            "front_weights": default_front_weights(),
+        }
+    )
+    assert custom_threshold_summary(legacy_full) == ("", ())
+
+    # 外部坏载荷降级不崩溃
+    for bad_cfg in (
+        "broken",
+        {"stance_elbow_min": True, "elbow_raise": float("nan"), "stance_torso_frontal_ratio": -1.0},
+    ):
+        bad_rec = make_synthetic_record()
+        bad_rec["result"]["config"] = bad_cfg
+        assert build_report_model(bad_rec).header.custom_threshold_note == ""
+        assert "自定义规则参数" not in format_report(bad_rec)
+
+    # 3. 自定义 1 项角度 + 1 项反直觉侧身角 + 1 项反直觉百分比：模型、format_report 与 render_report_text 一致
+    custom_cfg = FeedbackConfig(
+        stance_elbow_min=85.0,
+        elbow_raise=-0.12,
+        stance_torso_frontal_ratio=threshold_spec("stance_torso_frontal_ratio").from_display(25.0),
+    )
+    custom_rec = make_synthetic_record()
+    custom_rec["result"]["config"] = asdict(custom_cfg)
+    model = build_report_model(custom_rec)
+    assert model.header.custom_threshold_note == "本次使用自定义规则参数（已调整 3 项）"
+    assert model.header.custom_threshold_items == (
+        "前手肘角下限：85°（默认 80°）",
+        "最小侧身角：25°（默认 30°）",
+        "护手肘低于肩距离：12%（默认 18%）",
+    )
+    for text_out in (format_report(custom_rec), render_report_text(model)):
+        assert "本次使用自定义规则参数（已调整 3 项）" in text_out
+        assert "前手肘角下限：85°（默认 80°）" in text_out
+        assert "最小侧身角：25°（默认 30°）" in text_out
+        assert "护手肘低于肩距离：12%（默认 18%）" in text_out
+
+    # 4. 正值抬肘（高过肩部）与真实 evaluate_series 端到端链路
+    assert custom_threshold_summary({"elbow_raise": 0.10}) == (
+        "本次使用自定义规则参数（已调整 1 项）",
+        ("护手肘低于肩距离：-10%（高过肩部）（默认 18%）",),
+    )
+    eval_res = evaluate_series(
+        "stance",
+        "left",
+        {"front": pose_series(), "side": pose_series()},
+        FeedbackConfig(stance_elbow_min=85.0),
+    )
+    e2e_rec = make_synthetic_record(action="stance")
+    e2e_rec["result"] = eval_res
+    assert build_report_model(e2e_rec).header.custom_threshold_items == (
+        "前手肘角下限：85°（默认 80°）",
+    )
+    assert "前手肘角下限：85°（默认 80°）" in format_report(e2e_rec)
