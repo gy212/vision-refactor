@@ -4,13 +4,23 @@
 from __future__ import annotations
 
 from contextlib import contextmanager
+from dataclasses import replace
 import importlib
 import sys
 from types import SimpleNamespace
 
 import pytest
 
-from core.reporting import build_report_model, format_local_datetime
+from core.reporting import (
+    NormalizedCheck,
+    StatusCounts,
+    build_check_measurement_view,
+    build_report_model,
+    format_check_detail_text,
+    format_local_datetime,
+    render_model_html,
+    render_report_text,
+)
 from tests.tk_headless_doubles import (
     FakeVar,
     HeadlessTclError,
@@ -553,6 +563,105 @@ def test_diagnostics_header_matches_displayed_lines_and_handles_missing(monkeypa
         assert acc.toggle_btn.cget("text") == diag_mod.EXPANDED_HEADER_TEXT
         acc.clear()
         assert acc.expanded is False and acc.content.packed is False
+
+
+def test_single_normalized_check_ssot_across_all_surfaces(monkeypatch):
+    """P1-7: 单条 NormalizedCheck 在无原始字段时，5 处渲染共用 build_check_measurement_view 唯一事实来源。"""
+    nc = NormalizedCheck(
+        id="stance:start:front:stance_elbow",
+        code="stance_elbow",
+        name="前手肘角",
+        body_part="前侧臂肘（左）",
+        segment="stance",
+        segment_label="实战式",
+        phase="start",
+        phase_label="开始实战式",
+        standard="前手自然架起微屈；判定：前手肘角保持在 80°～135°",
+        source="",
+        status="candidate",
+        status_display="发现疑似问题",
+        review="confirmed",
+        review_display="教师已确认",
+        reason="前手肘角实测中位 75.0°",
+        measurements=[],
+        fusion=None,
+        audit_logs=[],
+        members=(),
+        essential_lines=("前手肘角：75.0°（要求 80°～135°）",),
+        detail_lines=("观察机位：正面",),
+        audit_lines=("2026-10-01 复核为「已确认」；原因：确认",),
+    )
+    mview = build_check_measurement_view(nc)
+    assert mview.essential_lines == nc.essential_lines
+    assert mview.detail_lines == nc.detail_lines
+    assert mview.audit_lines == nc.audit_lines
+
+    detail_txt = format_check_detail_text(nc)
+    expected_detail = (
+        "必要测量数据：\n  前手肘角：75.0°（要求 80°～135°）\n"
+        "详细数据：\n  观察机位：正面\n"
+        "复核记录：\n  2026-10-01 复核为「已确认」；原因：确认"
+    )
+    assert detail_txt == expected_detail
+
+    base = build_report_model(_layered_record())
+    model = replace(
+        base,
+        counts=StatusCounts(
+            total_checks=1,
+            candidate_count=1,
+            confirmed_count=1,
+            unconfirmed_count=0,
+            revoked_count=0,
+            not_observed_count=0,
+            unable_count=0,
+        ),
+        candidate_checks=[nc],
+        revoked_checks=[],
+        not_observed_checks=[],
+        unable_checks=[],
+        all_checks=[nc],
+    )
+    report_txt = render_report_text(model)
+    indented = "\n".join(f"  {line}" for line in expected_detail.splitlines())
+    assert indented in report_txt
+
+    report_html = render_model_html(model)
+    ess_panel = report_html.split('class="tab-panel tab-panel-essential"', 1)[1].split(
+        'class="tab-panel tab-panel-detail"', 1
+    )[0]
+    det_panel = report_html.split('class="tab-panel tab-panel-detail"', 1)[1].split(
+        "</div>\n              </div>", 1
+    )[0]
+    assert "前手肘角：75.0°（要求 80°～135°）" in ess_panel
+    assert "观察机位：正面" in det_panel
+    assert "2026-10-01 复核为「已确认」；原因：确认" in det_panel
+
+    with headless_tk_modules(monkeypatch, "apps.tk.views.practice_result.evidence_view") as (
+        (ev_mod,),
+        _,
+    ):
+        ev = ev_mod.build_evidence_display_content(nc)
+        assert ev.essential_text == "必要测量数据：\n  前手肘角：75.0°（要求 80°～135°）"
+        assert ev.detail_text == (
+            "详细数据：\n  观察机位：正面\n复核记录：\n  2026-10-01 复核为「已确认」；原因：确认"
+        )
+
+    with_raw = replace(
+        nc,
+        measurements=[
+            {
+                "view": "side",
+                "validFrames": 5,
+                "totalFrames": 5,
+                "violationRatio": 1.0,
+                "values": [
+                    {"name": "前手肘角", "unit": "度", "median": 65.0, "min": 65.0, "max": 65.0}
+                ],
+            }
+        ],
+    )
+    assert build_check_measurement_view(with_raw).detail_lines[0] == "观察机位：侧面"
 
 
 def test_practice_history_check_detail_and_local_timestamps(monkeypatch):

@@ -25,25 +25,12 @@ def make_tab_id_allocator() -> Callable[[], str]:
     return _next_id
 
 
-def resolve_check_measurement_view(check: NormalizedCheck) -> CheckMeasurementView:
-    """获取检查项三层展示视图；有原始字段或子项时动态构建，否则复用预设文本元组。"""
-    if check.measurements or check.fusion or check.audit_logs or check.members:
-        return build_check_measurement_view(check)
-    if check.essential_lines or check.detail_lines or check.audit_lines:
-        return CheckMeasurementView(
-            essential_lines=check.essential_lines,
-            detail_lines=check.detail_lines,
-            audit_lines=check.audit_lines,
-        )
-    return build_check_measurement_view(check)
-
-
 def check_has_details(
     check: NormalizedCheck,
     view: CheckMeasurementView | None = None,
 ) -> bool:
     """判断检查项是否存在测量数据、详细依据、分阶段复核或复核日志可渲染。"""
-    resolved = resolve_check_measurement_view(check) if view is None else view
+    resolved = build_check_measurement_view(check) if view is None else view
     return bool(
         resolved.essential_lines or resolved.detail_lines or resolved.audit_lines or check.members
     )
@@ -96,7 +83,7 @@ def render_audit_block(
     view: CheckMeasurementView | None = None,
 ) -> str:
     """将检查项的复核历史记录格式化为转义脱敏后的 HTML 区块。"""
-    resolved = resolve_check_measurement_view(check) if view is None else view
+    resolved = build_check_measurement_view(check) if view is None else view
     if not resolved.audit_lines:
         return ""
     lines = [
@@ -120,7 +107,7 @@ def render_measurement_tabs(
     view: CheckMeasurementView | None = None,
 ) -> str:
     """渲染纯 CSS 零脚本「必要数据 | 详细」双子页切换面板。"""
-    resolved = resolve_check_measurement_view(check) if view is None else view
+    resolved = build_check_measurement_view(check) if view is None else view
     row_indent = f"{indent}      "
     if resolved.essential_lines:
         essential_rows = _render_structured_lines(resolved.essential_lines, indent=row_indent)
@@ -189,7 +176,7 @@ def render_incomplete_row(
     exam_mode: bool = False,
 ) -> str:
     """渲染压平后的单层「暂无法判断」条目：标题、状态、标准、具体原因、截图及直接内嵌测量子页。"""
-    view = resolve_check_measurement_view(check)
+    view = build_check_measurement_view(check)
     status_html = f'<span class="issue-tag tag-unable">{safe_clean(check.status_display)}</span>'
     if exam_mode and check.needs_review:
         status_html += '<span class="issue-tag tag-review-needed">待复核</span>'

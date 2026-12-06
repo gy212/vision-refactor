@@ -151,9 +151,9 @@ def _has_structured_value(val: Mapping[str, Any]) -> bool:
 
 
 def _failing_reps_for_metric(
-    instances: Sequence[Any], metric_name: str, val_exceeded: bool | None, total_metrics: int
+    instances: Sequence[Any], metric_name: str, val_exceeded: bool | None
 ) -> list[tuple[int, float, str]]:
-    if total_metrics > 1 and val_exceeded is False:
+    if val_exceeded is False:
         return []
     found: list[tuple[int, float, str]] = []
     for idx, inst in enumerate(instances, 1):
@@ -192,7 +192,7 @@ def _format_structured_essential(
     verdict_label = str(val.get("verdictLabel") or "").strip()
     val_exceeded = val.get("exceeded") if isinstance(val.get("exceeded"), bool) else None
 
-    failing = _failing_reps_for_metric(instances, name, val_exceeded, total_metrics)
+    failing = _failing_reps_for_metric(instances, name, val_exceeded)
     if failing:
         core_text = "、".join(
             f"第 {rep_no} 次 {_fmt_val_unit(rep_num, rep_unit or unit)}"
@@ -389,6 +389,7 @@ def _verdict_mode_line(
         return f"判定口径：仅统计动作/站姿收敛后的尾部稳定帧{suffix}"
     return {
         "absence": "判定口径：单次动作内至少须出现 1 帧达标，全程未出现即判未达标",
+        "peak_reach": "判定口径：单次动作内至少有一帧达到红线即通过（看各次峰值是否达标）",
         "per_instance": "判定口径：按每次动作单独统计（任一次未达标即判未达标，不跨次平均稀释）",
     }.get(mode)
 
@@ -559,8 +560,8 @@ def build_check_measurement_view(
     check: Mapping[str, Any] | NormalizedCheck,
 ) -> CheckMeasurementView:
     """将单条或合并检查项构建为必要测量数据、详细数据与复核记录三层视图。"""
-    if isinstance(check, NormalizedCheck) and check.members:
-        return _merge_member_views(check.members)
+    if isinstance(check, NormalizedCheck):
+        return _merge_member_views(check.members) if check.members else _member_view(check)
     return _build_single_view(check)
 
 

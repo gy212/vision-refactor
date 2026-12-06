@@ -20,7 +20,6 @@ from PIL import Image, ImageTk
 
 from core.media import VIEW_LABELS as _VIEW_LABELS, SegmentLayout
 from core.reporting import (
-    CheckMeasurementView,
     EvidenceSelection,
     NormalizedCheck,
     build_check_measurement_view,
@@ -61,21 +60,6 @@ class EvidenceDisplayContent:
     has_details: bool
 
 
-def resolve_check_measurement_view(check: NormalizedCheck) -> CheckMeasurementView:
-    """优先复用单条检查项已生成的三层视图；缺少预建视图或含合并项时委托共享构建器。"""
-    if (
-        not check.members
-        and not (check.measurements or check.fusion or check.audit_logs)
-        and (check.essential_lines or check.detail_lines or check.audit_lines)
-    ):
-        return CheckMeasurementView(
-            essential_lines=check.essential_lines,
-            detail_lines=check.detail_lines,
-            audit_lines=check.audit_lines,
-        )
-    return build_check_measurement_view(check)
-
-
 def build_evidence_display_content(check: NormalizedCheck) -> EvidenceDisplayContent:
     """将检查项规整为标准、依据、默认可见必要测量与折叠区详细/复核文本。"""
     standard = str(check.standard or "").strip() or "未提供"
@@ -84,7 +68,7 @@ def build_evidence_display_content(check: NormalizedCheck) -> EvidenceDisplayCon
     standard_text = f"动作标准：{standard}{source_suffix}"
     reason_text = f"判定依据：{str(check.reason or '').strip() or '未记录'}"
 
-    mview = resolve_check_measurement_view(check)
+    mview = build_check_measurement_view(check)
     essential_text = (
         "必要测量数据：\n" + "\n".join(f"  {line}" for line in mview.essential_lines)
         if mview.essential_lines

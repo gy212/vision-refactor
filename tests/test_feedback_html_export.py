@@ -12,12 +12,7 @@
 
 from __future__ import annotations
 
-from datetime import datetime, timezone
-import html
 from html.parser import HTMLParser
-import os
-from pathlib import Path
-import re
 from typing import Any
 from urllib.parse import urlsplit
 
