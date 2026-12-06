@@ -227,6 +227,10 @@ STANDARD_TEMPLATES: dict[str, str] = {
 
 
 def _finite_float(value: Any, name: str) -> float:
+    if isinstance(value, bool) or (
+        type(value).__module__ == "numpy" and type(value).__name__ in {"bool", "bool_"}
+    ):
+        raise ValueError(f"规则阈值 {name} 不能是布尔值: {value!r}")
     num = float(value)
     if not math.isfinite(num):
         raise ValueError(f"规则阈值 {name} 必须是有限数值: {value!r}")

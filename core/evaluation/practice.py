@@ -355,6 +355,7 @@ def evaluate_series(
         stance,
         pose_variant=cfg.pose_variant,
         disabled_checks=disabled_checks,
+        params=cfg,
     )
     windows, diagnostics, alignment, phase_sources = synchronized_windows(
         views, action, stance, cfg
@@ -488,6 +489,7 @@ def analyze_practice(
         stance,
         pose_variant=cfg.pose_variant,
         disabled_checks=disabled_checks,
+        params=cfg,
     )
     if front is not None and side is not None and Path(front).samefile(Path(side)):
         raise ValueError("正侧面不能使用同一个视频，请选择同次录制的两路视频")

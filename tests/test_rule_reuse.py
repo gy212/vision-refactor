@@ -1,9 +1,21 @@
 """公共规则在动作编排、执行和保存结果之间保持同一份业务定义与公共/私有边界契约。"""
 
+from copy import deepcopy
 from dataclasses import replace
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
+
+from core.evaluation import (
+    analyze_practice,
+    evaluate_series,
+    exam_deductions as exam_deductions_mod,
+    fuse_exam_view_checks,
+    judge_views,
+    practice as practice_mod,
+)
+from core.evaluation import rule_checks as rule_checks_mod
 
 from core.evaluation.action_catalog import (
     ACTION_DEFINITIONS,
@@ -38,6 +50,7 @@ from core.evaluation.rules.straight_rules import measure_punch_preelbow
 from core.evaluation.view_weights import family_of
 from core.reporting import build_report_model, group_action_issues
 from tests.test_feedback_html_export import make_html_test_record
+from tests.test_hook_and_step_rules import make_step_hook_views
 from tests.test_step_straight_combo import _base_pose
 
 
@@ -495,3 +508,117 @@ def test_format_rule_standard_supports_dynamic_thresholds_and_context_variants()
         format_rule_standard("unknown_rule_code")
     with pytest.raises(ValueError):
         format_rule_standard("stance_elbow", {"stance_elbow_min": float("nan")})
+    for bad_bool in (True, False, np.bool_(True)):
+        with pytest.raises(ValueError, match="布尔值"):
+            format_rule_standard("stance_elbow", {"stance_elbow_min": bad_bool})
+    with pytest.raises(ValueError, match="布尔值"):
+        format_rule_standard("stance_elbow", SimpleNamespace(stance_elbow_min=True))
+    with pytest.raises(ValueError, match="布尔值"):
+        format_rule_standard("stance_elbow", overrides={"stance_elbow_min": False})
+
+
+def test_custom_feedback_config_threads_end_to_end_across_practice_and_exam(tmp_path, monkeypatch):
+    """自定义阈值须全链路透传至 evaluate_series / analyze_practice / judge_views / fuse_exam_view_checks。"""
+    cfg = FeedbackConfig(trunk_sagittal_lean_angle=18.0, hook_forearm_level_angle=17.0)
+    views = make_step_hook_views(stance="left", reps=2)
+    # 注入 14.0° 小臂倾角：默认 10° 下触发违规，自定义 17° 下转为达标。
+    front_lm = views["front"]["landmarks"]
+    front_lm[front_lm[:, 15, 0] == 0.50, 15, 1] = 0.2625
+
+    hook_id = "front_hook:finish:front:hook_forearm_level"
+    trunk_id = "front_hook:motion::trunk_lean_sagittal"
+
+    default_res = evaluate_series("step_hook_combo", "left", deepcopy(views), FeedbackConfig())
+    default_hook = next(c for c in default_res["checks"] if c["id"] == hook_id)
+    assert default_hook["status"] == "candidate"
+    assert "≤ 10°" in default_hook["standard"]
+    assert default_hook["measurements"][0]["values"][0]["targetText"] == "≤ 10°"
+    assert "要求 ≤ 10°" in default_hook["reason"]
+
+    # 1. evaluate_series 端到端链路
+    practice_res = evaluate_series("step_hook_combo", "left", deepcopy(views), cfg)
+    practice_by_id = {c["id"]: c for c in practice_res["checks"]}
+
+    p_hook = practice_by_id[hook_id]
+    assert p_hook["status"] == "not_observed"
+    assert "≤ 17°" in p_hook["standard"]
+    assert p_hook["measurements"][0]["values"][0]["targetText"] == "≤ 17°"
+    assert "要求 ≤ 17°" in p_hook["reason"]
+
+    p_trunk = practice_by_id[trunk_id]
+    assert "≤ 18°" in p_trunk["standard"]
+    assert p_trunk["measurements"][0]["values"][0]["targetText"] == "≤ 18°"
+    assert "要求 ≤ 18°" in p_trunk["reason"]
+
+    # 2. judge_views + fuse_exam_view_checks 端到端链路（同时校验 params=cfg 透传）
+    recorded_params: list[tuple[str, object]] = []
+    orig_rule_checks_select = rule_checks_mod.select_practice_checks
+    orig_exam_select = exam_deductions_mod.select_practice_checks
+    orig_practice_select = practice_mod.select_practice_checks
+
+    def spy_select(tag, orig):
+        def wrapper(*args, **kwargs):
+            recorded_params.append((tag, kwargs.get("params")))
+            return orig(*args, **kwargs)
+
+        return wrapper
+
+    monkeypatch.setattr(
+        rule_checks_mod,
+        "select_practice_checks",
+        spy_select("judge_views", orig_rule_checks_select),
+    )
+    monkeypatch.setattr(
+        exam_deductions_mod,
+        "select_practice_checks",
+        spy_select("fuse_exam_view_checks", orig_exam_select),
+    )
+    monkeypatch.setattr(
+        practice_mod, "select_practice_checks", spy_select("practice", orig_practice_select)
+    )
+
+    judged = judge_views(deepcopy(views), "step_hook_combo", "left", cfg)
+    judged_hook = next(rc for rc in judged["front"][0] if rc.check_id == hook_id)
+    assert judged_hook.state == "pass"
+    assert judged_hook.measurements[0]["targetText"] == "≤ 17°"
+
+    fused = fuse_exam_view_checks(judged, "step_hook_combo", "left", cfg)
+    fused_by_id = {c["check_id"]: c for c in fused}
+
+    e_hook = fused_by_id[hook_id]
+    assert e_hook["machine_status"] == "pass"
+    assert "≤ 17°" in e_hook["standard"]
+    assert "≤ 17°" in e_hook["description"]
+    assert e_hook["measurements"][0]["values"][0]["targetText"] == "≤ 17°"
+    assert "要求 ≤ 17°" in e_hook["reason"]
+
+    e_trunk = fused_by_id[trunk_id]
+    assert "≤ 18°" in e_trunk["standard"]
+    assert e_trunk["measurements"][0]["values"][0]["targetText"] == "≤ 18°"
+    assert "要求 ≤ 18°" in e_trunk["reason"]
+
+    # 3. analyze_practice 预检与求值路径均透传 params=cfg
+    front_avi = tmp_path / "front.avi"
+    side_avi = tmp_path / "side.avi"
+    front_avi.write_bytes(b"")
+    side_avi.write_bytes(b"")
+
+    def fake_extract(path, run_cfg, stopped, pipeline_factory=None):
+        assert run_cfg is cfg
+        return deepcopy(views["front"] if path == front_avi else views["side"])
+
+    monkeypatch.setattr(practice_mod, "extract_series", fake_extract)
+    analyzed = analyze_practice("step_hook_combo", "left", front_avi, side_avi, config=cfg)
+    a_hook = next(c for c in analyzed["checks"] if c["id"] == hook_id)
+    assert a_hook["status"] == "not_observed"
+    assert "≤ 17°" in a_hook["standard"]
+    assert a_hook["measurements"][0]["values"][0]["targetText"] == "≤ 17°"
+    assert "要求 ≤ 17°" in a_hook["reason"]
+
+    assert [tag for tag, _ in recorded_params] == [
+        "judge_views",
+        "fuse_exam_view_checks",
+        "practice",
+        "practice",
+    ]
+    assert all(param is cfg for _, param in recorded_params)
