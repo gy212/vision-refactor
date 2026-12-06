@@ -15,10 +15,12 @@ import pytest
 
 from core.evaluation.matching import engine
 from core.evaluation.phase_alignment import project_windows
+from core.evaluation.phases import phase_windows
 from core.evaluation.practice import evaluate_series
 from core.evaluation.motion_events import MotionEvent
 from core.evaluation.punch_events import reach_events, settled_returns
-from core.evaluation.action_timing import NEEDS_SIDE
+from core.evaluation.punch_phases import punch_detail_windows
+from core.evaluation.action_timing import NEEDS_SIDE, shared_timeline
 from core.evaluation.rule_checks import judge_views, rule_series, view_outcomes
 from core.evaluation.rules.guard_rules import measure_guard_back, measure_guard_jaw
 from core.evaluation.rules.punch_rules import (
@@ -672,3 +674,110 @@ def test_side_punch_check_survives_an_unusable_front_view(front_state):
     assert all(ref.startswith("side:") for ref in check["evidence"])
     assert checks["rear_straight:motion:front:guard_shoulder"]["status"] == "unable"
     assert checks["stance:start::stance_torso"]["status"] == "unable"
+
+
+def _add_punch(
+    frames: np.ndarray, times: np.ndarray, wrist: int, t0: float, dur: float, amp: float
+) -> None:
+    span = (times >= t0) & (times <= t0 + dur)
+    reach = amp * (1 - np.abs(2 * (times[span] - t0) / dur - 1))
+    frames[span, wrist, 0] += reach
+    frames[span, wrist - 2, 0] += reach / 2
+
+
+def _combo_with_nested_front_ghost(*, tight_gap: bool = False) -> dict:
+    """构造 1 次前后手组合，并在后手峰值区间内注入 5 帧伪造嵌套前手漂移事件。"""
+    times = np.arange(int(5.0 * FPS)) / FPS
+    frames = np.repeat(_base_pose()[None], len(times), axis=0)
+    _add_punch(frames, times, FRONT_WRIST, 1.50, 0.30, 0.20)
+    frames[(times >= 1.50) & (times <= 1.80), 13, 1] = 0.30
+    r_start = 1.74 if tight_gap else 1.90
+    _add_punch(frames, times, REAR_WRIST, r_start, 0.50, 0.25)
+    ghost = (times >= r_start + 0.16) & (times <= r_start + 0.30)
+    frames[ghost, FRONT_WRIST, 0] += 0.22
+    frames[ghost, 14, 1] = 0.15
+    return rule_series(frames, range(len(times)), FPS, 1.0)
+
+
+def _combo_windows(series: dict, action: str, diag: dict | None = None) -> dict:
+    cfg = FeedbackConfig()
+    out = {} if diag is None else diag
+    if action.startswith("step_"):
+        return step_combo_windows(series, "left", cfg, out, action=action)
+    return phase_windows(series, action, "left", cfg, out, view="side")
+
+
+@pytest.mark.parametrize(
+    "action", ["step_straight_combo", "straight_combo", "step_hook_combo", "hook_combo"]
+)
+def test_combo_discards_nested_front_ghost_while_keeping_disjoint_unpaired(action: str) -> None:
+    front_seg, rear_seg = action_segments(action)[:2]
+    series = _combo_with_nested_front_ghost()
+    res = evaluate_series(action, "left", {"side": series})
+    diag = res["diagnostics"]["side"]
+    assert [e["segment"] for e in diag["eventDetails"]] == [front_seg, rear_seg]
+    assert set(diag["discardedOverlapEventIds"]) <= {f"{front_seg}:2"}
+    assert diag["unpairedEventIds"] == []
+    phases = [p for p in diag["phaseInstances"] if p["segment"] == front_seg]
+    core = [p for p in phases if p["phase"] in {"motion", "finish"}]
+    assert core and all(inst["end"] <= 1.85 for inst in core)
+    checks = {c["id"]: c for c in res["checks"]}
+    assert checks[f"{front_seg}:motion:rear:guard_elbow"]["status"] == "not_observed"
+    front_checks = [c for c in checks.values() if c["segment"] == front_seg]
+    assert all(d["timeSeconds"] <= 1.85 for c in front_checks for d in c.get("evidenceDetails", []))
+
+    extra_lm = series["landmarks"].copy()
+    _add_punch(extra_lm, np.asarray(series["times"]), FRONT_WRIST, 3.20, 0.30, 0.20)
+    extra_diag: dict = {}
+    _combo_windows(rule_series(extra_lm, series["frames"], FPS, 1.0), action, extra_diag)
+    eid = f"{front_seg}:2"
+    assert extra_diag["unpairedEventIds"] == [eid]
+    assert any(p["eventId"] == eid and p["phase"] == "finish" for p in extra_diag["phaseInstances"])
+
+
+@pytest.mark.parametrize(
+    "action", ["step_straight_combo", "straight_combo", "step_hook_combo", "hook_combo"]
+)
+def test_rear_prepare_truncated_by_paired_front_and_omitted_when_tight(action: str) -> None:
+    front_seg, rear_seg = action_segments(action)[:2]
+    gap_wins = _combo_windows(_series(1), action)
+    assert int(gap_wins[(rear_seg, "prepare")][0]) > int(gap_wins[(front_seg, "motion")][-1])
+    assert int(gap_wins[(rear_seg, "prepare")][-1]) < int(gap_wins[(rear_seg, "motion")][0])
+
+    ghost_tight = _combo_with_nested_front_ghost(tight_gap=True)
+    tight = evaluate_series(action, "left", {"side": ghost_tight})
+    tight_insts = tight["diagnostics"]["side"]["phaseInstances"]
+    assert not any(p["segment"] == rear_seg and p["phase"] == "prepare" for p in tight_insts)
+    pre = {c["id"]: c for c in tight["checks"]}[f"{rear_seg}:prepare:rear:punch_predrop"]
+    assert pre["status"] == "unable"
+    if action == "step_straight_combo":
+        ev, t = [MotionEvent(20, 24, 28, "returned")], np.arange(40) / FPS
+        solo = punch_detail_windows(t, ev, [], segment="rear_straight", phase_instances=[])
+        assert int(solo[("rear_straight", "prepare")][0]) == 8
+
+
+@pytest.mark.parametrize("action", ["step_straight_combo", "step_hook_combo"])
+def test_step_footwork_disjoint_from_stance_and_guards_pre_punch_pause(action: str) -> None:
+    cfg = FeedbackConfig()
+    base_wins = step_combo_windows(_series(2), "left", cfg, {}, action=action)
+    fw = set(base_wins[("step_footwork", "motion")].tolist())
+    assert fw.isdisjoint(base_wins[("stance", "start")].tolist())
+    assert fw.isdisjoint(base_wins[("stance", "end")].tolist())
+
+    times = np.arange(int(5.0 * FPS)) / FPS
+    lm = np.repeat(_base_pose()[None], len(times), axis=0)
+    lm[:, [27, 29, 31], 0], lm[:, [28, 30, 32], 0] = 0.56, 0.44
+    shift = np.clip((times - 0.90) / 0.20, 0.0, 1.0) * 0.09
+    lm[:, [27, 29, 31], 0] += shift[:, None]
+    lm[:, [28, 30, 32], 0] += (shift * 0.9)[:, None]
+    _add_punch(lm, times, FRONT_WRIST, 1.50, 0.30, 0.22)
+    _add_punch(lm, times, REAR_WRIST, 1.90, 0.30, 0.22)
+    side = rule_series(lm, range(len(times)), FPS, 1.0)
+    front = rule_series(lm.copy(), range(len(times)), FPS, 1.0)
+    wins, diags, _, _ = shared_timeline({"front": front, "side": side}, action, "left", cfg)
+    assert diags["side"]["stanceStartBefore"] < 1.10
+    assert all(times[wins[v][("stance", "start")][-1]] < 1.10 for v in ("front", "side"))
+    step_set = set(wins["side"][("step_footwork", "motion")].tolist())
+    assert step_set.isdisjoint(wins["side"][("stance", "start")].tolist())
+    assert step_set.isdisjoint(wins["side"][("stance", "end")].tolist())
+    assert times[wins["side"][("step_footwork", "motion")][0]] <= 0.95

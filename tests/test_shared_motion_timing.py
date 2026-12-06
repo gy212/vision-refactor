@@ -306,6 +306,32 @@ def _reference_stable_guard_windows(
                     (lm[ix, wr, 1] <= lm[ix, sh, 1] + cfg.guard_wrist_height * torso[ix]).all()
                 )
             if visible and raised:
+                extended_arm = False
+                for sh, el, wr in ((11, 13, 15), (12, 14, 16)):
+                    sh_xy = lm[ix, sh, :2].astype(np.float64)
+                    el_xy = lm[ix, el, :2].astype(np.float64)
+                    wr_xy = lm[ix, wr, :2].astype(np.float64)
+                    ba = sh_xy - el_xy
+                    bc = wr_xy - el_xy
+                    norm_ba = np.hypot(ba[:, 0], ba[:, 1])
+                    norm_bc = np.hypot(bc[:, 0], bc[:, 1])
+                    cos_el = (ba[:, 0] * bc[:, 0] + ba[:, 1] * bc[:, 1]) / (norm_ba * norm_bc)
+                    torso_f = np.asarray(torso[ix], dtype=np.float64)
+                    ext = (
+                        mask[ix, sh]
+                        & mask[ix, el]
+                        & mask[ix, wr]
+                        & (torso_f > 1e-4)
+                        & (norm_ba > 1e-4)
+                        & (norm_bc > 1e-4)
+                        & (cos_el <= np.cos(np.radians(145.0)))
+                        & (np.abs(wr_xy[:, 0] - sh_xy[:, 0]) >= 0.80 * torso_f)
+                    )
+                    if ext.any():
+                        extended_arm = True
+                        break
+                if extended_arm:
+                    continue
                 t_med = np.median(torso[ix])
                 body_ok = True
                 for joints, ratio_limit in (
@@ -582,3 +608,125 @@ def test_shared_timeline_computes_stable_guard_windows_once_per_view(monkeypatch
     with pytest.raises(ValueError):
         windows["side"][("stance", "start")][0] = 999
     assert len(diagnostics["side"]["eventDetails"]) == 1
+
+
+@pytest.mark.parametrize("role", ["rear", "front"])
+@pytest.mark.parametrize("facing", [1.0, -1.0])
+def test_stable_guard_windows_rejects_extended_punch_freeze_and_keeps_guards(role, facing):
+    cfg = FeedbackConfig()
+    n = 60
+    series = _series(0, seconds=2.0)
+    lm = series["landmarks"].copy()
+    mask = series["valid_mask"].copy()
+    # 整段伸直前伸定格（模拟 14 号报告：单臂平直前伸停住、另一侧臂被遮挡）。
+    sh, el, wr = (12, 14, 16) if role == "rear" else (11, 13, 15)
+    opp = (11, 13, 15) if role == "rear" else (12, 14, 16)
+    lm[:, el, :2] = (0.50 + 0.16 * facing, 0.30)
+    lm[:, wr, :2] = (0.50 + 0.32 * facing, 0.30)
+    mask[:, opp] = False
+    torso = np.full(n, 0.30, dtype=float)
+    assert stable_guard_windows(lm, mask, torso, 6, cfg) == ()
+
+    # 全程定格出拳时不应误标为开始/结束实战式，也不得在该姿态上给出未发现问题。
+    frozen = {**series, "landmarks": lm, "valid_mask": mask}
+    res_frozen = evaluate_series(
+        "step_straight_combo", "left", {"front": series, "side": frozen}, cfg
+    )
+    assert res_frozen["phaseWindows"]["side"] == []
+    assert not any(c["status"] == "not_observed" for c in res_frozen["checks"])
+
+    # 前 1 秒真护位 + 后 1.5 秒出后手直拳并保持定格：基线锚定真护位，后手记为 held。
+    seq = _series(0, seconds=3.0)
+    t = np.asarray(seq["times"])
+    hold = t >= 1.5
+    seq["landmarks"][hold, 14, :2] = (0.50 + 0.16 * facing, 0.30)
+    seq["landmarks"][hold, 16, :2] = (0.50 + 0.32 * facing, 0.30)
+    if facing < 0:
+        seq["landmarks"][:, 0, 0] = 0.44
+    res_real = evaluate_series("rear_straight", "left", {"side": seq}, cfg)
+    assert res_real["diagnostics"]["side"]["eventDetails"][0]["ending"] == "held"
+    stance_start_item = next(
+        item
+        for item in res_real["phaseWindows"]["side"]
+        if item["segment"] == "stance" and item["phase"] == "start"
+    )
+    assert stance_start_item["ranges"][0][1] < 1.5
+    assert not any(
+        item["segment"] == "stance" and item["phase"] == "end"
+        for item in res_real["phaseWindows"]["side"]
+    )
+
+    # 边界/负向：屈肘护位（140° 略直护位）与单手垂下（180° 但 dx=0）均不被误杀。
+    bent_ok = _series(0, seconds=1.0)
+    ang = np.deg2rad(140.0)
+    bent_ok["landmarks"][:, el, :2] = (0.50 + 0.10, 0.30)
+    bent_ok["landmarks"][:, wr, :2] = (
+        0.50 + 0.10 - 0.10 * np.cos(ang),
+        0.30 - 0.10 * np.sin(ang),
+    )
+    assert stable_guard_windows(
+        bent_ok["landmarks"], bent_ok["valid_mask"], np.full(30, 0.30), 6, cfg
+    )
+    drop_arm = _series(0, seconds=1.0)
+    drop_arm["landmarks"][:, [13, 15], :2] = [(0.50, 0.45), (0.50, 0.60)]
+    assert stable_guard_windows(
+        drop_arm["landmarks"], drop_arm["valid_mask"], np.full(30, 0.30), 6, cfg
+    )
+
+
+def test_settled_stance_windows_splits_start_and_end_on_zero_events():
+    cfg = FeedbackConfig()
+    series = _series(0, seconds=4.0)
+    # 0..0.1s 极短微顿，0.15..0.35s 晃动，0.4..1.2s 首段稳定，1.25..2.3s 动作未入事件，2.4..3.8s 末段稳定。
+    t = np.asarray(series["times"])
+    wobble = (t >= 0.15) & (t <= 0.35)
+    series["landmarks"][wobble, 15, 0] += np.linspace(0.0, 0.1, int(wobble.sum()))
+    series["landmarks"][(t >= 1.25) & (t <= 2.3), 16, 0] += (
+        np.sin(np.linspace(0, np.pi, int(((t >= 1.25) & (t <= 2.3)).sum()))) * 0.18
+    )
+    windows = {("stance", "start"): np.arange(7), ("stance", "end"): np.arange(100, 107)}
+    settled = settled_stance_windows(series, windows, [], cfg)
+    s_idx, e_idx = settled[("stance", "start")], settled[("stance", "end")]
+    assert 0.4 <= t[s_idx[0]] and t[s_idx[-1]] <= 1.25
+    assert 2.4 <= t[e_idx[0]] and t[e_idx[-1]] <= 3.85
+    assert int(s_idx[-1]) < int(e_idx[0])
+
+
+def test_dual_view_stance_windows_synchronize_and_correspondence_uses_final_windows():
+    cfg = FeedbackConfig()
+    side = _single_punch()
+    front = _single_punch()
+    # 让正面与侧面稳定段区间完全不同：正面在 0.0..0.6s 晃动，只在 0.7..1.4s 稳定；侧面在 0.0..1.4s 全稳定。
+    front["landmarks"][:18, 15, 0] += np.linspace(0.0, 0.12, 18)
+    windows, _, alignment, _ = synchronized_windows(
+        {"front": front, "side": side}, "rear_straight", "left", cfg
+    )
+    f_start, s_start = windows["front"][("stance", "start")], windows["side"][("stance", "start")]
+    assert abs(float(front["times"][f_start[0]]) - float(side["times"][s_start[0]])) <= 0.04
+    assert abs(float(front["times"][f_start[-1]]) - float(side["times"][s_start[-1]])) <= 0.04
+    assert alignment["phases"]["stance:start"]["ranges"]["side"] == [
+        (float(side["times"][s_start[0]]), float(side["times"][s_start[-1]]))
+    ]
+
+    # 0 事件且正面截断于 2.2s 时：两路 start 同步于首段，且 phase_correspondence 准确检出 end 缺失。
+    zero_side = _series(0, seconds=4.0)
+    t_z = np.asarray(zero_side["times"])
+    zero_side["landmarks"][(t_z >= 1.2) & (t_z <= 2.2), 16, 0] += 0.1
+    zero_front = {
+        "landmarks": zero_side["landmarks"][:66].copy(),
+        "valid_mask": zero_side["valid_mask"][:66].copy(),
+        "frames": list(zero_side["frames"][:66]),
+        "times": list(zero_side["times"][:66]),
+    }
+    w0, _, align0, _ = synchronized_windows(
+        {"front": zero_front, "side": zero_side}, "step_straight_combo", "left", cfg
+    )
+    assert (
+        abs(
+            float(zero_front["times"][w0["front"][("stance", "start")][0]])
+            - float(zero_side["times"][w0["side"][("stance", "start")][0]])
+        )
+        <= 0.04
+    )
+    assert align0["phases"]["stance:start"]["reliable"]
+    assert not align0["phases"]["stance:end"]["reliable"]

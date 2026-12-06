@@ -528,24 +528,22 @@ def test_assembled_result_page_returns_to_preview_without_resetting_segment(root
 
 
 def test_result_panel_phase_filtering():
-    """验证阶段导航栏切换能够正确过滤左侧检查项列表。"""
+    """验证阶段与动作段导航栏切换能够正确过滤左侧检查项列表并在标题区分动作段。"""
     root = tk.Tk()
     root.withdraw()
     try:
         panel = FeedbackResultPanel(root)
         record = make_dummy_record()
         panel.set_record(record)
-
-        # 初始时为全部 (4项)
         assert len(panel.check_tree.get_children()) == 4
-
-        # 切换到 "start" (开始实战式: 1项)
+        assert "前手直拳" in panel.check_tree.item("chk:motion:front:guard_low", "values")[0]
         panel.select_phase("start")
-        children = panel.check_tree.get_children()
-        assert len(children) == 1
-        assert "chk:start:front:stance_elbow" in children
-
-        # 切换回全部
+        assert panel.check_tree.get_children() == ("chk:start:front:stance_elbow",)
+        panel.select_phase("front_straight")
+        assert panel.check_tree.get_children() == (
+            "chk:motion:front:guard_low",
+            "chk:finish:front:shoulder_level",
+        )
         panel.select_phase(None)
         assert len(panel.check_tree.get_children()) == 4
     finally:

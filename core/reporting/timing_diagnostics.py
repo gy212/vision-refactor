@@ -266,6 +266,10 @@ def _phase_times(phase_windows: Mapping[str, Any]) -> dict[tuple[str, str], list
     return phase_times
 
 
+# 动作段核心阶段：拳法为 motion/finish，低鞭腿另含 retract；排除前后缓冲 prepare/recovered（纯 prepare 段仍可回退）。
+_CORE_SEGMENT_PHASES = frozenset({"motion", "finish", "retract"})
+
+
 def build_phase_timeline(
     action: str,
     all_checks: list[NormalizedCheck],
@@ -285,10 +289,14 @@ def build_phase_timeline(
             stage_checks = [
                 c for c in all_checks if c.segment == seg and c.phase not in {"start", "end"}
             ]
-            times_list: list[float] = []
+            core_times: list[float] = []
+            fallback_times: list[float] = []
             for (segment, phase), stamps in phase_times.items():
                 if segment == seg and phase not in {"start", "end"}:
-                    times_list.extend(stamps)
+                    fallback_times.extend(stamps)
+                    if phase in _CORE_SEGMENT_PHASES:
+                        core_times.extend(stamps)
+            times_list = core_times or fallback_times
         else:
             stage_checks = [c for c in all_checks if c.segment == seg and c.phase == p_kind]
             times_list = phase_times.get((seg, p_kind), [])

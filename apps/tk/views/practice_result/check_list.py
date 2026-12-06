@@ -33,12 +33,18 @@ EXAM_STATUS_FILTERS = [
 ]
 
 
+def _matches_phase(check: NormalizedCheck, phase: str) -> bool:
+    if check.phase == phase:
+        return True
+    return check.segment == phase and check.phase not in {"start", "end"}
+
+
 def filter_checks(
     checks: list[NormalizedCheck], phase: str | None, status: str | None
 ) -> list[NormalizedCheck]:
-    """按阶段与状态筛选；"疑似问题"不含已撤销项，"已撤销"只看复核结论。"""
+    """按阶段或动作段与状态筛选；"疑似问题"不含已撤销项，"已撤销"只看复核结论。"""
     if phase:
-        checks = [c for c in checks if c.phase == phase]
+        checks = [c for c in checks if _matches_phase(c, phase)]
     status = status or "all"
     if status == "candidate":
         return [c for c in checks if c.status == "candidate" and c.review != "revoked"]
@@ -47,6 +53,20 @@ def filter_checks(
     if status in {"not_observed", "unable"}:
         return [c for c in checks if c.status == status]
     return checks
+
+
+def format_check_row_name(check: NormalizedCheck) -> str:
+    """格式化检查项行标题：存在有区分度的动作段名时补齐段名，区分组合动作中的同名项。"""
+    seg_label = check.segment_label.strip()
+    phase_label = check.phase_label.strip()
+    if (
+        seg_label
+        and check.segment != "stance"
+        and check.phase not in {"start", "end"}
+        and seg_label not in phase_label
+    ):
+        return f"[{seg_label} · {phase_label}] {check.name}"
+    return f"[{phase_label}] {check.name}"
 
 
 def initial_check_id(checks: list[NormalizedCheck], shown_ids: tuple[str, ...]) -> str | None:
@@ -164,7 +184,7 @@ class CheckList:
                 "end",
                 iid=check.id,
                 values=(
-                    f"[{check.phase_label}] {check.name}",
+                    format_check_row_name(check),
                     check.status_display,
                     check.review_display,
                 ),

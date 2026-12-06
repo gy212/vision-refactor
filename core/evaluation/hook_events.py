@@ -8,15 +8,18 @@ import numpy as np
 from core.evaluation.body_sides import sides_for_stance
 from core.evaluation.measures.arms import segment_lengths
 from core.evaluation.measures.motion import normalized_motion
-from core.evaluation.motion_events import EventPolicy, MotionEvent, excursion_events
+from core.evaluation.motion_events import (
+    MotionEvent,
+    leading_arc_mask,
+    leading_plateau_peak,
+)
 from core.evaluation.punch_events import (
-    PUNCH_ONSET_MAX_SECONDS,
     ArmMotionReference,
     PunchObservation,
     arm_motion_landmarks,
     arm_motion_reference,
-    reach_events,
-    settled_returns,
+    observe_projected_punch,
+    observe_side_punch,
 )
 from core.evaluation.rules.feedback_config import FeedbackConfig
 
@@ -25,7 +28,6 @@ HOOK_SIDE_REAR_REACH = 0.25
 HOOK_FRONT_FRONT_REACH = 0.20
 HOOK_FRONT_REAR_REACH = 0.25
 HOOK_RETURN_REACH = 0.10
-_HOOK_PEAK_LEADING_SECONDS = 0.25
 
 HookReference = ArmMotionReference
 hook_motion_landmarks = arm_motion_landmarks
@@ -45,21 +47,6 @@ def hook_reference(
     return arm_motion_reference(
         lm, mask, torso, baseline, role, stance, view, cfg, action_label="摆拳"
     )
-
-
-def _leading_arc_mask(
-    arc_all: np.ndarray,
-    values: np.ndarray,
-    thresh: float,
-    times: np.ndarray,
-) -> np.ndarray:
-    """返回首次到达峰值平台带后前沿区间内的布尔掩码，隔离长滞留尾端微抖。"""
-    plateau = arc_all[values >= thresh]
-    t_plateau = float(times[plateau[0]]) if plateau.size else float(times[arc_all[0]])
-    keep = times[arc_all] <= t_plateau + _HOOK_PEAK_LEADING_SECONDS + 1e-9
-    if not keep.any():
-        keep[0] = True
-    return keep
 
 
 def _refine_hook_peak(
@@ -96,8 +83,7 @@ def _refine_hook_peak(
             & (sh_width > 1e-4)
         )
         if not ok.any():
-            arc = arc_all[_leading_arc_mask(arc_all, signal[arc_all], plateau_thresh, times)]
-            fallback_peak = int(arc[int(np.argmax(signal[arc]))])
+            fallback_peak = leading_plateau_peak(signal, times, arc_all, base=base)
             return MotionEvent(event.start, fallback_peak, event.end, event.ending)
         cand_all = arc_all[ok]
         mid_x = 0.5 * (lm[cand_all, att_sh, 0] + lm[cand_all, opp_sh, 0])
@@ -106,15 +92,15 @@ def _refine_hook_peak(
         signed_cross = (lm[cand_all, wr, 0] - mid_x) * inward / cw
         max_cross = float(np.max(signed_cross))
         if max_cross > 0.0:
-            keep = _leading_arc_mask(cand_all, signed_cross, 0.85 * max_cross, times)
+            keep = leading_arc_mask(cand_all, signed_cross, 0.85 * max_cross, times)
         else:
             min_cross = float(np.min(signed_cross))
             cross_thresh = min_cross + 0.85 * (max_cross - min_cross)
-            keep = _leading_arc_mask(cand_all, signed_cross, cross_thresh, times)
+            keep = leading_arc_mask(cand_all, signed_cross, cross_thresh, times)
         cand = cand_all[keep]
         refined = int(cand[int(np.argmax(signed_cross[keep]))])
         return MotionEvent(event.start, refined, event.end, event.ending)
-    arc = arc_all[_leading_arc_mask(arc_all, signal[arc_all], plateau_thresh, times)]
+    arc = arc_all[leading_arc_mask(arc_all, signal[arc_all], plateau_thresh, times)]
     fallback_peak = int(arc[int(np.argmax(signal[arc]))])
     ok = mask[arc][:, (el, wr)].all(axis=1) & (torso[arc] > 1e-4)
     if not ok.any():
@@ -138,35 +124,23 @@ def _observe_front_hook(
     cfg: FeedbackConfig,
 ) -> PunchObservation:
     """正面摆拳往返与保持识别：排除向下放手并在有效弧段精修最内摆峰值。"""
-    visible = np.isfinite(relative[baseline]).all(axis=1)
-    displacement = relative - np.median(relative[baseline][visible], axis=0)
-    distance = np.linalg.norm(displacement, axis=1)
     rise = HOOK_FRONT_FRONT_REACH if role == "front" else HOOK_FRONT_REAR_REACH
-    events = excursion_events(
-        distance,
+    obs = observe_projected_punch(
+        relative,
         times,
         baseline,
+        stable,
+        role,
         cfg,
         rise=rise,
         fall=HOOK_RETURN_REACH,
-        policy=EventPolicy(
-            start_at_rest=True,
-            max_gap_seconds=0.25,
-            rearm_after_gap=True,
-            allow_held=True,
-            max_onset_seconds=PUNCH_ONSET_MAX_SECONDS,
-        ),
-        forward=np.abs(displacement[:, 0]),
-        downward=displacement[:, 1],
-    )
-    events = settled_returns(
-        events, distance, times, stable, cfg, rise=rise, fall=HOOK_RETURN_REACH
+        leading_peak_seconds=None,
     )
     refined = [
-        _refine_hook_peak(ev, distance, times, 0.0, lm, mask, torso, role, stance, "front")
-        for ev in events
+        _refine_hook_peak(ev, obs.reach, times, 0.0, lm, mask, torso, role, stance, "front")
+        for ev in obs.events
     ]
-    return PunchObservation(distance, 0.0, refined)
+    return PunchObservation(obs.reach, obs.baseline, refined, obs.reason)
 
 
 def observe_hook(
@@ -185,30 +159,28 @@ def observe_hook(
     reference = hook_reference(lm, mask, torso, baseline, role, stance, view, cfg)
     if reference.reason:
         return PunchObservation(np.full(len(times), np.nan), float("nan"), [], reference.reason)
-    relative = normalized_motion(lm, mask, torso, *reference.motion_landmarks)
     if view == "front":
+        relative = normalized_motion(lm, mask, torso, *reference.motion_landmarks)
         return _observe_front_hook(
             lm, mask, relative, torso, times, baseline, stable, role, stance, cfg
         )
-    reach = relative[:, 0] * reference.facing
-    if np.isnan(reach[baseline]).all():
-        return PunchObservation(reach, float("nan"), [])
-    initial = float(np.nanmedian(reach[baseline]))
-    rise = HOOK_SIDE_FRONT_REACH if role == "front" else HOOK_SIDE_REAR_REACH
-    events = reach_events(
-        reach,
-        relative[:, 1],
+    obs = observe_side_punch(
+        lm,
+        mask,
         times,
+        torso,
         baseline,
+        stable,
+        role,
+        stance,
         cfg,
-        rise=initial + rise,
-        fall=initial + HOOK_RETURN_REACH,
-    )
-    events = settled_returns(
-        events, reach, times, stable, cfg, rise=initial + rise, fall=initial + HOOK_RETURN_REACH
+        facing=reference.facing,
+        front_rise=HOOK_SIDE_FRONT_REACH,
+        rear_rise=HOOK_SIDE_REAR_REACH,
+        fall=HOOK_RETURN_REACH,
     )
     refined = [
-        _refine_hook_peak(ev, reach, times, initial, lm, mask, torso, role, stance, "side")
-        for ev in events
+        _refine_hook_peak(ev, obs.reach, times, obs.baseline, lm, mask, torso, role, stance, "side")
+        for ev in obs.events
     ]
-    return PunchObservation(reach, initial, refined)
+    return PunchObservation(obs.reach, obs.baseline, refined, obs.reason)

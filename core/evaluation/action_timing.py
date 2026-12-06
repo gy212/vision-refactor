@@ -8,6 +8,7 @@ from core.evaluation.action_catalog import (
     DERIVED_SEGMENTS,
     ActionDefinition,
     action_definition,
+    is_static_action,
 )
 from core.evaluation.action_events import motion_landmarks
 from core.evaluation.hook_events import hook_reference
@@ -206,6 +207,17 @@ def shared_timeline(
             views[source], action, stance, cfg, data, source, prepared[source]
         )
     data["timingSource"] = "own_view"
+    boundaries = data["eventDetails"]
+    start_before = data.get("stanceStartBefore")
+    source_windows = settled_stance_windows(
+        views[source],
+        dict(source_windows),
+        boundaries,
+        cfg,
+        stable=prepared[source].stable,
+        start_before=start_before,
+        split_zero_event_stance=not is_static_action(action),
+    )
     windows, diagnostics, sources = {}, {}, {}
     for view, series in views.items():
         windows[view] = (
@@ -223,16 +235,6 @@ def shared_timeline(
         missing = set(source_windows) - set(windows[view])
         if missing:
             diagnostics[view]["reason"] = "本机位录像未覆盖共享阶段的完整时间范围"
-        boundaries = data["eventDetails"]
-        start_before = data.get("stanceStartBefore")
-        windows[view] = settled_stance_windows(
-            series,
-            dict(windows[view]),
-            boundaries,
-            cfg,
-            stable=prepared[view].stable,
-            start_before=start_before,
-        )
     correspondence = phase_correspondence(
         views, windows, source, source_windows, data["phaseInstances"]
     )

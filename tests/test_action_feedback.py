@@ -840,7 +840,7 @@ def test_real_tk_evidence_frames_and_model_choice(tmp_path, monkeypatch):
             for w in root.winfo_children()
             if isinstance(w, tk.Toplevel) and w.title().startswith("证据帧")
         )
-        assert len(window._photos) == 6
+        assert len(window._photos) == 2
         captured = []
         monkeypatch.setattr(
             panel,

@@ -6,15 +6,17 @@
 
 from __future__ import annotations
 
-from core.evaluation.action_catalog import action_segments, motion_segments
+from core.evaluation.action_catalog import action_segments, is_static_action, motion_segments
 from core.evaluation.action_events import action_events
 from core.evaluation.event_phases import (
     combo_transition_windows,
+    combo_unpaired_event_ids,
+    filter_combo_events,
     final_stance_window,
     observed_phase_windows,
 )
 from core.evaluation.motion_input import MotionInput, prepare_motion_input
-from core.evaluation.stance_windows import select_settled_window
+from core.evaluation.stance_windows import select_settled_window, zero_event_stance_windows
 
 
 def phase_windows(
@@ -34,6 +36,8 @@ def phase_windows(
         eventDetails=[],
         phaseInstances=[],
         comboPairs=[],
+        unpairedEventIds=[],
+        discardedOverlapEventIds=[],
     )
     lm, mask = series["landmarks"], series["valid_mask"]
     prepared = prepared or prepare_motion_input(series, cfg)
@@ -41,22 +45,26 @@ def phase_windows(
     if not stable:
         return {}
     baseline = stable[0]
-    settled = select_settled_window(stable)
-    assert settled is not None
     diagnostics["reason"] = "未检测到完整离开并回收的动作"
-    windows = {("stance", "start"): settled, ("stance", "end"): settled}
+    windows = zero_event_stance_windows(stable, split=not is_static_action(action))
     all_segments = action_segments(action)
     segments = list(motion_segments(action))
     observed = action_events(
         lm, mask, times, torso, baseline, tuple(segments), stance, cfg, stable, diagnostics, view
     )
+    is_combo = "combo_transition" in all_segments and len(segments) >= 2
+    if is_combo:
+        observed = filter_combo_events(
+            observed, baseline, times, segments[0], segments[1], diagnostics
+        )
     windows.update(observed_phase_windows(observed, times, stable, cfg, diagnostics))
-    if "combo_transition" in all_segments and len(segments) >= 2:
+    if is_combo:
         windows.update(
             combo_transition_windows(
                 observed, baseline, times, segments[0], segments[1], cfg, diagnostics
             )
         )
+        diagnostics["unpairedEventIds"] = combo_unpaired_event_ids(diagnostics, segments[1])
     if not observed:
         return windows
     first_start = min(ev.motion.start for ev in observed)

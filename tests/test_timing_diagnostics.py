@@ -257,3 +257,102 @@ def test_phase_windows_from_shared_record_merges_phases_and_real_judge_views():
     assert any(item["segment"] == "stance" for item in merged["side"])
     assert any(item["segment"] == "front_straight" for item in merged["side"])
     assert build_phase_timeline("front_straight", [], merged)[0].time_range_text == "0.00s ～ 0.35s"
+
+
+def test_build_phase_timeline_prefers_core_phases_and_falls_back_to_prepare():
+    from core.reporting.timing_diagnostics import build_phase_timeline
+
+    # 组合拳中 prepare/recovered 常与相邻出拳重叠；动作段优先用 motion/finish 计算起止，避免虚假重叠。
+    windows = {
+        "side": [
+            {"segment": "stance", "phase": "start", "ranges": [[1.0, 2.0]]},
+            {"segment": "front_straight", "phase": "motion", "ranges": [[4.13, 4.97]]},
+            {"segment": "front_straight", "phase": "finish", "ranges": [[4.50, 4.70]]},
+            {"segment": "front_straight", "phase": "recovered", "ranges": [[4.97, 5.60]]},
+            {"segment": "rear_straight", "phase": "prepare", "ranges": [[4.57, 4.97]]},
+            {"segment": "rear_straight", "phase": "motion", "ranges": [[4.97, 6.17]]},
+            {"segment": "rear_straight", "phase": "finish", "ranges": [[5.50, 5.70]]},
+            {"segment": "stance", "phase": "end", "ranges": [[7.0, 8.0]]},
+        ]
+    }
+    combo_phases = build_phase_timeline("step_straight_combo", [], windows)
+    by_seg = {item.segment: item for item in combo_phases}
+    assert by_seg["front_straight"].time_range_text == "4.13s ～ 4.97s"
+    assert by_seg["rear_straight"].time_range_text == "4.97s ～ 6.17s"
+    assert by_seg["front_straight"].end_seconds <= by_seg["rear_straight"].start_seconds
+
+    # 仅含 prepare 的动作段（如上步前低鞭腿的后脚垫步）回退使用非核心阶段时间。
+    kick_windows = {
+        "side": [
+            {"segment": "stance", "phase": "start", "ranges": [[0.5, 1.0]]},
+            {"segment": "pad_step", "phase": "prepare", "ranges": [[1.10, 1.45]]},
+            {"segment": "front_low_kick", "phase": "motion", "ranges": [[1.45, 2.10]]},
+            {"segment": "front_low_kick", "phase": "finish", "ranges": [[1.70, 1.90]]},
+            {"segment": "stance", "phase": "end", "ranges": [[2.5, 3.0]]},
+        ]
+    }
+    kick_phases = build_phase_timeline("step_front_low_kick", [], kick_windows)
+    kick_by_seg = {item.segment: item for item in kick_phases}
+    assert kick_by_seg["pad_step"].time_range_text == "1.10s ～ 1.45s"
+    assert kick_by_seg["front_low_kick"].time_range_text == "1.45s ～ 2.10s"
+
+
+@pytest.mark.parametrize(
+    ("action", "kick_seg", "has_pad_step"),
+    [
+        ("rear_low_kick", "rear_low_kick", False),
+        ("front_low_kick", "front_low_kick", False),
+        ("step_front_low_kick", "front_low_kick", True),
+    ],
+)
+def test_build_phase_timeline_includes_kick_retract_and_excludes_buffers(
+    action: str, kick_seg: str, has_pad_step: bool
+):
+    from core.reporting.timing_diagnostics import (
+        build_phase_timeline,
+        phase_windows_from_shared_record,
+    )
+
+    side_entries = [
+        {"segment": "stance", "phase": "start", "ranges": [[0.20, 0.60]]},
+        {"segment": kick_seg, "phase": "prepare", "ranges": [[0.70, 1.00]]},
+        {"segment": kick_seg, "phase": "motion", "ranges": [[1.00, 1.40]]},
+        {"segment": kick_seg, "phase": "finish", "ranges": [[1.34, 1.46]]},
+        {"segment": kick_seg, "phase": "retract", "ranges": [[1.40, 1.85]]},
+        {"segment": kick_seg, "phase": "recovered", "ranges": [[1.85, 2.20]]},
+        {"segment": "stance", "phase": "end", "ranges": [[2.30, 2.80]]},
+    ]
+    if has_pad_step:
+        side_entries.append({"segment": "pad_step", "phase": "prepare", "ranges": [[0.65, 1.00]]})
+
+    by_seg = {
+        item.segment: item for item in build_phase_timeline(action, [], {"side": side_entries})
+    }
+    kick_item = by_seg[kick_seg]
+    assert kick_item.time_range_text == "1.00s ～ 1.85s"
+    assert kick_item.start_seconds == 1.00
+    assert kick_item.end_seconds == 1.85
+    if has_pad_step:
+        assert by_seg["pad_step"].time_range_text == "0.65s ～ 1.00s"
+
+    # sharedActionRecord(phaseInstances) 转换到考试/复盘时间线时同样完整覆盖 retract
+    shared_windows = phase_windows_from_shared_record(
+        {
+            "timingSource": "side",
+            "phases": {
+                "stance:start": {"ranges": {"side": [[0.20, 0.60]]}},
+                "stance:end": {"ranges": {"side": [[2.30, 2.80]]}},
+            },
+            "phaseInstances": [
+                {"segment": entry["segment"], "phase": entry["phase"], "start": r[0], "end": r[1]}
+                for entry in side_entries
+                if entry["segment"] != "stance"
+                for r in entry["ranges"]
+            ],
+        }
+    )
+    shared_by_seg = {
+        item.segment: item for item in build_phase_timeline(action, [], shared_windows)
+    }
+    assert shared_by_seg[kick_seg].time_range_text == "1.00s ～ 1.85s"
+    assert shared_by_seg[kick_seg].end_seconds == 1.85
