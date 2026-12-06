@@ -160,16 +160,14 @@ def hook_bend_side_limit(
     if off_val is None:
         return "", target
     side_txt = "手腕在肘后" if off_val < 0.0 else "手腕在肘前"
-    if target.startswith(side_txt):
-        return side_txt, target.removeprefix(side_txt).strip()
     if "、" in target:
         p0, p1 = target.split("、", 1)
-        limit = (
-            f"{p0.removeprefix('手腕在肘后').strip()} 倍大臂"
-            if off_val < 0.0
-            else p1.removeprefix("在肘前").strip()
-        )
-        return side_txt, limit
+        if off_val < 0.0:
+            limit = p0.removeprefix("手腕在肘后").strip()
+            return side_txt, limit if limit.endswith("倍大臂") else f"{limit} 倍大臂"
+        return side_txt, p1.removeprefix("在肘前").strip()
+    if target.startswith(side_txt):
+        return side_txt, target.removeprefix(side_txt).strip()
     single = metric_target_text("侧面小臂与大臂投影比", params, wrist_offset=off_val)
     return side_txt, single.removeprefix(side_txt).strip()
 
@@ -364,6 +362,57 @@ def verdict_for_peak_reach(
     return val, lbl, False
 
 
+def peak_violating_fallback(
+    kind: str,
+    arr: np.ndarray,
+    obs_mask: np.ndarray,
+    bad: np.ndarray,
+    m_bad: np.ndarray | None = None,
+) -> tuple[float, str, bool]:
+    """从违规子集计算峰值可达类规则的保底极值、标签与超标标记，防止违规却输出达标峰值。"""
+    is_max = kind == "max"
+    viol_mask = obs_mask & bad
+    if not viol_mask.any() and m_bad is not None:
+        viol_mask = obs_mask & m_bad
+    if viol_mask.any():
+        val = float(np.min(arr[viol_mask]) if is_max else np.max(arr[viol_mask]))
+        return val, "最低收窄至" if is_max else "最高仅", True
+    val = float(np.min(arr[obs_mask]) if is_max else np.max(arr[obs_mask]))
+    return val, "峰值", False
+
+
+def ungrouped_peak_verdict(
+    kind: str,
+    arr: np.ndarray,
+    obs_mask: np.ndarray,
+    bad: np.ndarray,
+    indices: np.ndarray | None,
+    *,
+    issue: bool,
+    split_contiguous: bool,
+) -> tuple[float, str, bool]:
+    """计算无显式动作次分组时峰值可达类规则的判定值、标签与超标标记。"""
+    is_max = kind == "max"
+    if not issue:
+        val = float(np.min(arr[obs_mask]) if is_max else np.max(arr[obs_mask]))
+        return val, "峰值", False
+    if split_contiguous and indices is not None and len(indices) == len(arr):
+        boundaries = np.flatnonzero(np.diff(indices) > 1) + 1
+        failing_peaks: list[float] = []
+        for run in np.split(np.arange(len(indices)), boundaries):
+            run_mask = np.zeros(len(indices), dtype=bool)
+            run_mask[run] = True
+            run_obs = obs_mask & run_mask
+            if run_obs.any() and bool(bad[run_obs].all()):
+                failing_peaks.append(
+                    float(np.min(arr[run_obs]) if is_max else np.max(arr[run_obs]))
+                )
+        if failing_peaks:
+            val = max(failing_peaks) if is_max else min(failing_peaks)
+            return val, "最低收窄至" if is_max else "最高仅", True
+    return peak_violating_fallback(kind, arr, obs_mask, bad)
+
+
 def compute_metric_verdict(
     name: str,
     arr: np.ndarray,
@@ -376,14 +425,24 @@ def compute_metric_verdict(
     is_peak_reach: bool,
     issue: bool,
     rep_records: list[tuple[bool, float, bool]],
+    indices: np.ndarray | None = None,
+    ungrouped_contiguous_peak: bool = False,
 ) -> tuple[float, str, bool]:
     """按指标规格与规则聚合口径计算单指标的核心判定值、标签及超标状态。"""
     kind = metric_bound_kind(name)
     if kind == "hook_offset":
         val, lbl = hook_offset_summary(arr, obs_mask, bad, details, params, issue)
         return val, lbl, False
+    if is_peak_reach and ungrouped_contiguous_peak:
+        return ungrouped_peak_verdict(
+            kind, arr, obs_mask, bad, indices, issue=issue, split_contiguous=True
+        )
     if is_peak_reach and rep_records:
         return verdict_for_peak_reach(kind, issue, rep_records)
+    if is_peak_reach:
+        return ungrouped_peak_verdict(
+            kind, arr, obs_mask, bad, indices, issue=issue, split_contiguous=False
+        )
     if agg.per_instance and rep_records:
         pool = ([r for r in rep_records if not r[0]] if issue else rep_records) or rep_records
         val = min(r[1] for r in pool) if kind in {"min", "gt"} else max(r[1] for r in pool)

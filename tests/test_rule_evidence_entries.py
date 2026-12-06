@@ -11,6 +11,7 @@ from core.evaluation import FeedbackConfig, compare_dual_streams, evaluate_serie
 from core.evaluation.body_sides import sides_for_stance
 from core.evaluation.rule_checks import judge_view, judge_views
 from core.evaluation.rules.engine import evaluate_rules
+from core.evaluation.rules.rule_targets import hook_bend_side_limit
 from core.evaluation.rules.spec import RuleContext
 from core.evaluation.rules.verdict_summary import summarize_check_verdict
 from core.evaluation.scoring.exam_deductions import fuse_exam_view_checks
@@ -435,3 +436,123 @@ def test_missing_phase_coverage_sanitizes_verdict_fields_and_instances():
     ms = out_s.measurements[0]
     assert ms["verdictValue"] is None and ms["verdictLabel"] == "" and ms["exceeded"] is None
     assert ms["median"] is not None and ms["targetText"]
+
+
+def test_hook_bend_side_limit_strips_front_limit_when_behind_elbow():
+    """腕在肘后时摆拳弯臂上限只保留肘后红线，不得泄漏在肘前数值。"""
+    cfg = FeedbackConfig()
+    dual = "手腕在肘后 ≤ 0.50、在肘前 ≤ 0.70 倍大臂"
+    assert hook_bend_side_limit(-0.30, dual, cfg) == ("手腕在肘后", "≤ 0.50 倍大臂")
+    assert hook_bend_side_limit(0.20, dual, cfg) == ("手腕在肘前", "≤ 0.70 倍大臂")
+    assert hook_bend_side_limit(0.0, dual, cfg) == ("手腕在肘前", "≤ 0.70 倍大臂")
+    assert hook_bend_side_limit(-0.30, "手腕在肘后 ≤ 0.50 倍大臂", cfg) == (
+        "手腕在肘后",
+        "≤ 0.50 倍大臂",
+    )
+    assert hook_bend_side_limit(None, dual, cfg) == ("", dual)
+
+    custom_cfg = FeedbackConfig(hook_bend_tight_ratio=0.42)
+    assert hook_bend_side_limit(-0.30, "手腕在肘后 ≤ 0.42、在肘前 ≤ 0.70 倍大臂", custom_cfg) == (
+        "手腕在肘后",
+        "≤ 0.42 倍大臂",
+    )
+    assert hook_bend_side_limit(-0.30, "", custom_cfg) == ("手腕在肘后", "≤ 0.42 倍大臂")
+
+
+@pytest.mark.parametrize(
+    ("reps", "el_amp", "wr_amp", "practice_status", "exam_status"),
+    [
+        (1, 0.26, 0.06, "candidate", "violation"),
+        (1, 0.24, 0.12, "not_observed", "pass"),
+        (2, 0.24, 0.12, "not_observed", "pass"),
+    ],
+)
+def test_hook_arm_bend_behind_elbow_e2e_reason_excludes_front_limit(
+    reps, el_amp, wr_amp, practice_status, exam_status
+):
+    """腕在肘后的单窗违规、单窗通过与多轮全过均只输出肘后要求，不混入在肘前上限。"""
+    cfg = FeedbackConfig()
+    views = _make_step_hook_views(stance="left", reps=reps)
+    _, f_el, f_wr, *_ = sides_for_stance("front", "left")
+    lm_s = views["side"]["landmarks"]
+    times = np.asarray(views["side"]["times"])
+    for k in range(reps):
+        f_start = 1.2 + 2.2 * k
+        f_end = f_start + 0.32
+        for i in np.flatnonzero((times >= f_start) & (times <= f_end)):
+            u = np.sin(np.pi * (times[i] - f_start) / (f_end - f_start))
+            lm_s[i, f_el, :2] = (0.56 + el_amp * u, 0.26)
+            lm_s[i, f_wr, :2] = (0.58 + wr_amp * u, 0.25)
+
+    cid = "front_hook:finish:front:hook_arm_bend"
+    practice = evaluate_series("step_hook_combo", "left", deepcopy(views), cfg)
+    p_chk = next(c for c in practice["checks"] if c["id"] == cid)
+    assert p_chk["status"] == practice_status
+    assert "手腕在肘后，要求 ≤ 0.50 倍大臂" in p_chk["reason"]
+    assert "在肘前" not in p_chk["reason"]
+
+    fused = fuse_exam_view_checks(
+        judge_views(deepcopy(views), "step_hook_combo", "left", cfg), "step_hook_combo", "left", cfg
+    )
+    e_chk = next(c for c in fused if c["check_id"] == cid)
+    assert e_chk["machine_status"] == exam_status
+    assert "手腕在肘后，要求 ≤ 0.50 倍大臂" in e_chk["reason"]
+    assert "在肘前" not in e_chk["reason"]
+
+
+def test_arm_swing_multi_rep_mixed_failure_keeps_non_simultaneous_rep():
+    """多次甩臂混合失败（单指标超标+异帧未同时达标）须在 L3 结论中同时保留两类失败轮次。"""
+    cfg = FeedbackConfig()
+    f_sh, f_el, f_wr, *_ = sides_for_stance("front", "left")
+    lm = np.repeat(stance_pose("left", "front")[None], 8, axis=0)
+    # Rep 1：drop = 0.25（超标），elbow = 180°（达标）
+    lm[:4, f_sh, :2] = (0.55, 0.25)
+    lm[:4, f_el, :2] = (0.65, 0.2875)
+    lm[:4, f_wr, :2] = (0.75, 0.325)
+    # Rep 2：前两帧 drop = 0.55 / elbow = 90°，后两帧 drop = 0.25 / elbow = 180°（未同帧达标）
+    lm[4:6, f_sh, :2] = (0.55, 0.25)
+    lm[4:6, f_el, :2] = (0.55, 0.415)
+    lm[4:6, f_wr, :2] = (0.715, 0.415)
+    lm[6:8, f_sh, :2] = (0.55, 0.25)
+    lm[6:8, f_el, :2] = (0.65, 0.2875)
+    lm[6:8, f_wr, :2] = (0.75, 0.325)
+
+    scope = "front_low_kick:finish"
+    ctx = RuleContext(
+        view="front",
+        action="front_low_kick",
+        stance="left",
+        phase_windows={scope: np.arange(8)},
+        phase_instances={scope: ((1, np.arange(4)), (2, np.arange(4, 8)))},
+        baseline=np.arange(4),
+        params=cfg,
+    )
+    out = next(
+        o
+        for o in evaluate_rules(
+            lm, np.ones((8, 33), bool), rule_profile("front_low_kick", "left", cfg), context=ctx
+        )
+        if o.spec.code == "front_low_kick:finish:front:arm_swing"
+    )
+    assert out.state == "violation"
+    assert [inst["passed"] for inst in out.instances] == [False, False]
+    assert out.instances[0]["values"][0]["exceeded"] is True
+    assert all(v["exceeded"] is False for v in out.instances[1]["values"])
+    reason = _verdict_reason(out, "front")
+    assert "第 1 次" in reason and "0.25" in reason
+    assert "第 2 次未在同一帧同时达标" in reason
+
+    # 全部轮次均为异帧未同时达标时，保持完整双指标说明不变。
+    lm_all_split = np.concatenate([lm[4:8], lm[4:8]], axis=0)
+    out_split = next(
+        o
+        for o in evaluate_rules(
+            lm_all_split,
+            np.ones((8, 33), bool),
+            rule_profile("front_low_kick", "left", cfg),
+            context=ctx,
+        )
+        if o.spec.code == "front_low_kick:finish:front:arm_swing"
+    )
+    split_reason = _verdict_reason(out_split, "front")
+    assert "第 1、2 次未在同一帧同时达标（" in split_reason

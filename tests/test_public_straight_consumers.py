@@ -11,12 +11,18 @@ from core.evaluation import (
     FeedbackConfig,
     compare_dual_streams,
     evaluate_series,
+    rule_profile,
 )
+from core.evaluation.body_sides import sides_for_stance
 from core.evaluation.rule_checks import judge_views
+from core.evaluation.rules.engine import evaluate_rules
+from core.evaluation.rules.spec import PhaseVerdict, RuleContext, RuleSpec
+from core.evaluation.rules.verdict_summary import build_verdict_metadata, summarize_check_verdict
 from core.evaluation.scoring.exam_deductions import fuse_exam_view_checks
 from core.evaluation.scoring.exam_pool import rule_reports
 from core.foundation.jsonable import to_jsonable
 from tests import golden_harness as H
+from tests.test_hook_and_step_rules import stance_pose
 from tests.test_shared_motion_timing import _single_punch
 from tests.test_step_straight_combo import _series
 
@@ -197,3 +203,113 @@ def test_l3_l4_metadata_and_factual_reason_in_practice_and_exam(angle, status):
     e_chk = next(c for c in fused_exam if c["check_id"] == check_id)
     assert "出拳手肘夹角" in e_chk["reason"] and "168°" in e_chk["reason"]
     assert "正侧加权融合判定" not in e_chk["reason"]
+
+
+def test_elbow_extension_without_phase_instances_non_contiguous_runs():
+    """无 phase_instances 且索引不连续时，直拳伸肘须按连续段汇总违规峰值且不伪造 repetition。"""
+    cfg = FeedbackConfig()
+    sh, el, wr, *_ = sides_for_stance("front", "left")
+
+    def _run_punch(n_frames: int, run_specs: list[tuple[range, float]], indices: np.ndarray):
+        lm = np.repeat(stance_pose("left", "side")[None], n_frames, axis=0)
+        lm[:, sh, :2] = (0.45, 0.35)
+        lm[:, el, :2] = (0.65, 0.35)
+        for frame_rng, angle_deg in run_specs:
+            rad = np.deg2rad(180.0 - angle_deg)
+            lm[list(frame_rng), wr, :2] = (
+                0.65 + 0.15 * np.cos(rad),
+                0.35 + 0.15 * np.sin(rad),
+            )
+        ctx = RuleContext(
+            view="side",
+            action="front_straight",
+            stance="left",
+            phase_windows={"front_straight:finish": indices},
+            baseline=np.arange(4),
+            params=cfg,
+        )
+        return next(
+            o
+            for o in evaluate_rules(
+                lm,
+                np.ones((n_frames, 33), bool),
+                rule_profile("front_straight", "left", cfg),
+                context=ctx,
+            )
+            if o.spec.code == "front_straight:finish:front:punch_extension"
+        )
+
+    out_viol = _run_punch(16, [(range(2, 7), 180.0), (range(10, 15), 120.0)], np.r_[2:7, 10:15])
+    assert out_viol.state == "violation"
+    assert out_viol.instances == ()
+    val_v = out_viol.measurements[0]
+    assert val_v["verdictValue"] == pytest.approx(120.0, abs=0.5)
+    assert val_v["verdictLabel"] == "最高仅"
+    assert val_v["exceeded"] is True
+    reason_v = summarize_check_verdict(
+        status=out_viol.state,
+        measurements=[
+            {
+                "view": "side",
+                "violationRatio": out_viol.violation_ratio,
+                "values": out_viol.measurements,
+                "instances": out_viol.instances,
+                "verdictMode": out_viol.verdict_mode,
+            }
+        ],
+    )
+    assert "120.0°" in reason_v and "最高仅" in reason_v and "180.0°" not in reason_v
+
+    # 多段均不合格时取最差不合格连续段峰值；不足违规门槛通过时取全窗峰值。
+    out_multi = _run_punch(
+        24,
+        [(range(2, 7), 180.0), (range(10, 15), 140.0), (range(18, 23), 120.0)],
+        np.r_[2:7, 10:15, 18:23],
+    )
+    assert out_multi.state == "violation"
+    assert out_multi.instances == ()
+    assert out_multi.measurements[0]["verdictValue"] == pytest.approx(120.0, abs=0.5)
+    assert out_multi.measurements[0]["verdictLabel"] == "最高仅"
+    assert out_multi.measurements[0]["exceeded"] is True
+
+    out_pass = _run_punch(18, [(range(2, 10), 180.0), (range(14, 16), 120.0)], np.r_[2:10, 14:16])
+    assert out_pass.state == "pass"
+    assert out_pass.instances == ()
+    assert out_pass.measurements[0]["verdictValue"] == pytest.approx(180.0, abs=0.5)
+    assert out_pass.measurements[0]["verdictLabel"] == "峰值"
+    assert out_pass.measurements[0]["exceeded"] is False
+
+
+def test_single_metric_peak_reach_violation_fallback_never_reports_passing_peak():
+    """单一峰值可达规则在未命中失败轮次时仍须回退到违规子集峰值，禁止返回达标峰值。"""
+    spec = RuleSpec(
+        code="front_straight:finish:front:punch_extension",
+        title="直拳伸肘",
+        check=lambda lm, m, b, bm, c: (np.zeros(len(lm), bool), np.ones(len(lm), bool), {}),
+        required=(11, 13, 15),
+        view="side",
+        scope="front_straight:finish",
+        aggregation=PhaseVerdict(3, 0.6, 0.3, absence=True),
+    )
+    indices = np.arange(4)
+    valid = np.ones(4, bool)
+    bad = np.array([False, True, True, True])
+    arr = np.array([180.0, 118.0, 122.0, 115.0])
+    ctx = RuleContext(view="side", action="front_straight", stance="left")
+    summaries, instances = build_verdict_metadata(
+        spec,
+        ctx,
+        indices,
+        valid,
+        bad,
+        valid,
+        {"出拳手肘夹角": (arr, "度")},
+        [(None, np.ones(4, bool))],
+        (),
+        issue=True,
+        unable=False,
+    )
+    assert instances == ()
+    assert summaries[0]["verdictValue"] == pytest.approx(122.0)
+    assert summaries[0]["verdictLabel"] == "最高仅"
+    assert summaries[0]["exceeded"] is True

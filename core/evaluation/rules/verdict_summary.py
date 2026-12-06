@@ -171,6 +171,31 @@ def _compute_instance_entries(
     return entries, by_metric
 
 
+def _apply_exceeded_fallback(
+    env: _EvalEnv,
+    summaries: list[dict[str, Any]],
+    active_idx: Sequence[int],
+    raw_masks: Sequence[np.ndarray],
+) -> None:
+    for i in active_idx:
+        name = summaries[i]["name"]
+        arr = np.asarray(env.details[name][0], dtype=float)
+        obs_mask = raw_masks[i]
+        m_bad = rt.metric_bad_mask(name, arr, env.params, env.details)
+        if env.is_peak_reach:
+            val, lbl, exc = rt.peak_violating_fallback(
+                rt.metric_bound_kind(name), arr, obs_mask, env.bad, m_bad
+            )
+            summaries[i]["verdictValue"], summaries[i]["verdictLabel"] = val, lbl
+            summaries[i]["exceeded"] = exc
+            continue
+        is_bad = bool(m_bad[obs_mask].any()) if m_bad is not None else True
+        summaries[i]["exceeded"] = is_bad
+        if is_bad and m_bad is not None and not env.agg.per_instance:
+            val, lbl = rt.violating_subset_summary(name, arr, obs_mask, m_bad, env.params)
+            summaries[i]["verdictValue"], summaries[i]["verdictLabel"] = val, lbl
+
+
 def build_verdict_metadata(
     spec: RuleSpec,
     ctx: RuleContext,
@@ -192,9 +217,11 @@ def build_verdict_metadata(
         spec, effective_rule_params(spec, ctx), agg, is_peak_reach, valid, bad, eval_mask, details
     )
     rep_pos = _representative_local_pos(indices, evidence)
+    has_explicit_reps = any(rep_id is not None for rep_id, _ in groups)
+    ungrouped_contiguous_peak = spec.strategy == "elbow_extension_at_peak" and not has_explicit_reps
     rep_entries: list[dict[str, Any]] = []
     rep_by_metric: dict[str, list[tuple[bool, float, bool]]] = {name: [] for name in details}
-    if not unable:
+    if not unable and not ungrouped_contiguous_peak:
         rep_entries, rep_by_metric = _compute_instance_entries(
             env, resolve_window_times(indices, ctx), groups
         )
@@ -224,6 +251,8 @@ def build_verdict_metadata(
                 is_peak_reach=is_peak_reach,
                 issue=issue,
                 rep_records=rep_by_metric.get(name, []),
+                indices=indices,
+                ungrouped_contiguous_peak=ungrouped_contiguous_peak,
             )
             if rt.metric_bound_kind(name) != "hook_offset":
                 active_idx.append(len(summaries))
@@ -245,18 +274,13 @@ def build_verdict_metadata(
 
     need_exc_fb = not unable and issue and active_idx and not (is_peak_reach and len(details) > 1)
     if need_exc_fb and not any(summaries[i]["exceeded"] for i in active_idx):
-        for i in active_idx:
-            name = summaries[i]["name"]
-            arr = np.asarray(details[name][0], dtype=float)
-            obs_mask = raw_masks[i]
-            m_bad = rt.metric_bad_mask(name, arr, env.params, env.details)
-            is_bad = bool(m_bad[obs_mask].any()) if m_bad is not None else True
-            summaries[i]["exceeded"] = is_bad
-            if is_bad and m_bad is not None and not agg.per_instance and not is_peak_reach:
-                val, lbl = rt.violating_subset_summary(name, arr, obs_mask, m_bad, env.params)
-                summaries[i]["verdictValue"], summaries[i]["verdictLabel"] = val, lbl
+        _apply_exceeded_fallback(env, summaries, active_idx, raw_masks)
 
-    emit_instances = not unable and (agg.per_instance or env.is_peak_reach or len(groups) > 1)
+    emit_instances = (
+        not unable
+        and has_explicit_reps
+        and (agg.per_instance or env.is_peak_reach or len(groups) > 1)
+    )
     return tuple(summaries), tuple(rep_entries) if emit_instances else ()
 
 
@@ -446,6 +470,16 @@ def _format_failed_instances(
                 + (f"，要求 {target}" if target else "")
                 + "）"
             )
+    non_simul_reps = [
+        inst["repetition"]
+        for inst in failed
+        if inst.get("repetition") is not None
+        and not any(sub.get("exceeded") is True for sub in inst.get("values") or ())
+    ]
+    if non_simul_reps and parts:
+        parts.append("第 " + "、".join(str(r) for r in non_simul_reps) + " 次未在同一帧同时达标")
+    if not parts and non_simul_reps:
+        return _format_non_simultaneous_reason(values, instances=instances, failed=failed)
     return "；".join(parts)
 
 
