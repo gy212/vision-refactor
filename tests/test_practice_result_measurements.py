@@ -22,8 +22,6 @@ from core.reporting import (
     render_report_text,
 )
 from tests.tk_headless_doubles import (
-    FakeVar,
-    HeadlessTclError,
     active_tcl_error,
     headless_tk_modules,
     make_fake_tk,
@@ -139,12 +137,12 @@ class _PackedWidget:
 
 @contextmanager
 def _headless_view_modules(monkeypatch: pytest.MonkeyPatch, *names: str):
-    """在无 tkinter 或有 tkinter 环境下统一加载目标 Tk 视图模块并返回包级代理根。"""
+    """在无 tkinter 或有 tkinter 环境下统一隔离并加载目标 Tk 视图模块，返回包级代理根。"""
 
     def _kind(cls_name: str):
         return type(f"_Fake{cls_name}", (_PackedWidget,), {})
 
-    tk_mod = make_fake_tk(active_tcl_error() if "tkinter" in sys.modules else HeadlessTclError)
+    tk_mod = make_fake_tk(active_tcl_error())
     tk_mod.Misc = _PackedWidget
     for attr in (
         "Tk",
@@ -162,28 +160,17 @@ def _headless_view_modules(monkeypatch: pytest.MonkeyPatch, *names: str):
         setattr(tk_mod.ttk, attr, _kind(attr))
 
     with restore_imported_modules(), monkeypatch.context() as mp:
-        try:
-            import tkinter as real_tk
-        except ImportError:
-            real_tk = None
-        if real_tk is None:
-            mp.setitem(sys.modules, "tkinter", tk_mod)
-            mp.setitem(sys.modules, "tkinter.ttk", tk_mod.ttk)
-            mp.setitem(sys.modules, "tkinter.filedialog", tk_mod.filedialog)
-            mp.setitem(sys.modules, "tkinter.messagebox", tk_mod.messagebox)
+        for key in list(sys.modules):
+            if key == "apps.tk.views" or key.startswith("apps.tk.views."):
+                mp.delitem(sys.modules, key, raising=False)
+        apps_tk_pkg = sys.modules.get("apps.tk")
+        if apps_tk_pkg is not None and hasattr(apps_tk_pkg, "views"):
+            mp.delattr(apps_tk_pkg, "views")
+        mp.setitem(sys.modules, "tkinter", tk_mod)
+        mp.setitem(sys.modules, "tkinter.ttk", tk_mod.ttk)
+        mp.setitem(sys.modules, "tkinter.filedialog", tk_mod.filedialog)
+        mp.setitem(sys.modules, "tkinter.messagebox", tk_mod.messagebox)
         mods = [importlib.import_module(name) for name in names]
-        for mod in mods:
-            for attr, val in (
-                ("tk", tk_mod),
-                ("ttk", tk_mod.ttk),
-                ("messagebox", tk_mod.messagebox),
-                ("StringVar", FakeVar),
-                ("Text", tk_mod.Text),
-                ("Canvas", tk_mod.Canvas),
-                ("Toplevel", tk_mod.Toplevel),
-            ):
-                if hasattr(mod, attr):
-                    mp.setattr(mod, attr, val)
         yield tuple(mods), _PackedWidget()
 
 
