@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Collection, Mapping
+from collections.abc import Collection
 from typing import Any
 
 from core.evaluation.action_catalog import (
@@ -18,7 +18,22 @@ from core.evaluation.body_sides import side_label
 from core.evaluation.rules.feedback_config import (
     FeedbackConfig,
     default_front_weights,
+    diff_rule_thresholds,
+    feedback_config_path,
     load_feedback_config,
+    reset_rule_threshold_overrides,
+    save_rule_threshold_overrides,
+)
+from core.evaluation.rules.threshold_catalog import (
+    RULE_THRESHOLD_DEFAULTS,
+    RULE_THRESHOLD_SPECS,
+    ThresholdSpec,
+    customized_rule_thresholds,
+    default_threshold,
+    format_threshold_display,
+    threshold_groups,
+    threshold_spec,
+    validate_rule_threshold_values,
 )
 from core.evaluation.rules.rule_definitions import (
     SEGMENT_CHECK_BLUEPRINTS,
@@ -33,8 +48,8 @@ from core.evaluation.rules.rule_definitions import (
 from core.evaluation.rules.rule_descriptions import (
     PARTS,
     PRIMARY_VIEW,
-    RULES,
     format_rule_standard,
+    render_rule_meta,
 )
 from core.evaluation.rules.spec import RuleProfile, RuleSpec
 from core.evaluation.view_weights import practice_view_weights
@@ -51,7 +66,20 @@ __all__ = [
     "DEFAULT_STANCE",
     "STATE_LABELS",
     "FeedbackConfig",
+    "RULE_THRESHOLD_DEFAULTS",
+    "RULE_THRESHOLD_SPECS",
+    "ThresholdSpec",
+    "customized_rule_thresholds",
+    "default_threshold",
+    "diff_rule_thresholds",
+    "feedback_config_path",
+    "format_threshold_display",
     "load_feedback_config",
+    "reset_rule_threshold_overrides",
+    "save_rule_threshold_overrides",
+    "threshold_groups",
+    "threshold_spec",
+    "validate_rule_threshold_values",
     "default_front_weights",
     "required_landmarks",
     "action_segments",
@@ -90,11 +118,10 @@ def _build_check_dict(
     segment: str,
     bp: CheckBlueprint,
     stance: str,
-    *,
-    params: FeedbackConfig | Mapping[str, float] | None = None,
+    cfg: FeedbackConfig | None = None,
 ) -> dict[str, Any]:
-    _, part, _ = RULES[bp.code]
-    definition = resolve_blueprint(segment, bp, stance, params=params)
+    definition = resolve_blueprint(segment, bp, stance, cfg=cfg)
+    _, part, _ = render_rule_meta(bp.code, cfg)
     check: dict[str, Any] = {
         "id": f"{segment}:{bp.phase}:{bp.role}:{bp.code}",
         "code": bp.code,
@@ -134,7 +161,7 @@ def build_checks(
     stance: str,
     *,
     pose_variant: str = "full",
-    params: FeedbackConfig | Mapping[str, float] | None = None,
+    cfg: FeedbackConfig | None = None,
 ) -> list[dict[str, Any]]:
     """所选动作与左右式的检查清单（开始实战式 → 各动作段 → 结束实战式）；多次动作合并在同一检查项里判定。"""
     if (
@@ -146,15 +173,11 @@ def build_checks(
         raise ValueError("请选择支持的动作和左式/右式")
     _ = pose_variant
     segments = list(action_segments(action))
-    checks = [
-        _build_check_dict("stance", bp, stance, params=params) for bp in STANCE_START_BLUEPRINTS
-    ]
+    checks = [_build_check_dict("stance", bp, stance, cfg=cfg) for bp in STANCE_START_BLUEPRINTS]
     for segment in segments:
         for bp in SEGMENT_CHECK_BLUEPRINTS[segment]:
-            checks.append(_build_check_dict(segment, bp, stance, params=params))
-    checks.extend(
-        _build_check_dict("stance", bp, stance, params=params) for bp in STANCE_END_BLUEPRINTS
-    )
+            checks.append(_build_check_dict(segment, bp, stance, cfg=cfg))
+    checks.extend(_build_check_dict("stance", bp, stance, cfg=cfg) for bp in STANCE_END_BLUEPRINTS)
     order = {name: i + 1 for i, name in enumerate(segments)}
     checks.sort(
         key=lambda c: (
@@ -168,9 +191,7 @@ def build_checks(
 
 
 def catalog_checks(
-    stance: str = DEFAULT_STANCE,
-    *,
-    params: FeedbackConfig | Mapping[str, float] | None = None,
+    stance: str = DEFAULT_STANCE, *, cfg: FeedbackConfig | None = None
 ) -> list[dict[str, Any]]:
     """全系统全部唯一检查项目录：开始实战式 → 各动作段 → 结束实战式（按 id 去重，不复制规则定义）。"""
     if not isinstance(stance, str) or stance not in STANCES:
@@ -178,7 +199,7 @@ def catalog_checks(
     seen: dict[str, dict[str, Any]] = {}
     segment_order: dict[str, int] = {}
     for action in ACTIONS:
-        for check in build_checks(action, stance, params=params):
+        for check in build_checks(action, stance, cfg=cfg):
             cid = check["id"]
             if cid in seen:
                 continue
@@ -196,10 +217,10 @@ def select_practice_checks(
     *,
     pose_variant: str = "full",
     disabled_checks: Collection[str] = (),
-    params: FeedbackConfig | Mapping[str, float] | None = None,
+    cfg: FeedbackConfig | None = None,
 ) -> tuple[list[dict], list[str], int]:
     """按全局关闭 ID 过滤当前动作的检查项，并阻止当前动作全部检查项被关闭。"""
-    all_checks = build_checks(action, stance, pose_variant=pose_variant, params=params)
+    all_checks = build_checks(action, stance, pose_variant=pose_variant, cfg=cfg)
     disabled_set = {s.strip() for s in (disabled_checks or ()) if isinstance(s, str) and s.strip()}
     skipped_ids = [c["id"] for c in all_checks if c["id"] in disabled_set]
     enabled_checks = [c for c in all_checks if c["id"] not in disabled_set]
@@ -221,8 +242,8 @@ def check_view_weights(check: dict, cfg: FeedbackConfig) -> dict[str, float]:
 def rule_profile(action: str, stance: str, cfg: FeedbackConfig) -> RuleProfile:
     """动作引用公共检查定义，所有已登记检查项在全模型下直接正式启用。"""
     rules = []
-    for check in build_checks(action, stance, pose_variant=cfg.pose_variant, params=cfg):
-        definition = resolve_rule(check, stance, params=cfg)
+    for check in build_checks(action, stance, pose_variant=cfg.pose_variant, cfg=cfg):
+        definition = resolve_rule(check, stance, cfg=cfg)
         rules.append(
             RuleSpec(
                 code=check["id"],

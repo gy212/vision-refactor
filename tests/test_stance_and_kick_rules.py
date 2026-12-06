@@ -14,7 +14,12 @@ _REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
-from core.evaluation import FeedbackConfig, evaluate_series, series_from_raw  # noqa: E402
+from core.evaluation import (  # noqa: E402
+    FeedbackConfig,
+    evaluate_series,
+    series_from_raw,
+    threshold_spec,
+)
 from core.evaluation.body_sides import sides_for_stance  # noqa: E402
 from core.evaluation.kick_events import segment_kick_events  # noqa: E402
 from core.evaluation.kick_phases import kick_combo_windows  # noqa: E402
@@ -31,7 +36,7 @@ from core.evaluation.measures.kicks import (  # noqa: E402
 )
 from core.evaluation.rules.engine import evaluate_rules  # noqa: E402
 from core.evaluation.rules.kick_rules import kick_landmarks  # noqa: E402
-from core.evaluation.rules.rule_descriptions import KICK_PARAMS, PARAMS, PRIMARY_VIEW  # noqa: E402
+from core.evaluation.rules.rule_descriptions import PRIMARY_VIEW  # noqa: E402
 from core.evaluation.rules.sanda_v5 import (  # noqa: E402
     RULE_VERSION,
     build_checks,
@@ -107,13 +112,14 @@ def _stance_frame(stance: str = "left", view: str = "side") -> np.ndarray:
 
 def test_opt1_and_opt2_knee_179_and_guard_elbow_flare_45_shared_thresholds():
     assert RULE_VERSION == "sanda-rules-mediapipe-2026-11-22-v5.22"
-    assert PARAMS["stance_knee_max"] == 179.0
-    assert KICK_PARAMS["kick_guard_elbow_flare"] == 45.0
-    assert FeedbackConfig().kick_guard_elbow_flare == 45.0
+    cfg = FeedbackConfig()
+    assert threshold_spec("stance_knee_max").default_internal == 179.0
+    assert cfg.stance_knee_max == 179.0
+    assert threshold_spec("kick_guard_elbow_flare").default_internal == 45.0
+    assert cfg.kick_guard_elbow_flare == 45.0
     assert len(catalog_checks("left")) == 144
 
     # 优化 ①：179° 阈值统一生效于实战式起止与全部拳法复用段
-    cfg = FeedbackConfig()
     for action, seg, phase in (
         ("stance", "stance", "start"),
         ("stance", "stance", "end"),
@@ -564,7 +570,7 @@ def test_opt4_rear_low_kick_ext_idx_separation_and_finish_only_arm_swing(stance)
 
 
 def test_positive_sign_kicks_overrides_and_metadata():
-    """验证踢腿正向指标（倍上身长/度）、2 指标独立超标标记与 param_overrides 动态目标。"""
+    """验证踢腿正向指标（倍上身长/度）、2 指标独立超标标记与 param_bindings 动态目标。"""
     lm = np.repeat(_stance_frame("left", "side")[None], 6, axis=0)
     mask = np.ones(lm.shape[:2], bool)
     torso = np.full(6, 0.30, dtype=float)
@@ -623,7 +629,7 @@ def test_positive_sign_kicks_overrides_and_metadata():
     bad_ff, _, det_ff = measure_foot_flexed(lm_ff, mask, torso, k_kn, k_ak, k_to)
     assert "脚背伸直角" in det_ff and det_ff["脚背伸直角"][1] == "度" and bad_ff.all()
 
-    # front_low_kick vs rear_low_kick 护手掉手 param_overrides 差异须动态反映在 targetText 中
+    # front_low_kick vs rear_low_kick 护手掉手 param_bindings 差异（含自定义覆盖）须动态反映在 targetText 中
     f_prof = rule_profile("front_low_kick", "left", cfg)
     r_prof = rule_profile("rear_low_kick", "left", cfg)
     ctx_f = RuleContext(
@@ -654,6 +660,51 @@ def test_positive_sign_kicks_overrides_and_metadata():
     )
     assert gs_f.measurements[0]["targetText"] == "≤ 0.35 倍上身长"
     assert gs_r.measurements[0]["targetText"] == "≤ 0.25 倍上身长"
+
+    custom_kick_cfg = FeedbackConfig(
+        kick_guard_drop_side=0.42,
+        kick_guard_drop_front=0.28,
+        kick_guard_jaw_dist=0.44,
+    )
+    gs_f_custom = next(
+        o
+        for o in evaluate_rules(
+            lm,
+            mask,
+            rule_profile("front_low_kick", "left", custom_kick_cfg),
+            context=RuleContext(
+                view="side",
+                action="front_low_kick",
+                stance="left",
+                phase_windows={"front_low_kick:motion": np.arange(6)},
+                baseline=np.arange(6),
+                params=custom_kick_cfg,
+            ),
+        )
+        if o.spec.code.endswith(":guard_shoulder")
+    )
+    r_custom_outcomes = evaluate_rules(
+        lm,
+        mask,
+        rule_profile("rear_low_kick", "left", custom_kick_cfg),
+        context=RuleContext(
+            view="front",
+            action="rear_low_kick",
+            stance="left",
+            phase_windows={"rear_low_kick:motion": np.arange(6)},
+            baseline=np.arange(6),
+            params=custom_kick_cfg,
+        ),
+    )
+    gs_r_custom = next(
+        o for o in r_custom_outcomes if o.spec.code == "rear_low_kick:motion:front:guard_shoulder"
+    )
+    gj_r_custom = next(
+        o for o in r_custom_outcomes if o.spec.code == "rear_low_kick:motion:front:guard_jaw"
+    )
+    assert gs_f_custom.measurements[0]["targetText"] == "≤ 0.42 倍上身长"
+    assert gs_r_custom.measurements[0]["targetText"] == "≤ 0.28 倍上身长"
+    assert gj_r_custom.measurements[0]["targetText"] == "≤ 0.44 倍上身长"
 
 
 def test_arm_swing_split_frame_non_simultaneous_violation_preserves_compliant_peaks():

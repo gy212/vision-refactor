@@ -159,6 +159,8 @@ class ReportHeader:
     student_class: str = ""
     exam_run_id: str = ""
     attempt_index: int = 1
+    custom_threshold_note: str = ""
+    custom_threshold_items: tuple[str, ...] = ()
 
 
 @dataclass

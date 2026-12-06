@@ -31,6 +31,7 @@ from core.reporting.evidence_selection import (
 )
 from core.reporting.html.exam_sections import exam_template_fields
 from core.reporting.html.icons import status_icon
+from core.reporting.html import sanitize
 from core.reporting.html.measurement_tabs import (
     check_has_details,
     make_tab_id_allocator,
@@ -84,7 +85,7 @@ class _EvidenceEmbedder:
         self._explicit_videos = dict(video_paths) if video_paths is not None else None
         self._has_video_source = (self._root is not None) or bool(self._explicit_videos)
         self._max_edge = max_image_edge
-        self._max_images = max_images
+        self.max_images = max_images
         self._embedded = 0
         self._video_paths: dict[str, Path | None] = {}
         self._cache: dict[tuple[str, int, tuple[int, ...]], str] = {}
@@ -115,7 +116,7 @@ class _EvidenceEmbedder:
     ) -> list[tuple[EvidenceSelection, dict, str, int, Path]]:
         batch: list[tuple[EvidenceSelection, dict, str, int, Path]] = []
         pending_keys: set[tuple[str, int, tuple[int, ...]]] = set()
-        limit = None if self._max_images is None else self._max_images - self._embedded
+        limit = None if self.max_images is None else self.max_images - self._embedded
         if limit is not None and limit <= 0:
             return batch
         for selected in selections:
@@ -165,7 +166,7 @@ class _EvidenceEmbedder:
                     cache_key = (view, frame_idx, selected.highlight_joints)
                     if cache_key in self._cache:
                         continue
-                    if self._max_images is not None and self._embedded >= self._max_images:
+                    if self.max_images is not None and self._embedded >= self.max_images:
                         continue
                     try:
                         annotated = annotate_evidence_frame(
@@ -223,7 +224,7 @@ class _EvidenceEmbedder:
         video_path = self._video_path(view)
         if not video_path:
             return None, f"{caption}（原录像文件不可用）"
-        if self._max_images is not None and self._embedded >= self._max_images:
+        if self.max_images is not None and self._embedded >= self.max_images:
             return None, f"{caption}（图片数量已达上限，本阶段此机位图片已省略）"
         try:
             frame = extract_evidence_frame(
@@ -253,7 +254,7 @@ class _EvidenceEmbedder:
                 if not batch:
                     break
                 self._prefetch_batch(batch)
-                if self._max_images is None or self._embedded >= self._max_images:
+                if self.max_images is None or self._embedded >= self.max_images:
                     break
         for selected in selections:
             self._prepared[selected] = self.data_uri(selected)
@@ -344,11 +345,16 @@ def _candidate_section(
     next_tab_id: Callable[[], str],
 ) -> str:
     issues = group_action_issues(model.candidate_checks, model.header.action)
-    if issues:
-        cards = "\n".join(_issue_card(i, c, embedder, next_tab_id) for i, c in enumerate(issues, 1))
-    else:
-        cards = _fill("no_candidates")
-    return _fill("candidate_section", count=len(issues), cards=cards)
+    cards = (
+        "\n".join(_issue_card(i, c, embedder, next_tab_id) for i, c in enumerate(issues, 1))
+        if issues
+        else _fill("no_candidates")
+    )
+    raw_count = len(model.candidate_checks)
+    count_text = (
+        f"{len(issues)} 组 / 含 {raw_count} 项" if len(issues) != raw_count else f"{len(issues)}项"
+    )
+    return _fill("candidate_section", count=count_text, cards=cards)
 
 
 def _row_names(c: NormalizedCheck) -> dict[str, str]:
@@ -466,15 +472,14 @@ def _prepare_embedder(model: NormalizedReportModel, embedder: _EvidenceEmbedder)
         ]
     else:
         issues = group_action_issues(model.candidate_checks, model.header.action)
-    embedder.prepare(
-        prioritize_evidence(
-            [
-                selected
-                for check in [*issues, *model.unable_checks]
-                for selected in select_evidence(check, embedder.catalog)
-            ]
-        )
-    )
+    selections = [
+        selected
+        for check in [*issues, *model.unable_checks]
+        for selected in select_evidence(check, embedder.catalog)
+    ]
+    if embedder.max_images is not None:
+        selections = prioritize_evidence(selections)
+    embedder.prepare(selections)
 
 
 def _practice_template_fields(
@@ -551,6 +556,7 @@ def render_model_html(
         headline_class=f"banner-{model.headline.status_tone}",
         headline_title=safe_clean(model.headline.title),
         headline_subtitle=safe_clean(model.headline.subtitle),
+        custom_threshold_section=sanitize.format_custom_threshold_section(header, _fill),
         **mode_fields,
     )
 

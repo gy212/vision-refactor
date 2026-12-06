@@ -10,22 +10,22 @@ from typing import Any
 
 import numpy as np
 
-from core.evaluation.paired_torso import FRONTAL_PROJECTION_RATIO
 from core.evaluation.rules.feedback_config import FeedbackConfig
 from core.evaluation.rules.segment_blueprints import SEGMENT_CHECK_BLUEPRINTS
 from core.evaluation.rules.spec import PhaseVerdict, RuleContext, RuleSpec
 
 NO_SPACE_UNITS: dict[str, str] = {"度": "°", "%": "%"}
+_ELBOW_BELOW_METRICS = frozenset({"肘在肩下距离", "起动前肘在肩下距离"})
 
 METRIC_SPECS: dict[str, tuple[Any, ...]] = {
-    "前手肘角": ("range", "stance_elbow_min", 135.0, "度"),
+    "前手肘角": ("range", "stance_elbow_min", "stance_elbow_max", "度"),
     "前手腕低于肩距离": ("max", 0.0, "倍上身长"),
-    "后手肘离上身中段距离": ("max", 0.5, "倍上身长"),
+    "后手肘离上身中段距离": ("max", "stance_rear_guard_max", "倍上身长"),
     "左膝角": ("max", "stance_knee_max", "度"),
     "右膝角": ("max", "stance_knee_max", "度"),
     "两脚站距与肩宽比": ("range", "stance_width_min", "stance_width_max", "倍肩宽"),
     "后脚尖领先后脚跟距离": ("min", 0.0, "倍上身长"),
-    "正面与侧面肩宽比": ("max", FRONTAL_PROJECTION_RATIO, "倍"),
+    "正面与侧面肩宽比": ("max", "stance_torso_frontal_ratio", "倍"),
     "护手腕离嘴边距离": ("max", "punch_recovery", "倍上身长"),
     "护手腕掉到肩下距离": ("max", "guard_shoulder_drop", "倍上身长"),
     "护手肘退到身后距离": ("max", "guard_back", "倍上身长"),
@@ -66,11 +66,13 @@ METRIC_SPECS: dict[str, tuple[Any, ...]] = {
     "踢腿侧肘伸展角": ("min", "arm_swing_min_angle", "度"),
 }
 
-BLUEPRINT_OVERRIDES: dict[str, Mapping[str, float]] = {
-    f"{seg}:{bp.phase}:{bp.role}:{bp.code}": bp.param_overrides
+BLUEPRINT_PARAM_BINDINGS: dict[str, Mapping[str, str]] = {
+    f"{seg}:{bp.phase}:{bp.role}:{bp.code}": {
+        target: source for target, source in bp.param_bindings.items() if target != source
+    }
     for seg, bps in SEGMENT_CHECK_BLUEPRINTS.items()
     for bp in bps
-    if bp.param_overrides
+    if any(target != source for target, source in bp.param_bindings.items())
 }
 
 
@@ -126,6 +128,15 @@ def metric_bound_kind(name: str) -> str:
     return str(spec_def[0]) if spec_def is not None else ""
 
 
+def _elbow_below_target_text(min_below: float) -> str:
+    val = clean_zero(min_below)
+    if val > 1e-9:
+        return f"≥ {format_num(val)} 倍上身长"
+    if abs(val) <= 1e-9:
+        return "≥ 0 倍上身长，不高于肩"
+    return f"肘至多高于肩 {format_num(-val)} 倍上身长"
+
+
 def metric_target_text(
     name: str, params: FeedbackConfig, *, wrist_offset: float | None = None
 ) -> str:
@@ -135,6 +146,8 @@ def metric_target_text(
         return ""
     kind = spec_def[0]
     lo, hi = bound_limits(spec_def, params)
+    if name in _ELBOW_BELOW_METRICS:
+        return _elbow_below_target_text(lo)
     if kind == "hook_bend":
         if wrist_offset is not None:
             if wrist_offset < 0.0:
@@ -173,10 +186,13 @@ def hook_bend_side_limit(
 
 
 def effective_rule_params(spec: RuleSpec, ctx: RuleContext) -> FeedbackConfig:
-    """解析规则实际生效的运行时阈值（运行时 FeedbackConfig 叠加蓝图 param_overrides）。"""
+    """解析规则实际生效的运行时阈值（运行时 FeedbackConfig 叠加蓝图动态 param_bindings）。"""
     base = ctx.params if isinstance(ctx.params, FeedbackConfig) else FeedbackConfig()
-    overrides = BLUEPRINT_OVERRIDES.get(spec.code)
-    return replace(base, **overrides) if overrides else base
+    bindings = BLUEPRINT_PARAM_BINDINGS.get(spec.code)
+    if not bindings:
+        return base
+    remapped = {target: getattr(base, source) for target, source in bindings.items()}
+    return replace(base, **remapped)
 
 
 def verdict_mode_name(agg: PhaseVerdict, strategy: str = "") -> str:

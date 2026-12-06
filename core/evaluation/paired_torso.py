@@ -9,8 +9,10 @@ import numpy as np
 from core.evaluation.measures.torso import chain_torso, shoulder_width
 from core.evaluation.rules.spec import PhaseCheck
 
-# shortcut: 使用正交、弱透视近似的 cot(30°)，非正交机位需先做机位标定。
+# shortcut: 默认正交近似的 cot(30°)，实战式优先读取 ctx.params.stance_torso_frontal_ratio；
+# 上步并脚的侧身帧过滤使用独立固定的 STEP_SIDE_VIEW_PROJECTION_RATIO，避免互相耦合。
 FRONTAL_PROJECTION_RATIO = math.sqrt(3)
+STEP_SIDE_VIEW_PROJECTION_RATIO = math.sqrt(3.0)
 
 
 def paired_torso_measurements(views: dict) -> dict[str, tuple[np.ndarray, np.ndarray]]:
@@ -47,7 +49,12 @@ def paired_torso_check(scope: str) -> PhaseCheck:
         values, observed = ctx.paired_torso
         indices = ctx.phase_windows[scope]
         ratio, valid = values[indices], observed[indices]
+        threshold = (
+            float(ctx.params.stance_torso_frontal_ratio)
+            if ctx.params is not None
+            else FRONTAL_PROJECTION_RATIO
+        )
         details = {"正面与侧面肩宽比": (ratio, "倍")}
-        return ratio > FRONTAL_PROJECTION_RATIO, valid, details
+        return ratio > threshold, valid, details
 
     return check

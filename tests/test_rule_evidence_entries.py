@@ -109,9 +109,7 @@ def test_all_final_outputs_keep_the_same_paired_measurement_evidence(width_ratio
     views["front"]["landmarks"][:, [30, 32], 0] = 0.5 + gap / 2
     practice = evaluate_series(ACTION, "left", deepcopy(views))
     practice_check = next(check for check in practice["checks"] if check["id"] == CHECK_ID)
-    # 已保存的旧默认值不能盖过新批准标准，否则报告文字与实际判断不一致。
-    old_config = FeedbackConfig(stance_width_min=0.8, stance_width_max=1.2)
-    judged = _check(judge_views(deepcopy(views), ACTION, "left", old_config)["front"][0])
+    judged = _check(judge_views(deepcopy(views), ACTION, "left", FeedbackConfig())["front"][0])
     exam = _check(_exam(deepcopy(views))[0]["checks"])
     batch = _check(_batch(deepcopy(views)).front_rule_checks)
 
@@ -139,12 +137,22 @@ def test_all_final_outputs_keep_the_same_paired_measurement_evidence(width_ratio
         ]
         assert observed == expected
 
+    # 自定义收紧站距（0.8～1.2）时，判定结论与标准文案同步实时更新，报告文字与实际判断严格一致。
+    tight_cfg = FeedbackConfig(stance_width_min=0.8, stance_width_max=1.2)
+    tight_practice = evaluate_series(ACTION, "left", deepcopy(views), tight_cfg)
+    tight_check = next(c for c in tight_practice["checks"] if c["id"] == CHECK_ID)
+    tight_judged = _check(judge_views(deepcopy(views), ACTION, "left", tight_cfg)["front"][0])
+    assert tight_check["status"] == "candidate"
+    assert tight_judged.state == "violation"
+    assert "0.80～1.20 倍肩宽" in tight_check["standard"]
+
 
 @pytest.mark.parametrize("missing", ["time", "points", "view"])
 def test_missing_paired_data_never_produces_reference_or_pass(missing):
     views = _paired_views()
     if missing == "time":
-        views["side"]["times"] = [time + 0.001 for time in views["side"]["times"]]
+        # 错开 1.5 帧（50ms @30fps，最近帧差 16.7ms > 0.45*interval 参照容差，但仍在伴随观测 1*interval 内）。
+        views["side"]["times"] = [time + 0.05 for time in views["side"]["times"]]
     elif missing == "points":
         views["side"]["valid_mask"][:, [11, 12]] = False
     else:
@@ -556,3 +564,33 @@ def test_arm_swing_multi_rep_mixed_failure_keeps_non_simultaneous_rep():
     )
     split_reason = _verdict_reason(out_split, "front")
     assert "第 1、2 次未在同一帧同时达标（" in split_reason
+
+
+@pytest.mark.parametrize("fps_pair", [(29.97, 30.0), (30.0, 29.97)])
+def test_slight_fps_difference_retains_paired_reference_with_highlights(fps_pair):
+    front_fps, side_fps = fps_pair
+    views = _paired_views()
+    views["front"]["times"] = [i / front_fps for i in range(len(views["front"]["frames"]))]
+    views["side"]["times"] = [i / side_fps for i in range(len(views["side"]["frames"]))]
+
+    practice = evaluate_series(ACTION, "left", deepcopy(views))
+    check = next(c for c in practice["checks"] if c["id"] == CHECK_ID)
+    judged = _check(judge_views(deepcopy(views), ACTION, "left", FeedbackConfig())["front"][0])
+
+    for details in (check["evidenceDetails"], judged.evidence_details):
+        primaries = [d for d in details if d["view"] == "front"]
+        refs = [d for d in details if d["view"] == "side" and d["purpose"] == "reference"]
+        assert primaries and refs
+        assert not any(d["view"] == "side" and d["purpose"] == "observation" for d in details)
+        by_ref = {d["ref"]: d for d in primaries}
+        for ref in refs:
+            assert ref["highlightJoints"] == [11, 12]
+            assert ref["referenceFor"] in by_ref
+            assert abs(ref["timeSeconds"] - by_ref[ref["referenceFor"]]["timeSeconds"]) <= (
+                0.5 / min(front_fps, side_fps) + 1e-6
+            )
+
+    # 负向对照：微帧率差下若侧面肩部关键点本身遮挡，仍不得伪造 reference。
+    views["side"]["valid_mask"][:, [11, 12]] = False
+    masked = _check(judge_views(views, ACTION, "left", FeedbackConfig())["front"][0])
+    assert not any(d["purpose"] == "reference" for d in masked.evidence_details)

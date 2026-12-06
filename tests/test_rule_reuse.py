@@ -194,18 +194,18 @@ def test_paired_measurement_declares_its_reference_view_separately_from_display_
 
 def test_shared_height_retains_the_two_existing_elbow_thresholds():
     lm = np.repeat(_base_pose()[None], 3, axis=0).astype(float)
-    lm[:, 13, 1] = lm[:, 11, 1] + np.array([-0.06, 0, 0.06])
+    lm[:, 13, 1] = lm[:, 11, 1] + np.array([-0.06, 0.045, 0.06])
     mask = np.ones(lm.shape[:2], bool)
     cfg = FeedbackConfig()
     ctx = RuleContext(view="side", action="step_straight_combo", stance="left", params=cfg)
     guard_bad, guard_valid, guard_details = measure_guard_elbow("front", lm, mask, ctx)
     teacher_bad, teacher_valid, teacher_details = measure_punch_preelbow("front", lm, mask, ctx)
-    np.testing.assert_allclose(guard_details["肘在肩下距离"][0], [-0.2, 0, 0.2], atol=1e-7)
+    np.testing.assert_allclose(guard_details["肘在肩下距离"][0], [-0.2, 0.15, 0.2], atol=1e-7)
     np.testing.assert_array_equal(
         guard_details["肘在肩下距离"][0], teacher_details["起动前肘在肩下距离"][0]
     )
-    assert guard_bad.tolist() == [True, False, False]
-    assert teacher_bad.tolist() == [True, True, False]
+    assert guard_bad.tolist() == [True, True, False]
+    assert teacher_bad.tolist() == [True, False, False]
     assert guard_valid.all() and teacher_valid.all()
 
 
@@ -461,7 +461,7 @@ def test_catalog_standards_are_plain_language_and_paired_torso_label_simplified(
 
 
 def test_format_rule_standard_supports_dynamic_thresholds_and_context_variants():
-    """纯渲染助手支持按有效 FeedbackConfig/字典插值，且不破坏 blueprint 参数覆盖与旧签名。"""
+    """纯渲染助手支持按有效 FeedbackConfig/字典插值，全部 48 项阈值均按 cfg 实时生效。"""
     stance_checks = {c["id"]: c for c in build_checks("stance", "left")}
     assert (
         format_rule_standard("stance_elbow")
@@ -469,30 +469,50 @@ def test_format_rule_standard_supports_dynamic_thresholds_and_context_variants()
     )
 
     custom_cfg = FeedbackConfig(
+        stance_elbow_max=130.0,
+        stance_rear_guard_max=0.42,
         punch_unrecovered_hold_seconds=0.60,
         step_late_landing_max=0.30,
         hook_forearm_level_angle=12.0,
+        hook_shoulder_height=0.25,
         punch_elbow_raise=-0.12,
         kick_guard_drop_side=0.30,
+        kick_guard_jaw_dist=0.41,
     )
+    assert "80°～130°" in format_rule_standard("stance_elbow", custom_cfg)
+    assert "≤ 0.42 倍上身长" in format_rule_standard("stance_rear_guard", custom_cfg)
     assert "≤ 0.60 秒" in format_rule_standard("punch_unrecovered", custom_cfg)
     assert "0.60 秒内结束则记为无法判断" in format_rule_standard("punch_unrecovered", custom_cfg)
     assert "≤ 0.30 秒" in format_rule_standard("step_late_landing", custom_cfg)
     assert "≤ 12°" in format_rule_standard("hook_forearm_level", custom_cfg)
+    assert "≤ 0.25 倍上身长" in format_rule_standard(
+        "shoulder_level", custom_cfg, segment="front_hook"
+    )
     assert "≥ 0.12 倍上身长" in format_rule_standard("punch_preelbow", custom_cfg)
     assert "≤ 0.30 倍上身长" in format_rule_standard(
         "guard_shoulder", custom_cfg, segment="front_low_kick"
     )
+    assert "≤ 0.41 倍上身长" in format_rule_standard(
+        "guard_jaw", custom_cfg, segment="rear_low_kick", role="front"
+    )
 
-    # 通过 build_checks(..., params=...) 传递自定义配置时，非覆盖项随配置更新，blueprint 覆盖项仍保持已批准阈值。
-    step_checks = {c["id"]: c for c in build_checks("step_hook_combo", "left", params=custom_cfg)}
+    # 通过 build_checks(..., cfg=...) 传递自定义配置时，全部已配置阈值同步实时更新。
+    step_checks = {c["id"]: c for c in build_checks("step_hook_combo", "left", cfg=custom_cfg)}
     assert "≤ 0.30 秒" in step_checks["step_footwork:motion::step_late_landing"]["standard"]
     assert "≤ 12°" in step_checks["front_hook:finish:front:hook_forearm_level"]["standard"]
-    assert "0.70～1.35 倍肩宽" in step_checks["stance:start::stance_width"]["standard"]
+    assert "80°～130°" in step_checks["stance:start:front:stance_elbow"]["name"]
+    assert "≤ 0.25 倍上身长" in step_checks["front_hook:finish:front:shoulder_level"]["standard"]
 
-    old_cfg = FeedbackConfig(stance_width_min=0.8, stance_width_max=1.2)
-    guarded_stance = {c["id"]: c for c in build_checks("stance", "left", params=old_cfg)}
-    assert "0.70～1.35 倍肩宽" in guarded_stance["stance:start::stance_width"]["standard"]
+    tight_cfg = FeedbackConfig(stance_width_min=0.8, stance_width_max=1.2)
+    tight_stance = {c["id"]: c for c in build_checks("stance", "left", cfg=tight_cfg)}
+    assert "0.80～1.20 倍肩宽" in tight_stance["stance:start::stance_width"]["standard"]
+
+    # 抬肘负/零/正三态：正值绝不渲染负数红线
+    pos_guard = format_rule_standard("guard_elbow", FeedbackConfig(elbow_raise=0.06))
+    assert "肘至多高于肩 0.06 倍上身长" in pos_guard and "-0.06" not in pos_guard
+    assert "不高于肩" in format_rule_standard("guard_elbow", FeedbackConfig(elbow_raise=0.0))
+    pos_pre = format_rule_standard("punch_preelbow", FeedbackConfig(punch_elbow_raise=0.08))
+    assert "起动前肘至多高于肩 0.08 倍上身长" in pos_pre and "-0.08" not in pos_pre
 
     # 字典参数与同 code 多语境解析
     assert "85°～135°" in format_rule_standard("stance_elbow", {"stance_elbow_min": 85.0})
@@ -513,8 +533,6 @@ def test_format_rule_standard_supports_dynamic_thresholds_and_context_variants()
             format_rule_standard("stance_elbow", {"stance_elbow_min": bad_bool})
     with pytest.raises(ValueError, match="布尔值"):
         format_rule_standard("stance_elbow", SimpleNamespace(stance_elbow_min=True))
-    with pytest.raises(ValueError, match="布尔值"):
-        format_rule_standard("stance_elbow", overrides={"stance_elbow_min": False})
 
 
 def test_custom_feedback_config_threads_end_to_end_across_practice_and_exam(tmp_path, monkeypatch):
@@ -550,15 +568,15 @@ def test_custom_feedback_config_threads_end_to_end_across_practice_and_exam(tmp_
     assert p_trunk["measurements"][0]["values"][0]["targetText"] == "≤ 18°"
     assert "要求 ≤ 18°" in p_trunk["reason"]
 
-    # 2. judge_views + fuse_exam_view_checks 端到端链路（同时校验 params=cfg 透传）
-    recorded_params: list[tuple[str, object]] = []
+    # 2. judge_views + fuse_exam_view_checks 端到端链路（同时校验 cfg=cfg 透传）
+    recorded_cfgs: list[tuple[str, object]] = []
     orig_rule_checks_select = rule_checks_mod.select_practice_checks
     orig_exam_select = exam_deductions_mod.select_practice_checks
     orig_practice_select = practice_mod.select_practice_checks
 
     def spy_select(tag, orig):
         def wrapper(*args, **kwargs):
-            recorded_params.append((tag, kwargs.get("params")))
+            recorded_cfgs.append((tag, kwargs.get("cfg")))
             return orig(*args, **kwargs)
 
         return wrapper
@@ -597,7 +615,7 @@ def test_custom_feedback_config_threads_end_to_end_across_practice_and_exam(tmp_
     assert e_trunk["measurements"][0]["values"][0]["targetText"] == "≤ 18°"
     assert "要求 ≤ 18°" in e_trunk["reason"]
 
-    # 3. analyze_practice 预检与求值路径均透传 params=cfg
+    # 3. analyze_practice 预检与求值路径均透传 cfg=cfg
     front_avi = tmp_path / "front.avi"
     side_avi = tmp_path / "side.avi"
     front_avi.write_bytes(b"")
@@ -615,10 +633,10 @@ def test_custom_feedback_config_threads_end_to_end_across_practice_and_exam(tmp_
     assert a_hook["measurements"][0]["values"][0]["targetText"] == "≤ 17°"
     assert "要求 ≤ 17°" in a_hook["reason"]
 
-    assert [tag for tag, _ in recorded_params] == [
+    assert [tag for tag, _ in recorded_cfgs] == [
         "judge_views",
         "fuse_exam_view_checks",
         "practice",
         "practice",
     ]
-    assert all(param is cfg for _, param in recorded_params)
+    assert all(passed_cfg is cfg for _, passed_cfg in recorded_cfgs)

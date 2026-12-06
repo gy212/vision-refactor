@@ -13,6 +13,7 @@
 from __future__ import annotations
 
 from html.parser import HTMLParser
+import re
 from typing import Any
 from urllib.parse import urlsplit
 
@@ -792,3 +793,122 @@ def test_html_subpages_pure_css_tabs_unit_legend_and_flattened_unable():
     assert "张考官" in exam_html and "考官核对录像已撤销" in exam_html
     assert "未采集到有效物理测量值（详见无法判断原因）" in exam_html
     assert 'name="detail-tab-1" id="detail-tab-1-essential" checked' in exam_html
+
+
+def test_html_report_custom_threshold_notice_visibility_and_xss_safety():
+    """HTML 报告在默认配置下零多余输出，自定义阈值时安全渲染中文明细并防 XSS 与路径泄漏。"""
+    from dataclasses import asdict, replace
+    from core.evaluation import FeedbackConfig
+    from core.reporting import render_model_html
+
+    default_rec = make_html_test_record()
+    default_html = render_html_report(default_rec)
+    assert "custom-threshold-notice" not in default_html
+    assert "自定义规则参数" not in default_html
+
+    default_rec["result"]["config"] = asdict(FeedbackConfig())
+    assert "custom-threshold-notice" not in render_html_report(default_rec)
+
+    custom_rec = make_html_test_record()
+    custom_rec["result"]["config"] = asdict(
+        FeedbackConfig(stance_elbow_min=85.0, elbow_raise=-0.12, punch_recovery=0.40)
+    )
+    custom_html = render_html_report(custom_rec)
+    assert 'class="custom-threshold-notice"' in custom_html
+    for expected in (
+        "本次使用自定义规则参数（已调整 3 项）",
+        "前手肘角下限：85°（默认 80°）",
+        "护手肘低于肩距离：12%（默认 18%）",
+        "护手与回防护颚距上限：0.40 倍上身长（默认 0.34 倍上身长）",
+    ):
+        assert expected in custom_html
+    assert "http://" not in custom_html.replace("http://www.w3.org/2000/svg", "")
+    assert "https://" not in custom_html
+    notice_chunk = custom_html.split('class="custom-threshold-notice"', 1)[1].split(
+        "</section>", 1
+    )[0]
+    for forbidden in ("得分", "扣分", "合格率", "准确率"):
+        assert forbidden not in notice_chunk
+    for pattern in (
+        r"总分[：:\s]*\d+",
+        r"得分[：:\s]*\d+",
+        r"扣分[：:\s]*\d+",
+        r"合格率[：:\s]*\d+%",
+        r"准确率[：:\s]*\d+%",
+    ):
+        assert not re.search(pattern, custom_html)
+
+    base_model = build_report_model(default_rec)
+    malicious_model = replace(
+        base_model,
+        header=replace(
+            base_model.header,
+            custom_threshold_note=r"<script>alert(1)</script> D:\secret\cfg.json",
+            custom_threshold_items=('"><img src=x onerror=alert(1)>', "/home/user/cfg.json"),
+        ),
+    )
+    safe_html = render_model_html(malicious_model)
+    assert "<script" not in safe_html
+    assert "<img" not in safe_html
+    assert r"D:\secret" not in safe_html
+    assert "/home/user/cfg.json" not in safe_html
+    assert "&lt;script&gt;alert(1)&lt;/script&gt;" in safe_html
+    assert "&lt;img src=x onerror=alert(1)&gt;" in safe_html
+    assert "[已脱敏路径]" in safe_html
+
+    note_only_model = replace(
+        base_model,
+        header=replace(
+            base_model.header, custom_threshold_note="仅摘要说明", custom_threshold_items=()
+        ),
+    )
+    note_only_html = render_model_html(note_only_model)
+    note_only_chunk = note_only_html.split('class="custom-threshold-notice"', 1)[1].split(
+        "</section>", 1
+    )[0]
+    assert "仅摘要说明" in note_only_chunk
+    assert "<ul" not in note_only_chunk
+
+
+def test_html_report_candidate_heading_shows_raw_and_grouped_counts():
+    """同段同规则合并后卡片数少于检查项数时，问题区标题须同时标明组数与合并前项数。"""
+    record = make_html_test_record(action="step_straight_combo")
+    motion = dict(record["result"]["checks"][0])
+    motion.update(
+        id="front_straight:motion:rear:guard_elbow",
+        code="guard_elbow",
+        name="非出拳侧抬肘",
+        bodyPart="后手（右）",
+        segment="front_straight",
+        segmentLabel="前手直拳",
+        phase="motion",
+        phaseLabel="动作过程",
+        status="candidate",
+        evidence=["front:10"],
+    )
+    finish = dict(motion)
+    finish.update(
+        id="front_straight:finish:rear:guard_elbow",
+        phase="finish",
+        phaseLabel="动作结束瞬间",
+    )
+    standalone = dict(motion)
+    standalone.update(
+        id="rear_straight:motion:front:guard_jaw",
+        code="guard_jaw",
+        name="收手护颌偏低",
+        bodyPart="前手（左）",
+        segment="rear_straight",
+        segmentLabel="后手直拳",
+    )
+    record["result"]["checks"] = [motion, finish, standalone]
+
+    model = build_report_model(record)
+    assert model.counts.candidate_count == 3
+    grouped_html = render_html_report(record)
+    assert "发现疑似问题：<strong>3</strong>项" in grouped_html
+    assert "需要关注的问题项 (2 组 / 含 3 项)" in grouped_html
+
+    record["result"]["checks"] = [motion, standalone]
+    ungrouped_html = render_html_report(record)
+    assert "需要关注的问题项 (2项)" in ungrouped_html

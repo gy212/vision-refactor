@@ -1,13 +1,14 @@
 # -*- coding: utf-8 -*-
-"""图文报告的文本清洗：脱敏本机绝对路径并做 HTML 转义，所有动态文字都经这里写入报告。"""
+"""图文报告的文本清洗与安全 HTML 片段格式化：脱敏本机绝对路径并做 HTML 转义，所有动态文字都经这里写入报告。"""
 
 from __future__ import annotations
 
+from collections.abc import Callable
 import html
 import re
 from typing import Any
 
-from core.reporting.practice_types import finite_float
+from core.reporting.practice_types import ReportHeader, finite_float
 
 WIN_UNC_PATH_RE = re.compile(
     r"(?:[A-Za-z]:[\\/]|\\\\)(?:[^\\/\r\n\"\'<>,;，。]+[\\/])*(?:[^\\/\r\n\"\'<>,;，。]*\.[a-zA-Z0-9_]+|[^ \t\\/\r\n\"\'<>,;，。]+)"
@@ -38,3 +39,28 @@ def safe_float(val: Any, default: float = 0.0) -> float:
     """Safely coerce any value to a finite float, falling back to default on error."""
     numeric = finite_float(val, allow_str=True)
     return default if numeric is None else numeric
+
+
+def format_custom_threshold_section(header: ReportHeader, fill_fn: Callable[..., str]) -> str:
+    """将自定义规则阈值摘要与明细安全转义并填充为离线 HTML 提示区块；无自定义时返回空串。"""
+    if not header.custom_threshold_note:
+        return ""
+    items_block = ""
+    if header.custom_threshold_items:
+        lis = "\n".join(
+            f"        <li>{safe_clean(item)}</li>" for item in header.custom_threshold_items
+        )
+        items_block = (
+            '\n      <ul style="margin: 6px 0 0; padding-left: 18px; '
+            'font-size: 12px; color: var(--color-ink); line-height: 1.7;">\n'
+            f"{lis}\n"
+            "      </ul>"
+        )
+    return (
+        fill_fn(
+            "custom_threshold_section",
+            note=safe_clean(header.custom_threshold_note),
+            items_block=items_block,
+        )
+        + "\n"
+    )

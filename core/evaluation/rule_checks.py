@@ -19,6 +19,7 @@ import numpy as np
 from core.evaluation.action_timing import shared_timeline
 from core.evaluation.action_record import shared_action_record
 from core.evaluation.paired_torso import paired_torso_measurements
+from core.evaluation.phase_alignment import indices_in_time_range
 from core.evaluation.rules.adapters import RuleCheck, to_rule_check
 from core.evaluation.rules.engine import evaluate_rules
 from core.evaluation.rules.sanda_v5 import (
@@ -119,11 +120,10 @@ def view_outcomes(
 
 def _phase_instance_frames(times, instances) -> dict:
     """把已检测阶段的原始时间转换为本路帧下标，保留明确的次数身份。"""
-    times = np.asarray(times)
     grouped = {}
     for instance in instances:
         scope = f"{instance['segment']}:{instance['phase']}"
-        frames = np.flatnonzero((times >= instance["start"]) & (times <= instance["end"]))
+        frames = indices_in_time_range(times, instance["start"], instance["end"])
         grouped.setdefault(scope, []).append((instance["repetition"], frames))
     return {scope: tuple(values) for scope, values in grouped.items()}
 
@@ -161,7 +161,7 @@ def _view_checks(
     effective_checks = (
         checks
         if checks is not None
-        else build_checks(action, stance, pose_variant=cfg.pose_variant, params=cfg)
+        else build_checks(action, stance, pose_variant=cfg.pose_variant, cfg=cfg)
     )
     outcomes = view_outcomes(
         view,
@@ -233,7 +233,7 @@ def judge_views(
         stance,
         pose_variant=cfg.pose_variant,
         disabled_checks=tuple(disabled_checks or ()),
-        params=cfg,
+        cfg=cfg,
     )
     windows, diagnostics, alignment, sources = synchronized_windows(views, action, stance, cfg)
     record = shared_action_record(action, stance, diagnostics, alignment, sources)

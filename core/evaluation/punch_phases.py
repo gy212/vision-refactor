@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
+
 import numpy as np
 
 from core.evaluation.motion_events import MotionEvent
@@ -19,10 +21,12 @@ def punch_detail_windows(
     *,
     segment: str,
     phase_instances: list[PhaseInstance],
+    preceding_ends: Sequence[int | None] | None = None,
 ) -> dict[tuple[str, str], np.ndarray]:
     """每次拳法出拳前0.4秒查预摆，收回后0.8秒内取收敛后的稳定护位中段。
 
     起点由该手前伸事件给出；有下一次出拳时不得跨入下一次准备或动作。
+    组合拳中若提供同次前手结束帧上界，后手准备窗不得回退侵入前手区间；紧贴无空隙时不生成错位准备帧。
     没有及时稳定的护位就不生成窗口，由规则引擎报告证据不足。
     """
     prepare, recovered = [], []
@@ -30,10 +34,15 @@ def punch_detail_windows(
     for index, punch in enumerate(punches):
         start, end = punch.start, punch.end
         floor = max(previous_end + 1, int(np.searchsorted(times, times[start] - PREPARE_SECONDS)))
-        prepare.append(np.arange(floor, start))
-        if len(prepare[-1]):
+        if preceding_ends is not None and index < len(preceding_ends):
+            bound = preceding_ends[index]
+            if bound is not None:
+                floor = max(floor, int(bound) + 1)
+        prep_indices = np.arange(floor, start)
+        if len(prep_indices):
+            prepare.append(prep_indices)
             phase_instances.append(
-                phase_instance(segment, "prepare", index + 1, prepare[-1], times)
+                phase_instance(segment, "prepare", index + 1, prep_indices, times)
             )
 
         if punch.ending != "returned":

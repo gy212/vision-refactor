@@ -3,10 +3,11 @@
 
 下载源为 Google 官方直链；网络不通时只在状态区提示用户自行配置代理。视图只需实现 ``SettingsView``。
 """
+
 from __future__ import annotations
 
 import threading
-from collections.abc import Callable, Iterable, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from typing import Any, Protocol
 
 from core.foundation import TaskGroup
@@ -23,6 +24,32 @@ class SettingsView(Protocol):
     def refresh_states(self) -> None: ...
     def set_buttons_enabled(self, enabled: bool) -> None: ...
     def show_download_errors(self, detail: str) -> None: ...
+
+
+class ClosableDialog(Protocol):
+    def is_open(self) -> bool: ...
+    def close(self) -> None: ...
+
+
+class ConfirmCloseDialog(Protocol):
+    def is_open(self) -> bool: ...
+    def request_close(self) -> bool: ...
+
+
+def close_settings_for_mode_switch(dialogs: Mapping[str, Any]) -> bool:
+    """切入练习或考试前尝试收口关闭「设置」弹窗；取消或保存校验失败时返回 False 拦截切换。"""
+    dialog: ConfirmCloseDialog | None = dialogs.get("settings")
+    if dialog is None or not dialog.is_open():
+        return True
+    return bool(dialog.request_close())
+
+
+def close_open_dialogs(dialogs: Mapping[str, Any], names: Iterable[str]) -> None:
+    """依次无阻塞关闭所有仍打开的对话框（供主窗退出收尾调用）。"""
+    for name in names:
+        dialog: ClosableDialog | None = dialogs.get(name)
+        if dialog is not None and dialog.is_open():
+            dialog.close()
 
 
 def active_model_keys(current_pose: str, hands_enabled: bool) -> set[str]:
@@ -43,8 +70,12 @@ def model_state(spec: ModelSpec, active: bool) -> tuple[str, str]:
     return (mark + f"未安装 {approx}").strip(), "下载"
 
 
-def current_summary(current_pose: str, hands_enabled: bool, active_keys: set[str],
-                    specs: Iterable[ModelSpec] = MEDIAPIPE_MODELS) -> str:
+def current_summary(
+    current_pose: str,
+    hands_enabled: bool,
+    active_keys: set[str],
+    specs: Iterable[ModelSpec] = MEDIAPIPE_MODELS,
+) -> str:
     """「当前模型」区的汇总：所选姿态档位、手部开关，以及所用模型是否就绪。"""
     by_key = {spec.key: spec for spec in specs}
     parts: list[str] = []
@@ -68,7 +99,9 @@ def current_summary(current_pose: str, hands_enabled: bool, active_keys: set[str
 class SettingsController:
     """同一时刻只跑一个下载任务；``close`` 让正在下载的模型在下一块数据后中断。"""
 
-    def __init__(self, view: SettingsView, post: Post, *, download: Callable[..., Any] = download_model) -> None:
+    def __init__(
+        self, view: SettingsView, post: Post, *, download: Callable[..., Any] = download_model
+    ) -> None:
         self._view = view
         self._post = post
         self._download = download
@@ -104,7 +137,9 @@ class SettingsController:
                 try:
                     self._download(
                         spec,
-                        progress_cb=lambda done, total: self._post(lambda: self._view.set_progress(done, total)),
+                        progress_cb=lambda done, total: self._post(
+                            lambda: self._view.set_progress(done, total)
+                        ),
                         should_stop=self._stop_evt.is_set,
                     )
                     ok += 1

@@ -14,6 +14,7 @@ from core.evaluation import (
     ACTIONS,
     ActionTemplateBinding,
     ExamScoringConfig,
+    exam_config as eval_exam_config,
     recalculate_exam_scores,
 )
 from core.foundation.atomic_io import atomic_write_json
@@ -25,6 +26,8 @@ from core.workflows.exam.boundary import (
     parse_finite_int,
     parse_unit_score,
     portable_exam_path,
+    require_nonneg_float,
+    require_str_seq,
     safe_seq,
 )
 
@@ -114,21 +117,6 @@ def _opt_str(value: Any) -> str | None:
     return text if text else None
 
 
-def _require_nonneg_float(value: Any, label: str, *, max_val: float | None = None) -> float:
-    parsed = parse_finite_float(value, min_val=0.0, max_val=max_val)
-    if parsed is None:
-        raise ValueError(f"{label} 必须为有效的非负有限数字：{value!r}")
-    return parsed
-
-
-def _require_str_seq(raw: Any, label: str) -> list[str]:
-    if raw is None:
-        return []
-    if isinstance(raw, (str, bytes, bytearray, Mapping)) or not isinstance(raw, Iterable):
-        raise TypeError(f"{label} 必须为字符串序列")
-    return [str(item).strip() for item in raw if str(item).strip()]
-
-
 def _normalize_template_entry(raw: Any) -> dict[str, str | None]:
     if isinstance(raw, ActionTemplateBinding):
         front = str(raw.front_template) if raw.front_template is not None else None
@@ -143,6 +131,34 @@ def _normalize_template_entry(raw: Any) -> dict[str, str | None]:
     raise TypeError("模板绑定必须是 ActionTemplateBinding 或 Mapping")
 
 
+def prepare_session_exam_config(
+    current: ExamScoringConfig | None,
+    incoming: ExamScoringConfig | None,
+    *,
+    resumed_snapshot: bool,
+) -> ExamScoringConfig | None:
+    """开考时按是否从历史快照续考决定是否冻结规则阈值快照。"""
+    if incoming is not None:
+        if resumed_snapshot and incoming == current:
+            return current
+        return eval_exam_config.freeze_exam_rule_config(incoming)
+    if current is not None and not resumed_snapshot:
+        return eval_exam_config.freeze_exam_rule_config(current)
+    return current
+
+
+def build_segment_exam_meta(run_id: str, row: ExamResultRow) -> dict[str, Any]:
+    """生成写入片段结果 JSON 的考生信息（``ResultSpec.exam``），供录后结果按 run_id 回填台账。"""
+    candidate = row.candidate
+    return {
+        "exam_run_id": str(run_id) if run_id else None,
+        "student_id": candidate.student_id,
+        "student_name": candidate.name,
+        "student_order": candidate.order,
+        "attempt_index": row.attempt_index,
+    }
+
+
 def exam_config_to_dict(
     cfg: ExamScoringConfig | Mapping[str, Any] | None,
 ) -> dict[str, Any] | None:
@@ -150,7 +166,7 @@ def exam_config_to_dict(
     if cfg is None:
         return None
     if isinstance(cfg, ExamScoringConfig):
-        return {
+        out: dict[str, Any] = {
             "actions": list(cfg.actions),
             "stance": str(cfg.stance),
             "scoring_mode": str(cfg.scoring_mode),
@@ -163,6 +179,9 @@ def exam_config_to_dict(
                 act: _normalize_template_entry(binding) for act, binding in cfg.templates.items()
             },
         }
+        if cfg.rule_config is not None:
+            out["rule_config"] = eval_exam_config.normalize_rule_config_snapshot(cfg.rule_config)
+        return out
     if not isinstance(cfg, Mapping):
         raise TypeError("exam_config 必须是 ExamScoringConfig 或 Mapping")
     raw_templates = cfg.get("templates")
@@ -179,28 +198,32 @@ def exam_config_to_dict(
         raise TypeError("exam_config.rule_deductions 必须是 Mapping")
     rule_deductions = (
         {
-            str(k).strip(): _require_nonneg_float(v, f"rule_deductions[{k!r}]", max_val=100.0)
+            str(k).strip(): require_nonneg_float(v, f"rule_deductions[{k!r}]", max_val=100.0)
             for k, v in raw_ded.items()
             if str(k).strip()
         }
         if isinstance(raw_ded, Mapping)
         else {}
     )
-    return {
-        "actions": _require_str_seq(cfg.get("actions"), "actions"),
+    out = {
+        "actions": require_str_seq(cfg.get("actions"), "actions"),
         "stance": str(cfg.get("stance") or "left").strip(),
         "scoring_mode": str(cfg.get("scoring_mode") or "hybrid").strip(),
-        "similarity_weight": _require_nonneg_float(
+        "similarity_weight": require_nonneg_float(
             cfg.get("similarity_weight", 0.4), "similarity_weight"
         ),
-        "rule_weight": _require_nonneg_float(cfg.get("rule_weight", 0.6), "rule_weight"),
-        "default_deduction": _require_nonneg_float(
+        "rule_weight": require_nonneg_float(cfg.get("rule_weight", 0.6), "rule_weight"),
+        "default_deduction": require_nonneg_float(
             cfg.get("default_deduction", 5.0), "default_deduction", max_val=100.0
         ),
         "rule_deductions": rule_deductions,
-        "disabled_checks": _require_str_seq(cfg.get("disabled_checks"), "disabled_checks"),
+        "disabled_checks": require_str_seq(cfg.get("disabled_checks"), "disabled_checks"),
         "templates": templates,
     }
+    rule_cfg = eval_exam_config.normalize_rule_config_snapshot(cfg.get("rule_config"))
+    if rule_cfg is not None:
+        out["rule_config"] = rule_cfg
+    return out
 
 
 def exam_config_from_dict(raw: Mapping[str, Any] | None) -> ExamScoringConfig | None:
@@ -225,6 +248,7 @@ def exam_config_from_dict(raw: Mapping[str, Any] | None) -> ExamScoringConfig | 
         rule_deductions=normalized["rule_deductions"],
         disabled_checks=normalized["disabled_checks"],
         templates=bindings,
+        rule_config=normalized.get("rule_config"),
     )
 
 
@@ -530,6 +554,7 @@ def apply_row_review_override(
         "evidence",
         "rule_version",
         "needs_rerecord",
+        "rule_config",
     ):
         if extra_key in old_scoring and extra_key not in updated_scoring:
             updated_scoring[extra_key] = deepcopy(old_scoring[extra_key])

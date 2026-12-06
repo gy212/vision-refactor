@@ -1,8 +1,10 @@
 """报告层（L4）的公共 API：练习与考试报告模型、证据帧、文本报告与历史导出渲染器、图文报告。"""
 
 from core.reporting.evidence import (
+    annotate_evidence_frame,
     extract_evidence_frame,
     frame_to_data_uri,
+    iter_evidence_raw_frames,
     resolve_explicit_video_path,
     resolve_record_video_path,
 )
@@ -41,8 +43,10 @@ from core.reporting.practice_types import (
     ReportHeader,
     StatusCounts,
     format_local_datetime,
+    parse_nonneg_int,
 )
 from core.reporting.renderers import ReportRenderer, practice_report_renderers
+from core.reporting.saved_results import custom_threshold_summary
 from core.reporting.text import format_fusion, format_report, render_report_text
 from core.reporting.timing_diagnostics import format_timing_diagnostics
 
@@ -63,9 +67,11 @@ __all__ = [
     "STATUS_LABELS",
     "STATUS_STYLE",
     "StatusCounts",
+    "annotate_evidence_frame",
     "build_check_measurement_view",
     "build_exam_report_model",
     "build_report_model",
+    "custom_threshold_summary",
     "desensitize_paths",
     "export_exam_html",
     "extract_evidence_frame",
@@ -79,6 +85,8 @@ __all__ = [
     "get_headline_summary",
     "group_action_issues",
     "group_checks_by_reason",
+    "iter_evidence_raw_frames",
+    "parse_nonneg_int",
     "practice_report_renderers",
     "render_exam_html",
     "render_html_report",

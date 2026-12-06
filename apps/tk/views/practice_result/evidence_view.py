@@ -1,14 +1,13 @@
 # -*- coding: utf-8 -*-
 """结果页右栏的证据区：选中检查项的标题与元数据、正侧两路代表帧（含点击放大看图）、标准依据与分层测量数据。
 
-证据帧经 ``core.reporting.extract_evidence_frame`` 截取；录像按显式路径或片段目录定位，
-PhotoImage 与高清放大底图均有界缓存 30 张。
+证据帧经 ``core.reporting.iter_evidence_raw_frames`` 顺序抽帧并由 ``annotate_evidence_frame`` 绘制；
+录像按显式路径或片段目录定位，PhotoImage 与高清放大底图均有界缓存 30 张。
 """
 
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass
 import logging
 from pathlib import Path
 import tkinter as tk
@@ -22,17 +21,21 @@ from core.media import VIEW_LABELS as _VIEW_LABELS, SegmentLayout
 from core.reporting import (
     EvidenceSelection,
     NormalizedCheck,
-    build_check_measurement_view,
+    annotate_evidence_frame,
     evidence_caption,
-    extract_evidence_frame,
+    iter_evidence_raw_frames,
+    parse_nonneg_int,
     select_evidence,
 )
 
-from apps.tk.views.practice_result.exam_view_types import (
-    EXAM_REVIEW_LABELS,
-    ExamCheckViewInfo,
-    format_points,
+from apps.tk.views.practice_result.evidence_formatting import (
+    EvidenceDisplayContent,
+    build_evidence_display_content,
+    format_exam_check_meta,
+    format_practice_check_meta,
+    pair_view_selections,
 )
+from apps.tk.views.practice_result.exam_view_types import ExamCheckViewInfo
 from apps.tk.views.practice_result.style import FONT, STYLE_A, card, label
 
 logger = logging.getLogger(__name__)
@@ -40,56 +43,6 @@ logger = logging.getLogger(__name__)
 _PHOTO_CACHE_LIMIT = 30
 _DETAIL_EXPAND_TEXT = "▶ 展开详细数据与复核日志"
 _DETAIL_COLLAPSE_TEXT = "▼ 收起详细数据与复核日志"
-_UNIT_LEGEND = "注：报告中“1 倍上身长”指肩到胯的躯干长度。"
-_STATUS_TEXT = {
-    "violation": "违规扣分",
-    "pass": "通过",
-    "unable": "暂无法判断",
-}
-
-
-@dataclass(frozen=True)
-class EvidenceDisplayContent:
-    """右栏证据区文字的分层视图模型（标准、依据、必要测量、按需详细与复核日志）。"""
-
-    standard_text: str
-    reason_text: str
-    essential_text: str
-    detail_text: str
-    unit_note: str
-    has_details: bool
-
-
-def build_evidence_display_content(check: NormalizedCheck) -> EvidenceDisplayContent:
-    """将检查项规整为标准、依据、默认可见必要测量与折叠区详细/复核文本。"""
-    standard = str(check.standard or "").strip() or "未提供"
-    source = str(check.source or "").strip()
-    source_suffix = f"（出处：{source}）" if source else ""
-    standard_text = f"动作标准：{standard}{source_suffix}"
-    reason_text = f"判定依据：{str(check.reason or '').strip() or '未记录'}"
-
-    mview = build_check_measurement_view(check)
-    essential_text = (
-        "必要测量数据：\n" + "\n".join(f"  {line}" for line in mview.essential_lines)
-        if mview.essential_lines
-        else ""
-    )
-    detail_blocks: list[str] = []
-    if mview.detail_lines:
-        detail_blocks.append("详细数据：\n" + "\n".join(f"  {line}" for line in mview.detail_lines))
-    if mview.audit_lines:
-        detail_blocks.append("复核记录：\n" + "\n".join(f"  {line}" for line in mview.audit_lines))
-    detail_text = "\n".join(detail_blocks)
-    combined = "\n".join((standard_text, reason_text, essential_text, detail_text))
-    unit_note = _UNIT_LEGEND if "倍上身长" in combined else ""
-    return EvidenceDisplayContent(
-        standard_text=standard_text,
-        reason_text=reason_text,
-        essential_text=essential_text,
-        detail_text=detail_text,
-        unit_note=unit_note,
-        has_details=bool(detail_text),
-    )
 
 
 class _FrameBox:
@@ -270,7 +223,7 @@ class EvidenceView:
         self.detail_box.pack(fill="x", pady=(4, 0))
 
     def _apply_check_display(self, check: NormalizedCheck) -> None:
-        content = build_evidence_display_content(check)
+        content: EvidenceDisplayContent = build_evidence_display_content(check)
         self.standard_var.set(content.standard_text)
         self.reason_var.set(content.reason_text)
         self._collapse_details()
@@ -292,28 +245,12 @@ class EvidenceView:
 
     def show_check(self, check: NormalizedCheck) -> None:
         self.name_var.set(check.name)
-        rev_tag = f"【{check.review_display}】" if check.review_display else ""
-        self.meta_var.set(
-            f"阶段：{check.segment_label} / {check.phase_label} · 部位：{check.body_part} · 状态：{check.status_display} {rev_tag}"
-        )
+        self.meta_var.set(format_practice_check_meta(check))
         self._apply_check_display(check)
 
     def show_exam_check(self, check: NormalizedCheck, info: ExamCheckViewInfo) -> None:
         self.name_var.set(check.name)
-        action_part = f"动作：{info.action_label} · " if info.action_label else ""
-        status_text = _STATUS_TEXT.get(info.effective_status, check.status_display)
-        if info.effective_status == "violation":
-            ded_text = f"（扣 {format_points(info.applied_deduction)} 分）"
-        elif info.effective_status == "unable":
-            ded_text = "（待复核·不扣分）"
-        else:
-            ded_text = ""
-        rev_label = EXAM_REVIEW_LABELS.get(info.review, "")
-        rev_tag = f"【{rev_label}】" if rev_label else ""
-        self.meta_var.set(
-            f"{action_part}阶段：{check.segment_label} / {check.phase_label} · "
-            f"部位：{check.body_part} · 状态：{status_text}{ded_text} {rev_tag}"
-        )
+        self.meta_var.set(format_exam_check_meta(check, info))
         self._apply_check_display(check)
 
     def show_empty(self, message: str) -> None:
@@ -371,6 +308,48 @@ class EvidenceView:
         setattr(win, "zoom_photo", photo)
         return win
 
+    def _cache_key(
+        self,
+        box: _FrameBox,
+        record: dict,
+        selected: EvidenceSelection,
+        frame_idx: int,
+        cache_prefix: str,
+    ) -> str:
+        prefix = cache_prefix or str(record.get("id") or "exam")
+        return f"{prefix}_{box.view}_{frame_idx}_{selected.highlight_joints}"
+
+    def _prefetch_raw_frames(
+        self,
+        picked: Mapping[str, EvidenceSelection],
+        record: dict,
+        catalog: Mapping[str, dict],
+        video_dir: Path | None,
+        *,
+        video_paths: Mapping[str, Path | str] | None = None,
+        cache_prefix: str = "",
+    ) -> dict[tuple[Path, int], Any]:
+        by_path: dict[Path, set[int]] = {}
+        for view, selected in picked.items():
+            box = self.boxes.get(view)
+            ev = catalog.get(selected.ref)
+            if box is None or ev is None:
+                continue
+            frame_idx = parse_nonneg_int(ev.get("frame", 0))
+            if frame_idx is None:
+                continue
+            cache_key = self._cache_key(box, record, selected, frame_idx, cache_prefix)
+            if cache_key in self._photo_cache:
+                continue
+            video_path = self._resolve_video_path(record, box.view, video_dir, video_paths)
+            if video_path is not None:
+                by_path.setdefault(video_path, set()).add(frame_idx)
+        raw_frames: dict[tuple[Path, int], Any] = {}
+        for video_path, indices in by_path.items():
+            for pos, raw_bgr in iter_evidence_raw_frames(video_path, sorted(indices)):
+                raw_frames[(video_path, pos)] = raw_bgr
+        return raw_frames
+
     def load_frames(
         self,
         record: dict,
@@ -381,29 +360,63 @@ class EvidenceView:
         video_paths: Mapping[str, Path | str] | None = None,
         cache_prefix: str = "",
     ) -> None:
-        """使用报告层共同选择的本项代表画面，不借用其他检查的证据。"""
+        """使用报告层共同选择的本项代表画面，优先同次同阶段正侧配对，不跨次或跨项拼凑。"""
         self.reset_frames()
-        for view, box in self.boxes.items():
-            selections = select_evidence(check, catalog, view=view)
-            selected = selections[0] if selections else None
-            ev = catalog.get(selected.ref) if selected is not None else None
-            if ev is None:
-                box.title_var.set(f"{box.view_label}视角（未关联证据帧）")
-                box.show_text(f"该项无{box.view_label}有效证据帧")
-                continue
-            self._show_evidence(
-                box,
+        selections = select_evidence(check, catalog)
+        picked, view_counts = pair_view_selections(selections, catalog, tuple(self.boxes))
+        is_self = isinstance(self, EvidenceView)
+        prefetched = (
+            self._prefetch_raw_frames(
+                picked,
                 record,
-                selected,
-                ev,
+                catalog,
                 video_dir,
                 video_paths=video_paths,
                 cache_prefix=cache_prefix,
             )
-            if len(selections) > 1:
-                box.title_var.set(
-                    box.title_var.get() + f"（其余{len(selections) - 1}张代表画面见导出报告）"
+            if is_self
+            else None
+        )
+        for view, box in self.boxes.items():
+            selected = picked.get(view)
+            ev = catalog.get(selected.ref) if selected is not None else None
+            if selected is None or ev is None:
+                extra = view_counts.get(view, 0)
+                if extra > 0:
+                    box.title_var.set(
+                        f"{box.view_label}视角（本次未关联，其余{extra}张代表画面见导出报告）"
+                    )
+                    box.show_text(f"本次无{box.view_label}有效证据帧")
+                else:
+                    box.title_var.set(f"{box.view_label}视角（未关联证据帧）")
+                    box.show_text(f"该项无{box.view_label}有效证据帧")
+                continue
+            if is_self:
+                self._show_evidence(
+                    box,
+                    record,
+                    selected,
+                    ev,
+                    video_dir,
+                    video_paths=video_paths,
+                    cache_prefix=cache_prefix,
+                    prefetched_raw=prefetched,
                 )
+            elif video_paths is not None or cache_prefix:
+                self._show_evidence(
+                    box,
+                    record,
+                    selected,
+                    ev,
+                    video_dir,
+                    video_paths=video_paths,
+                    cache_prefix=cache_prefix,
+                )
+            else:
+                self._show_evidence(box, record, selected, ev, video_dir)
+            extra = view_counts.get(view, 0) - 1
+            if extra > 0:
+                box.title_var.set(box.title_var.get() + f"（其余{extra}张代表画面见导出报告）")
 
     def _resolve_video_path(
         self,
@@ -437,12 +450,15 @@ class EvidenceView:
         *,
         video_paths: Mapping[str, Path | str] | None = None,
         cache_prefix: str = "",
+        prefetched_raw: Mapping[tuple[Path, int], Any] | None = None,
     ) -> None:
-        frame_idx = ev.get("frame", 0)
+        frame_idx = parse_nonneg_int(ev.get("frame", 0))
         caption = evidence_caption(selected, ev)
         box.title_var.set(caption)
-        prefix = cache_prefix or str(record.get("id") or "exam")
-        cache_key = f"{prefix}_{box.view}_{frame_idx}_{selected.highlight_joints}"
+        if frame_idx is None:
+            box.show_text("原视频不可用或无法解码")
+            return
+        cache_key = self._cache_key(box, record, selected, frame_idx, cache_prefix)
         if cache_key in self._photo_cache:
             box.show_photo(self._photo_cache[cache_key])
             if cache_key in self._raw_cache:
@@ -452,16 +468,22 @@ class EvidenceView:
         if video_path is None:
             box.show_text("原视频不可用")
             return
-        frame_bgr = extract_evidence_frame(
-            video_path,
-            frame_idx,
-            landmarks=ev.get("landmarks"),
-            valid_mask=ev.get("validMask"),
-            highlight_joints=set(selected.highlight_joints),
-        )
-        if frame_bgr is None:
+        if prefetched_raw is not None:
+            raw_bgr = prefetched_raw.get((video_path, frame_idx))
+        else:
+            raw_bgr = next(
+                (bgr for _pos, bgr in iter_evidence_raw_frames(video_path, [frame_idx])),
+                None,
+            )
+        if raw_bgr is None:
             box.show_text("原视频不可用或无法解码")
             return
+        frame_bgr = annotate_evidence_frame(
+            raw_bgr,
+            landmarks=ev.get("landmarks"),
+            valid_mask=ev.get("validMask"),
+            highlight_joints=set(selected.highlight_joints) if selected.highlight_joints else None,
+        )
         try:
             pil_img = Image.fromarray(cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2RGB))
             pil_img.thumbnail((320, 240))

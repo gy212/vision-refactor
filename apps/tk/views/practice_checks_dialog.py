@@ -9,7 +9,7 @@ from collections.abc import Callable, Collection, Iterable, Mapping
 from tkinter import BooleanVar, Canvas, StringVar, Toplevel, messagebox, ttk
 from typing import Any
 
-from core.evaluation import DEFAULT_STANCE
+from core.evaluation import DEFAULT_STANCE, FeedbackConfig
 from core.foundation import load_practice_disabled_checks
 
 from apps.tk.controllers.practice_checks import (
@@ -63,6 +63,7 @@ class PracticeChecksDialog:
         rule_deductions: Mapping[str, float] | None = None,
         on_save_config: DeductionSaveCallback | None = None,
         disabled_checks: Collection[str] | None = None,
+        cfg: FeedbackConfig | None = None,
     ) -> None:
         self._win = Toplevel(parent)
         self.show_deductions = bool(show_deductions)
@@ -72,7 +73,7 @@ class PracticeChecksDialog:
         self._on_saved = on_saved
         self._on_save_config = on_save_config
         self._bulk_updating = False
-        self.groups: list[CheckGroup] = build_check_groups(stance)
+        self.groups: list[CheckGroup] = build_check_groups(stance, cfg=cfg)
         self._all_ids: list[str] = [item["id"] for group in self.groups for item in group.items]
         self._labels_by_id: dict[str, str] = {
             item["id"]: str(item["name"]) for group in self.groups for item in group.items
