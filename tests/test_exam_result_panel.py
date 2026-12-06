@@ -5,9 +5,7 @@ from __future__ import annotations
 
 from collections.abc import Iterator
 from contextlib import contextmanager
-import importlib
 from pathlib import Path
-import sys
 from types import ModuleType, SimpleNamespace
 from typing import Any
 
@@ -25,9 +23,8 @@ from core.reporting import (
 )
 from tests.tk_headless_doubles import (
     FakeVar,
-    HeadlessTclError,
     active_tcl_error,
-    restore_imported_modules,
+    isolated_fake_tk_views,
 )
 
 
@@ -302,31 +299,18 @@ def _subclass(kind: str) -> type[_StatefulWidget]:
 def _stateful_panel_modules(
     monkeypatch: pytest.MonkeyPatch, *names: str
 ) -> Iterator[tuple[tuple[Any, ...], _StatefulWidget]]:
-    """构造带类继承能力的无头 Tk 命名空间并加载结果页模块，支持跨环境无跳过实测。"""
-    try:
-        import tkinter
-    except ImportError:
-        tkinter = None
-
-    if tkinter is not None:
-        mods = tuple(importlib.import_module(name) for name in names)
-        fake_root = _subclass("frame")(None)
-        _patch_panel_widgets(monkeypatch, mods, active_tcl_error())
-        yield mods, fake_root
-        return
-
-    with restore_imported_modules(), monkeypatch.context() as mp:
-        tk_mod, ttk_mod, fd_mod, mb_mod = _build_fake_tk_package()
-        mp.setitem(sys.modules, "tkinter", tk_mod)
-        mp.setitem(sys.modules, "tkinter.ttk", ttk_mod)
-        mp.setitem(sys.modules, "tkinter.filedialog", fd_mod)
-        mp.setitem(sys.modules, "tkinter.messagebox", mb_mod)
-        mods = tuple(importlib.import_module(name) for name in names)
-        _patch_panel_widgets(monkeypatch, mods, HeadlessTclError)
+    """构造带类继承能力的无头 Tk 命名空间并隔离加载结果页模块，支持双环境无跳过实测。"""
+    tk_mod = _build_fake_tk_package(active_tcl_error())
+    with isolated_fake_tk_views(
+        monkeypatch,
+        tk_mod,
+        *names,
+        photo_image_factory=lambda img, **_kw: SimpleNamespace(width=img.width, height=img.height),
+    ) as mods:
         yield mods, _subclass("frame")(None)
 
 
-def _build_fake_tk_package() -> tuple[ModuleType, ModuleType, ModuleType, ModuleType]:
+def _build_fake_tk_package(tcl_error: type[Exception]) -> ModuleType:
     ttk_mod = ModuleType("tkinter.ttk")
     for attr, kind in (
         ("Frame", "frame"),
@@ -357,7 +341,7 @@ def _build_fake_tk_package() -> tuple[ModuleType, ModuleType, ModuleType, Module
     mb_mod.askyesno = lambda *_a, **_k: False
 
     tk_mod = ModuleType("tkinter")
-    tk_mod.TclError = HeadlessTclError
+    tk_mod.TclError = tcl_error
     tk_mod.Misc = _StatefulWidget
     tk_mod.Tk = _subclass("tk")
     tk_mod.StringVar = FakeVar
@@ -375,35 +359,7 @@ def _build_fake_tk_package() -> tuple[ModuleType, ModuleType, ModuleType, Module
     tk_mod.ttk = ttk_mod
     tk_mod.filedialog = fd_mod
     tk_mod.messagebox = mb_mod
-    return tk_mod, ttk_mod, fd_mod, mb_mod
-
-
-def _patch_panel_widgets(
-    monkeypatch: pytest.MonkeyPatch, mods: tuple[Any, ...], tcl_error: type[Exception]
-) -> None:
-    tk_mod, ttk_mod, _, mb_mod = _build_fake_tk_package()
-    tk_mod.TclError = tcl_error
-    for mod in mods:
-        if hasattr(mod, "tk"):
-            monkeypatch.setattr(mod, "tk", tk_mod)
-        if hasattr(mod, "ttk"):
-            monkeypatch.setattr(mod, "ttk", ttk_mod)
-        if hasattr(mod, "messagebox"):
-            monkeypatch.setattr(mod, "messagebox", mb_mod)
-        for attr, val in (
-            ("StringVar", FakeVar),
-            ("Canvas", tk_mod.Canvas),
-            ("Text", tk_mod.Text),
-            ("Toplevel", tk_mod.Toplevel),
-        ):
-            if hasattr(mod, attr):
-                monkeypatch.setattr(mod, attr, val)
-        if hasattr(mod, "ImageTk"):
-            monkeypatch.setattr(
-                mod.ImageTk,
-                "PhotoImage",
-                lambda img, **_kw: SimpleNamespace(width=img.width, height=img.height),
-            )
+    return tk_mod
 
 
 def _walk_texts(widget: _StatefulWidget, *, only_packed: bool = False) -> list[str]:

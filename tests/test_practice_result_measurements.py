@@ -5,8 +5,6 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 from dataclasses import replace
-import importlib
-import sys
 from types import SimpleNamespace
 
 import pytest
@@ -22,12 +20,10 @@ from core.reporting import (
     render_report_text,
 )
 from tests.tk_headless_doubles import (
-    FakeVar,
-    HeadlessTclError,
     active_tcl_error,
     headless_tk_modules,
+    isolated_fake_tk_views,
     make_fake_tk,
-    restore_imported_modules,
 )
 
 
@@ -139,12 +135,12 @@ class _PackedWidget:
 
 @contextmanager
 def _headless_view_modules(monkeypatch: pytest.MonkeyPatch, *names: str):
-    """在无 tkinter 或有 tkinter 环境下统一加载目标 Tk 视图模块并返回包级代理根。"""
+    """在无 tkinter 或有 tkinter 环境下统一隔离并加载目标 Tk 视图模块，返回包级代理根。"""
 
     def _kind(cls_name: str):
         return type(f"_Fake{cls_name}", (_PackedWidget,), {})
 
-    tk_mod = make_fake_tk(active_tcl_error() if "tkinter" in sys.modules else HeadlessTclError)
+    tk_mod = make_fake_tk(active_tcl_error())
     tk_mod.Misc = _PackedWidget
     for attr in (
         "Tk",
@@ -161,30 +157,8 @@ def _headless_view_modules(monkeypatch: pytest.MonkeyPatch, *names: str):
     for attr in ("Frame", "Labelframe", "Label", "Button", "Entry", "Scrollbar", "Treeview"):
         setattr(tk_mod.ttk, attr, _kind(attr))
 
-    with restore_imported_modules(), monkeypatch.context() as mp:
-        try:
-            import tkinter as real_tk
-        except ImportError:
-            real_tk = None
-        if real_tk is None:
-            mp.setitem(sys.modules, "tkinter", tk_mod)
-            mp.setitem(sys.modules, "tkinter.ttk", tk_mod.ttk)
-            mp.setitem(sys.modules, "tkinter.filedialog", tk_mod.filedialog)
-            mp.setitem(sys.modules, "tkinter.messagebox", tk_mod.messagebox)
-        mods = [importlib.import_module(name) for name in names]
-        for mod in mods:
-            for attr, val in (
-                ("tk", tk_mod),
-                ("ttk", tk_mod.ttk),
-                ("messagebox", tk_mod.messagebox),
-                ("StringVar", FakeVar),
-                ("Text", tk_mod.Text),
-                ("Canvas", tk_mod.Canvas),
-                ("Toplevel", tk_mod.Toplevel),
-            ):
-                if hasattr(mod, attr):
-                    mp.setattr(mod, attr, val)
-        yield tuple(mods), _PackedWidget()
+    with isolated_fake_tk_views(monkeypatch, tk_mod, *names) as mods:
+        yield mods, _PackedWidget()
 
 
 def _walk_packed_texts(widget: _PackedWidget) -> list[str]:

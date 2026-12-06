@@ -5,8 +5,6 @@ from __future__ import annotations
 
 from collections.abc import Iterator
 from contextlib import contextmanager
-import importlib
-import sys
 from types import ModuleType, SimpleNamespace
 from typing import Any
 
@@ -14,7 +12,7 @@ import pytest
 
 from core.evaluation import ExamScoringConfig, recalculate_exam_scores
 from core.reporting import build_exam_report_model
-from tests.tk_headless_doubles import FakeVar, restore_imported_modules
+from tests.tk_headless_doubles import FakeVar, active_tcl_error, isolated_fake_tk_views
 
 
 class _StrictWidget:
@@ -119,9 +117,6 @@ def _strict_panel_env(
         "apps.tk.views.practice_result.panel",
     )
 
-    class _TclError(Exception):
-        pass
-
     class _Btn(_StrictWidget):
         _widget_kind = "button"
 
@@ -145,6 +140,7 @@ def _strict_panel_env(
         ),
     )
     fake_tk = SimpleNamespace(
+        Misc=_StrictWidget,
         Frame=_StrictWidget,
         Label=_StrictWidget,
         Button=_Btn,
@@ -159,15 +155,12 @@ def _strict_panel_env(
         IntVar=FakeVar,
         BooleanVar=FakeVar,
         DoubleVar=FakeVar,
-        TclError=_TclError,
+        TclError=active_tcl_error(),
         filedialog=SimpleNamespace(),
         messagebox=SimpleNamespace(),
         ttk=fake_ttk,
     )
-    with restore_imported_modules():
-        monkeypatch.setitem(sys.modules, "tkinter", fake_tk)
-        monkeypatch.setitem(sys.modules, "tkinter.ttk", fake_ttk)
-        mods = [importlib.import_module(n) for n in names]
+    with isolated_fake_tk_views(monkeypatch, fake_tk, *names) as mods:
         yield mods[0], mods[-1], _StrictWidget()
 
 

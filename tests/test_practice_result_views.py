@@ -5,9 +5,7 @@ from __future__ import annotations
 
 from collections.abc import Iterator
 from contextlib import contextmanager
-import importlib
 from pathlib import Path
-import sys
 from types import ModuleType, SimpleNamespace
 from typing import Any
 
@@ -19,9 +17,8 @@ from core.media import video_source as vs_mod
 from core.reporting import EvidenceSelection, build_report_model, evidence as report_ev_mod
 from tests.tk_headless_doubles import (
     FakeVar,
-    HeadlessTclError,
     active_tcl_error,
-    restore_imported_modules,
+    isolated_fake_tk_views,
 )
 
 
@@ -176,51 +173,11 @@ def _headless_views(
         rendered_arrays.append(np.asarray(img))
         return SimpleNamespace(width=img.width, height=img.height)
 
-    try:
-        import tkinter
-    except ImportError:
-        tkinter = None
-
-    if tkinter is not None:
-        mods = tuple(importlib.import_module(n) for n in names)
-        tk_mod, ttk_mod, mb_mod = _fake_tk_namespace(active_tcl_error())
-        _patch_loaded_mods(monkeypatch, mods, tk_mod, ttk_mod, mb_mod)
-        monkeypatch.setattr("PIL.ImageTk.PhotoImage", _fake_photo)
+    tk_mod, _ttk_mod, _mb_mod = _fake_tk_namespace(active_tcl_error())
+    with isolated_fake_tk_views(
+        monkeypatch, tk_mod, *names, photo_image_factory=_fake_photo
+    ) as mods:
         yield mods, _subclass("frame")(None), rendered_arrays
-        return
-
-    with restore_imported_modules(), monkeypatch.context() as mp:
-        tk_mod, ttk_mod, mb_mod = _fake_tk_namespace(HeadlessTclError)
-        mp.setitem(sys.modules, "tkinter", tk_mod)
-        mp.setitem(sys.modules, "tkinter.ttk", ttk_mod)
-        mp.setitem(sys.modules, "tkinter.messagebox", mb_mod)
-        mp.setitem(sys.modules, "tkinter.filedialog", tk_mod.filedialog)
-        mods = tuple(importlib.import_module(n) for n in names)
-        _patch_loaded_mods(monkeypatch, mods, tk_mod, ttk_mod, mb_mod)
-        mp.setattr("PIL.ImageTk.PhotoImage", _fake_photo)
-        yield mods, _subclass("frame")(None), rendered_arrays
-
-
-def _patch_loaded_mods(
-    monkeypatch: pytest.MonkeyPatch,
-    mods: tuple[Any, ...],
-    tk_mod: ModuleType,
-    ttk_mod: ModuleType,
-    mb_mod: ModuleType,
-) -> None:
-    attr_map = {
-        "tk": tk_mod,
-        "ttk": ttk_mod,
-        "messagebox": mb_mod,
-        "StringVar": FakeVar,
-        "Canvas": tk_mod.Canvas,
-        "Text": tk_mod.Text,
-        "Toplevel": tk_mod.Toplevel,
-    }
-    for mod in mods:
-        for attr, val in attr_map.items():
-            if hasattr(mod, attr):
-                monkeypatch.setattr(mod, attr, val)
 
 
 def _write_indexed_avi(path: Path, frames: int = 8) -> Path:
