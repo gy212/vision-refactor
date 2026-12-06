@@ -238,8 +238,9 @@ class ExamController:
             exam_config = snap.freeze_launch_exam_config(self.scorebook, exam_config)
         except (ValueError, OSError) as exc:
             snap.release_exam_locks(self.host, self.executor.ports.occupancy)
-            self.view.error("无法开考", str(exc))
             self._notify_sync()
+            self.view.set_status("开考失败，请检查规则配置文件")
+            self.view.error("无法开考", str(exc))
             return False
         if self.can_resume_session() and self.session.phase == "aborted":
             self.session.phase = "ready"

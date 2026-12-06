@@ -562,6 +562,7 @@ def _make_controller_harness(
         "manual_locked": False,
         "host_cfgs": [],
         "started_payloads": [],
+        "statuses": [],
     }
     selection: list[str] = []
     errors_shown: list[tuple[str, str]] = []
@@ -575,13 +576,14 @@ def _make_controller_harness(
             raise AssertionError(f"不应报错：{msg}")
 
     view_methods = dict.fromkeys(
-        "info set_phase set_status set_present set_announce set_roi show_rows destroy".split(),
+        "info set_phase set_present set_announce set_roi show_rows destroy".split(),
         _noop,
     )
     view = SimpleNamespace(
         **view_methods,
         errors_shown=errors_shown,
         selection=selection,
+        set_status=state["statuses"].append,
         error=_on_error,
         ask=lambda _t, _m: True,
         select_row=lambda rid: selection.__setitem__(slice(None), [rid]),
@@ -790,6 +792,7 @@ def test_exam_controller_freeze_failure_rolls_back_locks_and_preserves_phase(
             assert ok is False
         assert not ctrl.awaiting_dual_start and view.errors_shown
         assert view.errors_shown[-1][0] == "无法开考"
+        assert st["statuses"][-1] == "开考失败，请检查规则配置文件"
         assert not st["exam_mode"] and not st["manual_locked"]
         assert ctrl.session.phase == init_phase
         if book is not None:
