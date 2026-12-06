@@ -413,7 +413,8 @@ class RuleThresholdsTab:
             return False
         return self._confirm_repair_action(
             prompt_detail=(
-                f"检测到规则配置文件已损坏或含无效设置，无法保留其他手工配置项：\n{exc}\n\n"
+                "检测到原规则配置文件已损坏或含非法非阈值项，"
+                f"覆盖保存会丢弃原文件其余非阈值项：\n{exc}\n\n"
                 "是否用当前规则参数覆盖修复该配置文件？"
             ),
             action=lambda: self.controller.save(overwrite_invalid=True),
@@ -425,7 +426,8 @@ class RuleThresholdsTab:
     def _confirm_force_reset(self, exc: ValueError) -> bool:
         return self._confirm_repair_action(
             prompt_detail=(
-                f"检测到规则配置文件已损坏或含无效设置，无法保留其他手工配置项：\n{exc}\n\n"
+                "检测到原规则配置文件已损坏或含非法非阈值项，"
+                f"强制清空会丢弃原文件其余非阈值项：\n{exc}\n\n"
                 "是否强制清空该配置文件并恢复全部出厂默认值？"
             ),
             action=lambda: self.controller.reset_to_defaults(force=True),

@@ -315,13 +315,12 @@ class RuleThresholdsController:
                 errors.append(str(exc))
         return parsed, errors
 
-    def save(self, *, overwrite_invalid: bool | None = None) -> FeedbackConfig:
-        """校验全部 48 项后差量原子写盘，刷新基线、清除脏状态与加载错误。"""
+    def save(self, *, overwrite_invalid: bool = False) -> FeedbackConfig:
+        """校验全部 48 项后差量原子写盘；默认遇损坏文件报错，``overwrite_invalid=True`` 时覆盖修复。"""
         parsed, errors = self.parse_and_validate()
         if errors:
             raise ValueError("\n".join(errors))
-        allow_overwrite = bool(self._load_error) if overwrite_invalid is None else overwrite_invalid
-        saved = save_rule_threshold_overrides(parsed, overwrite_invalid=allow_overwrite)
+        saved = save_rule_threshold_overrides(parsed, overwrite_invalid=overwrite_invalid)
         self._load_error = ""
         self._apply_baseline(saved)
         return saved
