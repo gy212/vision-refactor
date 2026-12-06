@@ -13,7 +13,7 @@ from core.evaluation.action_catalog import (
 from core.evaluation.kick_events import segment_kick_events
 from core.evaluation.motion_input import MotionInput, prepare_motion_input
 from core.evaluation.phase_instances import PhaseInstance, phase_instance
-from core.evaluation.stance_windows import select_settled_window
+from core.evaluation.stance_windows import select_settled_window, zero_event_stance_windows
 from core.evaluation.step_onset import detect_foot_onset_time
 
 _EXPECTED_REPETITIONS = 2
@@ -227,14 +227,7 @@ def kick_combo_windows(
         )
         if per_rep:
             diagnostics["expectedRepetitions"] = _EXPECTED_REPETITIONS
-        if motion_in.stable:
-            settled = select_settled_window(motion_in.stable)
-            if settled is not None:
-                return {
-                    ("stance", "start"): settled,
-                    ("stance", "end"): settled,
-                }
-        return {}
+        return zero_event_stance_windows(motion_in.stable, split=True)
 
     kick_seg = _kick_segment_name(action)
     has_pad = "pad_step" in action_segments(action)

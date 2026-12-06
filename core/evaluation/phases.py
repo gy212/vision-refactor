@@ -6,7 +6,7 @@
 
 from __future__ import annotations
 
-from core.evaluation.action_catalog import action_segments, motion_segments
+from core.evaluation.action_catalog import action_segments, is_static_action, motion_segments
 from core.evaluation.action_events import action_events
 from core.evaluation.event_phases import (
     combo_transition_windows,
@@ -16,7 +16,7 @@ from core.evaluation.event_phases import (
     observed_phase_windows,
 )
 from core.evaluation.motion_input import MotionInput, prepare_motion_input
-from core.evaluation.stance_windows import select_settled_window
+from core.evaluation.stance_windows import select_settled_window, zero_event_stance_windows
 
 
 def phase_windows(
@@ -45,10 +45,8 @@ def phase_windows(
     if not stable:
         return {}
     baseline = stable[0]
-    settled = select_settled_window(stable)
-    assert settled is not None
     diagnostics["reason"] = "未检测到完整离开并回收的动作"
-    windows = {("stance", "start"): settled, ("stance", "end"): settled}
+    windows = zero_event_stance_windows(stable, split=not is_static_action(action))
     all_segments = action_segments(action)
     segments = list(motion_segments(action))
     observed = action_events(

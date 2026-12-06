@@ -20,7 +20,7 @@ from core.evaluation.motion_events import MotionEvent
 from core.evaluation.motion_input import MotionInput, prepare_motion_input
 from core.evaluation.phase_instances import phase_instance
 from core.evaluation.punch_events import observe_straight, preceding_punch
-from core.evaluation.stance_windows import select_settled_window
+from core.evaluation.stance_windows import select_settled_window, zero_event_stance_windows
 from core.evaluation.step_onset import detect_foot_onset_time
 
 EXPECTED_REPETITIONS = 2  # 考试每个动作做 2 次（#32 汇总一）
@@ -211,9 +211,7 @@ def step_combo_windows(
     if not stable:
         return {}
     baseline = stable[0]
-    settled = select_settled_window(stable)
-    assert settled is not None
-    windows = {("stance", "start"): settled, ("stance", "end"): settled}
+    windows = zero_event_stance_windows(stable, split=True)
     front_seg, rear_seg = motion_segments(action)
     observer = observe_hook if front_seg.endswith("_hook") else observe_straight
     rear = observer(lm, mask, times, torso, baseline, stable, "rear", stance, cfg)

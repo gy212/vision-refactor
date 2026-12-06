@@ -202,6 +202,19 @@ def select_settled_window(
     )
 
 
+def zero_event_stance_windows(
+    stable: Sequence[np.ndarray], *, split: bool
+) -> dict[tuple[str, str], np.ndarray]:
+    """在未检测到运动事件时按动作静动态分配起止实战式窗口（静态同取末段，动态分置首末段）。"""
+    if not stable:
+        return {}
+    end = select_settled_window(stable, prefer="last")
+    assert end is not None
+    start = select_settled_window(stable, prefer="first") if split else end
+    assert start is not None
+    return {("stance", "start"): start, ("stance", "end"): end}
+
+
 def settled_stance_windows(
     series: dict,
     windows: dict,
@@ -210,6 +223,7 @@ def settled_stance_windows(
     stable: Sequence[np.ndarray] | None = None,
     *,
     start_before: float | None = None,
+    split_zero_event_stance: bool = True,
 ) -> dict:
     """按本路画面的收敛稳定段选站姿，不读取任何检查项的对错。
 
@@ -247,7 +261,8 @@ def settled_stance_windows(
                 candidates = [ix for ix in stable if int(ix[-1]) < ceiling]
             else:
                 candidates = list(stable)
-                prefer = "first"
+                if split_zero_event_stance:
+                    prefer = "first"
         else:
             if end_times:
                 floor = int(np.searchsorted(times, max(end_times)))

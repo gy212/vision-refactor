@@ -8,6 +8,7 @@ from core.evaluation.action_catalog import (
     DERIVED_SEGMENTS,
     ActionDefinition,
     action_definition,
+    is_static_action,
 )
 from core.evaluation.action_events import motion_landmarks
 from core.evaluation.hook_events import hook_reference
@@ -215,6 +216,7 @@ def shared_timeline(
         cfg,
         stable=prepared[source].stable,
         start_before=start_before,
+        split_zero_event_stance=not is_static_action(action),
     )
     windows, diagnostics, sources = {}, {}, {}
     for view, series in views.items():

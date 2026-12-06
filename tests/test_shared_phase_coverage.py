@@ -5,7 +5,12 @@ from copy import deepcopy
 import numpy as np
 import pytest
 
-from core.evaluation import FeedbackConfig, evaluate_series, judge_views
+from core.evaluation import FeedbackConfig, evaluate_series, judge_views, phase_windows, rule_series
+from core.evaluation.action_timing import shared_timeline
+from core.evaluation.kick_phases import kick_combo_windows
+from core.evaluation.stance_windows import settled_stance_windows, zero_event_stance_windows
+from core.evaluation.step_reps import step_combo_windows
+from tests.test_hook_and_step_rules import stance_pose
 from tests.test_step_straight_combo import _series
 
 
@@ -163,3 +168,95 @@ def test_boundary_tolerance_avoids_phantom_none_repetition_and_false_unable(acti
         "rear_straight", "left", {"front": _select(side, keep_idx), "side": side}
     )
     assert not res_gap["alignment"]["phases"]["rear_straight:motion"]["reliable"]
+
+
+def test_zero_event_stance_split_protects_static_stance_and_aligns_dynamic_actions():
+    assert zero_event_stance_windows((), split=False) == {}
+    runs = (np.arange(0, 7), np.arange(8, 15), np.arange(40, 47), np.arange(48, 55))
+    stat_wins = zero_event_stance_windows(runs, split=False)
+    dyn_wins = zero_event_stance_windows(runs, split=True)
+    np.testing.assert_array_equal(stat_wins[("stance", "start")], stat_wins[("stance", "end")])
+    assert int(stat_wins[("stance", "start")][0]) >= 40
+    assert int(dyn_wins[("stance", "start")][0]) < 15
+    np.testing.assert_array_equal(dyn_wins[("stance", "end")], stat_wins[("stance", "end")])
+
+    def _seq_elbow_transition(view: str) -> dict:
+        def _at(angle_deg: float) -> np.ndarray:
+            lm = stance_pose("left", view).copy()
+            sh = lm[11, :2].astype(float)
+            el = sh + np.array([-0.14, 0.12])
+            lm[13, :2] = el
+            ang = float(np.arctan2((sh - el)[1], (sh - el)[0])) - float(np.radians(angle_deg))
+            lm[15, :2] = el + 0.16 * np.array([np.cos(ang), np.sin(ang)])
+            return lm
+
+        p65, p105 = _at(65.0), _at(105.0)
+        lm = np.repeat(p65[None], 90, axis=0)
+        for idx, alpha in enumerate(np.linspace(0.0, 1.0, 15)[1:-1], start=25):
+            lm[idx] = (1.0 - alpha) * p65 + alpha * p105
+        lm[38:] = p105
+        return rule_series(lm, list(range(90)), 30.0, 1.0)
+
+    cfg = FeedbackConfig()
+    views = {"front": _seq_elbow_transition("front"), "side": _seq_elbow_transition("side")}
+    expected_settled = np.arange(60, 67)
+
+    # settled_stance_windows 显式关闭 split_zero_event_stance 时起止同落末段，默认则首尾分置。
+    placeholder = {("stance", "start"): np.arange(7), ("stance", "end"): np.arange(7)}
+    static_settled = settled_stance_windows(
+        views["side"], placeholder, [], cfg, split_zero_event_stance=False
+    )
+    dynamic_settled = settled_stance_windows(
+        views["side"], placeholder, [], cfg, split_zero_event_stance=True
+    )
+    np.testing.assert_array_equal(static_settled[("stance", "start")], expected_settled)
+    np.testing.assert_array_equal(static_settled[("stance", "end")], expected_settled)
+    assert int(dynamic_settled[("stance", "start")][-1]) < 27
+    np.testing.assert_array_equal(dynamic_settled[("stance", "end")], expected_settled)
+
+    # 静态 stance 跨 phase_windows / shared_timeline / evaluate_series / judge_views 均收敛到 60..66。
+    pw_s = phase_windows(views["front"], "stance", "left", cfg)
+    st_s, _, _, _ = shared_timeline(views, "stance", "left", cfg)
+    ev_s = evaluate_series("stance", "left", views, cfg)
+    jv_s = judge_views(views, "stance", "left", cfg)
+    np.testing.assert_array_equal(pw_s[("stance", "start")], expected_settled)
+    np.testing.assert_array_equal(st_s["front"][("stance", "start")], expected_settled)
+    np.testing.assert_array_equal(st_s["side"][("stance", "end")], expected_settled)
+    assert (
+        next(c for c in ev_s["checks"] if c["id"] == "stance:start:front:stance_elbow")["status"]
+        == "not_observed"
+    )
+    assert (
+        next(c for c in jv_s["side"][0] if c.check_id == "stance:start:front:stance_elbow").state
+        == "pass"
+    )
+
+    # 动态 0 事件在直调（phase_windows / step_combo_windows / kick_combo_windows）与 shared_timeline 均一致分置首末稳态段。
+    direct_runners = {
+        "front_straight": lambda a: phase_windows(views["side"], a, "left", cfg),
+        "straight_combo": lambda a: phase_windows(views["side"], a, "left", cfg),
+        "step_straight_combo": lambda a: step_combo_windows(
+            views["side"], "left", cfg, {}, action=a
+        ),
+        "step_hook_combo": lambda a: step_combo_windows(views["side"], "left", cfg, {}, action=a),
+        "front_low_kick": lambda a: kick_combo_windows(views["side"], a, "left", cfg, {}),
+        "rear_low_kick": lambda a: kick_combo_windows(views["side"], a, "left", cfg, {}),
+        "step_front_low_kick": lambda a: kick_combo_windows(views["side"], a, "left", cfg, {}),
+    }
+    for action, direct_fn in direct_runners.items():
+        st_d, diag_d, _, _ = shared_timeline(views, action, "left", cfg)
+        assert diag_d["side"]["events"] == []
+        assert int(st_d["side"][("stance", "start")][-1]) < 27
+        np.testing.assert_array_equal(st_d["side"][("stance", "end")], expected_settled)
+        for view in ("front", "side"):
+            np.testing.assert_array_equal(
+                st_d[view][("stance", "start")], st_d["side"][("stance", "start")]
+            )
+            np.testing.assert_array_equal(st_d[view][("stance", "end")], expected_settled)
+        direct_wins = direct_fn(action)
+        np.testing.assert_array_equal(
+            direct_wins[("stance", "start")], st_d["side"][("stance", "start")]
+        )
+        np.testing.assert_array_equal(
+            direct_wins[("stance", "end")], st_d["side"][("stance", "end")]
+        )

@@ -77,22 +77,14 @@ def _pose_frame(
     lm[:, 3] = 0.95
     lm[0, :2] = (hip_x + 0.05, 0.14)
     lm[[9, 10], :2] = (hip_x + 0.04, 0.18)
-    lm[11, :2] = (hip_x - 0.06, 0.30)
-    lm[12, :2] = (hip_x + 0.06, 0.30)
-    lm[13, :2] = (hip_x - 0.08, 0.44)
-    lm[14, :2] = (hip_x + 0.08, 0.44)
-    lm[15, :2] = (hip_x - 0.04, front_wrist_y)
-    lm[16, :2] = (hip_x + 0.04, rear_wrist_y)
-    lm[23, :2] = (hip_x - 0.05, 0.60)
-    lm[24, :2] = (hip_x + 0.05, 0.60)
-    lm[25, :2] = (hip_x - 0.06, 0.76)
-    lm[26, :2] = (hip_x + 0.06, 0.76)
-    lm[27, :2] = (hip_x - 0.08 + ankle_dx, 0.92)
-    lm[28, :2] = (hip_x + 0.08 + ankle_dx, 0.92)
-    lm[29, :2] = (hip_x - 0.09 + ankle_dx, 0.93)
-    lm[30, :2] = (hip_x + 0.07 + ankle_dx, 0.93)
-    lm[31, :2] = (hip_x - 0.05 + ankle_dx, 0.93)
-    lm[32, :2] = (hip_x + 0.11 + ankle_dx, 0.93)
+    lm[11, :2], lm[12, :2] = (hip_x - 0.06, 0.30), (hip_x + 0.06, 0.30)
+    lm[13, :2], lm[14, :2] = (hip_x - 0.08, 0.44), (hip_x + 0.08, 0.44)
+    lm[15, :2], lm[16, :2] = (hip_x - 0.04, front_wrist_y), (hip_x + 0.04, rear_wrist_y)
+    lm[23, :2], lm[24, :2] = (hip_x - 0.05, 0.60), (hip_x + 0.05, 0.60)
+    lm[25, :2], lm[26, :2] = (hip_x - 0.06, 0.76), (hip_x + 0.06, 0.76)
+    lm[27, :2], lm[28, :2] = (hip_x - 0.08 + ankle_dx, 0.92), (hip_x + 0.08 + ankle_dx, 0.92)
+    lm[29, :2], lm[30, :2] = (hip_x - 0.09 + ankle_dx, 0.93), (hip_x + 0.07 + ankle_dx, 0.93)
+    lm[31, :2], lm[32, :2] = (hip_x - 0.05 + ankle_dx, 0.93), (hip_x + 0.11 + ankle_dx, 0.93)
     return lm
 
 
@@ -150,34 +142,19 @@ def test_select_settled_window_picks_final_substantial_run_and_ignores_micro_pau
 
 
 def test_excursion_onset_lookback_and_settled_returns_and_recovery_window():
-    times = np.arange(40, dtype=float) / FPS
-    cfg = FeedbackConfig()
+    times, cfg = np.arange(40, dtype=float) / FPS, FeedbackConfig()
+    policy = EventPolicy(start_at_rest=True, max_onset_seconds=0.20)
     # 平滑起动：帧 10 仍低于 fall，11/12 爬升，13 越过 rise；应回溯至起动帧 11，不吞长悬停
     sig = np.zeros(40, dtype=float)
-    sig[11], sig[12], sig[13], sig[14], sig[15], sig[16] = 0.15, 0.24, 0.35, 0.45, 0.25, 0.05
-    ev = excursion_events(
-        sig,
-        times,
-        np.arange(5),
-        cfg,
-        rise=0.30,
-        fall=0.12,
-        policy=EventPolicy(start_at_rest=True, max_onset_seconds=0.20),
-    )
+    sig[11:17] = [0.15, 0.24, 0.35, 0.45, 0.25, 0.05]
+    ev = excursion_events(sig, times, np.arange(5), cfg, rise=0.30, fall=0.12, policy=policy)
     assert len(ev) == 1 and ev[0].start == 11 and ev[0].peak == 14 and ev[0].end == 16
 
     # 长悬停（0.5s > 0.20s）：回溯受 max_onset_seconds 截断，不吞掉 0.5s 悬停
     sig_hover = np.zeros(40, dtype=float)
-    sig_hover[5:22] = 0.18
-    sig_hover[22:26] = [0.35, 0.45, 0.20, 0.05]
+    sig_hover[5:22], sig_hover[22:26] = 0.18, [0.35, 0.45, 0.20, 0.05]
     ev_hover = excursion_events(
-        sig_hover,
-        times,
-        np.arange(4),
-        cfg,
-        rise=0.30,
-        fall=0.12,
-        policy=EventPolicy(start_at_rest=True, max_onset_seconds=0.20),
+        sig_hover, times, np.arange(4), cfg, rise=0.30, fall=0.12, policy=policy
     )
     assert len(ev_hover) == 1 and ev_hover[0].start >= 16
 
@@ -214,52 +191,60 @@ def test_settled_tail_aggregation_prevents_early_transition_false_violation():
     lm = np.zeros((10, 33, 4), dtype=float)
     mask = np.ones((10, 33), dtype=bool)
     pass_vals = np.array([55.0] * 5 + [95.0] * 5, dtype=float)
-    bad_transition = pass_vals < 80.0
+    bad_vals = np.array([105.0] * 5 + [75.0] * 5, dtype=float)
 
-    spec_tail = RuleSpec(
-        "tail_ok",
-        "尾窗收敛",
-        lambda *_a: (
-            bad_transition.copy(),
-            np.ones(10, dtype=bool),
-            {"前手肘角": (pass_vals, "度")},
-        ),
-        (11,),
-        "front",
-        "stance:start",
-        PhaseVerdict(3, 0.6, 0.3, settled_tail=0.5),
-    )
+    def _tail_spec(
+        code: str,
+        title: str,
+        bad: np.ndarray,
+        vals: np.ndarray,
+        *,
+        valid: np.ndarray | None = None,
+        metric: str = "前手肘角",
+        unit: str = "度",
+        scope: str = "stance:start",
+    ) -> RuleSpec:
+        v_mask = np.ones(len(vals), dtype=bool) if valid is None else valid.copy()
+        return RuleSpec(
+            code,
+            title,
+            lambda *_a, b=bad.copy(), m=v_mask, a=vals: (b, m, {metric: (a, unit)}),
+            (11 if scope == "stance:start" else 16,),
+            "front",
+            scope,
+            PhaseVerdict(3, 0.6, 0.3, settled_tail=0.5),
+        )
+
     ctx = RuleContext(
         "front", "stance", phase_windows={"stance:start": np.arange(10)}, baseline=np.arange(3)
     )
-    out_pass = evaluate_rules(lm, mask, RuleProfile("p", (spec_tail,)), context=ctx)[0]
+    out_pass = evaluate_rules(
+        lm,
+        mask,
+        RuleProfile("p", (_tail_spec("tail_ok", "尾窗收敛", pass_vals < 80.0, pass_vals),)),
+        context=ctx,
+    )[0]
     assert out_pass.state == "pass" and out_pass.violation_ratio == 0.0
-    assert out_pass.measurements[0]["median"] == pytest.approx(95.0)
-    assert out_pass.measurements[0]["min"] == pytest.approx(95.0)
-    assert out_pass.measurements[0]["max"] == pytest.approx(95.0)
+    assert [out_pass.measurements[0][s] for s in ("median", "min", "max")] == pytest.approx(
+        [95.0] * 3
+    )
 
     # 前 5 帧 105° 达标、尾 5 帧 75° 违规 -> 判 violation，证据帧与摘要均严格落在尾窗 [5..9]
-    bad_vals = np.array([105.0] * 5 + [75.0] * 5, dtype=float)
-    spec_bad = RuleSpec(
-        "tail_bad",
-        "尾窗未收敛",
-        lambda *_a: (bad_vals < 80.0, np.ones(10, dtype=bool), {"前手肘角": (bad_vals, "度")}),
-        (11,),
-        "front",
-        "stance:start",
-        PhaseVerdict(3, 0.6, 0.3, settled_tail=0.5),
-    )
-    out_bad = evaluate_rules(lm, mask, RuleProfile("p", (spec_bad,)), context=ctx)[0]
+    out_bad = evaluate_rules(
+        lm,
+        mask,
+        RuleProfile("p", (_tail_spec("tail_bad", "尾窗未收敛", bad_vals < 80.0, bad_vals),)),
+        context=ctx,
+    )[0]
     assert out_bad.state == "violation" and out_bad.violation_ratio == 1.0
     assert all(frame >= 5 for frame in out_bad.evidence_frames)
-    assert out_bad.measurements[0]["median"] == pytest.approx(75.0)
-    assert out_bad.measurements[0]["min"] == pytest.approx(75.0)
-    assert out_bad.measurements[0]["max"] == pytest.approx(75.0)
+    assert [out_bad.measurements[0][s] for s in ("median", "min", "max")] == pytest.approx(
+        [75.0] * 3
+    )
 
     # 多实例尾窗（2 次各 6 帧）：第 1 次 6/6 违规 + 第 2 次 0/6 遮挡（总有效 50% < 60%）
     # 不得被外层总有效率短路，须保留第 1 次已确认违规且证据与摘要仅取第 1 次尾窗 [3..5]
-    lm12 = np.zeros((12, 33, 4), dtype=float)
-    mask12 = np.ones((12, 33), dtype=bool)
+    lm12, mask12 = np.zeros((12, 33, 4), dtype=float), np.ones((12, 33), dtype=bool)
     ctx_inst = RuleContext(
         "front",
         "rear_straight",
@@ -267,46 +252,38 @@ def test_settled_tail_aggregation_prevents_early_transition_false_violation():
         phase_instances={"rear_straight:recovered": ((1, np.arange(6)), (2, np.arange(6, 12)))},
         baseline=np.arange(3),
     )
-    vals_inst = np.arange(12, dtype=float)
-    spec_viol_occ = RuleSpec(
+    vals_inst, sc = np.arange(12, dtype=float), "rear_straight:recovered"
+    occ_spec = _tail_spec(
         "rear_straight:recovered:rear:punch_recover",
         "收回护颚",
-        lambda *_a: (
-            np.array([True] * 6 + [False] * 6),
-            np.array([True] * 6 + [False] * 6),
-            {"距口部": (vals_inst, "躯干长度")},
-        ),
-        (16,),
-        "front",
-        "rear_straight:recovered",
-        PhaseVerdict(3, 0.6, 0.3, settled_tail=0.5),
+        np.array([True] * 6 + [False] * 6),
+        vals_inst,
+        valid=np.array([True] * 6 + [False] * 6),
+        metric="距口部",
+        unit="躯干长度",
+        scope=sc,
     )
-    out_viol_occ = evaluate_rules(
-        lm12, mask12, RuleProfile("p", (spec_viol_occ,)), context=ctx_inst
-    )[0]
+    out_viol_occ = evaluate_rules(lm12, mask12, RuleProfile("p", (occ_spec,)), context=ctx_inst)[0]
     assert out_viol_occ.state == "violation"
     assert out_viol_occ.evidence_frames and all(3 <= f <= 5 for f in out_viol_occ.evidence_frames)
-    assert out_viol_occ.measurements[0]["median"] == pytest.approx(4.0)
-    assert out_viol_occ.measurements[0]["min"] == pytest.approx(3.0)
-    assert out_viol_occ.measurements[0]["max"] == pytest.approx(5.0)
+    assert [out_viol_occ.measurements[0][s] for s in ("median", "min", "max")] == pytest.approx(
+        [4.0, 3.0, 5.0]
+    )
 
     # 第 1 次 6/6 通过 + 第 2 次有效帧不足（2/6 与 0/6）-> 真正进入 _resolve_settled_tail 返回 unable
     for valid_rep2 in (2, 0):
         valid_vec = np.array([True] * 6 + [True] * valid_rep2 + [False] * (6 - valid_rep2))
-        spec_inst = RuleSpec(
+        inst_spec = _tail_spec(
             "rear_straight:recovered:rear:punch_recover",
             "收回护颚",
-            lambda *_a, v=valid_vec: (
-                np.zeros(12, dtype=bool),
-                v.copy(),
-                {"距口部": (vals_inst, "躯干长度")},
-            ),
-            (16,),
-            "front",
-            "rear_straight:recovered",
-            PhaseVerdict(3, 0.6, 0.3, settled_tail=0.5),
+            np.zeros(12, dtype=bool),
+            vals_inst,
+            valid=valid_vec,
+            metric="距口部",
+            unit="躯干长度",
+            scope=sc,
         )
-        out_unable = evaluate_rules(lm12, mask12, RuleProfile("p", (spec_inst,)), context=ctx_inst)[
+        out_unable = evaluate_rules(lm12, mask12, RuleProfile("p", (inst_spec,)), context=ctx_inst)[
             0
         ]
         assert out_unable.state == "unable"
@@ -328,12 +305,14 @@ def test_punch_unrecovered_e2e_short_truncation_nan_and_mid_hover():
             lm_f = np.repeat(stance_pose("left", "front")[None], n_frames, axis=0)
             bx_s, torso_s = float(lm_s[0, 16, 0]), float(abs(lm_s[0, 12, 1] - lm_s[0, 24, 1]))
             bx_f, torso_f = float(lm_f[0, 16, 0]), float(abs(lm_f[0, 12, 1] - lm_f[0, 24, 1]))
-            lm_s[20, 16, 0] = bx_s + 0.20 * torso_s
-            lm_s[21, 16, 0] = bx_s + 0.40 * torso_s
-            lm_s[22:, 16, 0] = bx_s + 0.60 * torso_s
-            lm_f[20, 16, 0] = bx_f - 0.20 * torso_f
-            lm_f[21, 16, 0] = bx_f - 0.35 * torso_f
-            lm_f[22:, 16, 0] = bx_f - 0.50 * torso_f
+            lm_s[20:22, 16, 0], lm_s[22:, 16, 0] = (
+                bx_s + np.array([0.20, 0.40]) * torso_s,
+                bx_s + 0.60 * torso_s,
+            )
+            lm_f[20:22, 16, 0], lm_f[22:, 16, 0] = (
+                bx_f - np.array([0.20, 0.35]) * torso_f,
+                bx_f - 0.50 * torso_f,
+            )
             if mode == "nan_1frame":
                 lm_s[33, 16, 3] = 0.0
                 lm_f[33, 16, 3] = 0.0
@@ -419,44 +398,36 @@ def test_step_and_pad_overtake_representative_frame_lands_in_overtaking_tail():
 def test_phase_bindings_and_single_frame_veto_removal_and_overtake_and_unrecovered():
     all_ids = {c["id"] for c in catalog_checks("left")}
     assert len(all_ids) == 144
-    for removed in (
+    removed_ids = {
         "front_straight:motion:front:shoulder_level",
         "rear_straight:motion:front:guard_jaw",
         "rear_hook:motion:front:guard_jaw",
         "front_low_kick:motion:front:foot_flexed",
         "rear_low_kick:motion:rear:foot_flexed",
-    ):
-        assert removed not in all_ids
-    for kept in (
+    }
+    kept_ids = {
         "front_straight:finish:front:shoulder_level",
         "rear_straight:finish:front:guard_jaw",
         "rear_hook:finish:front:guard_jaw",
         "front_low_kick:finish:front:foot_flexed",
         "rear_low_kick:finish:rear:foot_flexed",
-    ):
-        assert kept in all_ids
+    }
+    assert removed_ids.isdisjoint(all_ids) and kept_ids <= all_ids
 
     # head_down / body_lean / 踢腿 guard_back 已取消 0.01 单帧否决，恢复标准 trigger_ratio=0.30
     cfg = FeedbackConfig()
     kick_specs = {s.code: s for s in rule_profile("front_low_kick", "left", cfg).rules}
-    assert kick_specs[
-        "front_low_kick:motion::head_down"
-    ].aggregation.trigger_ratio == pytest.approx(0.30)
-    assert kick_specs[
-        "front_low_kick:motion::body_lean"
-    ].aggregation.trigger_ratio == pytest.approx(0.30)
-    assert kick_specs[
-        "front_low_kick:motion:rear:guard_back"
-    ].aggregation.trigger_ratio == pytest.approx(0.30)
+    for code in (
+        "front_low_kick:motion::head_down",
+        "front_low_kick:motion::body_lean",
+        "front_low_kick:motion:rear:guard_back",
+    ):
+        assert kick_specs[code].aggregation.trigger_ratio == pytest.approx(0.30)
 
     # 实战式与 punch_recover 声明 settled_tail=0.5
     rear_specs = {s.code: s for s in rule_profile("rear_straight", "left", cfg).rules}
-    assert rear_specs["stance:start:front:stance_elbow"].aggregation.settled_tail == pytest.approx(
-        0.5
-    )
-    assert rear_specs[
-        "rear_straight:recovered:rear:punch_recover"
-    ].aggregation.settled_tail == pytest.approx(0.5)
+    for code in ("stance:start:front:stance_elbow", "rear_straight:recovered:rear:punch_recover"):
+        assert rear_specs[code].aggregation.settled_tail == pytest.approx(0.5)
 
     # measure_rear_foot_overtake 已移除 peak_median
     lm = np.repeat(_pose_frame()[None], 15, axis=0)
@@ -533,6 +504,55 @@ def test_static_stance_preserves_settled_tail_across_segmentation_and_exam_plan(
     assert (s_mix, e_mix) == (15, 255) and "static_keep_tail" in warns_mix
 
 
+def _elbow_guard_sequence(view: str) -> dict:
+    """构造 90 帧序列：0..24 调整期肘角 65°，25..37 过渡，38..89 标准定型 105°。"""
+    base = stance_pose("left", view).copy()
+    sh = base[11, :2].astype(float)
+    el = sh + np.array([-0.14, 0.12])
+    base[13, :2] = el
+    up = float(np.arctan2((sh - el)[1], (sh - el)[0]))
+    early, settled = base.copy(), base.copy()
+    for frame, deg in ((early, 65.0), (settled, 105.0)):
+        ang = up - float(np.radians(deg))
+        frame[15, :2] = el + 0.16 * np.array([np.cos(ang), np.sin(ang)])
+    seq = np.repeat(early[None], 90, axis=0)
+    for idx, alpha in enumerate(np.linspace(0.0, 1.0, 15)[1:-1], start=25):
+        seq[idx] = (1.0 - alpha) * early + alpha * settled
+    seq[38:] = settled
+    return rule_series(seq, list(range(90)), FPS, 1.0)
+
+
+def test_static_stance_settled_consistency_vs_dynamic_zero_event_split():
+    cfg = FeedbackConfig()
+    views = {v: _elbow_guard_sequence(v) for v in ("front", "side")}
+    settled = np.arange(60, 67)
+    pw_s = phase_windows(views["front"], "stance", "left", cfg)
+    st_s, _, _, _ = shared_timeline(views, "stance", "left", cfg)
+    ev_s = evaluate_series("stance", "left", views, cfg)
+    for k in (("stance", "start"), ("stance", "end")):
+        np.testing.assert_array_equal(pw_s[k], settled)
+    for view in ("front", "side"):
+        assert st_s[view][("stance", "start")].tolist() == settled.tolist()
+        assert st_s[view][("stance", "end")].tolist() == settled.tolist()
+        pw_r = ev_s["phaseWindows"][view]
+        assert [(i["phase"], i["ranges"]) for i in pw_r] == [
+            ("start", [[2.0, 2.2]]),
+            ("end", [[2.0, 2.2]]),
+        ]
+    elbow = next(c for c in ev_s["checks"] if c["id"] == "stance:start:front:stance_elbow")
+    assert elbow["status"] == "not_observed"
+
+    pw_d = phase_windows(views["side"], "front_straight", "left", cfg)
+    assert int(pw_d[("stance", "start")][-1]) < 27
+    np.testing.assert_array_equal(pw_d[("stance", "end")], settled)
+    for dyn in ("front_straight", "step_straight_combo"):
+        st_d, diag_d, _, _ = shared_timeline(views, dyn, "left", cfg)
+        assert diag_d["side"]["events"] == []
+        for view in ("front", "side"):
+            assert st_d[view][("stance", "start")].tolist() == pw_d[("stance", "start")].tolist()
+            assert st_d[view][("stance", "end")].tolist() == settled.tolist()
+
+
 # ---------------------------------------------------------------- Layer 5: 实时静止门控、单髋容错与常驻播报
 def test_live_stillness_probe_single_hip_tolerance_and_practice_min_record():
     roi = (0.2, 0.1, 0.8, 0.95)
@@ -582,21 +602,15 @@ def test_live_stillness_probe_single_hip_tolerance_and_practice_min_record():
         for k, fr in enumerate(frames):
             present, still = p(fr, roi)
             assert present is True
-            ev.extend(
-                gate.update(
-                    present, round(k * PRESENCE_INTERVAL_S, 3), mode="wait_enter", still=still
-                )
-            )
+            t_cur = round(k * PRESENCE_INTERVAL_S, 3)
+            ev.extend(gate.update(present, t_cur, mode="wait_enter", still=still))
         assert ev == []
 
     _assert_no_enter_10hz([_pose_frame(hip_x=0.30 + k * 0.010) for k in range(12)])
-    turn_frames = []
-    for k in range(12):
-        fr = _pose_frame(hip_x=0.50)
-        fr[11, 0] += k * 0.025
-        fr[12, 0] -= k * 0.025
-        turn_frames.append(fr)
-    _assert_no_enter_10hz(turn_frames)
+    turn = np.repeat(_pose_frame(hip_x=0.50)[None], 12, axis=0)
+    turn[:, 11, 0] += np.arange(12) * 0.025
+    turn[:, 12, 0] -= np.arange(12) * 0.025
+    _assert_no_enter_10hz(list(turn))
 
     # 单侧交替遮挡跳变（左右零共同关节，含大幅跳变与同 x 切换）绝不得空真返回 still=True
     alt_probe = PresenceStillnessProbe()
@@ -623,23 +637,14 @@ def test_live_stillness_probe_single_hip_tolerance_and_practice_min_record():
             on_confirm(seg, None)
             return seg
 
+        occ, ann = SimpleNamespace(arm=noop, set_roi=noop), SimpleNamespace(announce=noop)
         rec = SimpleNamespace(
-            start_segment=start_segment, pause_segment=noop, resume_segment=noop, finish=noop
+            start_segment=start_segment,
+            **dict.fromkeys(("pause_segment", "resume_segment", "finish"), noop),
         )
-        ui = SimpleNamespace(
-            lock_manual_record=noop,
-            status=noop,
-            alert=noop,
-            show_result=noop,
-            refresh_rows=noop,
-            refresh=noop,
-        )
-        return WorkflowPorts(
-            recorder=rec,
-            occupancy=SimpleNamespace(arm=noop, set_roi=noop),
-            announcer=SimpleNamespace(announce=noop),
-            ui=ui,
-        )
+        ui_keys = "lock_manual_record status alert show_result refresh_rows refresh".split()
+        ui = SimpleNamespace(**dict.fromkeys(ui_keys, noop))
+        return WorkflowPorts(recorder=rec, occupancy=occ, announcer=ann, ui=ui)
 
     # PracticeSession via WorkflowHost
     p_started: list[str] = []
@@ -711,21 +716,21 @@ def test_step_front_low_kick_pad_pause_keeps_pre_pad_start_stance_and_detects_pa
     def _pad_states(jv: dict) -> dict[str, str]:
         return {c.code: c.state for c in jv["side"][0] if c.check_id.startswith("pad_step:")}
 
-    for n_kicks, pause, expect_pause in (
+    cases = (
         (1, 0.35, "pass"),
         (2, 0.35, "pass"),
         (1, 0.55, "pass"),
         (2, 0.55, "pass"),
         (1, 0.80, "violation"),
         (2, 0.80, "violation"),
-    ):
-        lm_f, mf = make_kick_sequence(
-            stance="left", view="front", n_kicks=n_kicks, pad_pause_s=pause
-        )
-        lm_s, ms = make_kick_sequence(
-            stance="left", view="side", n_kicks=n_kicks, pad_pause_s=pause
-        )
-        views = {"front": series_from_raw(lm_f, mf), "side": series_from_raw(lm_s, ms)}
+    )
+    for n_kicks, pause, expect_pause in cases:
+        views = {
+            v: series_from_raw(
+                *make_kick_sequence(stance="left", view=v, n_kicks=n_kicks, pad_pause_s=pause)
+            )
+            for v in ("front", "side")
+        }
         wins, _, _, _ = shared_timeline(views, "step_front_low_kick", "left", cfg)
         # 垫步始于帧 25：正侧双路 stance:start 必须一致落在垫步之前（< 25）
         assert int(wins["front"][("stance", "start")][-1]) < 25
@@ -743,14 +748,11 @@ def test_step_front_low_kick_pad_pause_keeps_pre_pad_start_stance_and_detects_pa
     lm_f_base, mf_w = make_kick_sequence(stance="left", view="front", n_kicks=1, pad_pause_s=0.35)
     lm_s_base, ms_w = make_kick_sequence(stance="left", view="side", n_kicks=1, pad_pause_s=0.35)
     walk_n = 20
-    walk_f, walk_s = (
-        np.repeat(lm_f_base[:1], walk_n, axis=0),
-        np.repeat(lm_s_base[:1], walk_n, axis=0),
-    )
-    for i in range(walk_n):
-        shift = (i - walk_n) * 0.012
-        walk_f[i, 25:33, 0] += shift
-        walk_s[i, 25:33, 0] += shift
+    walk_f = np.repeat(lm_f_base[:1], walk_n, axis=0)
+    walk_s = np.repeat(lm_s_base[:1], walk_n, axis=0)
+    shift = (np.arange(walk_n, dtype=np.float32) - walk_n)[:, None] * 0.012
+    walk_f[:, 25:33, 0] += shift
+    walk_s[:, 25:33, 0] += shift
     views_walk = {
         "front": series_from_raw(np.concatenate([walk_f, lm_f_base], axis=0), mf_w),
         "side": series_from_raw(np.concatenate([walk_s, lm_s_base], axis=0), ms_w),
@@ -759,9 +761,8 @@ def test_step_front_low_kick_pad_pause_keeps_pre_pad_start_stance_and_detects_pa
     for view in ("front", "side"):
         start_w = wins_w[view][("stance", "start")]
         assert int(start_w[0]) >= walk_n and int(start_w[-1]) < walk_n + 25
-    assert int(wins_w["side"][("pad_step", "prepare")][0]) >= int(
-        wins_w["side"][("stance", "start")][-1]
-    )
+    p_idx = wins_w["side"][("pad_step", "prepare")][0]
+    assert int(p_idx) >= int(wins_w["side"][("stance", "start")][-1])
     assert _pad_states(judge_views(views_walk, "step_front_low_kick", "left", cfg)) == pad_all_pass
 
     # 边界回归 A/B：7 帧紧接垫步与 25 帧 ±0.025*torso 2 帧块抖动均不得清空正侧 stance:start
