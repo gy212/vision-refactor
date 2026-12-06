@@ -1,3 +1,9 @@
+## 2026-12-06: [docs] 结合仓库最新状况更新 AGENTS.md 过时条目
+
+- 问题：`AGENTS.md` 上次提交停留在 `b38f1e9`（2026-11-30），部分条目落后于 PR `#75`–`#87` 合入后的仓库现状：测试隔离漏记 `feedback_config.py::repo_root()`、打包产物漏记交付目录与干净工作区校验、测试门禁表缺少考试 v2 / 规则阈值 / 分层测量 / 双摄身份 / 无头 Tk 隔离测试且仍引用已归档的旧已知失败基线，代码地图将 `apps/desktop_launcher.py` 错归至 `apps/tk/` 下且缺少新增核心模块；同时工作区已有“按需必读契约”未提交本地改动。
+- 修改：按当前代码仓（`main @ 5f1a3c7`）与最新提交记录作为同步依据，收窄更新 `AGENTS.md` 中的上述过时条目并保留“按需必读契约”本地改动：补齐 `tests/conftest.py` 双隔离目标、打包交付目录说明、受影响模块测试表与零已知失败基线说明，修正 `apps/desktop_launcher.py` 路径并同步 L1/L3/L4/L5、`apps/tk/`、`scripts/match_segments_probe.py` 与 `.harness-baseline.json` 零债务基线描述。
+- 验证：核验 `AGENTS.md` 新增与修改引用的全部文件路径和测试名均真实存在，运行 `square check .` 与 `git -c core.whitespace=cr-at-eol diff --check` 全部通过。
+
 ## 2026-12-06: [test] 收口假 Tk 视图共享隔离、修复全部结果页同级测试并刷新界面快照
 
 - 问题：PR `#86` 合入后在 Windows 真 `tkinter` 环境试跑暴露 2 项测试基线问题，且 PR `#87` 首轮审查进一步检出 2 项同源根因缺陷：1）`tests/test_practice_result_views.py`、`test_practice_result_measurements.py`、`test_exam_result_panel.py` 与 `test_exam_detail_tabs.py` 4 个同级结果页无头测试分散手写隔离且在存在真实 `tkinter` 时未清空已缓存的 `apps.tk.views*` / `tkinter*` 即做浅层打桩，导致 `style.card` 仍调真实 `tk.Frame`、`FeedbackResultPanel` 基类绑定真实 `ttk.Frame`，传入假父控件报 `AttributeError: 'function' object has no attribute 'get'`；2）`tests/tk_headless_doubles.py::restore_imported_modules()` 的 `_WATCHED_PARENT_PACKAGES` 遗漏父包 `"apps"`，当前置测试仅加载 `apps`（无 `apps.tk`）时退出隔离会在 `apps.tk` 上残留幽灵属性，导致后续字符串路径打桩命中旧模块；3）`tests/fixtures/result_page/snapshots.json` 仍停留在 `58a4e19`，未同步考试模式扩展、`#84` 动作段筛选与段名图注及 `#86` 分层测量/诊断改版。

@@ -6,15 +6,15 @@
 
 ## 规范文档索引（以 Square 契约为准）
 
-- **强制必读契约**（开始任何任务、需求分析、沟通、编码与写测前必须先完整阅读并严格遵循）：
-  - 工程与测试核心契约：[specs/engineering_contract.md](specs/engineering_contract.md)（**强制必读**）
-  - 人机协作与沟通契约：[specs/communication_contract.md](specs/communication_contract.md)（**强制必读**）
-- **技术栈样例包**（排查 Python / CLI / AST 静态分析边界时查阅，`square review` 会自动挂载）：
+- **强制必读契约**（开展任何需求分析、沟通、编码或写测前，必须先完整读取并常驻遵循）：
+  - 工程与测试核心契约：[specs/engineering_contract.md](specs/engineering_contract.md)
+  - 人机协作与沟通契约：[specs/communication_contract.md](specs/communication_contract.md)
+- **可插拔技术栈样例包**（排查 Python / CLI / AST 静态分析边界时查阅，`square review` 会自动挂载）：
   - Python / CLI / 静态分析边界样例包：[specs/packs/python_cli.md](specs/packs/python_cli.md)
-- **按需读取契约**（仅进入对应环节时读取，日常编码与问答严禁预读；产出须通过 `square contract-check` 校验）：
-  - 编写或更新 Issue：[specs/issue_contract.md](specs/issue_contract.md)（校验：`square contract-check --type issue <文件> --title "<标题>"`）
-  - 发起或更新 PR：[specs/pr_contract.md](specs/pr_contract.md)（校验：`square contract-check --type pr <文件> --title "<标题>"`）
-  - 执行代码与方案审查：[specs/review_contract.md](specs/review_contract.md)（校验：`square contract-check --type review <文件>`；离线审查提示包：`square review --emit-prompt`）
+- **按需必读契约**（日常编码与问答严禁预读；执行 Issue、PR、Review 等操作前**必须先完整读取对应契约，未读严禁执行对应操作**；产出须通过 `square contract-check` 校验）：
+  - Issue 编写与分诊：[specs/issue_contract.md](specs/issue_contract.md)（校验：`square contract-check --type issue <文件> --title "<标题>"`）
+  - PR 描述与变更验证：[specs/pr_contract.md](specs/pr_contract.md)（校验：`square contract-check --type pr <文件> --title "<标题>"`）
+  - 独立代码审查与五维手术刀：[specs/review_contract.md](specs/review_contract.md)（校验：`square contract-check --type review <文件>`；离线审查提示包：`square review --emit-prompt`）
 
 ## 仓库现状
 
@@ -62,7 +62,7 @@
 - **MediaPipe 默认路径与基准零漂移**：系统专注于 MediaPipe 姿态识别与动作评分，`pose33_v3` 模板兼容性及 `infer()`/`annotate()` 行为语义严格保持一致。`tests/test_pose33_v3_golden.py`、`test_tech_eval_contract.py`、`test_valid_mask_migration.py` 必须保持零漂移；只有经批准的决策可以改变数值基准。
 - **点位有效性统一判定准绳**：关键点有效性统一由 `core/pose/validity.py` 中的 `derive_valid_mask` 判定，严禁在业务代码中散落 `lm[idx, 3] >= thr` 之类的私有判据；结构性缺失点不得伪造成有效点。
 - **用户数据格式向下兼容**：`%LOCALAPPDATA%\VisionSanda` 目录结构、`user_prefs.json` 键名、片段目录与文件名规则、练习历史 `schemaVersion=1`、成绩表列格式以及 `feedback_config.json` 的文件名与字段严格兼容。分数口径：内部统一为 0..1，导出时乘以 100，综合得分列统一使用 `combined_percent`。
-- **测试环境数据隔离**：偏好文件路径只由 `core/foundation/prefs.py` 的 `_prefs_path()` 提供，`tests/conftest.py` 的 autouse fixture 将其钉在临时文件，防止测试污染真实用户数据；移动该函数时必须在同一提交内更新打桩目标。
+- **测试环境数据隔离**：`tests/conftest.py` 通过 autouse fixture 将 `core/foundation/prefs.py::_prefs_path()` 与 `core/evaluation/rules/feedback_config.py::repo_root()` 钉在临时目录，防止测试污染真实用户偏好与规则阈值配置；移动上述函数时必须在同一提交内更新打桩目标。
 - **打包与运行时独立**：严禁随意引入新增的外部运行时依赖。构建的单文件 EXE 必须能独立完整运行；子进程入口必须为模块顶层函数，参数保持可 pickle 序列化，保留 `freeze_support()`。
 - **动作规则直接生效与三态结果红线**：凡用户确认判定逻辑并完成实现的检查项，在全姿态模型（`lite` / `full` / `heavy`）下一律直接正式启用；全系统严禁设立“未自动检查（`pending_rule`）”、“试用（`trial`）”或任何资格门禁层。练习检查结果严格只允许出现**疑问项（`candidate` / 发现疑似问题）**、**未发现问题项（`not_observed` / 已检查未发现）**、**无法判定项（`unable` / 暂无法判断）**三类，考试与 batch 规则结论严格只允许出现**扣分/违规项（`violation`）**、**通过项（`pass`）**、**无法判定项（`unable`）**三类（点位缺失或阶段未检出统一归入 `unable`，严禁伪造成未发现问题或通过）。**严禁任何 Agent 未经用户明确指令，擅自拿本地视频素材当“100% 标准真值”跑误报率/检出率去拦截、关停、降级已实现的检查项，或擅自篡改用户给定的几何/角度阈值。**
 - **历史命令入口保持可用**：`apps/app_ui.py`、`apps/main.py` 等经典命令保持行为可用，入口壳保持极简（≤ 30 行），逻辑收敛于组合根与核心库中。
@@ -98,7 +98,7 @@ square contract-check --type pr <pr.md> --title "<标题>"   # Issue / PR / Revi
 ```
 
 - `batch_dual_compare.py --paired`：按学员文件名里的正/侧关键词配对并调用 `compare_dual_streams`，CSV 的 `video` 列写学员 id，`--export_raw` 在 paired 模式下跳过。
-- 打包构建：单文件 spec 为 `packaging/pyinstaller/app_ui_onefile.spec`，构建命令：`.\.venv\Scripts\python.exe -m PyInstaller packaging/pyinstaller/app_ui_onefile.spec --noconfirm`；产物为 `dist/vision_ui.exe`。EXE 自检命令：`vision_ui.exe --offline-self-check <报告.json>`。
+- 打包构建：单文件 spec 为 `packaging/pyinstaller/app_ui_onefile.spec`（要求工作区干净），构建命令：`.\.venv\Scripts\python.exe -m PyInstaller packaging/pyinstaller/app_ui_onefile.spec --noconfirm`；产物为 `dist/vision_ui.exe` 及交付目录 `dist/vision_ui_<日期>_<commit>/`。EXE 自检命令：`vision_ui.exe --offline-self-check <报告.json>`。
 
 ## 测试门禁
 
@@ -115,15 +115,16 @@ CI（`.github/workflows/gates.yml`，检查名 `gates`）在每个 PR 和 `main`
 
 | 改动范围 | 测试（`tests/` 下） |
 |---|---|
-| 考试系统 | `test_exam_session.py test_exam_roster.py test_exam_clip.py test_presence_gate.py test_recording_postprocess.py test_exam_panel.py`，再跑 `scripts/sim_exam_flow.py` |
+| 考试系统（计分 / 工作流 / 导出） | `test_exam_session.py test_exam_roster.py test_exam_clip.py test_exam_scoring.py test_exam_pool_scoring.py test_exam_stance_matching.py test_exam_rule_snapshot.py test_exam_persistence.py test_exam_session_recovery.py test_exam_export.py test_exam_reporting.py test_view_weights.py test_presence_gate.py test_recording_postprocess.py`，再跑 `scripts/sim_exam_flow.py` |
+| 考试系统（工作台 / 结果页 / 历史 UI） | `test_exam_panel.py test_exam_setup.py test_exam_workspace_views.py test_exam_wiring.py test_exam_result_panel.py test_exam_detail_tabs.py test_exam_history_dialog.py test_exam_history_lifecycle.py test_exam_history_wiring.py` |
 | batch paired / 双流 | `test_batch_backend_args.py test_compare_dual_streams.py` |
 | 布局与路由契约 | `test_body_core_layout.py test_backend_routing_contract.py` |
-| 录制与性能基准 | `test_recording_controller.py test_recording_postprocess.py test_recording_benchmark.py test_benchmark_probes.py test_tk_benchmark.py` |
-| 学生练习与报告 | `test_action_feedback.py test_student_presence.py test_feedback_report.py test_feedback_html_export.py test_report_html_golden.py test_feedback_result_panel.py test_evidence_contract.py test_evidence_budget.py test_timing_diagnostics.py` |
-| 规则引擎 / 复用与动作计时 | `test_rule_availability.py test_rule_engine_entry.py test_rule_reuse.py test_rule_evidence_entries.py test_shared_motion_timing.py test_shared_phase_coverage.py test_shared_action_records.py test_step_straight_combo.py test_straight_refinements.py`（全量差分 `test_p3_eval_differential.py` 仅在明确更新差分基准时按需单跑） |
-| 摄像头与运行时 | `test_camera_warmup.py test_camera_service.py test_camera_enum.py test_tk_cameras.py`；源码模式跑 `test_camera_capture.py::test_tk_preview_student_switch_with_process_cameras`（真实 Tk + spawn），再构建 EXE 跑 `--offline-self-check`；整套自检只能在冻结包里跑 |
+| 录制与性能基准 | `test_recording_controller.py test_recording_postprocess.py test_recording_benchmark.py test_benchmark_probes.py test_tk_benchmark.py test_video_source_iter_at.py` |
+| 学生练习与报告 | `test_action_feedback.py test_student_presence.py test_feedback_report.py test_feedback_html_export.py test_report_html_golden.py test_measurement_display.py test_feedback_result_panel.py test_practice_result_views.py test_practice_result_measurements.py test_result_page_snapshot.py test_practice_check_toggles.py test_practice_checks_dialog.py test_roi_overlay.py test_evidence_contract.py test_evidence_budget.py test_timing_diagnostics.py` |
+| 规则引擎 / 阈值与动作计时 | `test_rule_availability.py test_rule_engine_entry.py test_rule_reuse.py test_rule_evidence_entries.py test_rule_thresholds.py test_rule_dynamic_descriptions.py test_rule_thresholds_ui.py test_shared_motion_timing.py test_shared_phase_coverage.py test_shared_action_records.py test_settled_stance_timing.py test_step_onset.py test_step_straight_combo.py test_straight_refinements.py test_low_kick_rules.py test_hook_and_step_rules.py test_stance_and_kick_rules.py`（全量差分 `test_p3_eval_differential.py` 仅在明确更新差分基准时按需单跑） |
+| 摄像头与运行时 | `test_camera_warmup.py test_camera_service.py test_camera_enum.py test_camera_identity_ui.py test_tk_cameras.py test_tk_headless_doubles.py test_announcer.py`；源码模式跑 `test_camera_capture.py::test_tk_preview_student_switch_with_process_cameras`（真实 Tk + spawn），再构建 EXE 跑 `--offline-self-check`；整套自检只能在冻结包里跑 |
 
-全量基线和已知失败见 `docs/archive/重构阶段任务/README.md` 的"通用任务前检查"，不得新增失败。替换掉的测试要在 PR 里列出对应的新测试（D-13）。
+当前基线零已知失败（WSL2 下缺少 `tkinter` 与真机硬件的用例会自动跳过，相关改动需在 Windows 环境复验），不得新增失败。替换掉的测试要在 PR 里列出对应的新测试（D-13）。
 
 ## 变更记录
 
@@ -142,20 +143,19 @@ CI（`.github/workflows/gates.yml`，检查名 `gates`）在每个 PR 和 `main`
 | 层级 | 模块包 | 核心职责与关键模块 |
 |---|---|---|
 | **L0** | `core/foundation/` | **系统基础能力**<br>• `paths.py`：应用数据、临时目录与 PyInstaller 冻结根目录（`bundle_root()`）统一解析<br>• `prefs.py`：用户偏好设置持久化与隔离接口<br>• `atomic_io.py` / `csv_io.py` / `npz.py` / `jsonable.py`：原子写盘、统一 UTF-8-SIG 字典 CSV 写出（`write_dict_csv`）与格式序列化<br>• `geometry.py` / `signal.py`：通用几何基元与信号去抖<br>• `host.py` / `power.py` / `memory.py` / `volume.py` / `winapi.py`：宿主机软硬件环境探针 |
-| **L1** | `core/media/` | **媒体流采集与处理**<br>• `camera/`：摄像头硬件管理（`devices.py` 枚举、`service.py` 统一服务、`pool.py` / `lease.py` 租约池与租约协议、`reader.py` 独立读帧线程、`capture_process.py` 隔离子进程）<br>• `frames.py` / `frame_clock.py` / `pacing.py` / `segment_layout.py` / `video_source.py`：帧契约与共享运行预算（`NS_PER_S`、`RECORDING_QUEUE_CAPACITY`、`WRITER_OPEN_TIMEOUT_S`、`PRESENCE_INTERVAL_S`）、采集时钟、录像节奏、正/侧视角布局（`VIEW_LABELS`、`VIDEO_SUFFIXES`、`iter_videos`）与单趟升序批量取帧（`iter_frames_at`）<br>• `writer.py` / `mjpeg_writer.py` / `ffmpeg.py`：视频写入与随包 ffmpeg 转码管道 |
+| **L1** | `core/media/` | **媒体流采集与处理**<br>• `camera/`：摄像头硬件管理（`devices.py` 枚举与打开期复核、`identity.py` 双摄硬件 `device_id` 回绑与防同设备双绑、`service.py` 统一服务、`pool.py` / `lease.py` 租约池与租约协议、`reader.py` 独立读帧线程、`capture_process.py` 隔离子进程）<br>• `frames.py` / `frame_clock.py` / `pacing.py` / `segment_layout.py` / `video_source.py`：帧契约与共享运行预算（`NS_PER_S`、`RECORDING_QUEUE_CAPACITY`、`WRITER_OPEN_TIMEOUT_S`、`PRESENCE_INTERVAL_S`）、采集时钟、录像节奏、正/侧视角布局（`VIEW_LABELS`、`VIDEO_SUFFIXES`、`iter_videos`）与单趟升序批量取帧（`iter_frames_at`）<br>• `writer.py` / `mjpeg_writer.py` / `ffmpeg.py`：视频写入与随包 ffmpeg 转码管道 |
 | **L2** | `core/pose/` | **姿态识别与特征提取（专注 MediaPipe）**<br>• `engine.py` / `models.py` / `mediapipe_runtime.py`：MediaPipe Tasks 推理引擎、统一模型注册表与原子并发下载（`find_model_spec` / `pose_model_spec` / `hand_model_spec` / `is_model_installed` / `ensure_model_installed`）及运行时<br>• `extract.py` / `pair_extract.py` / `sequence.py`：单路与双摄并行姿态序列提取及时间序列封装<br>• `validity.py`：`derive_valid_mask` 关键点有效性判定准绳<br>• `layouts.py` / `landmarks.py` / `features.py` / `normalize.py`：`pose33_v3` 关键点布局、通用读写与归一化<br>• `backends/`：`contracts.py`（后端路由与布局契约常量）、`router.py`（路由）与离线实验后端<br>• `render.py` / `annotate.py`：姿态骨架平滑与骨架视频导出 |
-| **L3** | `core/evaluation/` | **动作编排、统一计时、对比与公共规则引擎**<br>• `action_catalog.py`：12 类动作编排、基础/派生动作段组成与命名策略声明<br>• `action_timing.py` / `action_record.py` / `phase_alignment.py` / `phase_instances.py`：同步录像唯一计时来源选定、四入口共享动作记录与逐次机位覆盖核对<br>• `motion_events.py` / `punch_events.py` / `hook_events.py` / `punch_phases.py` / `event_phases.py` / `step_reps.py` / `stance_windows.py`：通用往返位移与保持识别、直拳/摆拳事件与峰值精修、组合衔接与上步组合逐次切分、稳定实战式取窗<br>• `measures/`（`arms.py`、`legs.py`、`feet.py`、`torso.py`、`guard.py`、`posture.py`、`motion.py`、`hooks.py`、`kicks.py`）与 `paired_torso.py`：公共与动作独有底层几何测量及双摄同步躯干朝向<br>• `rules/`：公共规则引擎（`engine.py` 调度、`window_context.py` 切片上下文、公共域 `stance_rules.py` / `guard_rules.py` / `punch_rules.py` / `body_posture_rules.py` / `step_rules.py`、动作私有域 `straight_rules.py` / `hook_rules.py` / `kick_rules.py`、声明式蓝图 `rule_definitions.py` / `segment_blueprints.py` / `rule_descriptions.py`、`sanda_v5.py` 目录编排、`evidence.py` 统一证据构建）<br>• `templates.py` / `matching/` / `scoring/` / `techeval/`：标准模板、`dtw.py` / `dual.py` / `repetition.py` 匹配、考试动作池评分与力序分析 |
-| **L4** | `core/services/`<br>`core/recording/`<br>`core/live/`<br>`core/reporting/` | **领域服务层（平级自治，互不导入）**<br>• `services/`：离线分析服务（`analyze.py`）、模板生成（`templates.py`、`template_quality.py`）、练习历史（`practice_history.py`）、录制基准评测（`recording_benchmark.py`、`benchmark_workers.py`）<br>• `recording/`：双摄录制控制与值对象（`recorder.py`、`segment_types.py`）、录像工作线程（`worker.py`）、后处理链与骨架成片（`finalizer.py`、`steps.py`、`skeleton.py`）<br>• `live/`：实时交互会话（`runner.py`）、站位监测与 ROI 判定（`presence.py`）、实时预览流（`preview.py`）<br>• `reporting/`：结构化评测模型与只读类型/视觉令牌（`practice_model.py`、`practice_types.py` 的 `STATUS_STYLE`/`REVIEW_LABELS`）、公共优先级选图与证据预算（`evidence_selection.py`、`evidence.py`）、计时诊断与问题分组（`timing_diagnostics.py`、`issue_groups.py`）、文本与 HTML 报告生成（`text.py`、`html/`） |
-| **L5** | `core/workflows/` | **业务工作流编排**<br>• `exam/`：考试考务完整状态机编排（`session.py` 考场状态、`roster.py` 名册台账、`clip.py` 动作剪裁、`scorebook.py` 成绩台账）<br>• `practice/`：学生练习会话编排（`session.py`）<br>• `presence.py` / `executor.py` / `plans.py`：考生进退场闸门与异步任务执行流 |
+| **L3** | `core/evaluation/` | **动作编排、统一计时、对比与公共规则引擎**<br>• `action_catalog.py`：12 类动作编排、基础/派生动作段组成与命名策略声明<br>• `action_timing.py` / `action_record.py` / `phase_alignment.py` / `phase_instances.py`：同步录像唯一计时来源选定、四入口共享动作记录与逐次机位覆盖核对<br>• `motion_events.py` / `punch_events.py` / `hook_events.py` / `kick_events.py` / `punch_phases.py` / `kick_phases.py` / `event_phases.py` / `step_onset.py` / `step_reps.py` / `stance_windows.py`：通用往返位移与前沿定峰、直拳/摆拳/踢腿事件、公共迈步起动检测、组合衔接与定型实战式选窗<br>• `measures/`（`arms.py`、`legs.py`、`feet.py`、`torso.py`、`guard.py`、`posture.py`、`motion.py`、`hooks.py`、`kicks.py`）与 `paired_torso.py`：公共与动作独有底层几何测量及双摄同步躯干朝向<br>• `rules/`：公共规则引擎（`engine.py` 调度、`window_context.py` 切片上下文、`threshold_catalog.py` 48 项判定阈值目录、`feedback_config.py` 差量持久化、`rule_targets.py` / `verdict_summary.py` 目标红线与实测依据汇总、公共域 `stance_rules.py` / `guard_rules.py` / `punch_rules.py` / `body_posture_rules.py` / `step_rules.py`、动作私有域 `straight_rules.py` / `hook_rules.py` / `kick_rules.py`、声明式蓝图 `rule_definitions.py` / `segment_blueprints.py` / `rule_descriptions.py`、`sanda_v5.py` 目录编排、`evidence.py` 统一证据构建）<br>• `templates.py` / `matching/` / `scoring/` / `techeval/`：标准模板、`dtw.py` / `dual.py` / `repetition.py` 匹配、考试 v2 计分（`exam_config.py` / `exam_deductions.py` / `exam_targets.py` / `exam_windows.py` / `exam_pool.py`）与力序分析 |
+| **L4** | `core/services/`<br>`core/recording/`<br>`core/live/`<br>`core/reporting/` | **领域服务层（平级自治，互不导入）**<br>• `services/`：离线分析服务（`analyze.py`）、模板生成（`templates.py`、`template_quality.py`）、练习历史（`practice_history.py`）、录制基准评测（`recording_benchmark.py`、`benchmark_workers.py`）<br>• `recording/`：双摄录制控制与值对象（`recorder.py`、`segment_types.py`）、录像工作线程（`worker.py`）、后处理链与骨架成片（`finalizer.py`、`steps.py`、`skeleton.py`）<br>• `live/`：实时交互会话（`runner.py`）、站位监测与 ROI 判定（`presence.py`）、实时预览流（`preview.py`）<br>• `reporting/`：练考共享报告模型与只读类型（`practice_model.py`、`exam_model.py`、`exam_checks.py`、`practice_types.py`、`saved_results.py`）、必要/详细测量分层展示（`measurement_display.py`）、公共选图与证据预算（`evidence_selection.py`、`evidence.py`）、计时诊断与问题分组（`timing_diagnostics.py`、`issue_groups.py`）、文本与离线 HTML 生成（`text.py`、`html/{renderer,exam_report,exam_sections,measurement_tabs,timeline}.py`） |
+| **L5** | `core/workflows/` | **业务工作流编排**<br>• `exam/`：考试 v2 状态机与持久化工作流（`session.py`、`roster.py`、`clip.py`、`scorebook.py`、`persistence.py` 断点续考、`export.py` Excel/HTML 导出、`records.py`、`registry.py`、`boundary.py`、`xlsx_recovery.py`）<br>• `practice/`：学生练习会话编排（`session.py`）<br>• `presence.py` / `announcer.py` / `modes.py` / `executor.py` / `plans.py`：静止进退场闸门、常驻语音播报、模式预检与异步任务执行流 |
 
 ### 应用入口 `apps/`
 
 消费 `core/` 公共 API 组织的交互界面与命令行入口：
-- **Tkinter 桌面应用**（`apps/tk/`，入口壳 `apps/app_ui.py`）：
-  - `app.py`：Tk 组合根与全局事件分发
-  - `controllers/`：业务控制器与无 `tkinter` 依赖的纯配置/规则模块（`cameras.py`、`recording.py`、`recording_status.py`、`practice.py`、`exam.py`、`exam_rules.py`、`benchmark.py`、`session.py`、`session_config.py` 等；严禁逆向导入 `views/`）
-  - `views/`：界面组件与视图布局（主窗、录制面板、练习控制、考试面板、练习分析结果页等）
-  - `desktop_launcher.py`：EXE 打包自检与引导入口（`--offline-self-check`）
+- **Tkinter 桌面应用**（`apps/tk/`，源码入口 `apps/app_ui.py`，EXE 引导入口 `apps/desktop_launcher.py`）：
+  - `app.py` / `self_check.py`：Tk 组合根、全局事件分发与 EXE 离线自检（`--offline-self-check`）
+  - `controllers/`：业务控制器与无 `tkinter` 依赖的纯配置/规则模块（`cameras.py`、`recording.py`、`recording_status.py`、`practice.py`、`rule_thresholds.py`、`settings.py`、`exam.py` 及 `exam_*` 控制器集群、`benchmark.py`、`session.py`、`session_config.py` 等；严禁逆向导入 `views/`）
+  - `views/`：界面组件与视图布局（主窗、可视化站位 `roi_overlay.py`、录制面板、练习控制、主窗内嵌考试工作台 `exam_workspace/`、练考共享结果页 `practice_result/`、双页签设置弹窗 `settings_dialog.py` + `rule_thresholds_tab.py` 等）
 - **CLI 命令行工具**（`apps/cli/`，入口壳 `apps/main.py` 等）：
   - `main.py`：实时摄像头与离线视频骨架推理 CLI
   - `make_template.py` / `match_template.py`：模板录制生成与单/双模板匹配验证工具
@@ -169,10 +169,11 @@ CI（`.github/workflows/gates.yml`，检查名 `gates`）在每个 PR 和 `main`
 - **支持脚本**（`scripts/`）：
   - `check_format.py`：相对 Git 基线的增量 Python 格式检查脚本（支持全 0 SHA 空树、排除已删除文件与分批执行）
   - `sim_exam_flow.py` / `exam_sim_harness.py`：无硬件摄像头环境下的全流程考试状态机模拟器与驱动原语
+  - `match_segments_probe.py`：连贯套路视频 × 分段模板互抢验证探针
   - `generate_feedback_icons.py`：练习结果页状态图标生成脚本
 - **工程配置、规范与文档交付**：
   - `specs/`：Square 工程、沟通与 Issue / PR / Review 契约规范及 `packs/python_cli.md` 边界样例包
-  - `.harness.json` / `.harness-baseline.json`：Square 静态架构检查配置与存量棘轮基线
+  - `.harness.json` / `.harness-baseline.json`：Square 静态架构检查配置与零债务棘轮基线
   - `docs/`：专项评估报告与历史重构设计归档（`docs/archive/`）
   - `ruff.toml`：全库代码格式化配置（100 列、双引号、4 空格缩进）
   - `packaging/pyinstaller/app_ui_onefile.spec`：PyInstaller Windows 单文件 EXE 打包规范
