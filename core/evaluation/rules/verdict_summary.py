@@ -1,23 +1,33 @@
 # -*- coding: utf-8 -*-
-"""规则实测目标红线、轮次元数据与直白结论生成（练习与考试共用单一事实来源）。"""
+"""规则轮次元数据与直白结论生成（练习与考试共用单一事实来源）。"""
 
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 import math
 from typing import Any
 
 import numpy as np
 
-from core.evaluation.paired_torso import FRONTAL_PROJECTION_RATIO
+from core.evaluation.rules import rule_targets as rt
 from core.evaluation.rules.feedback_config import FeedbackConfig
-from core.evaluation.rules.segment_blueprints import SEGMENT_CHECK_BLUEPRINTS
+from core.evaluation.rules.rule_targets import (
+    effective_rule_params,
+    format_metric_value,
+    verdict_mode_name,
+)
 from core.evaluation.rules.spec import PhaseVerdict, RuleContext, RuleEvidence, RuleSpec
 from core.evaluation.rules.window_context import resolve_window_times
 from core.media.segment_layout import VIEW_LABELS
 
-_NO_SPACE = {"度": "°", "%": "%"}
+__all__ = [
+    "build_verdict_metadata",
+    "effective_rule_params",
+    "format_metric_value",
+    "summarize_check_verdict",
+    "verdict_mode_name",
+]
 
 
 @dataclass(frozen=True)
@@ -30,170 +40,6 @@ class _EvalEnv:
     bad: np.ndarray
     eval_mask: np.ndarray
     details: Mapping[str, tuple[np.ndarray, str]]
-
-
-def _clean_zero(value: float) -> float:
-    return 0.0 if abs(value) < 1e-9 else float(value)
-
-
-def _fmt_num(value: float, *, g_fmt: bool = False) -> str:
-    val = _clean_zero(value)
-    if g_fmt:
-        return f"{val:g}"
-    return f"{val:.2f}" if abs(val - round(val, 2)) < 1e-6 else f"{val:.3f}".rstrip("0").rstrip(".")
-
-
-def format_metric_value(value: float | None, unit: str) -> str:
-    """按指标单位格式化数值：角度与百分比保留 1 位小数，比例与时长保留 2 位小数。"""
-    if value is None or not math.isfinite(float(value)):
-        return "不可用"
-    val = _clean_zero(float(value))
-    if unit in _NO_SPACE:
-        return f"{val:.1f}{_NO_SPACE[unit]}"
-    return f"{val:.2f} {unit}" if unit else f"{val:.2f}"
-
-
-_METRIC_SPECS: dict[str, tuple[Any, ...]] = {
-    "前手肘角": ("range", "stance_elbow_min", 135.0, "度"),
-    "前手腕低于肩距离": ("max", 0.0, "倍上身长"),
-    "后手肘离上身中段距离": ("max", 0.5, "倍上身长"),
-    "左膝角": ("max", "stance_knee_max", "度"),
-    "右膝角": ("max", "stance_knee_max", "度"),
-    "两脚站距与肩宽比": ("range", "stance_width_min", "stance_width_max", "倍肩宽"),
-    "后脚尖领先后脚跟距离": ("min", 0.0, "倍上身长"),
-    "正面与侧面肩宽比": ("max", FRONTAL_PROJECTION_RATIO, "倍"),
-    "护手腕离嘴边距离": ("max", "punch_recovery", "倍上身长"),
-    "护手腕掉到肩下距离": ("max", "guard_shoulder_drop", "倍上身长"),
-    "护手肘退到身后距离": ("max", "guard_back", "倍上身长"),
-    "肘在肩下距离": ("min", "-elbow_raise", "倍上身长"),
-    "护手大臂与躯干夹角": ("max", "kick_guard_elbow_flare", "度"),
-    "起动前拳头下沉距离": ("max", "punch_drop", "倍上身长"),
-    "起动前向后拉手距离": ("max", "punch_pull", "倍上身长"),
-    "收回后手腕离嘴边距离": ("max", "punch_recovery", "倍上身长"),
-    "出拳手臂与身体夹角": ("sym_range", 90.0, "punch_level_deviation", "度"),
-    "拳肩高度差": ("max", "shoulder_height", "倍上身长"),
-    "出拳峰值后滞留时长": ("max", "punch_unrecovered_hold_seconds", "秒"),
-    "前后手衔接停顿": ("max", "combo_punch_pause_max", "秒"),
-    "鼻尖相对站姿下沉量": ("max", "head_down_drop", "倍上身长"),
-    "正面双肩倾斜角": ("max", "body_lean_angle", "度"),
-    "侧面躯干前后倾角": ("max", "trunk_sagittal_lean_angle", "度"),
-    "正面两胯收窄后宽度占比": ("max", lambda p: p.hip_turn_width_ratio * 100.0, "%"),
-    "侧面两胯收窄后宽度占比": ("max", lambda p: p.hip_turn_width_ratio * 100.0, "%"),
-    "支撑脚跟转到脚尖前方距离": ("gt", 0.0, "倍上身长"),
-    "发力脚提跟高度增量": ("min", "punch_heel_lift_min", "倍上身长"),
-    "侧身帧两脚跟前后距": ("min", "step_feet_together_ratio", "倍侧肩宽"),
-    "脚步落稳滞后出拳峰值": ("max", "step_late_landing_max", "秒"),
-    "后脚跟步前推距离": ("min", "step_follow_min_disp", "倍上身长"),
-    "垫步后脚前推距离": ("min", "pad_step_min_disp", "倍上身长"),
-    "跟步落稳后脚越前距离": ("max", "step_overtake_max", "倍上身长"),
-    "垫步末端后脚越前距离": ("max", "pad_step_overtake_max", "倍上身长"),
-    "出拳手肘夹角": ("min", "punch_elbow", "度"),
-    "起动前肘在肩下距离": ("min", "-punch_elbow_raise", "倍上身长"),
-    "侧面小臂与大臂投影比": ("hook_bend",),
-    "腕相对肘前向偏移": ("hook_offset",),
-    "正面小臂水平倾角": ("max", "hook_forearm_level_angle", "度"),
-    "手腕越过两肩中点距离": ("max", "hook_over_center_ratio", "倍肩宽"),
-    "垫步落稳后停顿": ("max", "pad_step_pause_max", "秒"),
-    "脚尖高出支撑胯": ("max", "kick_height_hip_margin", "倍上身长"),
-    "脚尖低于支撑膝": ("max", "kick_height_knee_margin", "倍上身长"),
-    "落地前最小踝髋前伸距离": ("max", "kick_retract_max_x", "倍上身长"),
-    "脚背伸直角": ("min", "foot_flexed_min_angle", "度"),
-    "踢腿侧腕下伸距离": ("min", "arm_swing_drop", "倍上身长"),
-    "踢腿侧肘伸展角": ("min", "arm_swing_min_angle", "度"),
-}
-_BLUEPRINT_OVERRIDES: dict[str, Mapping[str, float]] = {
-    f"{seg}:{bp.phase}:{bp.role}:{bp.code}": bp.param_overrides
-    for seg, bps in SEGMENT_CHECK_BLUEPRINTS.items()
-    for bp in bps
-    if bp.param_overrides
-}
-
-
-def _resolve_val(src: Any, params: FeedbackConfig) -> float:
-    if isinstance(src, str):
-        return (
-            -float(getattr(params, src[1:])) if src.startswith("-") else float(getattr(params, src))
-        )
-    return float(src(params)) if callable(src) else float(src)
-
-
-def _bound_limits(spec_def: tuple[Any, ...], params: FeedbackConfig) -> tuple[float, float | None]:
-    kind = spec_def[0]
-    if kind in {"max", "min", "gt"}:
-        return _resolve_val(spec_def[1], params), None
-    if kind == "range":
-        return _resolve_val(spec_def[1], params), _resolve_val(spec_def[2], params)
-    if kind == "sym_range":
-        center, delta = spec_def[1], _resolve_val(spec_def[2], params)
-        return center - delta, center + delta
-    if kind == "hook_bend":
-        return float(params.hook_bend_tight_ratio), float(params.hook_bend_straight_ratio)
-    return 0.0, None
-
-
-def _target_text(spec_def: tuple[Any, ...] | None, params: FeedbackConfig) -> str:
-    if spec_def is None:
-        return ""
-    kind = spec_def[0]
-    lo, hi = _bound_limits(spec_def, params)
-    if kind == "hook_bend":
-        return f"手腕在肘后 ≤ {_fmt_num(lo)}、在肘前 ≤ {_fmt_num(hi or 0.0)} 倍大臂"
-    if kind == "hook_offset":
-        return "< 0 在肘后，≥ 0 在肘前（决定适用上限）"
-    unit = spec_def[-1]
-    suf = _NO_SPACE.get(unit, f" {unit}" if unit else "")
-    if kind in {"max", "min", "gt"}:
-        op = {"max": "≤", "min": "≥", "gt": ">"}[kind]
-        return f"{op} {_fmt_num(lo, g_fmt=unit in _NO_SPACE or spec_def[1] == 0.0)}{suf}"
-    lo_s = _fmt_num(lo, g_fmt=unit in _NO_SPACE)
-    hi_s = _fmt_num(hi or 0.0, g_fmt=unit in _NO_SPACE)
-    return f"{lo_s}～{hi_s}{suf}"
-
-
-def effective_rule_params(spec: RuleSpec, ctx: RuleContext) -> FeedbackConfig:
-    """解析规则实际生效的运行时阈值（运行时 FeedbackConfig 叠加蓝图 param_overrides）。"""
-    base = ctx.params if isinstance(ctx.params, FeedbackConfig) else FeedbackConfig()
-    overrides = _BLUEPRINT_OVERRIDES.get(spec.code)
-    return replace(base, **overrides) if overrides else base
-
-
-def verdict_mode_name(agg: PhaseVerdict) -> str:
-    """将 PhaseVerdict 聚合方式映射为 L4 消费的固定 verdictMode 字符串。"""
-    for flag, label in (
-        (agg.settled_tail is not None, "settled_tail"),
-        (agg.per_instance, "per_instance"),
-        (agg.absence, "absence"),
-    ):
-        if flag:
-            return label
-    return "frame_ratio"
-
-
-def _metric_bad_mask(
-    arr: np.ndarray, bound: tuple[Any, ...] | None, env: _EvalEnv
-) -> np.ndarray | None:
-    if bound is None:
-        return None
-    kind = bound[0]
-    lo, hi = _bound_limits(bound, env.params)
-    if kind == "max":
-        return arr > lo
-    if kind == "min":
-        return arr < lo
-    if kind == "gt":
-        return arr <= lo
-    if kind in {"range", "sym_range"}:
-        assert hi is not None
-        return (arr < lo) | (arr > hi)
-    if kind == "hook_bend":
-        assert hi is not None
-        off = env.details.get("腕相对肘前向偏移")
-        return (
-            arr > hi
-            if off is None
-            else np.where(np.asarray(off[0], float) < 0.0, arr > lo, arr > hi)
-        )
-    return np.zeros(len(arr), dtype=bool)
 
 
 def _representative_local_pos(indices: np.ndarray, evidence: Sequence[RuleEvidence]) -> int | None:
@@ -219,39 +65,73 @@ def _group_eval_mask(inside: np.ndarray, env: _EvalEnv) -> np.ndarray | None:
     return inst_valid if inst_count > 0 else None
 
 
+def _rep_metric_entry(
+    env: _EvalEnv,
+    name: str,
+    arr: np.ndarray,
+    unit: str,
+    fin: np.ndarray,
+    rep_passed: bool,
+    rep_off: tuple[float | None, str],
+) -> dict[str, Any]:
+    kind = rt.metric_bound_kind(name)
+    is_offset = kind == "hook_offset"
+    if env.is_peak_reach:
+        pick = (fin & ~env.bad) if (rep_passed and (fin & ~env.bad).any()) else fin
+        val = float((np.min if kind == "max" else np.max)(arr[pick]))
+        if rep_passed or is_offset:
+            exc = False
+        else:
+            m_bad = rt.metric_bad_mask(name, arr, env.params, env.details)
+            exc = True if m_bad is None else (len(env.details) == 1 or bool(m_bad[fin].all()))
+    elif is_offset:
+        val, _ = rt.hook_offset_summary(arr, fin, env.bad, env.details, env.params, not rep_passed)
+        exc = False
+    else:
+        m_bad = rt.metric_bad_mask(name, arr, env.params, env.details)
+        if rep_passed:
+            exc = False
+        elif m_bad is None:
+            exc = True
+        else:
+            exc = (
+                bool(m_bad[fin].any())
+                if env.agg.per_instance
+                else float(m_bad[fin].mean()) >= env.agg.trigger_ratio
+            )
+        if exc and m_bad is not None and not env.agg.per_instance:
+            val, _ = rt.frame_ratio_summary(
+                name, kind, arr, fin, m_bad, env.params, hook_off=rep_off
+            )
+        else:
+            val = float(np.median(arr[fin]))
+    target = rt.metric_target_text(
+        name, env.params, wrist_offset=rep_off[0] if kind == "hook_bend" else None
+    )
+    return {"name": name, "unit": unit, "value": val, "targetText": target, "exceeded": exc}
+
+
 def _rep_metric_values(
     env: _EvalEnv, rep_mask: np.ndarray, rep_passed: bool
 ) -> list[dict[str, Any]]:
     items: list[dict[str, Any]] = []
     active_idx: list[int] = []
+    rep_off = rt.resolved_hook_offset(env.details, env.bad, rep_mask, env.params, not rep_passed)
     for name, (raw_vals, unit) in env.details.items():
         arr = np.asarray(raw_vals, dtype=float)
         fin = rep_mask & np.isfinite(arr)
         if not fin.any():
             continue
-        bound = _METRIC_SPECS.get(name)
-        is_offset = bound is not None and bound[0] == "hook_offset"
-        if env.is_peak_reach:
-            pick = (fin & ~env.bad) if (rep_passed and (fin & ~env.bad).any()) else fin
-            fn = np.min if (bound and bound[0] == "max") else np.max
-            val = float(fn(arr[pick]))
-        else:
-            val = float(np.median(arr[fin]))
-        if rep_passed or is_offset:
-            exc = False
-        elif (m_bad := _metric_bad_mask(arr, bound, env)) is None:
-            exc = True
-        elif env.is_peak_reach:
-            exc = True if len(env.details) == 1 else bool(m_bad[fin].all())
-        elif env.agg.per_instance:
-            exc = bool(m_bad[fin].any())
-        else:
-            exc = float(m_bad[fin].mean()) >= env.agg.trigger_ratio
-        if not is_offset:
+        if rt.metric_bound_kind(name) != "hook_offset":
             active_idx.append(len(items))
-        item = {"name": name, "unit": unit, "value": val}
-        items.append({**item, "targetText": _target_text(bound, env.params), "exceeded": exc})
-    if not rep_passed and active_idx and not any(items[i]["exceeded"] for i in active_idx):
+        items.append(_rep_metric_entry(env, name, arr, unit, fin, rep_passed, rep_off))
+    is_split_peak = env.is_peak_reach and len(env.details) > 1
+    if (
+        not rep_passed
+        and not is_split_peak
+        and active_idx
+        and not any(items[i]["exceeded"] for i in active_idx)
+    ):
         for i in active_idx:
             items[i]["exceeded"] = True
     return items
@@ -279,60 +159,16 @@ def _compute_instance_entries(
                 (rep_passed, float(item["value"]), bool(item["exceeded"]))
             )
         pos = np.flatnonzero(inside)
-        rep_num = seq_idx + 1 if rep_id is None else int(rep_id)
-        t0, t1 = float(win_times[int(pos[0])]), float(win_times[int(pos[-1])])
         entries.append(
             {
-                "repetition": rep_num,
+                "repetition": seq_idx + 1 if rep_id is None else int(rep_id),
                 "passed": bool(rep_passed),
-                "startTime": t0,
-                "endTime": t1,
+                "startTime": float(win_times[int(pos[0])]),
+                "endTime": float(win_times[int(pos[-1])]),
                 "values": rep_values,
             }
         )
     return entries, by_metric
-
-
-def _verdict_for_metric(
-    env: _EvalEnv,
-    arr: np.ndarray,
-    obs_mask: np.ndarray,
-    bound: tuple[Any, ...] | None,
-    issue: bool,
-    rep_records: list[tuple[bool, float, bool]],
-) -> tuple[float, str, bool]:
-    kind = bound[0] if bound is not None else ""
-    if kind == "hook_offset":
-        return float(np.median(arr[obs_mask])), "实测中位", False
-    if env.is_peak_reach and rep_records:
-        is_max = kind == "max"
-        failing = [r for r in rep_records if not r[0]] if issue else []
-        failed_m = [r for r in failing if r[2]]
-        pool = failed_m or failing or rep_records
-        val = max(r[1] for r in pool) if is_max else min(r[1] for r in pool)
-        if is_max:
-            lbl = "最低收窄至"
-        elif issue:
-            lbl = "最高仅"
-        else:
-            lbl = "最高达" if len(rep_records) == 1 else "各次最高至少"
-        return val, lbl, bool(issue and failed_m)
-    if env.agg.per_instance and rep_records:
-        pool = ([r for r in rep_records if not r[0]] if issue else rep_records) or rep_records
-        val = min(r[1] for r in pool) if kind in {"min", "gt"} else max(r[1] for r in pool)
-        lbl = "实测"
-        if len(rep_records) > 1:
-            lbl = "超标轮次" if issue else "最差轮次"
-        return val, lbl, bool(issue)
-    val = float(np.median(arr[obs_mask]))
-    if not issue:
-        return val, "实测中位", False
-    m_bad = _metric_bad_mask(arr, bound, env)
-    return (
-        val,
-        "实测中位",
-        (float(m_bad[obs_mask].mean()) >= env.agg.trigger_ratio if m_bad is not None else True),
-    )
 
 
 def build_verdict_metadata(
@@ -365,47 +201,60 @@ def build_verdict_metadata(
 
     summaries: list[dict[str, Any]] = []
     active_idx: list[int] = []
-    raw_masks: list[tuple[np.ndarray, tuple[Any, ...] | None]] = []
+    raw_masks: list[np.ndarray] = []
     for name, (raw_vals, unit) in details.items():
         arr = np.asarray(raw_vals, dtype=float)
         obs_mask = eval_mask & np.isfinite(arr)
         if not obs_mask.any():
             continue
-        obs, bound = arr[obs_mask], _METRIC_SPECS.get(name)
+        obs = arr[obs_mask]
         rep_ok = rep_pos is not None and bool(valid[rep_pos]) and np.isfinite(arr[rep_pos])
         rep_val = float(arr[rep_pos]) if rep_ok else None
         if unable:
             v_val, v_lbl, exc = None, "", None
         else:
-            v_val, v_lbl, exc = _verdict_for_metric(
-                env, arr, obs_mask, bound, issue, rep_by_metric.get(name, [])
+            v_val, v_lbl, exc = rt.compute_metric_verdict(
+                name,
+                arr,
+                obs_mask,
+                bad,
+                details,
+                env.params,
+                agg,
+                is_peak_reach=is_peak_reach,
+                issue=issue,
+                rep_records=rep_by_metric.get(name, []),
             )
-            if bound is None or bound[0] != "hook_offset":
+            if rt.metric_bound_kind(name) != "hook_offset":
                 active_idx.append(len(summaries))
-        raw_masks.append((obs_mask, bound))
-        stats = {
-            "name": name,
-            "unit": unit,
-            "median": float(np.median(obs)),
-            "min": float(obs.min()),
-            "max": float(obs.max()),
-        }
-        verdict_fields = {
-            "targetText": _target_text(bound, env.params),
-            "representativeValue": rep_val,
-            "verdictValue": v_val,
-            "verdictLabel": v_lbl,
-            "exceeded": exc,
-        }
-        summaries.append({**stats, **verdict_fields})
+        raw_masks.append(obs_mask)
+        summaries.append(
+            {
+                "name": name,
+                "unit": unit,
+                "median": float(np.median(obs)),
+                "min": float(obs.min()),
+                "max": float(obs.max()),
+                "targetText": rt.metric_target_text(name, env.params),
+                "representativeValue": rep_val,
+                "verdictValue": v_val,
+                "verdictLabel": v_lbl,
+                "exceeded": exc,
+            }
+        )
 
-    need_exc_fb = not unable and issue and active_idx
+    need_exc_fb = not unable and issue and active_idx and not (is_peak_reach and len(details) > 1)
     if need_exc_fb and not any(summaries[i]["exceeded"] for i in active_idx):
         for i in active_idx:
-            arr = np.asarray(details[summaries[i]["name"]][0], dtype=float)
-            obs_mask, bound = raw_masks[i]
-            m_bad = _metric_bad_mask(arr, bound, env)
-            summaries[i]["exceeded"] = bool(m_bad[obs_mask].any()) if m_bad is not None else True
+            name = summaries[i]["name"]
+            arr = np.asarray(details[name][0], dtype=float)
+            obs_mask = raw_masks[i]
+            m_bad = rt.metric_bad_mask(name, arr, env.params, env.details)
+            is_bad = bool(m_bad[obs_mask].any()) if m_bad is not None else True
+            summaries[i]["exceeded"] = is_bad
+            if is_bad and m_bad is not None and not agg.per_instance and not is_peak_reach:
+                val, lbl = rt.violating_subset_summary(name, arr, obs_mask, m_bad, env.params)
+                summaries[i]["verdictValue"], summaries[i]["verdictLabel"] = val, lbl
 
     emit_instances = not unable and (agg.per_instance or env.is_peak_reach or len(groups) > 1)
     return tuple(summaries), tuple(rep_entries) if emit_instances else ()
@@ -416,6 +265,21 @@ def _entry_val(entry: Mapping[str, Any]) -> Any:
     return val if val is not None else entry.get("median")
 
 
+def _notes_paren(*parts: str, sep: str = "，") -> str:
+    kept = [p for p in parts if p]
+    return f"（{sep.join(kept)}）" if kept else ""
+
+
+def _viol_pct_note(label: str, violation_ratio: float | None, *, short: bool = False) -> str:
+    if (
+        label == "超标帧中位"
+        and violation_ratio is not None
+        and math.isfinite(float(violation_ratio))
+    ):
+        return f"{float(violation_ratio):.0%} {'超标' if short else '有效帧超标'}"
+    return ""
+
+
 def _fallback_reason(status: str, is_issue: bool, fusion: Mapping[str, Any] | None = None) -> str:
     if fusion and fusion.get("method") == "weighted_support":
         return "正侧加权融合判定违规" if is_issue else "正侧加权融合判定通过"
@@ -424,51 +288,111 @@ def _fallback_reason(status: str, is_issue: bool, fusion: Mapping[str, Any] | No
     return "发现疑似动作问题" if is_issue else "已检查未发现异常"
 
 
-def _format_view_parts(measured: Sequence[Mapping[str, Any]], name: str, unit: str) -> str:
-    raw_items: list[tuple[str, float]] = []
+def _format_view_parts(
+    measured: Sequence[Mapping[str, Any]], name: str, unit: str, *, is_issue: bool
+) -> str:
+    raw_items: list[tuple[str, float, str]] = []
     for m in measured:
         view_label = VIEW_LABELS.get(str(m.get("view") or ""), str(m.get("view") or ""))
         entry = next((v for v in m.get("values", ()) if v.get("name") == name), None)
         if entry is not None and (raw_v := _entry_val(entry)) is not None:
-            raw_items.append((view_label, float(raw_v)))
+            pct = _viol_pct_note(
+                str(entry.get("verdictLabel") or ""), m.get("violationRatio"), short=True
+            )
+            raw_items.append((view_label, float(raw_v), f"（{pct}）" if is_issue and pct else ""))
     if not raw_items:
         return ""
-    if unit and unit not in _NO_SPACE and len(raw_items) > 1:
-        return "、".join(f"{lbl} {_clean_zero(v):.2f}" for lbl, v in raw_items) + f" {unit}"
-    return "、".join(f"{lbl} {format_metric_value(v, unit)}" for lbl, v in raw_items)
+    if (
+        unit
+        and unit not in rt.NO_SPACE_UNITS
+        and len(raw_items) > 1
+        and not any(n for _, _, n in raw_items)
+    ):
+        return "、".join(f"{lbl} {rt.clean_zero(v):.2f}" for lbl, v, _ in raw_items) + f" {unit}"
+    return "、".join(f"{lbl} {format_metric_value(v, unit)}{note}" for lbl, v, note in raw_items)
 
 
 def _hook_bend_reason(
-    primary: Mapping[str, Any], offset: Mapping[str, Any], *, is_issue: bool
+    primary: Mapping[str, Any],
+    offset: Mapping[str, Any],
+    *,
+    is_issue: bool,
+    violation_ratio: float | None = None,
 ) -> str:
     val_txt = format_metric_value(_entry_val(primary), str(primary.get("unit") or ""))
     label = str(primary.get("verdictLabel") or "实测中位")
-    off, target = _entry_val(offset), str(primary.get("targetText") or "")
-    pos_note = ""
-    if off is not None and "、" in target:
-        p0, p1 = target.split("、", 1)
-        pos_note = (
-            f"手腕在肘后，要求 {p0.removeprefix('手腕在肘后').strip()} 倍大臂"
-            if float(off) < 0.0
-            else f"手腕在肘前，要求 {p1.removeprefix('在肘前').strip()}"
-        )
-    elif target:
-        pos_note = f"要求 {target}"
-    suffix = f"（{pos_note}）" if pos_note else ""
+    raw_off, target = _entry_val(offset), str(primary.get("targetText") or "")
+    side_txt, limit_txt = rt.hook_bend_side_limit(
+        float(raw_off) if raw_off is not None else None, target, FeedbackConfig()
+    )
+    pct = _viol_pct_note(label, violation_ratio) if is_issue else ""
+    suffix = _notes_paren(pct, side_txt, f"要求 {limit_txt}" if limit_txt else "")
     return f"{primary['name']}{label} {val_txt}{'' if is_issue else '，符合要求'}{suffix}"
 
 
-def _pick_worst_rep(
-    rep_pairs: Sequence[tuple[int, float]], bound: tuple[Any, ...] | None, params: FeedbackConfig
-) -> tuple[int, float]:
-    kind = bound[0] if bound is not None else ""
-    if kind in {"min", "gt"}:
-        return min(rep_pairs, key=lambda item: item[1])
-    if kind in {"range", "sym_range"}:
-        lo, hi = _bound_limits(bound, params)
-        mid = 0.5 * (lo + (hi if hi is not None else lo))
-        return max(rep_pairs, key=lambda item: abs(item[1] - mid))
-    return max(rep_pairs, key=lambda item: item[1])
+def _format_hook_failed_instances(
+    values: Sequence[Mapping[str, Any]],
+    instances: Sequence[Mapping[str, Any]],
+    failed: Sequence[Mapping[str, Any]],
+    verdict_mode: str,
+) -> str:
+    defaults, parsed = FeedbackConfig(), []
+    for inst in failed:
+        subs = inst.get("values", ())
+        r_sub = next((s for s in subs if s.get("name") == "侧面小臂与大臂投影比"), None)
+        if r_sub is None or r_sub.get("value") is None:
+            continue
+        o_sub = next((s for s in subs if s.get("name") == "腕相对肘前向偏移"), None)
+        off_v = float(o_sub["value"]) if o_sub and o_sub.get("value") is not None else None
+        side_txt, lim = rt.hook_bend_side_limit(off_v, str(r_sub.get("targetText") or ""), defaults)
+        unit = str(r_sub.get("unit") or "倍大臂")
+        parsed.append((int(inst["repetition"]), float(r_sub["value"]), unit, side_txt, lim))
+    if not parsed:
+        return _format_failed_instances(values, instances, failed, verdict_mode)
+    if len(parsed) == 1 or len({(p[3], p[4]) for p in parsed}) > 1:
+        return "；".join(
+            f"第 {r} 次侧面小臂与大臂投影比 {format_metric_value(v, u)}{_notes_paren(s, f'要求 {lim}' if lim else '')}"
+            for r, v, u, s, lim in parsed
+        )
+    w_rep, w_val = rt.pick_worst_rep(
+        [(p[0], p[1]) for p in parsed], "侧面小臂与大臂投影比", defaults
+    )
+    _, _, unit, side_txt, lim = parsed[0]
+    reps = "、".join(str(p[0]) for p in parsed)
+    tail = "，".join(x for x in (side_txt, f"要求 {lim}" if lim else "") if x)
+    return (
+        f"第 {reps} 次未达标（最差第 {w_rep} 次侧面小臂与大臂投影比 "
+        f"{format_metric_value(w_val, unit)}" + (f"，{tail}" if tail else "") + "）"
+    )
+
+
+def _single_metric_line(
+    v: Mapping[str, Any], *, with_target: bool = True, violation_ratio: float | None = None
+) -> str:
+    val_txt = format_metric_value(_entry_val(v), str(v.get("unit") or ""))
+    label = str(v.get("verdictLabel") or "实测中位")
+    base = f"{v['name']}{label} {val_txt}"
+    if not with_target:
+        return base
+    target = str(v.get("targetText") or "")
+    return f"{base}{_notes_paren(_viol_pct_note(label, violation_ratio), f'要求 {target}' if target else '')}"
+
+
+def _format_non_simultaneous_reason(
+    values: Sequence[Mapping[str, Any]],
+    *,
+    instances: Sequence[Mapping[str, Any]] = (),
+    failed: Sequence[Mapping[str, Any]] = (),
+) -> str:
+    items = [_single_metric_line(v, with_target=False) for v in values if _entry_val(v) is not None]
+    targets = [f"{v['name']} {v['targetText']}" for v in values if v.get("targetText")]
+    reps = (
+        "、".join(str(inst["repetition"]) for inst in failed if inst.get("repetition") is not None)
+        if len(instances) > 1 and failed
+        else ""
+    )
+    prefix = f"第 {reps} 次未在同一帧同时达标" if reps else "未在同一帧同时达标"
+    return f"{prefix}{_notes_paren('、'.join(items), '要求 ' + ' 且 '.join(targets) if targets else '', sep='；')}"
 
 
 def _format_failed_instances(
@@ -476,21 +400,21 @@ def _format_failed_instances(
     instances: Sequence[Mapping[str, Any]],
     failed: Sequence[Mapping[str, Any]],
     verdict_mode: str,
+    *,
+    violation_ratio: float | None = None,
 ) -> str:
     val_meta = {v.get("name"): v for v in values if v.get("name")}
-    exceeded_names = [v["name"] for v in values if v.get("exceeded") is True] or [
-        v["name"]
-        for v in failed[0].get("values", ())
-        if v.get("exceeded") is True and v.get("name")
-    ]
-    if not exceeded_names:
-        return "；".join(
-            f"{v['name']}未在同一帧同时达标（要求 {v['targetText']}）"
-            for v in values
-            if v.get("targetText")
+    exceeded_names = [v["name"] for v in values if v.get("exceeded") is True] or list(
+        dict.fromkeys(
+            v["name"]
+            for inst in failed
+            for v in inst.get("values", ())
+            if v.get("exceeded") is True and v.get("name")
         )
-    parts: list[str] = []
-    defaults = FeedbackConfig()
+    )
+    if not exceeded_names:
+        return _format_non_simultaneous_reason(values, instances=instances, failed=failed)
+    parts, defaults = [], FeedbackConfig()
     for name in exceeded_names:
         meta = val_meta.get(name, {})
         unit, target = str(meta.get("unit") or ""), str(meta.get("targetText") or "")
@@ -505,27 +429,48 @@ def _format_failed_instances(
         ]
         if not rep_pairs:
             continue
-        worst_rep, worst_val = _pick_worst_rep(rep_pairs, _METRIC_SPECS.get(name), defaults)
+        worst_rep, worst_val = rt.pick_worst_rep(rep_pairs, name, defaults)
         val_txt = format_metric_value(worst_val, unit)
-        req = f"（要求 {target}）" if target else ""
         if len(instances) == 1:
-            parts.append(f"{name}{label} {val_txt}{req}")
+            parts.append(
+                f"{name}{label} {val_txt}{_notes_paren(_viol_pct_note(label, violation_ratio), f'要求 {target}' if target else '')}"
+            )
         elif len(rep_pairs) == 1:
-            parts.append(f"第 {worst_rep} 次{name}{label} {val_txt}{req}")
+            parts.append(
+                f"第 {worst_rep} 次{name}{label} {val_txt}{_notes_paren(f'要求 {target}' if target else '')}"
+            )
         else:
             reps = "、".join(str(r) for r, _ in rep_pairs)
-            tail = f"，要求 {target}" if target else ""
             parts.append(
-                f"第 {reps} 次未达标（最差第 {worst_rep} 次{name}{label} {val_txt}{tail}）"
+                f"第 {reps} 次未达标（最差第 {worst_rep} 次{name}{label} {val_txt}"
+                + (f"，要求 {target}" if target else "")
+                + "）"
             )
     return "；".join(parts)
 
 
-def _single_metric_line(v: Mapping[str, Any], *, with_target: bool = True) -> str:
-    val_txt = format_metric_value(_entry_val(v), str(v.get("unit") or ""))
-    base = f"{v['name']}{str(v.get('verdictLabel') or '实测中位')} {val_txt}"
-    target = str(v.get("targetText") or "")
-    return f"{base}（要求 {target}）" if with_target and target else base
+def _format_mixed_pass_reason(
+    items: Sequence[str],
+    targets: Sequence[str],
+    local_failed: Sequence[Mapping[str, Any]],
+    verdict_mode: str,
+    active: Sequence[Mapping[str, Any]],
+) -> str:
+    is_peak = verdict_mode == "peak_reach" or any(v.get("verdictLabel") == "峰值" for v in active)
+    if local_failed:
+        reps = "、".join(
+            str(inst["repetition"]) for inst in local_failed if inst.get("repetition") is not None
+        )
+        tag = "未达标" if is_peak else "偏离"
+        local_note = (
+            f"第 {reps} 次局部{tag}但整体占比未达违规门槛"
+            if reps
+            else f"部分轮次局部{tag}但整体占比未达违规门槛"
+        )
+    else:
+        local_note = "部分轮次待核验"
+    req = f"，要求 {'；'.join(targets)}" if targets else ""
+    return f"总体未超标（{'、'.join(items)}；{local_note}{req}）"
 
 
 def _format_single_view(
@@ -534,29 +479,49 @@ def _format_single_view(
     verdict_mode: str,
     *,
     is_issue: bool,
+    violation_ratio: float | None = None,
 ) -> str:
     by_name = {v.get("name"): v for v in values}
-    if len(values) == 2 and {"侧面小臂与大臂投影比", "腕相对肘前向偏移"} <= set(by_name):
-        return _hook_bend_reason(
-            by_name["侧面小臂与大臂投影比"], by_name["腕相对肘前向偏移"], is_issue=is_issue
-        )
+    hook_p, hook_o = by_name.get("侧面小臂与大臂投影比"), by_name.get("腕相对肘前向偏移")
+    is_hook = len(values) == 2 and hook_p is not None and hook_o is not None
     if is_issue:
         failed = [inst for inst in instances if not inst.get("passed", True)]
+        if is_hook:
+            if len(instances) > 1 and failed:
+                return _format_hook_failed_instances(values, instances, failed, verdict_mode)
+            return _hook_bend_reason(hook_p, hook_o, is_issue=True, violation_ratio=violation_ratio)
         if failed:
-            return _format_failed_instances(values, instances, failed, verdict_mode)
+            return _format_failed_instances(
+                values, instances, failed, verdict_mode, violation_ratio=violation_ratio
+            )
+        if (
+            verdict_mode in {"absence", "peak_reach"}
+            and len(values) > 1
+            and not any(v.get("exceeded") is True for v in values)
+        ):
+            return _format_non_simultaneous_reason(values)
         exceeded = [v for v in values if v.get("exceeded") is True] or [
             v for v in values if v.get("verdictValue") is not None
         ]
-        return "；".join(_single_metric_line(v, with_target=True) for v in exceeded)
+        return "；".join(
+            _single_metric_line(v, with_target=True, violation_ratio=violation_ratio)
+            for v in exceeded
+        )
+
+    if is_hook and not (
+        len(instances) > 1 and any(inst.get("passed") is False for inst in instances)
+    ):
+        return _hook_bend_reason(hook_p, hook_o, is_issue=False, violation_ratio=violation_ratio)
     active = [v for v in values if v.get("name") != "腕相对肘前向偏移"] or list(values)
     items = [_single_metric_line(v, with_target=False) for v in active]
     targets = list(dict.fromkeys(str(v["targetText"]) for v in active if v.get("targetText")))
-    joined = (
-        f"各次均达标（{'、'.join(items)}）"
-        if len(instances) > 1
-        else f"{'、'.join(items)}，符合要求"
-    )
-    return f"{joined}（要求 {'；'.join(targets)}）" if targets else joined
+    req = _notes_paren(f"要求 {'；'.join(targets)}" if targets else "")
+    if len(instances) > 1:
+        if all(inst.get("passed") is True for inst in instances):
+            return f"各次均达标（{'、'.join(items)}）{req}"
+        local_failed = [inst for inst in instances if inst.get("passed") is False]
+        return _format_mixed_pass_reason(items, targets, local_failed, verdict_mode, active)
+    return f"{'、'.join(items)}，符合要求{req}"
 
 
 def summarize_check_verdict(
@@ -570,22 +535,20 @@ def summarize_check_verdict(
     measured = [m for m in measurements if isinstance(m, Mapping) and m.get("values")]
     if not measured:
         return _fallback_reason(status, is_issue, fusion)
-
     if len(measured) > 1:
         primary = measured[0]["values"][0]
         name, unit = str(primary.get("name") or ""), str(primary.get("unit") or "")
         target = str(primary.get("targetText") or "")
-        view_parts = _format_view_parts(measured, name, unit)
+        view_parts = _format_view_parts(measured, name, unit, is_issue=is_issue)
         if is_issue and target.startswith("≤ "):
             return f"{name}超出 {target[2:]}（{view_parts}）"
         req = f"；要求 {target}" if target else ""
         return f"{name}{'未达标' if is_issue else '符合要求'}（{view_parts}{req}）"
-
     only = measured[0]
-    text = _format_single_view(
+    return _format_single_view(
         only["values"],
         only.get("instances") or (),
         str(only.get("verdictMode") or "frame_ratio"),
         is_issue=is_issue,
-    )
-    return text or _fallback_reason(status, is_issue)
+        violation_ratio=only.get("violationRatio"),
+    ) or _fallback_reason(status, is_issue)

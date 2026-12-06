@@ -39,7 +39,7 @@ def _preflight_unable(
 ) -> RuleOutcome | None:
     """前置检查：后端缺少所需关键点或阶段窗口帧数不足时提前返回 ``unable``。"""
     agg = spec.aggregation
-    mode = verdict_mode_name(agg)
+    mode = verdict_mode_name(agg, spec.strategy)
     trigger_ratio = float(agg.trigger_ratio)
     backend_missing = landmarks_missing_for_capabilities(spec.required, supported_capabilities)
     if backend_missing:
@@ -151,7 +151,11 @@ def _evaluate_phase(
     count = int(valid.sum())
     total = len(indices)
     instances = ctx.phase_instances.get(spec.scope, ())
-    groups = _instance_groups(indices, instances)
+    groups = (
+        _instance_groups(indices, instances)
+        if instances
+        else [(None, np.ones(len(indices), dtype=bool))]
+    )
     issue, out_bad, violation, unable, summary_mask = _resolve_aggregation(
         indices, valid, bad, instances, agg, ctx
     )
@@ -206,7 +210,7 @@ def _evaluate_phase(
         evidence_frames=tuple(dict.fromkeys(item.frame for item in evidence)),
         measurements=measurements,
         evidence_instances=evidence,
-        verdict_mode=verdict_mode_name(agg),
+        verdict_mode=verdict_mode_name(agg, spec.strategy),
         trigger_ratio=float(agg.trigger_ratio),
         settled_frames=settled_frames,
         instances=inst_meta,
@@ -237,7 +241,7 @@ def _insufficient_outcome(
         evidence_frames=tuple(item.frame for item in evidence),
         measurements=measurements,
         evidence_instances=evidence,
-        verdict_mode=verdict_mode_name(spec.aggregation),
+        verdict_mode=verdict_mode_name(spec.aggregation, spec.strategy),
         trigger_ratio=float(spec.aggregation.trigger_ratio),
     )
 
@@ -526,11 +530,18 @@ def evaluate_rules(
             context.phase_coverage, spec.scope, spec.required_views or (context.view,)
         )
         if missing and outcome.skip_reason != SKIP_MISSING_LANDMARKS:
+            sanitized = tuple(
+                {**item, "verdictValue": None, "verdictLabel": "", "exceeded": None}
+                for item in outcome.measurements
+            )
             outcome = replace(
                 outcome,
                 state=RULE_STATE_UNABLE,
                 skip_reason=SKIP_PHASE_NOT_FOUND,
                 detail=missing,
+                measurements=sanitized,
+                instances=(),
+                settled_frames=None,
             )
         outcomes.append(outcome)
     return outcomes

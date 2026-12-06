@@ -8,15 +8,17 @@ import numpy as np
 import pytest
 
 from core.evaluation import FeedbackConfig, compare_dual_streams, evaluate_series, rule_profile
+from core.evaluation.body_sides import sides_for_stance
 from core.evaluation.rule_checks import judge_view, judge_views
 from core.evaluation.rules.engine import evaluate_rules
 from core.evaluation.rules.spec import RuleContext
+from core.evaluation.rules.verdict_summary import summarize_check_verdict
 from core.evaluation.scoring.exam_deductions import fuse_exam_view_checks
 from core.evaluation.scoring.exam_pool import rule_reports
 from core.foundation.jsonable import to_jsonable
-from core.pose.landmarks import L_ELBOW, L_SHOULDER, L_WRIST
+from core.pose.landmarks import L_ELBOW, L_SHOULDER, L_WRIST, R_ELBOW
 from tests import golden_harness as H
-from tests.test_hook_and_step_rules import _make_step_hook_views, _stance_pose
+from tests.test_hook_and_step_rules import _make_step_hook_views, _stance_pose, stance_pose
 from tests.test_step_straight_combo import _series
 
 ACTION = "step_straight_combo"
@@ -252,3 +254,184 @@ def test_hook_bend_hip_pct_settled_tail_and_dual_fusion_reason():
     un = next(c for c in single_front["checks"] if c["code"] == "step_feet_together")
     assert un["status"] == "unable"
     assert un["reason"] and "未发现" not in un["reason"]
+
+
+def _verdict_reason(out, view: str) -> str:
+    return summarize_check_verdict(
+        status=out.state,
+        measurements=[
+            {
+                "view": view,
+                "violationRatio": out.violation_ratio,
+                "values": out.measurements,
+                "instances": out.instances,
+                "verdictMode": out.verdict_mode,
+            }
+        ],
+    )
+
+
+def test_partial_frame_ratio_violation_reports_violating_median_and_ratio():
+    """P1-2：frame_ratio 30%–49% 超标时不得报达标全窗中位数，须输出超标帧中位与占比。"""
+    cfg = FeedbackConfig()
+    lm = np.repeat(stance_pose("left", "side")[None], 10, axis=0)
+    lm[:4, R_ELBOW, 1] = 0.274  # (0.274 - 0.25) / 0.30 = 0.08 < 0.18
+    lm[4:, R_ELBOW, 1] = 0.37  # (0.37 - 0.25) / 0.30 = 0.40 >= 0.18
+    ctx = RuleContext(
+        view="side",
+        action="front_straight",
+        stance="left",
+        phase_windows={"front_straight:motion": np.arange(10)},
+        baseline=np.arange(4),
+        params=cfg,
+    )
+    out = next(
+        o
+        for o in evaluate_rules(
+            lm, np.ones((10, 33), bool), rule_profile("front_straight", "left", cfg), context=ctx
+        )
+        if o.spec.code == "front_straight:motion:rear:guard_elbow"
+    )
+    assert out.state == "violation"
+    val = out.measurements[0]
+    assert val["median"] == pytest.approx(0.40)
+    assert val["verdictValue"] == pytest.approx(0.08)
+    assert val["verdictLabel"] == "超标帧中位"
+    assert val["exceeded"] is True
+    reason = _verdict_reason(out, "side")
+    assert "40%" in reason and "0.08" in reason and "超标帧中位" in reason
+    assert "实测中位 0.40" not in reason
+
+
+def test_multi_rep_overall_pass_with_local_failing_rep_avoids_all_passed_copy():
+    """P1-3：多次动作总体通过但存在局部未达标次时，不得误报「各次均达标」。"""
+    cfg = FeedbackConfig()
+    lm = np.repeat(stance_pose("left", "side")[None], 30, axis=0)
+    lm[:, R_ELBOW, 1] = 0.37
+    lm[10:16, R_ELBOW, 1] = 0.274
+    ctx = RuleContext(
+        view="side",
+        action="front_straight",
+        stance="left",
+        phase_windows={"front_straight:motion": np.arange(30)},
+        phase_instances={
+            "front_straight:motion": (
+                (1, np.arange(10)),
+                (2, np.arange(10, 20)),
+                (3, np.arange(20, 30)),
+            )
+        },
+        baseline=np.arange(4),
+        params=cfg,
+    )
+    out_guard = next(
+        o
+        for o in evaluate_rules(
+            lm, np.ones((30, 33), bool), rule_profile("front_straight", "left", cfg), context=ctx
+        )
+        if o.spec.code == "front_straight:motion:rear:guard_elbow"
+    )
+    assert out_guard.state == "pass"
+    assert [inst["passed"] for inst in out_guard.instances] == [True, False, True]
+    guard_reason = _verdict_reason(out_guard, "side")
+    assert "各次均达标" not in guard_reason
+    assert "总体未超标" in guard_reason and "第 2 次" in guard_reason and "0.40" in guard_reason
+
+    sh, el, wr, *_ = sides_for_stance("front", "left")
+    lm_ext = np.repeat(stance_pose("left", "side")[None], 36, axis=0)
+    lm_ext[:, sh, :2], lm_ext[:, el, :2] = (0.45, 0.35), (0.65, 0.35)
+    lm_ext[10:18, wr, :2] = (
+        0.65 + 0.15 * np.cos(np.deg2rad(5.0)),
+        0.35 + 0.15 * np.sin(np.deg2rad(5.0)),
+    )
+    lm_ext[30:32, wr, :2] = (
+        0.65 + 0.15 * np.cos(np.deg2rad(20.0)),
+        0.35 + 0.15 * np.sin(np.deg2rad(20.0)),
+    )
+    ctx_ext = RuleContext(
+        view="side",
+        action="front_straight",
+        stance="left",
+        phase_windows={"front_straight:finish": np.r_[10:18, 30:32]},
+        phase_instances={"front_straight:finish": ((1, np.arange(10, 18)), (2, np.arange(30, 32)))},
+        baseline=np.arange(4),
+        params=cfg,
+    )
+    out_ext = next(
+        o
+        for o in evaluate_rules(
+            lm_ext,
+            np.ones((36, 33), bool),
+            rule_profile("front_straight", "left", cfg),
+            context=ctx_ext,
+        )
+        if o.spec.code == "front_straight:finish:front:punch_extension"
+    )
+    assert out_ext.state == "pass" and out_ext.verdict_mode == "peak_reach"
+    assert [inst["passed"] for inst in out_ext.instances] == [True, False]
+    assert out_ext.measurements[0]["verdictValue"] == pytest.approx(175.0)
+    assert out_ext.measurements[0]["verdictLabel"] == "峰值"
+    ext_reason = _verdict_reason(out_ext, "side")
+    assert "各次均达标" not in ext_reason
+    assert "总体未超标" in ext_reason and "175.0°" in ext_reason and "第 2 次" in ext_reason
+
+
+def test_missing_phase_coverage_sanitizes_verdict_fields_and_instances():
+    """P1-5：phase_coverage 缺失覆写为 unable 时须清空判定脏字段并保留现场统计。"""
+    cfg = FeedbackConfig()
+    lm = np.repeat(stance_pose("left", "front")[None], 10, axis=0)
+    ctx = RuleContext(
+        view="front",
+        action="stance",
+        stance="left",
+        phase_windows={"stance:start": np.arange(10)},
+        phase_coverage={
+            "stance:start": {
+                "views": {"front": {"complete": False, "reason": "正面录像未完整覆盖起始护位阶段"}}
+            }
+        },
+        baseline=np.arange(4),
+        params=cfg,
+    )
+    out = next(
+        o
+        for o in evaluate_rules(
+            lm, np.ones((10, 33), bool), rule_profile("stance", "left", cfg), context=ctx
+        )
+        if o.spec.code == "stance:start:front:stance_height"
+    )
+    assert out.state == "unable" and out.skip_reason == "phase_not_found"
+    assert out.instances == () and out.settled_frames is None
+    m = out.measurements[0]
+    assert m["verdictValue"] is None and m["verdictLabel"] == "" and m["exceeded"] is None
+    assert m["median"] is not None and m["targetText"]
+
+    lm_s = np.repeat(stance_pose("left", "side")[None], 20, axis=0)
+    ctx_s = RuleContext(
+        view="side",
+        action="front_straight",
+        stance="left",
+        phase_windows={"front_straight:motion": np.arange(20)},
+        phase_instances={"front_straight:motion": ((1, np.arange(10)), (2, np.arange(10, 20)))},
+        phase_coverage={
+            "front_straight:motion": {
+                "views": {"side": {"complete": False, "reason": "侧面录像未完整覆盖动作过程阶段"}}
+            }
+        },
+        baseline=np.arange(4),
+        params=cfg,
+    )
+    out_s = next(
+        o
+        for o in evaluate_rules(
+            lm_s,
+            np.ones((20, 33), bool),
+            rule_profile("front_straight", "left", cfg),
+            context=ctx_s,
+        )
+        if o.spec.code == "front_straight:motion:rear:guard_elbow"
+    )
+    assert out_s.state == "unable" and out_s.instances == () and out_s.settled_frames is None
+    ms = out_s.measurements[0]
+    assert ms["verdictValue"] is None and ms["verdictLabel"] == "" and ms["exceeded"] is None
+    assert ms["median"] is not None and ms["targetText"]

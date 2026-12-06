@@ -39,6 +39,7 @@ from core.evaluation.rules.sanda_v5 import (  # noqa: E402
     rule_profile,
 )
 from core.evaluation.rules.spec import RuleContext  # noqa: E402
+from core.evaluation.rules.verdict_summary import summarize_check_verdict  # noqa: E402
 from core.pose.landmarks import (  # noqa: E402
     L_ELBOW,
     L_HIP,
@@ -653,3 +654,73 @@ def test_positive_sign_kicks_overrides_and_metadata():
     )
     assert gs_f.measurements[0]["targetText"] == "≤ 0.35 倍上身长"
     assert gs_r.measurements[0]["targetText"] == "≤ 0.25 倍上身长"
+
+
+def test_arm_swing_split_frame_non_simultaneous_violation_preserves_compliant_peaks():
+    """P1-4：甩臂两指标各自在不同帧达标但未同时达标时，不翻转 exceeded 且输出未同时达标原因。"""
+    cfg = FeedbackConfig()
+    lm = np.repeat(_stance_frame("left", "front")[None], 4, axis=0)
+    f_sh, f_el, f_wr, *_ = sides_for_stance("front", "left")
+    lm[[0, 2], f_sh, :2] = (0.40, 0.25)
+    lm[[0, 2], f_el, :2] = (0.40, 0.415)
+    lm[[0, 2], f_wr, :2] = (0.565, 0.415)  # drop = 0.55, elbow = 90°
+    lm[[1, 3], f_sh, :2] = (0.40, 0.25)
+    lm[[1, 3], f_el, :2] = (0.50, 0.2875)
+    lm[[1, 3], f_wr, :2] = (0.60, 0.325)  # drop = 0.25, elbow = 180°
+    scope = "front_low_kick:finish"
+    ctx = RuleContext(
+        view="front",
+        action="front_low_kick",
+        stance="left",
+        phase_windows={scope: np.arange(4)},
+        baseline=np.arange(4),
+        params=cfg,
+    )
+    out = next(
+        o
+        for o in evaluate_rules(
+            lm, np.ones((4, 33), bool), rule_profile("front_low_kick", "left", cfg), context=ctx
+        )
+        if o.spec.code == "front_low_kick:finish:front:arm_swing"
+    )
+    assert out.state == "violation"
+    assert all(m["exceeded"] is False and m["verdictLabel"] != "最高仅" for m in out.measurements)
+    reason = summarize_check_verdict(
+        status=out.state,
+        measurements=[
+            {
+                "view": "front",
+                "violationRatio": out.violation_ratio,
+                "values": out.measurements,
+                "instances": out.instances,
+                "verdictMode": out.verdict_mode,
+            }
+        ],
+    )
+    assert "未在同一帧同时达标" in reason
+
+
+def test_non_contiguous_indices_without_phase_instances_do_not_fabricate_repetitions():
+    """P1-6：无 phase_instances 且索引不连续时，定型尾窗规则不得按空隙伪造 repetition=2。"""
+    cfg = FeedbackConfig()
+    lm = np.repeat(_stance_frame("left", "front")[None], 30, axis=0)
+    indices = np.array([0, 1, 2, 3, 4, 20, 21, 22, 23, 24], dtype=int)
+    ctx = RuleContext(
+        view="front",
+        action="stance",
+        stance="left",
+        phase_windows={"stance:start": indices},
+        phase_instances={},
+        baseline=np.arange(4),
+        params=cfg,
+    )
+    out = next(
+        o
+        for o in evaluate_rules(
+            lm, np.ones((30, 33), bool), rule_profile("stance", "left", cfg), context=ctx
+        )
+        if o.spec.code == "stance:start:front:stance_height"
+    )
+    assert out.state == "pass"
+    assert out.instances == ()
+    assert out.settled_frames == 5

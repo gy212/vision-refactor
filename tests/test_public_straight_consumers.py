@@ -168,7 +168,7 @@ def test_l3_l4_metadata_and_factual_reason_in_practice_and_exam(angle, status):
     p_chk = next(c for c in practice["checks"] if c["id"] == check_id)
     assert p_chk["status"] == status
     m = p_chk["measurements"][0]
-    assert m["verdictMode"] == "frame_ratio"
+    assert m["verdictMode"] == "peak_reach"
     assert isinstance(m["triggerRatio"], float)
     assert m["settledFrames"] is None
     assert len(m["instances"]) == 1
@@ -192,7 +192,7 @@ def test_l3_l4_metadata_and_factual_reason_in_practice_and_exam(angle, status):
     judged = judge_views(deepcopy(views), action, stance, cfg)
     raw_side = next(c for c in judged["side"][0] if c.check_id == check_id)
     assert raw_side.detail == ""
-    assert raw_side.verdict_mode == "frame_ratio" and len(raw_side.instances) == 1
+    assert raw_side.verdict_mode == "peak_reach" and len(raw_side.instances) == 1
     fused_exam = fuse_exam_view_checks(judged, action, stance, cfg)
     e_chk = next(c for c in fused_exam if c["check_id"] == check_id)
     assert "出拳手肘夹角" in e_chk["reason"] and "168°" in e_chk["reason"]
