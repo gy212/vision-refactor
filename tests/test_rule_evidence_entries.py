@@ -594,3 +594,65 @@ def test_slight_fps_difference_retains_paired_reference_with_highlights(fps_pair
     views["side"]["valid_mask"][:, [11, 12]] = False
     masked = _check(judge_views(views, ACTION, "left", FeedbackConfig())["front"][0])
     assert not any(d["purpose"] == "reference" for d in masked.evidence_details)
+
+
+def test_multi_rep_dual_metric_or_mixed_violation_recomputes_violating_median():
+    """P2-3：多轮次双指标 OR 规则单轮同时 ≥25% 过高与 ≥25% 过低时，回填超标并重算超标帧中位。"""
+    cfg = FeedbackConfig()
+    f_sh, _, _, f_hp, _, f_ak, _, k_to = sides_for_stance("front", "left")
+    r_sh, _, _, sup_hip, sup_kn, sup_ak, *_ = sides_for_stance("rear", "left")
+
+    lm = np.repeat(stance_pose("left", "side")[None], 20, axis=0).astype(float)
+    lm[:, [f_sh, r_sh], :2] = (0.50, 0.25)
+    lm[:, [f_hp, sup_hip], :2] = (0.50, 0.55)  # torso = 0.30
+    lm[:, sup_kn, :2] = (0.50, 0.75)
+    lm[:, sup_ak, :2] = (0.50, 0.90)
+    lm[:, f_ak, :2] = (0.62, 0.65)
+    lm[:, k_to, 0] = 0.68
+    lm[:, k_to, 1] = 0.65  # 默认合规：high=-0.333, low=-0.333
+
+    # Rep 1 (0..7)：3/8 (37.5%) 过高 (+0.15) + 3/8 (37.5%) 过低 (+0.17) + 2/8 达标 -> 75% 违规但单项均 <50%
+    lm[0:3, k_to, 1] = 0.505  # (0.55 - 0.505) / 0.30 = +0.15 (> 0.06)
+    lm[3:6, k_to, 1] = 0.801  # (0.801 - 0.75) / 0.30 = +0.17 (> 0.08)
+    # Rep 2 (8..15)：2/8 (25%) 过高 (+0.12) + 2/8 (25%) 过低 (+0.14) + 4/8 达标 -> 50% 违规但单项均 <50%
+    lm[8:10, k_to, 1] = 0.514  # (0.55 - 0.514) / 0.30 = +0.12 (> 0.06)
+    lm[10:12, k_to, 1] = 0.792  # (0.792 - 0.75) / 0.30 = +0.14 (> 0.08)
+    # Rep 3 (16..19)：全合规（整窗 10/20 = 50% >= trigger_ratio=0.50）
+
+    scope = "front_low_kick:finish"
+    ctx = RuleContext(
+        view="side",
+        action="front_low_kick",
+        stance="left",
+        phase_windows={scope: np.arange(20)},
+        phase_instances={scope: ((1, np.arange(8)), (2, np.arange(8, 16)), (3, np.arange(16, 20)))},
+        baseline=np.arange(4),
+        params=cfg,
+    )
+    out = next(
+        o
+        for o in evaluate_rules(
+            lm, np.ones((20, 33), bool), rule_profile("front_low_kick", "left", cfg), context=ctx
+        )
+        if o.spec.code == "front_low_kick:finish:front:kick_height"
+    )
+    assert out.state == "violation"
+    assert [inst["passed"] for inst in out.instances] == [False, False, True]
+
+    rep1 = {v["name"]: v for v in out.instances[0]["values"]}
+    rep2 = {v["name"]: v for v in out.instances[1]["values"]}
+    rep3 = {v["name"]: v for v in out.instances[2]["values"]}
+    assert rep1["脚尖高出支撑胯"]["exceeded"] is True
+    assert rep1["脚尖高出支撑胯"]["value"] == pytest.approx(0.15)
+    assert rep1["脚尖低于支撑膝"]["exceeded"] is True
+    assert rep1["脚尖低于支撑膝"]["value"] == pytest.approx(0.17)
+    assert rep2["脚尖高出支撑胯"]["exceeded"] is True
+    assert rep2["脚尖高出支撑胯"]["value"] == pytest.approx(0.12)
+    assert rep2["脚尖低于支撑膝"]["exceeded"] is True
+    assert rep2["脚尖低于支撑膝"]["value"] == pytest.approx(0.14)
+    assert rep3["脚尖高出支撑胯"]["exceeded"] is False
+    assert rep3["脚尖低于支撑膝"]["exceeded"] is False
+
+    reason = _verdict_reason(out, "side")
+    assert "0.15 倍上身长" in reason and "0.17 倍上身长" in reason
+    assert "-0.33" not in reason

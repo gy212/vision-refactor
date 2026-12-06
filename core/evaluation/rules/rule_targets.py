@@ -16,6 +16,7 @@ from core.evaluation.rules.spec import PhaseVerdict, RuleContext, RuleSpec
 
 NO_SPACE_UNITS: dict[str, str] = {"度": "°", "%": "%"}
 _ELBOW_BELOW_METRICS = frozenset({"肘在肩下距离", "起动前肘在肩下距离"})
+_TWO_DECIMAL_METRICS = frozenset({"正面与侧面肩宽比"})
 
 METRIC_SPECS: dict[str, tuple[Any, ...]] = {
     "前手肘角": ("range", "stance_elbow_min", "stance_elbow_max", "度"),
@@ -81,11 +82,13 @@ def clean_zero(value: float) -> float:
     return 0.0 if abs(value) < 1e-9 else float(value)
 
 
-def format_num(value: float, *, g_fmt: bool = False) -> str:
+def format_num(value: float, *, g_fmt: bool = False, decimals: int | None = None) -> str:
     """格式化阈值数字文本。"""
     val = clean_zero(value)
     if g_fmt:
         return f"{val:g}"
+    if decimals is not None:
+        return f"{val:.{decimals}f}"
     return f"{val:.2f}" if abs(val - round(val, 2)) < 1e-6 else f"{val:.3f}".rstrip("0").rstrip(".")
 
 
@@ -158,11 +161,17 @@ def metric_target_text(
         return "< 0 在肘后，≥ 0 在肘前（决定适用上限）"
     unit = spec_def[-1]
     suf = NO_SPACE_UNITS.get(unit, f" {unit}" if unit else "")
+    fixed_dec = 2 if name in _TWO_DECIMAL_METRICS else None
     if kind in {"max", "min", "gt"}:
         op = {"max": "≤", "min": "≥", "gt": ">"}[kind]
-        return f"{op} {format_num(lo, g_fmt=unit in NO_SPACE_UNITS or spec_def[1] == 0.0)}{suf}"
-    lo_s = format_num(lo, g_fmt=unit in NO_SPACE_UNITS)
-    hi_s = format_num(hi or 0.0, g_fmt=unit in NO_SPACE_UNITS)
+        num_s = format_num(
+            lo,
+            g_fmt=unit in NO_SPACE_UNITS or spec_def[1] == 0.0,
+            decimals=fixed_dec,
+        )
+        return f"{op} {num_s}{suf}"
+    lo_s = format_num(lo, g_fmt=unit in NO_SPACE_UNITS, decimals=fixed_dec)
+    hi_s = format_num(hi or 0.0, g_fmt=unit in NO_SPACE_UNITS, decimals=fixed_dec)
     return f"{lo_s}～{hi_s}{suf}"
 
 

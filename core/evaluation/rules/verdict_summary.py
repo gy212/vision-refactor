@@ -133,7 +133,16 @@ def _rep_metric_values(
         and not any(items[i]["exceeded"] for i in active_idx)
     ):
         for i in active_idx:
-            items[i]["exceeded"] = True
+            name = items[i]["name"]
+            arr = np.asarray(env.details[name][0], dtype=float)
+            fin = rep_mask & np.isfinite(arr)
+            m_bad = rt.metric_bad_mask(name, arr, env.params, env.details)
+            is_bad = bool(m_bad[fin].any()) if m_bad is not None else True
+            items[i]["exceeded"] = is_bad
+            if is_bad and m_bad is not None and not env.agg.per_instance:
+                items[i]["value"], _ = rt.violating_subset_summary(
+                    name, arr, fin, m_bad, env.params
+                )
     return items
 
 

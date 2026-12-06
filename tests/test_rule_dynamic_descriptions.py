@@ -26,6 +26,7 @@ from core.evaluation import (
     series_from_raw,
     threshold_spec,
 )
+from core.evaluation.rules.engine import evaluate_rules
 from core.evaluation.rules.rule_definitions import resolve_blueprint, resolve_rule
 from core.evaluation.rules.rule_descriptions import RULES, render_rule_meta
 from core.evaluation.rules.rule_targets import effective_rule_params, metric_target_text
@@ -417,7 +418,54 @@ def test_rule_targets_wire_all_nine_thresholds_and_elbow_raise_three_states() ->
     )
     assert metric_target_text("前手肘角", custom_cfg) == "85～130°"
     assert metric_target_text("后手肘离上身中段距离", custom_cfg) == "≤ 0.38 倍上身长"
-    assert metric_target_text("正面与侧面肩宽比", custom_cfg) == f"≤ {ratio_25:.3f} 倍"
+    # P2-2：stance_torso 肩宽比目标与标准文案统一为 2 位小数，同时保留 head_down_drop 3 位小数精度
+    assert metric_target_text("正面与侧面肩宽比", FeedbackConfig()) == "≤ 1.73 倍"
+    assert metric_target_text("正面与侧面肩宽比", custom_cfg) == f"≤ {ratio_25:.2f} 倍"
+    assert (
+        metric_target_text("鼻尖相对站姿下沉量", FeedbackConfig(head_down_drop=0.035))
+        == "≤ 0.035 倍上身长"
+    )
+    for cfg_case, expected_lim in (
+        (FeedbackConfig(), "≤ 1.73 倍"),
+        (custom_cfg, f"≤ {ratio_25:.2f} 倍"),
+    ):
+        torso_std = _index_by_id(build_checks("stance", "left", cfg=cfg_case))[
+            "stance:start::stance_torso"
+        ]["standard"]
+        assert expected_lim in torso_std
+        lm_t = np.zeros((4, 33, 4), dtype=float)
+        mask_t = np.ones((4, 33), dtype=bool)
+        ctx_t = RuleContext(
+            view="front",
+            action="stance",
+            stance="left",
+            phase_windows={"stance:start": np.arange(4)},
+            baseline=np.arange(4),
+            params=cfg_case,
+            paired_torso=(np.full(4, 2.5), np.ones(4, dtype=bool)),
+        )
+        out_t = next(
+            o
+            for o in evaluate_rules(
+                lm_t, mask_t, rule_profile("stance", "left", cfg_case), context=ctx_t
+            )
+            if o.spec.code == "stance:start::stance_torso"
+        )
+        assert out_t.measurements[0]["targetText"] == expected_lim
+        reason_t = summarize_check_verdict(
+            status=out_t.state,
+            measurements=[
+                {
+                    "view": "front",
+                    "verdictMode": out_t.verdict_mode,
+                    "violationRatio": out_t.violation_ratio,
+                    "values": out_t.measurements,
+                    "instances": out_t.instances,
+                }
+            ],
+        )
+        assert f"要求 {expected_lim}" in reason_t
+        assert "1.732" not in reason_t and "2.145" not in reason_t
 
     # 6 项经 param_bindings 重映射的规则均经 effective_rule_params 实时反映自定义值
     remapped_cases = (
