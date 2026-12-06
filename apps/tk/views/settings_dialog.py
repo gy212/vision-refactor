@@ -161,10 +161,16 @@ class SettingsDialog:
             return
         self.controller.download(missing)
 
+    def close(self) -> None:
+        """无弹窗直接停止下载并销毁设置窗口（供主窗退出收尾调用）。"""
+        self.controller.close()
+        if self.is_open():
+            self._win.destroy()
+
     def request_close(self) -> bool:
         """关闭前检查规则参数是否有未保存更改，返回是否已完成关闭。"""
         if not self.is_open():
-            self.controller.close()
+            self.close()
             return True
         if self.rule_thresholds_tab.is_dirty():
             choice = messagebox.askyesnocancel(
@@ -173,7 +179,7 @@ class SettingsDialog:
                 parent=self._win,
             )
             if not self.is_open():
-                self.controller.close()
+                self.close()
                 return True
             if choice is None:
                 return False
@@ -184,9 +190,7 @@ class SettingsDialog:
                     return False
             else:
                 self.rule_thresholds_tab.discard_changes()
-        self.controller.close()
-        if self.is_open():
-            self._win.destroy()
+        self.close()
         return True
 
     def _on_close(self) -> None:

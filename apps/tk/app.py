@@ -22,12 +22,12 @@ from apps.tk.controllers.practice import PracticeController
 from apps.tk.controllers.recording import RecordingController
 from apps.tk.controllers.session import SessionController
 from apps.tk.controllers.session_config import session_config
+from apps.tk.controllers.settings import close_open_dialogs, close_settings_for_mode_switch
 from apps.tk.dispatcher import UiDispatcher
 from apps.tk.shutdown import ShutdownCoordinator, ShutdownSteps, close_extra_budget_s
+from apps.tk.views import CompareDialog, SettingsDialog
 from apps.tk.views.benchmark_dialog import BenchmarkDialog
-from apps.tk.views.compare_dialog import CompareDialog
 from apps.tk.views.main_window import MainWindow
-from apps.tk.views.settings_dialog import SettingsDialog
 from apps.tk.views.template_builder_dialog import TemplateBuilderDialog
 
 
@@ -42,10 +42,7 @@ class DesktopApp:
         self.controls = LiveControls()
         record_dir = load_record_dir()
         win = self.window = MainWindow(
-            root,
-            post=self.ui.post,
-            record_dir=record_dir,
-            templates=load_template_pools(),
+            root, post=self.ui.post, record_dir=record_dir, templates=load_template_pools()
         )
         shared = dict(modes=self.modes, flags=self.flags, post=self.ui.post)
         self.exam = ExamHostAdapter(
@@ -129,9 +126,9 @@ class DesktopApp:
         r.sync_hint()
         w.connect(
             compare=self.open_compare,
-            exam=self.exam.open,
+            exam=lambda: self._enter_mode(self.exam.open),
             exit_exam=self.exam.exit,
-            practice=p.enter,
+            practice=lambda: self._enter_mode(p.enter),
             back_to_preview=p.show_preview_view,
         )
         self.exam.attach(w, s, self.cameras, r)
@@ -154,6 +151,10 @@ class DesktopApp:
         panel.on_view_history = p.view_history
         panel.on_review_toggle = p.review
         panel.history_root = w.practice.controls.history().root
+
+    def _enter_mode(self, enter: Any) -> None:
+        if not self.flags.closing and close_settings_for_mode_switch(self._dialogs):
+            enter()
 
     # ------------------------------------------------------------------ 对话框
     def _open_dialog(self, name: str, title: str, factory: Any) -> None:
@@ -207,6 +208,8 @@ class DesktopApp:
         )
 
     def open_settings(self) -> None:
+        if not self.modes.is_active("normal") or self.exam.exam_panel is not None:
+            return
         c = self.window.capture
         self._open_dialog(
             "settings",
@@ -265,10 +268,7 @@ class DesktopApp:
         """第 1 步（尚未进入关闭态，discard 仍可走）：考试中止并移交台账，练习取消等待与分析。"""
         self.exam.prepare_for_app_close()
         self.practice.close()
-        for name in ("benchmark", "compare", "template_builder"):
-            dialog = self._dialogs.get(name)
-            if dialog is not None and dialog.is_open():
-                dialog.close()
+        close_open_dialogs(self._dialogs, ("benchmark", "compare", "template_builder", "settings"))
 
     def _enter_closing(self) -> None:
         """第 2 步：进入关闭态，取消会话，释放预热并禁用录制控件。"""
