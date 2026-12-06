@@ -266,7 +266,8 @@ def _phase_times(phase_windows: Mapping[str, Any]) -> dict[tuple[str, str], list
     return phase_times
 
 
-_CORE_SEGMENT_PHASES = frozenset({"motion", "finish"})
+# 动作段核心阶段：拳法为 motion/finish，低鞭腿另含 retract；排除前后缓冲 prepare/recovered（纯 prepare 段仍可回退）。
+_CORE_SEGMENT_PHASES = frozenset({"motion", "finish", "retract"})
 
 
 def build_phase_timeline(
