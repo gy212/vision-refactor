@@ -166,9 +166,13 @@ def test_normal_onset_shoulder_twist_does_not_lock_need_ret_rise(
 
     ext = (times >= 1.10) & (times <= 1.45)
     if occlude_far_shoulder:
-        # 伸展期远肩 12 被遮挡，mid_aligned 为 NaN，同时左腕满幅伸出 +0.30 并干净收回
-        lm[:, 15, 0] += np.interp(times, [0.0, 1.08, 1.28, 1.50, 5.99], [0.0, 0.0, 0.30, 0.0, 0.0])
-        lm[:, 13, 0] += np.interp(times, [0.0, 1.08, 1.28, 1.50, 5.99], [0.0, 0.0, 0.15, 0.0, 0.0])
+        # 伸展期远肩 12 被遮挡，mid_aligned 为 NaN，同时左腕满幅伸出 +0.30 并干净收回（1.10s 不回跌至 fall 下方）
+        lm[:, 15, 0] += np.interp(
+            times, [0.0, 1.08, 1.10, 1.28, 1.50, 5.99], [0.0, 0.0, 0.06, 0.30, 0.0, 0.0]
+        )
+        lm[:, 13, 0] += np.interp(
+            times, [0.0, 1.08, 1.10, 1.28, 1.50, 5.99], [0.0, 0.0, 0.03, 0.15, 0.0, 0.0]
+        )
         mask[ext, 12] = False
     else:
         # 无遮挡但伸展期伴随持续转肩：峰值 reach-initial > rise 而 mid_aligned-initial <= rise
