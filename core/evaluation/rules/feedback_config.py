@@ -9,10 +9,11 @@ import math
 from pathlib import Path
 from typing import Any
 
-from core.evaluation.rules.rule_descriptions import PARAMS, RULES
+from core.evaluation.rules.rule_descriptions import RULES
 from core.evaluation.rules.threshold_catalog import (
     RULE_THRESHOLD_SPECS,
     customized_rule_thresholds,
+    default_threshold,
     validate_rule_threshold_values,
 )
 from core.evaluation.view_weights import check_front_weights
@@ -76,11 +77,13 @@ class FeedbackConfig:
     trigger_ratio: float = 0.3
     motion_distance: float = 0.25  # 相对躯干长度
     guard_drop: float = 0.25
-    guard_back: float = 0.18
-    shoulder_height: float = 0.17  # 后手直拳齐肩高度差上限（与摆拳分列）
-    elbow_raise: float = (
-        -0.18  # 肘高于肩超过该值（躯干长度）即算抬肘；负值表示肘低于肩不足该距离即算抬肘
-    )
+    guard_back: float = default_threshold("guard_back")
+    shoulder_height: float = default_threshold(
+        "shoulder_height"
+    )  # 后手直拳齐肩高度差上限（与摆拳分列）
+    elbow_raise: float = default_threshold(
+        "elbow_raise"
+    )  # 肘高于肩超过该值（躯干长度）即算抬肘；负值表示肘低于肩不足该距离即算抬肘
     torso_front_ratio: float = 0.75
     foot_angle: float = 145.0
     hip_rotation: float = 20.0
@@ -92,57 +95,123 @@ class FeedbackConfig:
     max_gap_seconds: float = 0.10
     finish_window_seconds: float = 0.05
     fist_height: float = 0.08  # 仅兼容旧配置；拳肩齐平已改用 shoulder_height / hook_shoulder_height
-    stance_width_min: float = PARAMS["stance_width_min"]  # 较窄脚间距/较完整肩宽下限
-    stance_width_max: float = PARAMS["stance_width_max"]  # 较窄脚间距/较完整肩宽上限
-    punch_elbow: float = PARAMS["punch_elbow"]  # 每次直拳最伸展时的肘角下限（度）
+    stance_width_min: float = default_threshold("stance_width_min")  # 较窄脚间距/较完整肩宽下限
+    stance_width_max: float = default_threshold("stance_width_max")  # 较窄脚间距/较完整肩宽上限
+    punch_elbow: float = default_threshold("punch_elbow")  # 每次直拳最伸展时的肘角下限（度）
     guard_wrist_height: float = 0.5  # 实战式护位：手腕不低于肩下 0.5 倍躯干长，排除直立垂手的帧
-    guard_shoulder_drop: float = (
-        0.08  # 护手手腕低于同侧肩超过该值（躯干长度）算掉到肩膀以下（第二批样本标定）
-    )
-    punch_drop: float = 0.15  # 出拳前手腕相对起始护位向下偏移（待独立错误样本验证）
-    punch_pull: float = 0.22  # 出拳前手腕相对同侧肩向后偏移（躯干长度）
-    punch_elbow_raise: float = -0.10  # 出拳前肘高于肩下0.1倍躯干长（侧面）
-    punch_recovery: float = 0.34  # 收回后手腕距口部上限（正面，躯干长度）
-    pad_step_min_disp: float = 0.45  # 垫步后脚前推距离下限（侧面，躯干长度）
-    pad_step_overtake_max: float = 0.20  # 垫步末端后脚越前上限（允许并齐，躯干长度）
-    pad_step_pause_max: float = 0.60  # 垫步落稳至起脚停顿上限（秒）
-    kick_height_hip_margin: float = 0.06  # 低鞭腿脚尖高过支撑腿髋容差（侧面，躯干长度）
-    kick_height_knee_margin: float = 0.08  # 低鞭腿脚尖低于支撑膝容差（侧面，躯干长度）
-    kick_retract_max_x: float = 0.40  # 收腿落地前踝髋最小前伸上限（侧面，躯干长度）
-    foot_flexed_min_angle: float = 165.0  # 踢腿脚背绷直锁定角下限（度）
-    hip_turn_width_ratio: float = 0.80  # 正面翻胯两髋水平宽相对基线上限
-    head_down_drop: float = 0.030  # 低头鼻相对肩中点下压增量上限（侧面，躯干长度）
-    body_lean_angle: float = 35.0  # 踢腿上体侧倾锁定角上限（正面，度）
-    arm_swing_drop: float = 0.45  # 同侧向下甩臂腕相对肩下伸下限（正面，躯干长度）
-    arm_swing_min_angle: float = 115.0  # 同侧向下甩臂伸展角下限（正面，度）
-    kick_guard_drop_side: float = 0.35  # 上步前低鞭腿护手掉落阈值（侧面，躯干长度）
-    kick_guard_drop_front: float = 0.25  # 原地后低鞭腿护手掉落阈值（正面，躯干长度）
-    kick_guard_back_side: float = 0.32  # 上步前低鞭腿护肘后拉阈值（侧面，躯干长度）
-    kick_guard_back_front: float = 0.18  # 原地后低鞭腿护肘后拉阈值（正面，躯干长度）
-    kick_guard_elbow_flare: float = 45.0  # 踢腿护手开肘大臂与躯干夹角锁定上限（正面，度）
-    kick_guard_jaw_dist: float = 0.34  # 原地后低鞭腿前手护颚腕口距上限（正面，躯干长度）
-    hook_shoulder_height: float = 0.20  # 摆拳齐肩高度差上限（上身长）
-    hook_bend_tight_ratio: float = 0.50  # 摆拳打到瞬间腕在肘后小臂投影/大臂长上限（防弯太紧）
-    hook_bend_straight_ratio: float = (
-        0.70  # 摆拳打到瞬间腕在肘前小臂投影/大臂长上限（防直臂甩大臂）
-    )
-    hook_forearm_level_angle: float = 10.0  # 摆拳打到瞬间正面小臂与水平线夹角上限（度）
-    hook_over_center_ratio: float = 0.30  # 摆拳打到瞬间正面手腕越过两肩中点比例上限（倍肩宽）
-    punch_unrecovered_hold_seconds: float = 0.45  # 出拳峰值后停在外面未收回时长上限（秒）
-    combo_punch_pause_max: float = 0.25  # 组合拳前后手衔接纯停顿空档上限（秒）
-    trunk_sagittal_lean_angle: float = 10.0  # 出拳侧面躯干相对竖直线前倾或后仰上限（度）
-    punch_heel_lift_min: float = 0.05  # 出拳打到瞬间发力脚相对基线提踵增量下限（躯干长度）
-    step_feet_together_ratio: float = 1.0  # 上步侧身帧两脚跟水平距相对侧肩宽下限（倍侧肩宽）
-    step_late_landing_max: float = 0.20  # 上步脚步落稳晚于出拳峰值时长上限（秒）
-    step_follow_min_disp: float = 0.25  # 上步组合后脚向前跟步位移下限（躯干长度）
-    step_overtake_max: float = 0.02  # 上步组合跟步后脚越过前脚上限（躯干长度）
+    guard_shoulder_drop: float = default_threshold(
+        "guard_shoulder_drop"
+    )  # 护手手腕低于同侧肩超过该值（躯干长度）算掉到肩膀以下（第二批样本标定）
+    punch_drop: float = default_threshold(
+        "punch_drop"
+    )  # 出拳前手腕相对起始护位向下偏移（待独立错误样本验证）
+    punch_pull: float = default_threshold("punch_pull")  # 出拳前手腕相对同侧肩向后偏移（躯干长度）
+    punch_elbow_raise: float = default_threshold(
+        "punch_elbow_raise"
+    )  # 出拳前肘高于肩下0.1倍躯干长（侧面）
+    punch_recovery: float = default_threshold(
+        "punch_recovery"
+    )  # 收回后手腕距口部上限（正面，躯干长度）
+    pad_step_min_disp: float = default_threshold(
+        "pad_step_min_disp"
+    )  # 垫步后脚前推距离下限（侧面，躯干长度）
+    pad_step_overtake_max: float = default_threshold(
+        "pad_step_overtake_max"
+    )  # 垫步末端后脚越前上限（允许并齐，躯干长度）
+    pad_step_pause_max: float = default_threshold(
+        "pad_step_pause_max"
+    )  # 垫步落稳至起脚停顿上限（秒）
+    kick_height_hip_margin: float = default_threshold(
+        "kick_height_hip_margin"
+    )  # 低鞭腿脚尖高过支撑腿髋容差（侧面，躯干长度）
+    kick_height_knee_margin: float = default_threshold(
+        "kick_height_knee_margin"
+    )  # 低鞭腿脚尖低于支撑膝容差（侧面，躯干长度）
+    kick_retract_max_x: float = default_threshold(
+        "kick_retract_max_x"
+    )  # 收腿落地前踝髋最小前伸上限（侧面，躯干长度）
+    foot_flexed_min_angle: float = default_threshold(
+        "foot_flexed_min_angle"
+    )  # 踢腿脚背绷直锁定角下限（度）
+    hip_turn_width_ratio: float = default_threshold(
+        "hip_turn_width_ratio"
+    )  # 正面翻胯两髋水平宽相对基线上限
+    head_down_drop: float = default_threshold(
+        "head_down_drop"
+    )  # 低头鼻相对肩中点下压增量上限（侧面，躯干长度）
+    body_lean_angle: float = default_threshold(
+        "body_lean_angle"
+    )  # 踢腿上体侧倾锁定角上限（正面，度）
+    arm_swing_drop: float = default_threshold(
+        "arm_swing_drop"
+    )  # 同侧向下甩臂腕相对肩下伸下限（正面，躯干长度）
+    arm_swing_min_angle: float = default_threshold(
+        "arm_swing_min_angle"
+    )  # 同侧向下甩臂伸展角下限（正面，度）
+    kick_guard_drop_side: float = default_threshold(
+        "kick_guard_drop_side"
+    )  # 上步前低鞭腿护手掉落阈值（侧面，躯干长度）
+    kick_guard_drop_front: float = default_threshold(
+        "kick_guard_drop_front"
+    )  # 原地后低鞭腿护手掉落阈值（正面，躯干长度）
+    kick_guard_back_side: float = default_threshold(
+        "kick_guard_back_side"
+    )  # 上步前低鞭腿护肘后拉阈值（侧面，躯干长度）
+    kick_guard_back_front: float = default_threshold(
+        "kick_guard_back_front"
+    )  # 原地后低鞭腿护肘后拉阈值（正面，躯干长度）
+    kick_guard_elbow_flare: float = default_threshold(
+        "kick_guard_elbow_flare"
+    )  # 踢腿护手开肘大臂与躯干夹角锁定上限（正面，度）
+    kick_guard_jaw_dist: float = default_threshold(
+        "kick_guard_jaw_dist"
+    )  # 原地后低鞭腿前手护颚腕口距上限（正面，躯干长度）
+    hook_shoulder_height: float = default_threshold(
+        "hook_shoulder_height"
+    )  # 摆拳齐肩高度差上限（上身长）
+    hook_bend_tight_ratio: float = default_threshold(
+        "hook_bend_tight_ratio"
+    )  # 摆拳打到瞬间腕在肘后小臂投影/大臂长上限（防弯太紧）
+    hook_bend_straight_ratio: float = default_threshold(
+        "hook_bend_straight_ratio"
+    )  # 摆拳打到瞬间腕在肘前小臂投影/大臂长上限（防直臂甩大臂）
+    hook_forearm_level_angle: float = default_threshold(
+        "hook_forearm_level_angle"
+    )  # 摆拳打到瞬间正面小臂与水平线夹角上限（度）
+    hook_over_center_ratio: float = default_threshold(
+        "hook_over_center_ratio"
+    )  # 摆拳打到瞬间正面手腕越过两肩中点比例上限（倍肩宽）
+    punch_unrecovered_hold_seconds: float = default_threshold(
+        "punch_unrecovered_hold_seconds"
+    )  # 出拳峰值后停在外面未收回时长上限（秒）
+    combo_punch_pause_max: float = default_threshold(
+        "combo_punch_pause_max"
+    )  # 组合拳前后手衔接纯停顿空档上限（秒）
+    trunk_sagittal_lean_angle: float = default_threshold(
+        "trunk_sagittal_lean_angle"
+    )  # 出拳侧面躯干相对竖直线前倾或后仰上限（度）
+    punch_heel_lift_min: float = default_threshold(
+        "punch_heel_lift_min"
+    )  # 出拳打到瞬间发力脚相对基线提踵增量下限（躯干长度）
+    step_feet_together_ratio: float = default_threshold(
+        "step_feet_together_ratio"
+    )  # 上步侧身帧两脚跟水平距相对侧肩宽下限（倍侧肩宽）
+    step_late_landing_max: float = default_threshold(
+        "step_late_landing_max"
+    )  # 上步脚步落稳晚于出拳峰值时长上限（秒）
+    step_follow_min_disp: float = default_threshold(
+        "step_follow_min_disp"
+    )  # 上步组合后脚向前跟步位移下限（躯干长度）
+    step_overtake_max: float = default_threshold(
+        "step_overtake_max"
+    )  # 上步组合跟步后脚越过前脚上限（躯干长度）
     front_weights: dict = field(default_factory=default_front_weights)
-    stance_elbow_min: float = 80.0
-    stance_elbow_max: float = 135.0
-    stance_rear_guard_max: float = 0.50
-    stance_knee_max: float = 179.0
-    stance_torso_frontal_ratio: float = math.sqrt(3.0)
-    punch_level_deviation: float = 15.0
+    stance_elbow_min: float = default_threshold("stance_elbow_min")
+    stance_elbow_max: float = default_threshold("stance_elbow_max")
+    stance_rear_guard_max: float = default_threshold("stance_rear_guard_max")
+    stance_knee_max: float = default_threshold("stance_knee_max")
+    stance_torso_frontal_ratio: float = default_threshold("stance_torso_frontal_ratio")
+    punch_level_deviation: float = default_threshold("punch_level_deviation")
 
     def __post_init__(self) -> None:
         for k, v in asdict(self).items():

@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Mapping
 from dataclasses import dataclass
 import math
+from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Literal
 
 if TYPE_CHECKING:
@@ -13,6 +14,8 @@ if TYPE_CHECKING:
 __all__ = [
     "ThresholdSpec",
     "RULE_THRESHOLD_SPECS",
+    "RULE_THRESHOLD_DEFAULTS",
+    "default_threshold",
     "threshold_spec",
     "threshold_groups",
     "validate_rule_threshold_values",
@@ -182,7 +185,7 @@ _GROUPED_ROWS: tuple[tuple[str, str, tuple[tuple[Any, ...], ...]], ...] = (
             (
                 "kick_guard_drop_front",
                 ("后低鞭腿护手掉肩上限", "倍上身长", 0.05, 0.70, 0.01, 2, 0.25),
-                "仅后低鞭腿（含上步后低鞭腿）",
+                "仅后低鞭腿",
                 "后低鞭腿时前侧护手腕低于肩的最大允许距离；调大放宽掉手幅度，调小要求护手更高",
             ),
             (
@@ -194,19 +197,19 @@ _GROUPED_ROWS: tuple[tuple[str, str, tuple[tuple[Any, ...], ...]], ...] = (
             (
                 "kick_guard_back_front",
                 ("后低鞭腿护肘后拉上限", "倍上身长", 0.05, 0.60, 0.01, 2, 0.18),
-                "仅后低鞭腿（含上步后低鞭腿）",
+                "仅后低鞭腿",
                 "后低鞭腿时护手肘退到身体后方的最大距离；调大放宽后拉幅度，调小严控拉肘",
             ),
             (
                 "kick_guard_elbow_flare",
                 ("踢腿护手开肘夹角上限", "°", 15.0, 85.0, 1.0, 0, 45.0),
-                "全部4个低鞭腿动作共用",
+                "全部3个低鞭腿动作共用",
                 "踢腿时护手大臂与上身的最大张开夹角；调大放宽开肘角度，调小要求大臂更贴紧肋部",
             ),
             (
                 "kick_guard_jaw_dist",
                 ("后低鞭腿前手护颚距上限", "倍上身长", 0.10, 0.70, 0.02, 2, 0.34),
-                "仅后低鞭腿（含上步后低鞭腿）",
+                "仅后低鞭腿",
                 "后低鞭腿时前手腕离嘴边的最大距离；调大放宽护颚距离，调小要求前手更贴下巴",
             ),
         ),
@@ -302,13 +305,13 @@ _GROUPED_ROWS: tuple[tuple[str, str, tuple[tuple[Any, ...], ...]], ...] = (
             (
                 "head_down_drop",
                 ("动作时低头下压上限", "倍上身长", 0.010, 0.150, 0.005, 3, 0.030),
-                "全8个拳法与4个低鞭腿动作共用",
+                "全8个拳法与3个低鞭腿动作共用",
                 "鼻尖相对双肩中点比实战式下压的最大增量；调大放宽轻微低头，调小严控抬头目视前方",
             ),
             (
                 "body_lean_angle",
                 ("踢腿上体侧倾上限", "°", 10.0, 65.0, 1.0, 0, 35.0),
-                "全部4个低鞭腿动作共用",
+                "全部3个低鞭腿动作共用",
                 "踢腿时正面双肩连线相对水平线的最大倾角；调大允许上身歪斜更多，调小要求上体更挺直",
             ),
             (
@@ -320,7 +323,7 @@ _GROUPED_ROWS: tuple[tuple[str, str, tuple[tuple[Any, ...], ...]], ...] = (
             (
                 "hip_turn_width_ratio",
                 ("翻胯两髋收窄上限", "%", 40.0, 98.0, 1.0, 0, 0.80),
-                "全8个拳法与4个低鞭腿动作共用",
+                "全8个拳法与3个低鞭腿动作共用",
                 "发力转腰时两髋水平宽度须收窄到实战式的该百分比以内；调大放宽转胯幅度，调小要求转得更充分",
             ),
             (
@@ -368,31 +371,31 @@ _GROUPED_ROWS: tuple[tuple[str, str, tuple[tuple[Any, ...], ...]], ...] = (
             (
                 "pad_step_min_disp",
                 ("垫步后脚前推下限", "倍上身长", 0.15, 0.90, 0.02, 2, 0.45),
-                "上步前/后低鞭腿共用",
+                "仅上步前低鞭腿",
                 "踢腿前垫步时后脚向前垫进的最小位移；调大要求垫步步幅更大，调小放宽小垫步",
             ),
             (
                 "pad_step_overtake_max",
                 ("垫步后脚越前上限", "倍上身长", 0.05, 0.50, 0.02, 2, 0.20),
-                "上步前/后低鞭腿共用",
+                "仅上步前低鞭腿",
                 "垫步末端后脚相对前脚的最大越前距离；调大允许踩得更靠前，调小要求最多与前脚并齐",
             ),
             (
                 "pad_step_pause_max",
                 ("垫步落稳后停顿上限", "秒", 0.15, 1.50, 0.05, 2, 0.60),
-                "上步前/后低鞭腿共用",
+                "仅上步前低鞭腿",
                 "后脚垫稳到起脚踢出之间的最长允许停顿；调大允许略作蓄力停顿，调小要求垫稳即踢",
             ),
             (
                 "kick_height_hip_margin",
                 ("踢高超支撑胯容差", "倍上身长", 0.01, 0.25, 0.01, 2, 0.06),
-                "全部4个低鞭腿动作共用",
+                "全部3个低鞭腿动作共用",
                 "低鞭腿脚尖高过支撑腿胯部的最大允许余量；调大放宽踢得略高，调小严控压低在胯部以下",
             ),
             (
                 "kick_height_knee_margin",
                 ("踢高低支撑膝容差", "倍上身长", 0.01, 0.25, 0.01, 2, 0.08),
-                "全部4个低鞭腿动作共用",
+                "全部3个低鞭腿动作共用",
                 "低鞭腿脚尖低于支撑腿膝盖的最大允许余量；调大放宽踢得偏低，调小要求起腿高度到位",
             ),
             (
@@ -404,19 +407,19 @@ _GROUPED_ROWS: tuple[tuple[str, str, tuple[tuple[Any, ...], ...]], ...] = (
             (
                 "foot_flexed_min_angle",
                 ("踢腿脚背绷直夹角下限", "°", 120.0, 178.0, 1.0, 0, 165.0),
-                "全部4个低鞭腿动作共用",
+                "全部3个低鞭腿动作共用",
                 "踢腿时膝—踝—脚尖连线的最小夹角；调大要求脚背绷得更直，调小放宽轻度勾脚",
             ),
             (
                 "arm_swing_drop",
                 ("踢腿甩臂腕下伸下限", "倍上身长", 0.15, 0.80, 0.02, 2, 0.45),
-                "全部4个低鞭腿动作共用",
+                "全部3个低鞭腿动作共用",
                 "踢腿同侧手腕相对肩向下甩开的最小距离；调大要求甩臂幅度和下垂更充分，调小放宽甩手幅度",
             ),
             (
                 "arm_swing_min_angle",
                 ("踢腿甩臂伸展角下限", "°", 80.0, 170.0, 1.0, 0, 115.0),
-                "全部4个低鞭腿动作共用",
+                "全部3个低鞭腿动作共用",
                 "踢腿同侧向下甩臂时的最小肘角；调大要求甩臂伸展更直，调小放宽手臂略微弯曲",
             ),
         ),
@@ -451,6 +454,14 @@ def _build_specs() -> tuple[ThresholdSpec, ...]:
 
 RULE_THRESHOLD_SPECS: tuple[ThresholdSpec, ...] = _build_specs()
 _SPEC_BY_KEY: dict[str, ThresholdSpec] = {spec.key: spec for spec in RULE_THRESHOLD_SPECS}
+RULE_THRESHOLD_DEFAULTS: Mapping[str, float] = MappingProxyType(
+    {spec.key: spec.default_internal for spec in RULE_THRESHOLD_SPECS}
+)
+
+
+def default_threshold(key: str) -> float:
+    """按键名返回规则阈值的默认内部值；未知键名立即抛出 KeyError。"""
+    return threshold_spec(key).default_internal
 
 
 def threshold_spec(key: str) -> ThresholdSpec:

@@ -7,7 +7,7 @@ import math
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
 
-from core.evaluation.rules.threshold_catalog import RULE_THRESHOLD_SPECS
+from core.evaluation.rules.threshold_catalog import RULE_THRESHOLD_DEFAULTS
 
 if TYPE_CHECKING:
     from core.evaluation.rules.feedback_config import FeedbackConfig
@@ -23,56 +23,11 @@ USER_20261108_SOURCE = (
     "用户2026-11-08授权按样本调整站距、优先减少误报；docs/实战式站距调整_20261108.md"
 )
 
-PARAMS = {
-    "elbow_raise": -0.18,
-    "shoulder_height": 0.17,
-    "punch_elbow": 168.0,
-    "stance_elbow_min": 80.0,
-    "stance_knee_max": 179.0,
-    "stance_width_min": 0.7,
-    "stance_width_max": 1.35,
-    "punch_level_deviation": 15.0,
-}
-
-HOOK_GUARD_PARAMS = {
-    "elbow_raise": PARAMS["elbow_raise"],
-    "guard_shoulder_drop": 0.08,
-    "guard_back": 0.18,
-    "punch_drop": 0.15,
-    "punch_pull": 0.22,
-    "punch_recovery": 0.34,
-}
-
-HOOK_SHOULDER_PARAMS = {
-    "shoulder_height": 0.20,
-}
-
-KICK_PARAMS = {
-    "pad_step_min_disp": 0.45,
-    "pad_step_overtake_max": 0.20,
-    "pad_step_pause_max": 0.60,
-    "kick_height_hip_margin": 0.06,
-    "kick_height_knee_margin": 0.08,
-    "kick_retract_max_x": 0.40,
-    "foot_flexed_min_angle": 165.0,
-    "hip_turn_width_ratio": 0.80,
-    "head_down_drop": 0.030,
-    "body_lean_angle": 35.0,
-    "arm_swing_drop": 0.45,
-    "arm_swing_min_angle": 115.0,
-    "kick_guard_drop_side": 0.35,
-    "kick_guard_drop_front": 0.25,
-    "kick_guard_back_side": 0.32,
-    "kick_guard_back_front": 0.18,
-    "kick_guard_elbow_flare": 45.0,
-    "kick_guard_jaw_dist": 0.34,
-}
-
 NameText = str | Callable[[Any], str]
 StandardText = str | Callable[[Any], str]
 RuleTextTemplate = tuple[NameText, str, StandardText]
 
-_DEFAULT_CFG = SimpleNamespace(**{spec.key: spec.default_internal for spec in RULE_THRESHOLD_SPECS})
+_DEFAULT_CFG = SimpleNamespace(**RULE_THRESHOLD_DEFAULTS)
 
 
 def _fmt_deg(value: float) -> str:

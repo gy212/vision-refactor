@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import fields
 import json
 import math
@@ -12,9 +13,11 @@ import numpy as np
 import pytest
 
 from core.evaluation import (
+    RULE_THRESHOLD_DEFAULTS,
     RULE_THRESHOLD_SPECS,
     FeedbackConfig,
     customized_rule_thresholds,
+    default_threshold,
     diff_rule_thresholds,
     evaluate_series,
     feedback_config_path,
@@ -29,12 +32,14 @@ from core.evaluation import (
     threshold_spec,
     validate_rule_threshold_values,
 )
+from core.evaluation.action_catalog import ACTION_DEFINITIONS
 from core.evaluation.measures.feet import (
     STEP_SIDE_VIEW_PROJECTION_RATIO,
     measure_step_feet_together,
 )
 from core.evaluation.paired_torso import paired_torso_check, paired_torso_measurements
 from core.evaluation.rules import feedback_config as feedback_config_mod
+from core.evaluation.rules import rule_descriptions as rule_descriptions_mod
 from core.evaluation.rules.rule_definitions import resolve_blueprint
 from core.evaluation.rules.sanda_v5 import default_front_weights
 from core.evaluation.rules.segment_blueprints import SEGMENT_CHECK_BLUEPRINTS
@@ -123,6 +128,53 @@ def test_catalog_covers_48_specs_aligned_defaults_and_plain_descriptions():
     } <= set(keys)
     with pytest.raises(KeyError):
         threshold_spec("not_a_rule_threshold")
+
+
+def test_ssot_removes_legacy_param_dicts_and_aligns_low_kick_scopes() -> None:
+    for legacy_dict_name in ("PARAMS", "HOOK_GUARD_PARAMS", "HOOK_SHOULDER_PARAMS", "KICK_PARAMS"):
+        assert not hasattr(rule_descriptions_mod, legacy_dict_name)
+
+    assert isinstance(RULE_THRESHOLD_DEFAULTS, Mapping)
+    assert len(RULE_THRESHOLD_DEFAULTS) == 48
+    with pytest.raises(TypeError):
+        RULE_THRESHOLD_DEFAULTS["stance_elbow_min"] = 0.0  # type: ignore[index]
+
+    defaults = FeedbackConfig()
+    field_defaults = {f.name: f.default for f in fields(FeedbackConfig)}
+    for spec in RULE_THRESHOLD_SPECS:
+        assert RULE_THRESHOLD_DEFAULTS[spec.key] == pytest.approx(spec.default_internal)
+        assert default_threshold(spec.key) == pytest.approx(spec.default_internal)
+        assert field_defaults[spec.key] == pytest.approx(spec.default_internal)
+        assert getattr(defaults, spec.key) == pytest.approx(spec.default_internal)
+    with pytest.raises(KeyError):
+        default_threshold("not_a_rule_threshold")
+
+    low_kick_actions = [k for k in ACTION_DEFINITIONS if "low_kick" in k]
+    assert low_kick_actions == ["step_front_low_kick", "front_low_kick", "rear_low_kick"]
+    assert "step_rear_low_kick" not in ACTION_DEFINITIONS
+
+    forbidden_kick_phrases = ("上步后低鞭腿", "4个低鞭腿", "4 个低鞭腿", "上步前/后低鞭腿")
+    for spec in RULE_THRESHOLD_SPECS:
+        text = f"{spec.group_label} {spec.label} {spec.scope_note} {spec.description}"
+        for phrase in forbidden_kick_phrases:
+            assert phrase not in text, f"{spec.key} 含错误低鞭腿范围文案 {phrase!r}: {text}"
+
+    for pad_key in ("pad_step_min_disp", "pad_step_overtake_max", "pad_step_pause_max"):
+        assert threshold_spec(pad_key).scope_note == "仅上步前低鞭腿"
+    for rear_kick_key in ("kick_guard_drop_front", "kick_guard_back_front", "kick_guard_jaw_dist"):
+        assert threshold_spec(rear_kick_key).scope_note == "仅后低鞭腿"
+    for shared_kick_key in (
+        "kick_guard_elbow_flare",
+        "head_down_drop",
+        "body_lean_angle",
+        "hip_turn_width_ratio",
+        "kick_height_hip_margin",
+        "kick_height_knee_margin",
+        "foot_flexed_min_angle",
+        "arm_swing_drop",
+        "arm_swing_min_angle",
+    ):
+        assert "3个低鞭腿" in threshold_spec(shared_kick_key).scope_note
 
 
 def test_six_counter_intuitive_conversions_roundtrip_and_formatting():
