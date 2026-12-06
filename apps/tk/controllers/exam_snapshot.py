@@ -10,6 +10,7 @@ from pathlib import Path
 import time
 from typing import Any, Protocol
 
+from core.evaluation import exam_config as exam_cfg_mod
 from core.foundation import EXAM_ROI, EXAM_ROI_ROTATE, PreferenceStore
 from core.workflows import (
     IDLE_PHASES,
@@ -117,6 +118,15 @@ def persist_exam_snapshot(
         _logger.warning("保存考试场次快照失败：%s", run_dir, exc_info=True)
         return last_sig
     return sig
+
+
+def freeze_launch_exam_config(scorebook: Any, exam_config: Any) -> Any:
+    """在开考或断点续考提交前冻结规则配置快照（已有场次配置则原样保留）。"""
+    if (
+        scorebook is None or not getattr(scorebook, "exam_config", None)
+    ) and exam_config is not None:
+        return exam_cfg_mod.freeze_exam_rule_config(exam_config)
+    return exam_config
 
 
 def allocate_unique_run_id(host: Any, *, preferred: str = "") -> str:
@@ -307,7 +317,7 @@ class DualLaunchCoordinator:
         host: Any,
         occupancy: Any,
         is_alive: Callable[[], bool],
-        on_launch: Callable[[str, Any], None],
+        on_launch: Callable[[str, Any], Any],
         on_status: Callable[[str], None],
         on_alert: Callable[[str, str], None],
         on_sync: Callable[[], None],
@@ -328,6 +338,12 @@ class DualLaunchCoordinator:
     def clear(self) -> None:
         self._pending = None
 
+    def _launch_ready(self) -> bool:
+        pending, self._pending = self._pending, None
+        if pending is None or not self._is_alive():
+            return False
+        return self._on_launch(pending["run_id"], pending["exam_config"]) is not False
+
     def begin(self, run_id: str, exam_config: Any) -> bool:
         """挂起等待双摄就绪；启动失败或取消时不建台账目录。"""
         self._pending = {"run_id": run_id, "exam_config": exam_config}
@@ -344,8 +360,8 @@ class DualLaunchCoordinator:
             self._pending = None
             return False
         if self._host.is_dual_ready():
-            self.poll()
-        elif not self._host.is_session_active():
+            return self._launch_ready()
+        if not self._host.is_session_active():
             self.cancel(error_msg="双摄未启动，请检查摄像头后重试")
             return False
         return True
@@ -355,9 +371,7 @@ class DualLaunchCoordinator:
         if self._pending is None or not hasattr(self._host, "is_dual_ready"):
             return False
         if self._host.is_dual_ready():
-            pending, self._pending = self._pending, None
-            if self._is_alive():
-                self._on_launch(pending["run_id"], pending["exam_config"])
+            self._launch_ready()
             return True
         if not self._host.is_session_active():
             self.cancel(error_msg="双摄启动失败，请检查摄像头后重试")

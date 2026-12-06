@@ -3,7 +3,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import asdict, dataclass, field, replace
 import math
 from pathlib import Path
@@ -225,6 +225,16 @@ def exam_rule_config_from_snapshot(snapshot: Mapping[str, Any]) -> FeedbackConfi
         raise ValueError(f"规则配置快照无效：{exc}") from exc
 
 
+def normalize_rule_config_snapshot(raw: Any) -> dict[str, Any] | None:
+    """校验规则配置快照映射并转换为纯 JSON 字典（保留显式覆盖键）。"""
+    if raw is None:
+        return None
+    if not isinstance(raw, Mapping):
+        raise TypeError("exam_config.rule_config 必须是 Mapping")
+    exam_rule_config_from_snapshot(raw)
+    return _plain_json_value(raw)
+
+
 def freeze_exam_rule_config(
     cfg: ExamScoringConfig, rule_cfg: FeedbackConfig | None = None
 ) -> ExamScoringConfig:
@@ -235,6 +245,37 @@ def freeze_exam_rule_config(
         raise TypeError(f"rule_cfg 必须为 FeedbackConfig 或 None，实际 {type(rule_cfg).__name__}")
     resolved = load_feedback_config() if rule_cfg is None else rule_cfg
     return replace(cfg, rule_config=_plain_json_value(asdict(resolved)))
+
+
+def resolve_exam_rule_config(
+    exam_config: ExamScoringConfig,
+    *,
+    pose_variant: str,
+    loader: Callable[[], FeedbackConfig] = load_feedback_config,
+) -> FeedbackConfig | None:
+    """按考试配置解析生效规则阈值：纯模板返回 None，有快照则恢复快照，否则实时加载。"""
+    if exam_config.scoring_mode == "template_only":
+        return None
+    if exam_config.rule_config is not None:
+        rule_cfg = exam_rule_config_from_snapshot(exam_config.rule_config)
+    else:
+        try:
+            rule_cfg = loader()
+        except ValueError as exc:
+            raise ValueError(str(exc)) from None
+    return replace(rule_cfg, pose_variant=pose_variant)
+
+
+def exam_rule_snapshot_payload(
+    exam_config: ExamScoringConfig, rule_cfg: FeedbackConfig | None
+) -> dict[str, Any] | None:
+    """生成写入 ``exam_scoring['rule_config']`` 的可序列化规则阈值快照字典。"""
+    if exam_config.scoring_mode == "template_only" or rule_cfg is None:
+        return None
+    snapshot = (
+        dict(exam_config.rule_config) if exam_config.rule_config is not None else asdict(rule_cfg)
+    )
+    return to_jsonable(snapshot)
 
 
 @dataclass(frozen=True)

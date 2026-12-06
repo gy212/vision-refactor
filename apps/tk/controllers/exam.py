@@ -12,7 +12,6 @@ from pathlib import Path
 import time
 from typing import Any
 
-from core.evaluation import exam_config as exam_cfg_mod
 from core.foundation import EXAM_ROI, EXAM_ROSTER_PATH, PreferenceStore
 from core.workflows import (
     IDLE_PHASES,
@@ -232,16 +231,18 @@ class ExamController:
             and not self.host.is_dual_ready()
         ):
             return self._dual.begin(run_id, exam_config)
-        self._commit_and_launch(run_id, exam_config)
-        return True
+        return self._commit_and_launch(run_id, exam_config)
 
-    def _commit_and_launch(self, run_id: str, exam_config: Any) -> None:
+    def _commit_and_launch(self, run_id: str, exam_config: Any) -> bool:
+        try:
+            exam_config = snap.freeze_launch_exam_config(self.scorebook, exam_config)
+        except (ValueError, OSError) as exc:
+            snap.release_exam_locks(self.host, self.executor.ports.occupancy)
+            self.view.error("无法开考", str(exc))
+            self._notify_sync()
+            return False
         if self.can_resume_session() and self.session.phase == "aborted":
             self.session.phase = "ready"
-        if (
-            self.scorebook is None or not getattr(self.scorebook, "exam_config", None)
-        ) and exam_config is not None:
-            exam_config = exam_cfg_mod.freeze_exam_rule_config(exam_config)
         self.exam_config = exam_config
         self._set_host_scoring_config(exam_config)
         self.scorebook, self.run_dir, resolved_id = snap.ensure_exam_scorebook(
@@ -264,6 +265,7 @@ class ExamController:
         )
         self.refresh_rows()
         self.persist_session(force=True)
+        return True
 
     def event(self, name: str) -> None:
         if name == "abort_exam" and self._dual.awaiting:

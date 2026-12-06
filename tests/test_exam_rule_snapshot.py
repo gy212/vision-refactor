@@ -28,27 +28,7 @@ from core.evaluation.scoring import (
     freeze_exam_rule_config,
 )
 from core.pose import Pose33RawSeries
-from core.pose.landmarks import (
-    L_ANKLE,
-    L_ELBOW,
-    L_FOOT_INDEX,
-    L_HEEL,
-    L_HIP,
-    L_KNEE,
-    L_SHOULDER,
-    L_WRIST,
-    MOUTH_L,
-    MOUTH_R,
-    NOSE,
-    R_ANKLE,
-    R_ELBOW,
-    R_FOOT_INDEX,
-    R_HEEL,
-    R_HIP,
-    R_KNEE,
-    R_SHOULDER,
-    R_WRIST,
-)
+from core.pose import landmarks as LM
 from core.recording import (
     FinishedSegment,
     ProcessingPlan,
@@ -60,12 +40,14 @@ from core.recording import (
     dual_segment_steps,
 )
 from core.workflows import (
+    EXAM,
     EXAM_SESSION_FILENAME,
     ExamCandidate,
     ExamScorebook,
     ExamSession,
     ExamSessionConfig,
     PlanSettings,
+    PreflightContext,
     ScorebookRegistry,
     SegmentIntent,
     WorkflowPorts,
@@ -101,68 +83,46 @@ def _write_dummy_template(path: Path) -> Path:
     return path
 
 
+_PUNCH_JOINTS = [
+    getattr(LM, k)
+    for k in (
+        "NOSE MOUTH_L MOUTH_R L_SHOULDER R_SHOULDER L_ELBOW R_ELBOW L_WRIST R_WRIST "
+        "L_HIP R_HIP L_KNEE R_KNEE L_ANKLE R_ANKLE L_HEEL R_HEEL L_FOOT_INDEX R_FOOT_INDEX"
+    ).split()
+]
+# fmt: off
+_FRONT_XY = np.array([
+    0.50, 0.16, 0.49, 0.19, 0.51, 0.19, 0.45, 0.28, 0.55, 0.28,
+    0.43, 0.38, 0.57, 0.38, 0.47, 0.22, 0.53, 0.22, 0.46, 0.58,
+    0.54, 0.58, 0.46, 0.74, 0.54, 0.74, 0.46, 0.90, 0.54, 0.90,
+    0.46, 0.92, 0.54, 0.92, 0.47, 0.93, 0.53, 0.93,
+], dtype=np.float32).reshape(-1, 2)
+_SIDE_XY = np.array([
+    0.55, 0.16, 0.54, 0.19, 0.54, 0.19, 0.50, 0.28, 0.50, 0.28,
+    0.54, 0.36, 0.52, 0.36, 0.57, 0.22, 0.55, 0.22, 0.50, 0.58,
+    0.50, 0.58, 0.56, 0.74, 0.45, 0.74, 0.59, 0.90, 0.42, 0.90,
+    0.58, 0.92, 0.41, 0.92, 0.63, 0.92, 0.45, 0.92,
+], dtype=np.float32).reshape(-1, 2)
+# fmt: on
+
+
 def _tilted_punch_series(view: str, *, tilt_dx: float = 0.08) -> Pose33RawSeries:
     """构造含前手直拳与可控躯干倾角的双视角合成序列，用于验证阈值快照真实生效。"""
     fps = 30.0
     n_frames = 60
     lm = np.zeros((n_frames, 33, 4), dtype=np.float32)
     lm[:, :, 3] = 0.98
+    lm[:, _PUNCH_JOINTS, :2] = _FRONT_XY if view == "front" else _SIDE_XY
     if view == "front":
-        pts = {
-            NOSE: (0.50, 0.16),
-            MOUTH_L: (0.49, 0.19),
-            MOUTH_R: (0.51, 0.19),
-            L_SHOULDER: (0.45, 0.28),
-            R_SHOULDER: (0.55, 0.28),
-            L_ELBOW: (0.43, 0.38),
-            R_ELBOW: (0.57, 0.38),
-            L_WRIST: (0.47, 0.22),
-            R_WRIST: (0.53, 0.22),
-            L_HIP: (0.46, 0.58),
-            R_HIP: (0.54, 0.58),
-            L_KNEE: (0.46, 0.74),
-            R_KNEE: (0.54, 0.74),
-            L_ANKLE: (0.46, 0.90),
-            R_ANKLE: (0.54, 0.90),
-            L_HEEL: (0.46, 0.92),
-            R_HEEL: (0.54, 0.92),
-            L_FOOT_INDEX: (0.47, 0.93),
-            R_FOOT_INDEX: (0.53, 0.93),
-        }
-        for idx, xy in pts.items():
-            lm[:, idx, :2] = xy
         # 20..40 帧前手（左腕）在正面略微前移与护手位
-        lm[20:40, L_WRIST, :2] = (0.48, 0.26)
+        lm[20:40, LM.L_WRIST, :2] = (0.48, 0.26)
     else:
-        pts = {
-            NOSE: (0.55, 0.16),
-            MOUTH_L: (0.54, 0.19),
-            MOUTH_R: (0.54, 0.19),
-            L_SHOULDER: (0.50, 0.28),
-            R_SHOULDER: (0.50, 0.28),
-            L_ELBOW: (0.54, 0.36),
-            R_ELBOW: (0.52, 0.36),
-            L_WRIST: (0.57, 0.22),
-            R_WRIST: (0.55, 0.22),
-            L_HIP: (0.50, 0.58),
-            R_HIP: (0.50, 0.58),
-            L_KNEE: (0.56, 0.74),
-            R_KNEE: (0.45, 0.74),
-            L_ANKLE: (0.59, 0.90),
-            R_ANKLE: (0.42, 0.90),
-            L_HEEL: (0.58, 0.92),
-            R_HEEL: (0.41, 0.92),
-            L_FOOT_INDEX: (0.63, 0.92),
-            R_FOOT_INDEX: (0.45, 0.92),
-        }
-        for idx, xy in pts.items():
-            lm[:, idx, :2] = xy
         # 20..40 帧前手直拳前伸，且肩部前倾 tilt_dx 触发 trunk_sagittal_lean_angle
         times = np.linspace(0.0, 1.0, 20, dtype=np.float32)
         reach = 0.24 * (1.0 - np.abs(2.0 * times - 1.0))
-        lm[20:40, L_WRIST, 0] += reach
-        lm[20:40, L_ELBOW, 0] += 0.5 * reach
-        lm[20:40, [L_SHOULDER, R_SHOULDER], 0] += tilt_dx
+        lm[20:40, LM.L_WRIST, 0] += reach
+        lm[20:40, LM.L_ELBOW, 0] += 0.5 * reach
+        lm[20:40, [LM.L_SHOULDER, LM.R_SHOULDER], 0] += tilt_dx
     return Pose33RawSeries(
         landmarks=lm,
         meta={
@@ -590,86 +550,96 @@ def test_exam_session_freezes_on_start_and_preserves_across_resume_and_retest(
     assert resumed.exam_config is None
 
 
+def _make_controller_harness(
+    record_dir: Path, *, dual_ready: bool = True, fail_on_error: bool = False
+) -> tuple[ExamController, SimpleNamespace, dict, ScorebookRegistry, SimpleNamespace]:
+    record_dir.mkdir(parents=True, exist_ok=True)
+    registry = ScorebookRegistry()
+    state: dict = {
+        "dual_ready": dual_ready,
+        "session_active": dual_ready,
+        "exam_mode": False,
+        "manual_locked": False,
+        "host_cfgs": [],
+        "started_payloads": [],
+    }
+    selection: list[str] = []
+    errors_shown: list[tuple[str, str]] = []
+
+    def _noop(*_a, **_k) -> None:
+        return None
+
+    def _on_error(title: str, msg: str) -> None:
+        errors_shown.append((str(title), str(msg)))
+        if fail_on_error:
+            raise AssertionError(f"不应报错：{msg}")
+
+    view_methods = dict.fromkeys(
+        "info set_phase set_status set_present set_announce set_roi show_rows destroy".split(),
+        _noop,
+    )
+    view = SimpleNamespace(
+        **view_methods,
+        errors_shown=errors_shown,
+        selection=selection,
+        error=_on_error,
+        ask=lambda _t, _m: True,
+        select_row=lambda rid: selection.__setitem__(slice(None), [rid]),
+        selected=lambda: (selection[0], "S1") if selection else None,
+        is_open=lambda: True,
+    )
+    host = SimpleNamespace(
+        workflows=SimpleNamespace(activate=_noop, deactivate=_noop),
+        exam_scorebooks=registry,
+        exam_ports=lambda *, ui, announcer: WorkflowPorts(
+            recorder=SimpleNamespace(
+                start_segment=lambda payload, _cb: state["started_payloads"].append(dict(payload))
+                or SimpleNamespace(segment_id="seg_1", directory=None),
+                pause_segment=_noop,
+                resume_segment=_noop,
+                finish=_noop,
+            ),
+            occupancy=SimpleNamespace(arm=_noop, set_roi=_noop),
+            announcer=announcer,
+            ui=ui,
+        ),
+        exam_preflight=lambda *, exam_config=None, auto_start_dual=False: (
+            EXAM.requirements.preflight(
+                PreflightContext(
+                    dual_active=state["dual_ready"],
+                    recording_ready=state["dual_ready"],
+                    exam_config=exam_config,
+                    auto_start_dual=auto_start_dual,
+                )
+            )
+        ),
+        is_dual_ready=lambda: state["dual_ready"],
+        is_session_active=lambda: state["session_active"],
+        start_dual_session=lambda: state.__setitem__("session_active", True),
+        stop_dual_session=lambda: state.update({"session_active": False, "dual_ready": False}),
+        set_exam_scoring_config=state["host_cfgs"].append,
+        set_exam_mode=lambda active: state.__setitem__("exam_mode", bool(active)),
+        lock_manual_record=lambda locked: state.__setitem__("manual_locked", bool(locked)),
+        exam_primary_rotation=lambda: 0,
+        exam_record_dir=lambda: record_dir,
+        post=lambda cb: cb(),
+        exam_closed=_noop,
+    )
+    announcer = SimpleNamespace(announce=_noop, close=_noop)
+    ctrl = ExamController(host, view, prefs={}, announcer=announcer, restore=False)
+    ctrl.apply_timing_config(ExamSessionConfig(post_call_guard_s=0.0, inter_student_gap_s=0.0))
+    return ctrl, view, state, registry, announcer
+
+
 def test_exam_controller_end_to_end_freeze_persists_through_retest_and_resume(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     cfg_path = _bind_feedback_config_path(monkeypatch, tmp_path)
     _write_disk_feedback_config(cfg_path, {"trunk_sagittal_lean_angle": 27.0})
 
-    registry = ScorebookRegistry()
-    host_cfgs: list = []
-    started_payloads: list[dict] = []
-
-    class _FakeView:
-        def __init__(self) -> None:
-            self.selection: list[str] = []
-
-        def info(self, _t, _m) -> None:
-            pass
-
-        def error(self, _t, msg) -> None:
-            raise AssertionError(f"不应报错：{msg}")
-
-        def ask(self, _t, _m) -> bool:
-            return True
-
-        def set_phase(self, _t) -> None:
-            pass
-
-        def set_status(self, _t) -> None:
-            pass
-
-        def set_present(self, _t) -> None:
-            pass
-
-        def set_announce(self, _t) -> None:
-            pass
-
-        def set_roi(self, _roi) -> None:
-            pass
-
-        def show_rows(self, _rows) -> None:
-            pass
-
-        def select_row(self, row_id) -> None:
-            self.selection = [row_id]
-
-        def selected(self):
-            return (self.selection[0], "S1") if self.selection else None
-
-        def is_open(self) -> bool:
-            return True
-
-        def destroy(self) -> None:
-            pass
-
-    host = SimpleNamespace(
-        workflows=SimpleNamespace(activate=lambda *_a: None, deactivate=lambda *_a: None),
-        exam_scorebooks=registry,
-        exam_ports=lambda *, ui, announcer: WorkflowPorts(
-            recorder=SimpleNamespace(
-                start_segment=lambda payload, _cb: started_payloads.append(dict(payload))
-                or SimpleNamespace(segment_id="seg_1", directory=None),
-                pause_segment=lambda: None,
-                resume_segment=lambda: None,
-                finish=lambda **_k: None,
-            ),
-            occupancy=SimpleNamespace(arm=lambda *_a: None, set_roi=lambda *_a: None),
-            announcer=announcer,
-            ui=ui,
-        ),
-        exam_preflight=lambda **_k: [],
-        set_exam_scoring_config=host_cfgs.append,
-        set_exam_mode=lambda *_a: None,
-        lock_manual_record=lambda *_a: None,
-        exam_primary_rotation=lambda: 0,
-        exam_record_dir=lambda: tmp_path,
-        post=lambda cb: cb(),
-        exam_closed=lambda *_a: None,
-    )
-    announcer = SimpleNamespace(announce=lambda *_a: None, close=lambda: None)
-    ctrl = ExamController(host, _FakeView(), prefs={}, announcer=announcer, restore=False)
-    ctrl.apply_timing_config(ExamSessionConfig(post_call_guard_s=0.0, inter_student_gap_s=0.0))
+    ctrl, view, state, registry, announcer = _make_controller_harness(tmp_path, fail_on_error=True)
+    host_cfgs = state["host_cfgs"]
+    started_payloads = state["started_payloads"]
     ctrl.replace_roster([ExamCandidate(1, "S1", "甲"), ExamCandidate(2, "S2", "乙")])
 
     raw_cfg = ExamScoringConfig(actions=("front_straight",), scoring_mode="rules_only")
@@ -704,7 +674,7 @@ def test_exam_controller_end_to_end_freeze_persists_through_retest_and_resume(
     ctrl.close()
 
     # 重启加载断点续考，仍沿用开考冻结的 27.0° 快照完成 S2 与追加重考 S1
-    ctrl2 = ExamController(host, _FakeView(), prefs={}, announcer=announcer, restore=False)
+    ctrl2 = ExamController(ctrl.host, view, prefs={}, announcer=announcer, restore=False)
     loaded = load_exam_session(saved_dir)
     ctrl2.load_loaded_session(
         loaded, timing=ExamSessionConfig(post_call_guard_s=0.0, inter_student_gap_s=0.0)
@@ -736,3 +706,92 @@ def test_exam_controller_end_to_end_freeze_persists_through_retest_and_resume(
     ] == pytest.approx(27.0)
     ctrl2.close()
     registry.close_all()
+
+
+def test_exam_preflight_blocks_corrupt_or_invalid_feedback_config(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    cfg_path = _bind_feedback_config_path(monkeypatch, tmp_path)
+    tpl = _write_dummy_template(tmp_path / "tpl_preflight.npz")
+    binding = {"front_straight": ActionTemplateBinding("front_straight", front_template=tpl)}
+    rules_cfg = ExamScoringConfig(actions=("front_straight",), scoring_mode="rules_only")
+    hybrid_cfg = ExamScoringConfig(
+        actions=("front_straight",), scoring_mode="hybrid", templates=binding
+    )
+    tpl_cfg = ExamScoringConfig(
+        actions=("front_straight",), scoring_mode="template_only", templates=binding
+    )
+    frozen_cfg = ExamScoringConfig(
+        actions=("front_straight",),
+        scoring_mode="rules_only",
+        rule_config={"trunk_sagittal_lean_angle": 25.0},
+    )
+
+    def _preflight(cfg: ExamScoringConfig, *, auto: bool = True) -> list[str]:
+        return EXAM.requirements.preflight(
+            PreflightContext(
+                auto_start_dual=auto,
+                dual_active=not auto,
+                recording_ready=not auto,
+                exam_config=cfg,
+            )
+        )
+
+    cfg_path.write_text("{broken json", encoding="utf-8")
+    for cfg, auto in ((rules_cfg, True), (hybrid_cfg, False)):
+        errs = _preflight(cfg, auto=auto)
+        assert errs and any("规则配置文件无效" in msg for msg in errs)
+    assert _preflight(tpl_cfg) == [] and _preflight(frozen_cfg) == []
+
+    _write_disk_feedback_config(cfg_path, {"trunk_sagittal_lean_angle": -5.0})
+    bad_val_errs = _preflight(rules_cfg)
+    assert bad_val_errs and any("规则配置文件无效" in msg for msg in bad_val_errs)
+
+    cfg_path.unlink()
+    cfg_path.mkdir()
+    os_errs = _preflight(rules_cfg)
+    assert os_errs and any("规则配置文件无效" in msg for msg in os_errs)
+
+
+def test_exam_controller_freeze_failure_rolls_back_locks_and_preserves_phase(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    cfg_path = _bind_feedback_config_path(monkeypatch, tmp_path)
+    raw_cfg = ExamScoringConfig(actions=("front_straight",), scoring_mode="rules_only")
+
+    for tag, init_phase, auto_dual, corrupt in (
+        ("sync_ready", "ready", False, "{broken json"),
+        ("sync_aborted", "aborted", False, '{"trunk_sagittal_lean_angle": -5.0}'),
+        ("async_ready", "ready", True, "{broken json"),
+        ("async_aborted", "aborted", True, '{"trunk_sagittal_lean_angle": -5.0}'),
+    ):
+        _write_disk_feedback_config(cfg_path, {"trunk_sagittal_lean_angle": 25.0})
+        ctrl, view, st, reg, _ = _make_controller_harness(tmp_path / tag, dual_ready=not auto_dual)
+        book = None
+        if init_phase == "aborted":
+            book = ExamScorebook(path=None)
+            book.load_candidates([ExamCandidate(1, "S1", "甲")])
+            ctrl.scorebook, ctrl.session.rows, ctrl.session.phase = book, book.rows, "aborted"
+            assert ctrl.can_resume_session() is True
+        else:
+            ctrl.replace_roster([ExamCandidate(1, "S1", "甲")])
+        if auto_dual:
+            assert ctrl.start_exam(lambda: True, exam_config=raw_cfg, auto_start_dual=True) is True
+            assert ctrl.awaiting_dual_start and st["exam_mode"] and st["manual_locked"]
+            cfg_path.write_text(corrupt, encoding="utf-8")
+            st["dual_ready"] = True
+            ctrl.refresh()
+        else:
+            ok = ctrl.start_exam(
+                lambda: cfg_path.write_text(corrupt, encoding="utf-8") is not None,
+                exam_config=raw_cfg,
+                auto_start_dual=False,
+            )
+            assert ok is False
+        assert not ctrl.awaiting_dual_start and view.errors_shown
+        assert view.errors_shown[-1][0] == "无法开考"
+        assert not st["exam_mode"] and not st["manual_locked"]
+        assert ctrl.session.phase == init_phase
+        if book is not None:
+            book.close()
+        reg.close_all()
