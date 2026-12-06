@@ -15,7 +15,9 @@ from core.evaluation import (
     evaluate_series,
     judge_view,
     judge_views,
+    rule_series,
 )
+from core.evaluation.action_catalog import action_segments
 from core.evaluation import action_timing
 from core.evaluation.action_events import ActionEvent
 from core.evaluation.action_record import shared_action_record
@@ -328,3 +330,92 @@ def test_filter_combo_events_strips_nested_ghost_before_pairing_rapid_front(
     assert len(diag["comboPairs"]) == 1
     assert diag["comboPairs"][0]["frontEventId"] == f"{front_seg}:1"
     assert diag["comboPairs"][0]["rearEventId"] == f"{rear_seg}:1"
+
+
+@pytest.mark.parametrize(
+    ("action", "front_seg", "rear_seg"),
+    [
+        ("step_straight_combo", "front_straight", "rear_straight"),
+        ("straight_combo", "front_straight", "rear_straight"),
+        ("step_hook_combo", "front_hook", "rear_hook"),
+        ("hook_combo", "front_hook", "rear_hook"),
+    ],
+)
+@pytest.mark.parametrize("with_nested_ghost", [False, True])
+def test_filter_combo_events_preserves_compact_overlapping_one_two(
+    action: str, front_seg: str, rear_seg: str, with_nested_ghost: bool
+) -> None:
+    import numpy as np
+
+    times = np.arange(80) / 30.0
+    baseline = np.arange(15)
+    front_crisp = MotionEvent(20, 26, 32, "returned")
+    rear_crisp = MotionEvent(25, 34, 42, "returned")
+    observed = [ActionEvent(front_seg, front_crisp)]
+    if with_nested_ghost:
+        observed.append(ActionEvent(front_seg, MotionEvent(29, 36, 40, "returned")))
+    observed.append(ActionEvent(rear_seg, rear_crisp))
+
+    diag: dict = {"phaseInstances": [], "comboPairs": [], "unpairedEventIds": []}
+    kept = filter_combo_events(observed, baseline, times, front_seg, rear_seg, diag)
+    assert [(ev.segment, ev.motion) for ev in kept] == [
+        (front_seg, front_crisp),
+        (rear_seg, rear_crisp),
+    ]
+    assert diag["discardedOverlapEventIds"] == ([f"{front_seg}:2"] if with_nested_ghost else [])
+
+    observed_phase_windows(kept, times, [baseline], FeedbackConfig(), diag)
+    wins = combo_transition_windows(
+        kept, baseline, times, front_seg, rear_seg, FeedbackConfig(), diag
+    )
+    assert len(diag["comboPairs"]) == 1
+    assert diag["comboPairs"][0]["frontEventId"] == f"{front_seg}:1"
+    assert diag["comboPairs"][0]["rearEventId"] == f"{rear_seg}:1"
+    assert set(range(26, 35)) <= set(wins[("combo_transition", "motion")].tolist())
+    assert combo_unpaired_event_ids(diag, rear_seg) == []
+
+
+@pytest.mark.parametrize(
+    ("action", "f_span", "r_span"),
+    [
+        ("straight_combo", (1.00, 1.20, 1.40), (1.12, 1.50, 1.90)),
+        ("step_straight_combo", (1.00, 1.20, 1.40), (1.12, 1.50, 1.90)),
+        ("hook_combo", (1.00, 1.25, 1.45), (1.08, 1.50, 1.90)),
+        ("step_hook_combo", (1.00, 1.25, 1.45), (1.08, 1.50, 1.90)),
+    ],
+)
+def test_evaluate_series_keeps_compact_overlapping_one_two_across_combos(
+    action: str, f_span: tuple[float, float, float], r_span: tuple[float, float, float]
+) -> None:
+    import numpy as np
+
+    fps = 30.0
+    times = np.arange(int(4.0 * fps)) / fps
+    base = _series(0)["landmarks"][0].copy()
+    base[15, 1], base[13, 1] = 0.24, 0.36
+    base[16, 1], base[14, 1] = 0.38, 0.48
+    frames = np.repeat(base[None], len(times), axis=0)
+
+    def _punch(wr: int, el: int, t0: float, tp: float, t1: float, amp: float) -> None:
+        rising = (times >= t0) & (times <= tp)
+        falling = (times > tp) & (times <= t1)
+        reach = np.zeros_like(times)
+        reach[rising] = amp * (times[rising] - t0) / (tp - t0)
+        reach[falling] = amp * (t1 - times[falling]) / (t1 - tp)
+        frames[:, wr, 0] += reach
+        frames[:, el, 0] += reach * 0.90
+
+    _punch(15, 13, *f_span, 0.22)
+    _punch(16, 14, *r_span, 0.26)
+    res = evaluate_series(
+        action, "left", {"side": rule_series(frames, range(len(times)), fps, 1.0)}
+    )
+    diag = res["diagnostics"]["side"]
+    front_seg, rear_seg = action_segments(action)[:2]
+    assert [ev["segment"] for ev in diag["eventDetails"]] == [front_seg, rear_seg]
+    assert res["sharedActionRecord"]["eventCounts"] == {"side": {front_seg: 1, rear_seg: 1}}
+    assert diag["discardedOverlapEventIds"] == []
+    assert diag["unpairedEventIds"] == []
+    assert len(diag["comboPairs"]) == 1
+    pair = diag["comboPairs"][0]
+    assert pair["frontStart"] < pair["rearStart"] <= pair["frontPeak"] < pair["rearPeak"]

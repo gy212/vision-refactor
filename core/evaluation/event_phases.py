@@ -21,6 +21,11 @@ def _peak_inside_rear(front: MotionEvent, rear_motions: Sequence[MotionEvent]) -
     return any(rear.start <= front.peak <= rear.end for rear in rear_motions)
 
 
+def _started_inside_rear(front: MotionEvent, rear_motions: Sequence[MotionEvent]) -> bool:
+    """判定前手事件是否起于任一后手出拳活动区间内且峰值未越出该区间。"""
+    return any(rear.start <= front.start and front.peak <= rear.end for rear in rear_motions)
+
+
 def _overlaps_rear_punch(front: MotionEvent, rear_motions: Sequence[MotionEvent]) -> bool:
     """判定未配对前手事件是否落入或大幅嵌套在任一后手出拳活动区间内。"""
     if _peak_inside_rear(front, rear_motions):
@@ -41,7 +46,7 @@ def filter_combo_events(
     rear_seg: str,
     diagnostics: dict,
 ) -> list[ActionEvent]:
-    """先剥离峰值落入后手区间内的嵌套伪影再配对，防止多候选歧义误删真实前手。"""
+    """配对前先剥离起于后手活动区间内的嵌套伪影，再以兜底清理未配对重叠假前手。"""
     base_end = int(baseline[-1])
     front_events = sorted(
         (ev for ev in observed if ev.segment == front_seg and ev.motion.start > base_end),
@@ -53,7 +58,7 @@ def filter_combo_events(
     )
     rear_motions = [ev.motion for ev in rear_events]
     nested_pos = {
-        idx for idx, ev in enumerate(front_events) if _peak_inside_rear(ev.motion, rear_motions)
+        idx for idx, ev in enumerate(front_events) if _started_inside_rear(ev.motion, rear_motions)
     }
     candidate_motions = [ev.motion for idx, ev in enumerate(front_events) if idx not in nested_pos]
     paired_front_pos: set[int] = set()
