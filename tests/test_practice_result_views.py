@@ -328,75 +328,15 @@ def _spy_sequential_only(
 
 
 def _combo_record() -> dict[str, Any]:
-    specs = (
-        (
-            "stance",
-            "实战式",
-            "start",
-            "开始实战式",
-            "stance_elbow",
-            "前手肘角过大",
-            "前侧臂肘（左）",
-            "not_observed",
-            "符合标准",
-        ),
-        (
-            "front_straight",
-            "前手直拳",
-            "motion",
-            "动作过程",
-            "guard_low",
-            "护手位置偏低",
-            "后手（右）",
-            "candidate",
-            "前手出拳时后手下落",
-        ),
-        (
-            "front_straight",
-            "前手直拳",
-            "finish",
-            "动作结束瞬间",
-            "punch_extension",
-            "前手未充分伸展",
-            "前臂（左）",
-            "not_observed",
-            "伸展充分",
-        ),
-        (
-            "rear_straight",
-            "后手直拳",
-            "motion",
-            "动作过程",
-            "guard_low",
-            "护手位置偏低",
-            "前手（左）",
-            "candidate",
-            "后手出拳时前手下落",
-        ),
-        (
-            "step_footwork",
-            "上步步法",
-            "motion",
-            "动作过程",
-            "step_feet_together",
-            "上步双脚并步过近",
-            "双脚",
-            "candidate",
-            "步距过窄",
-        ),
-        (
-            "stance",
-            "实战式",
-            "end",
-            "结束实战式",
-            "stance_knee",
-            "结束实战式双膝过直",
-            "双腿膝关节",
-            "unable",
-            "膝点遮挡",
-        ),
+    raw_specs = (
+        "stance|实战式|start|开始实战式|stance_elbow|前手肘角过大|前侧臂肘（左）|not_observed|符合标准",
+        "front_straight|前手直拳|motion|动作过程|guard_low|护手位置偏低|后手（右）|candidate|前手出拳时后手下落",
+        "front_straight|前手直拳|finish|动作结束瞬间|punch_extension|前手未充分伸展|前臂（左）|not_observed|伸展充分",
+        "rear_straight|后手直拳|motion|动作过程|guard_low|护手位置偏低|前手（左）|candidate|后手出拳时前手下落",
+        "step_footwork|上步步法|motion|动作过程|step_feet_together|上步双脚并步过近|双脚|candidate|步距过窄",
+        "stance|实战式|end|结束实战式|stance_knee|结束实战式双膝过直|双腿膝关节|unable|膝点遮挡",
     )
-    checks = [_chk(spec) for spec in specs]
+    checks = [_chk(tuple(row.split("|"))) for row in raw_specs]
     return {
         "schemaVersion": 1,
         "id": "d" * 32,
@@ -569,27 +509,40 @@ def test_evidence_view_uses_sequential_iter_frames_and_rejects_bad_frame(
         assert view._raw_cache["seq_test_side_2_(13,)"][0, 0, 0] in range(65, 77)
         assert view.zoom_view("front") is not None
 
-        # 负向边界：非法负帧号优雅提示而不触发 iter_frames_at ValueError
-        bad_catalog = {
-            "front:bad": {"id": "front:bad", "view": "front", "frame": -1, "timeSeconds": 0.0}
-        }
-        bad_check = SimpleNamespace(
+        # 帧号解析边界：复用 parse_nonneg_int，接收 "5"/5.0 并拒绝 -1/True/False
+        f_chk = SimpleNamespace(
             **{
                 **vars(model.all_checks[1]),
-                "evidence_refs": ["front:bad"],
-                "evidence_details": [_detail("front:bad", check_dict["id"], rep=1, joints=[])],
+                "evidence_refs": ["front:f"],
+                "evidence_details": [_detail("front:f", check_dict["id"], rep=1, joints=[13])],
                 "members": (),
             }
         )
-        view.load_frames(
-            record,
-            bad_check,
-            bad_catalog,
-            None,
-            video_paths={"front": front_vid},
-            cache_prefix="bad_test",
-        )
-        assert view.boxes["front"].image_label.cget("text") == "原视频不可用或无法解码"
+        for idx, raw_frame in enumerate(("5", 5.0)):
+            cat = {"front:f": {**_ev_item("front", 5, lms), "id": "front:f", "frame": raw_frame}}
+            view.load_frames(
+                record,
+                f_chk,
+                cat,
+                None,
+                video_paths={"front": front_vid},
+                cache_prefix=f"f{idx}",
+            )
+            assert view._raw_cache[f"f{idx}_front_5_(13,)"][0, 0, 0] in range(140, 152)
+        calls_before_bad = len(calls)
+        for bad_frame in (-1, True, False):
+            view.boxes["front"].show_text("待刷新")
+            bad_cat = {"front:f": {"id": "front:f", "view": "front", "frame": bad_frame}}
+            view.load_frames(
+                record,
+                f_chk,
+                bad_cat,
+                None,
+                video_paths={"front": front_vid},
+                cache_prefix="bad_test",
+            )
+            assert view.boxes["front"].image_label.cget("text") == "原视频不可用或无法解码"
+        assert len(calls) == calls_before_bad
 
 
 def test_phase_bar_segment_filter_and_check_list_arm_labels(monkeypatch):
@@ -714,20 +667,19 @@ def test_history_evidence_window_reuses_shared_selection_and_sequential_decode(
                 ]
             )
         evidence_catalog = [_ev_item(v, f, lms) for f in (1, 2, 4, 6, 8) for v in ("front", "side")]
+        check_spec = (
+            "rear_straight",
+            "后手直拳",
+            "motion",
+            "动作过程",
+            "guard_low",
+            "护手位置偏低（试用）",
+            "前手（左）",
+            "candidate",
+            "护手低于标准",
+        )
         check_dict = {
-            **_chk(
-                (
-                    "rear_straight",
-                    "后手直拳",
-                    "motion",
-                    "动作过程",
-                    "guard_low",
-                    "护手位置偏低（试用）",
-                    "前手（左）",
-                    "candidate",
-                    "护手低于标准",
-                )
-            ),
+            **_chk(check_spec),
             "id": check_id,
             "evidence": [d["ref"] for d in details],
             "evidenceDetails": details,
@@ -747,12 +699,15 @@ def test_history_evidence_window_reuses_shared_selection_and_sequential_decode(
         # 每路视频仅单趟按升序帧号顺序解码，且跳过了非代表帧 1
         assert sorted(calls) == [("front.avi", [2, 4, 6, 8]), ("side.avi", [2, 4, 6, 8])]
 
-        label_texts = [
-            child.cget("text")
-            for panel in win.window.winfo_children()
-            for child in panel.winfo_children()
-            if getattr(child, "kind", "") == "label" and child.cget("text")
-        ]
+        def _win_labels(win_obj: Any) -> list[str]:
+            return [
+                c.cget("text")
+                for p in win_obj.winfo_children()
+                for c in p.winfo_children()
+                if getattr(c, "kind", "") == "label"
+            ]
+
+        label_texts = _win_labels(win.window)
         assert any(
             "第4次" in text and "动作过程" in text and "第8帧" in text for text in label_texts
         )
@@ -788,10 +743,34 @@ def test_history_evidence_window_reuses_shared_selection_and_sequential_decode(
         else:
             sym_win = hist_mod.EvidenceWindow(root, record, check_dict, symlink_dir)
             assert sym_win.window._photos == []
-            sym_texts = [
-                child.cget("text")
-                for panel in sym_win.window.winfo_children()
-                for child in panel.winfo_children()
-                if getattr(child, "kind", "") == "label"
-            ]
-            assert "原视频已不可用" in sym_texts
+            assert "原视频已不可用" in _win_labels(sym_win.window)
+
+        # 帧号解析边界：历史窗复用 parse_nonneg_int，接收 "5"/5.0 并拒绝 -1/True/False
+        f_detail = _detail("front:f", check_id, rep=1, joints=[15])
+        for frame_val, valid in (
+            ("5", True),
+            (5.0, True),
+            (-1, False),
+            (True, False),
+            (False, False),
+        ):
+            calls_n, imgs_n = len(calls), len(rendered_imgs)
+            f_chk_dict = {**check_dict, "evidence": ["front:f"], "evidenceDetails": [f_detail]}
+            f_rec = {
+                **record,
+                "result": {
+                    "schemaVersion": 1,
+                    "checks": [f_chk_dict],
+                    "evidence": [
+                        {**_ev_item("front", 5, lms), "id": "front:f", "frame": frame_val}
+                    ],
+                },
+            }
+            w = hist_mod.EvidenceWindow(root, f_rec, f_chk_dict, rec_dir)
+            assert len(w.window._photos) == (1 if valid else 0)
+            assert len(calls) == calls_n + (1 if valid else 0)
+            if valid:
+                assert calls[-1] == ("front.avi", [5])
+                assert rendered_imgs[imgs_n][0, 0, 2] in range(140, 152)
+            else:
+                assert "原视频已不可用" in _win_labels(w.window)

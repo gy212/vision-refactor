@@ -9,7 +9,6 @@ from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
 import logging
-from numbers import Integral
 from pathlib import Path
 import tkinter as tk
 from tkinter import StringVar, Toplevel
@@ -25,6 +24,7 @@ from core.reporting import (
     annotate_evidence_frame,
     evidence_caption,
     iter_evidence_raw_frames,
+    parse_nonneg_int,
     select_evidence,
 )
 
@@ -43,13 +43,6 @@ _STATUS_TEXT = {
     "pass": "通过",
     "unable": "暂无法判断",
 }
-
-
-def _nonneg_frame_index(value: object) -> int | None:
-    if isinstance(value, bool) or not isinstance(value, Integral):
-        return None
-    idx = int(value)
-    return idx if idx >= 0 else None
 
 
 def pair_view_selections(
@@ -287,7 +280,7 @@ class EvidenceView:
             ev = catalog.get(selected.ref)
             if box is None or ev is None:
                 continue
-            frame_idx = _nonneg_frame_index(ev.get("frame", 0))
+            frame_idx = parse_nonneg_int(ev.get("frame", 0))
             if frame_idx is None:
                 continue
             cache_key = self._cache_key(box, record, selected, frame_idx, cache_prefix)
@@ -404,7 +397,7 @@ class EvidenceView:
         cache_prefix: str = "",
         prefetched_raw: Mapping[tuple[Path, int], Any] | None = None,
     ) -> None:
-        frame_idx = _nonneg_frame_index(ev.get("frame", 0))
+        frame_idx = parse_nonneg_int(ev.get("frame", 0))
         caption = evidence_caption(selected, ev)
         box.title_var.set(caption)
         if frame_idx is None:

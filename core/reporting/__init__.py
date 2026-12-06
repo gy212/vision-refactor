@@ -38,6 +38,7 @@ from core.reporting.practice_types import (
     ReportHeader,
     StatusCounts,
     format_local_datetime,
+    parse_nonneg_int,
 )
 from core.reporting.renderers import ReportRenderer, practice_report_renderers
 from core.reporting.text import format_fusion, format_report, render_report_text
@@ -75,6 +76,7 @@ __all__ = [
     "group_action_issues",
     "group_checks_by_reason",
     "iter_evidence_raw_frames",
+    "parse_nonneg_int",
     "practice_report_renderers",
     "render_exam_html",
     "render_html_report",

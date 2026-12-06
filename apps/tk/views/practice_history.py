@@ -6,7 +6,6 @@
 
 from __future__ import annotations
 
-from numbers import Integral
 from pathlib import Path
 from tkinter import StringVar, Text, Toplevel, messagebox, ttk
 from typing import Any
@@ -23,6 +22,7 @@ from core.reporting import (
     format_fusion,
     format_report,
     iter_evidence_raw_frames,
+    parse_nonneg_int,
     select_evidence,
 )
 
@@ -263,13 +263,6 @@ class HistoryWindow:
             )
 
 
-def _nonneg_frame_index(value: object) -> int | None:
-    if isinstance(value, bool) or not isinstance(value, Integral):
-        return None
-    idx = int(value)
-    return idx if idx >= 0 else None
-
-
 def _resolve_model_and_check(record: dict, check: dict) -> tuple[NormalizedCheck, dict[str, dict]]:
     """通过公共报告模型归一检查项与证据目录（兼容缺少 id/checks 的旧测试载荷）。"""
     check_id = check.get("id")
@@ -313,7 +306,7 @@ def _prefetch_history_frames(
         ev = catalog.get(sel.ref)
         if ev is None:
             continue
-        frame_idx = _nonneg_frame_index(ev.get("frame", 0))
+        frame_idx = parse_nonneg_int(ev.get("frame", 0))
         if frame_idx is None:
             continue
         view = str(ev.get("view", sel.view))
@@ -371,7 +364,7 @@ class EvidenceWindow:
         for row, col, selected in _grid_slots(selections):
             ev = catalog[selected.ref]
             view = str(ev.get("view", selected.view))
-            frame_idx = _nonneg_frame_index(ev.get("frame", 0))
+            frame_idx = parse_nonneg_int(ev.get("frame", 0))
             video_path = resolved_paths.get(view)
             raw_bgr = (
                 raw_frames.get((video_path, frame_idx))
