@@ -273,3 +273,58 @@ def test_shared_action_record_tracks_second_line_filter_combo_discarded_overlap(
         and inst["end"] <= float(times[62])
         for inst in record["phaseInstances"]
     )
+
+
+@pytest.mark.parametrize(
+    ("action", "front_seg", "rear_seg"),
+    [
+        ("step_straight_combo", "front_straight", "rear_straight"),
+        ("straight_combo", "front_straight", "rear_straight"),
+        ("step_hook_combo", "front_hook", "rear_hook"),
+        ("hook_combo", "front_hook", "rear_hook"),
+    ],
+)
+def test_filter_combo_events_strips_nested_ghost_before_pairing_rapid_front(
+    action: str, front_seg: str, rear_seg: str
+) -> None:
+    import numpy as np
+
+    times = np.arange(80) / 30.0
+    baseline = np.arange(15)
+    front_real = MotionEvent(24, 27, 31, "returned")
+    front_ghost = MotionEvent(28, 34, 39, "returned")
+    rear_real = MotionEvent(28, 35, 42, "returned")
+    diag: dict = {"phaseInstances": [], "comboPairs": [], "unpairedEventIds": []}
+    kept = filter_combo_events(
+        [
+            ActionEvent(front_seg, front_real),
+            ActionEvent(front_seg, front_ghost),
+            ActionEvent(rear_seg, rear_real),
+        ],
+        baseline,
+        times,
+        front_seg,
+        rear_seg,
+        diag,
+    )
+    assert [(ev.segment, ev.motion) for ev in kept] == [
+        (front_seg, front_real),
+        (rear_seg, rear_real),
+    ]
+    assert diag["discardedOverlapEventIds"] == [f"{front_seg}:2"]
+    observed_phase_windows(kept, times, [baseline], FeedbackConfig(), diag)
+    combo_transition_windows(kept, baseline, times, front_seg, rear_seg, FeedbackConfig(), diag)
+    diag["unpairedEventIds"] = combo_unpaired_event_ids(diag, rear_seg)
+    record = shared_action_record(
+        action,
+        "left",
+        {"side": diag},
+        {"timingSource": "side", "phases": {}},
+        {"side": "own_view"},
+    )
+    assert record["eventCounts"] == {"side": {front_seg: 1, rear_seg: 1}}
+    assert record["discardedOverlapEventIds"] == [f"{front_seg}:2"]
+    assert record["unpairedEventIds"] == []
+    assert len(diag["comboPairs"]) == 1
+    assert diag["comboPairs"][0]["frontEventId"] == f"{front_seg}:1"
+    assert diag["comboPairs"][0]["rearEventId"] == f"{rear_seg}:1"

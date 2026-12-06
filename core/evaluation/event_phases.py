@@ -16,12 +16,17 @@ from core.evaluation.rules.feedback_config import FeedbackConfig
 from core.evaluation.stance_windows import select_settled_window
 
 
+def _peak_inside_rear(front: MotionEvent, rear_motions: Sequence[MotionEvent]) -> bool:
+    """判定前手事件峰值是否直接落入任一后手出拳活动区间内。"""
+    return any(rear.start <= front.peak <= rear.end for rear in rear_motions)
+
+
 def _overlaps_rear_punch(front: MotionEvent, rear_motions: Sequence[MotionEvent]) -> bool:
     """判定未配对前手事件是否落入或大幅嵌套在任一后手出拳活动区间内。"""
+    if _peak_inside_rear(front, rear_motions):
+        return True
     front_len = max(1, front.end - front.start + 1)
     for rear in rear_motions:
-        if rear.start <= front.peak <= rear.end:
-            return True
         overlap = min(front.end, rear.end) - max(front.start, rear.start) + 1
         if overlap > 0 and overlap * 2 >= front_len:
             return True
@@ -36,7 +41,7 @@ def filter_combo_events(
     rear_seg: str,
     diagnostics: dict,
 ) -> list[ActionEvent]:
-    """先执行组合前后手配对，再剔除与后手冲突重叠的未配对前手伪影事件。"""
+    """先剥离峰值落入后手区间内的嵌套伪影再配对，防止多候选歧义误删真实前手。"""
     base_end = int(baseline[-1])
     front_events = sorted(
         (ev for ev in observed if ev.segment == front_seg and ev.motion.start > base_end),
@@ -46,15 +51,20 @@ def filter_combo_events(
         (ev for ev in observed if ev.segment == rear_seg and ev.motion.start > base_end),
         key=lambda item: item.motion.peak,
     )
-    front_motions = [ev.motion for ev in front_events]
     rear_motions = [ev.motion for ev in rear_events]
+    nested_pos = {
+        idx for idx, ev in enumerate(front_events) if _peak_inside_rear(ev.motion, rear_motions)
+    }
+    candidate_motions = [ev.motion for idx, ev in enumerate(front_events) if idx not in nested_pos]
     paired_front_pos: set[int] = set()
     previous_end = base_end
     for rear in rear_motions:
-        paired = preceding_punch(front_motions, previous_end + 1, rear.start, rear_peak=rear.peak)
+        paired = preceding_punch(
+            candidate_motions, previous_end + 1, rear.start, rear_peak=rear.peak
+        )
         if paired is not None:
-            for pos, motion in enumerate(front_motions):
-                if motion is paired:
+            for pos, ev in enumerate(front_events):
+                if ev.motion is paired:
                     paired_front_pos.add(pos)
                     break
         previous_end = rear.end
@@ -63,7 +73,10 @@ def filter_combo_events(
     discarded_ids: list[str] = []
     discarded_events: list[dict] = []
     for pos, ev in enumerate(front_events, 1):
-        if (pos - 1) in paired_front_pos or not _overlaps_rear_punch(ev.motion, rear_motions):
+        idx = pos - 1
+        if idx not in nested_pos and (
+            idx in paired_front_pos or not _overlaps_rear_punch(ev.motion, rear_motions)
+        ):
             kept.append(ev)
             continue
         raw_id = f"{front_seg}:{pos}"
