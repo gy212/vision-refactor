@@ -141,3 +141,53 @@ def test_side_straight_post_gap_shoulder_twist_guard_still_rearms_second_punch()
     assert len(events) == 2
     assert 0.5 <= events[0]["start"] < events[0]["peak"] < events[0]["end"] <= 0.95
     assert 2.15 <= events[1]["start"] < events[1]["peak"] < events[1]["end"] <= 2.75
+
+
+@pytest.mark.parametrize(
+    "action,onset_wr,occlude_far_shoulder",
+    [
+        ("front_straight", 0.025, True),
+        ("front_straight", 0.025, False),
+        ("front_hook", 0.018, True),
+    ],
+)
+def test_normal_onset_shoulder_twist_does_not_lock_need_ret_rise(
+    action: str, onset_wr: float, occlude_far_shoulder: bool
+):
+    series = _series(0)
+    times = np.asarray(series["times"])
+    lm = series["landmarks"]
+    mask = series["valid_mask"]
+    # 正常无断档从护位起拳：首拍（frames 30..32）伴轻微转肩，使 reach-initial >= fall 而 mid-initial < fall
+    onset = (times >= 1.0) & (times <= 1.08)
+    lm[onset, 11, 0] -= 0.03
+    lm[onset, 12, 0] += 0.03
+    lm[onset, 15, 0] += onset_wr
+
+    ext = (times >= 1.10) & (times <= 1.45)
+    if occlude_far_shoulder:
+        # 伸展期远肩 12 被遮挡，mid_aligned 为 NaN，同时左腕满幅伸出 +0.30 并干净收回
+        lm[:, 15, 0] += np.interp(times, [0.0, 1.08, 1.28, 1.50, 5.99], [0.0, 0.0, 0.30, 0.0, 0.0])
+        lm[:, 13, 0] += np.interp(times, [0.0, 1.08, 1.28, 1.50, 5.99], [0.0, 0.0, 0.15, 0.0, 0.0])
+        mask[ext, 12] = False
+    else:
+        # 无遮挡但伸展期伴随持续转肩：峰值 reach-initial > rise 而 mid_aligned-initial <= rise
+        lm[ext, 11, 0] -= 0.05
+        lm[ext, 12, 0] += 0.05
+        lm[:, 15, 0] += np.interp(
+            times,
+            [0.0, 1.08, 1.10, 1.28, 1.44, 1.50, 5.99],
+            [0.0, 0.0, 0.045, 0.072, 0.045, 0.0, 0.0],
+        )
+        lm[:, 13, 0] += np.interp(
+            times,
+            [0.0, 1.08, 1.10, 1.28, 1.44, 1.50, 5.99],
+            [0.0, 0.0, 0.022, 0.036, 0.022, 0.0, 0.0],
+        )
+
+    result = evaluate_series(action, "left", {"side": series})
+    events = result["sharedActionRecord"]["eventDetails"]
+    assert len(events) == 1
+    assert events[0]["segment"] == action
+    assert events[0]["ending"] == "returned"
+    assert 0.95 <= events[0]["start"] < events[0]["peak"] < events[0]["end"] <= 1.60
