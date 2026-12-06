@@ -5,8 +5,6 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 from dataclasses import replace
-import importlib
-import sys
 from types import SimpleNamespace
 
 import pytest
@@ -24,8 +22,8 @@ from core.reporting import (
 from tests.tk_headless_doubles import (
     active_tcl_error,
     headless_tk_modules,
+    isolated_fake_tk_views,
     make_fake_tk,
-    restore_imported_modules,
 )
 
 
@@ -159,19 +157,8 @@ def _headless_view_modules(monkeypatch: pytest.MonkeyPatch, *names: str):
     for attr in ("Frame", "Labelframe", "Label", "Button", "Entry", "Scrollbar", "Treeview"):
         setattr(tk_mod.ttk, attr, _kind(attr))
 
-    with restore_imported_modules(), monkeypatch.context() as mp:
-        for key in list(sys.modules):
-            if key == "apps.tk.views" or key.startswith("apps.tk.views."):
-                mp.delitem(sys.modules, key, raising=False)
-        apps_tk_pkg = sys.modules.get("apps.tk")
-        if apps_tk_pkg is not None and hasattr(apps_tk_pkg, "views"):
-            mp.delattr(apps_tk_pkg, "views")
-        mp.setitem(sys.modules, "tkinter", tk_mod)
-        mp.setitem(sys.modules, "tkinter.ttk", tk_mod.ttk)
-        mp.setitem(sys.modules, "tkinter.filedialog", tk_mod.filedialog)
-        mp.setitem(sys.modules, "tkinter.messagebox", tk_mod.messagebox)
-        mods = [importlib.import_module(name) for name in names]
-        yield tuple(mods), _PackedWidget()
+    with isolated_fake_tk_views(monkeypatch, tk_mod, *names) as mods:
+        yield mods, _PackedWidget()
 
 
 def _walk_packed_texts(widget: _PackedWidget) -> list[str]:

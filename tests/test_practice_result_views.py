@@ -5,9 +5,7 @@ from __future__ import annotations
 
 from collections.abc import Iterator
 from contextlib import contextmanager
-import importlib
 from pathlib import Path
-import sys
 from types import ModuleType, SimpleNamespace
 from typing import Any
 
@@ -20,7 +18,7 @@ from core.reporting import EvidenceSelection, build_report_model, evidence as re
 from tests.tk_headless_doubles import (
     FakeVar,
     active_tcl_error,
-    restore_imported_modules,
+    isolated_fake_tk_views,
 )
 
 
@@ -175,21 +173,10 @@ def _headless_views(
         rendered_arrays.append(np.asarray(img))
         return SimpleNamespace(width=img.width, height=img.height)
 
-    tcl_err = active_tcl_error()
-    with restore_imported_modules(), monkeypatch.context() as mp:
-        for key in list(sys.modules):
-            if key == "apps.tk.views" or key.startswith("apps.tk.views."):
-                mp.delitem(sys.modules, key, raising=False)
-        apps_tk_pkg = sys.modules.get("apps.tk")
-        if apps_tk_pkg is not None and hasattr(apps_tk_pkg, "views"):
-            mp.delattr(apps_tk_pkg, "views")
-        tk_mod, ttk_mod, mb_mod = _fake_tk_namespace(tcl_err)
-        mp.setitem(sys.modules, "tkinter", tk_mod)
-        mp.setitem(sys.modules, "tkinter.ttk", ttk_mod)
-        mp.setitem(sys.modules, "tkinter.messagebox", mb_mod)
-        mp.setitem(sys.modules, "tkinter.filedialog", tk_mod.filedialog)
-        mods = tuple(importlib.import_module(n) for n in names)
-        mp.setattr("PIL.ImageTk.PhotoImage", _fake_photo)
+    tk_mod, _ttk_mod, _mb_mod = _fake_tk_namespace(active_tcl_error())
+    with isolated_fake_tk_views(
+        monkeypatch, tk_mod, *names, photo_image_factory=_fake_photo
+    ) as mods:
         yield mods, _subclass("frame")(None), rendered_arrays
 
 

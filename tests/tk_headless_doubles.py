@@ -105,6 +105,9 @@ class FakeWidget:
     def get_children(self) -> tuple[Any, ...]:
         return ()
 
+    def winfo_children(self) -> list[FakeWidget]:
+        return [child for child in self.children if child.alive]
+
     def winfo_exists(self) -> bool:
         self._require_alive("application has been destroyed")
         return True
@@ -167,7 +170,7 @@ _PATCHABLE_TK_ATTRS = (
     "ttk",
 )
 
-_WATCHED_PARENT_PACKAGES = ("apps.tk", "apps.tk.controllers", "PIL")
+_WATCHED_PARENT_PACKAGES = ("apps", "apps.tk", "apps.tk.controllers", "PIL")
 
 
 def _widget_factory(tcl_error: type[Exception] | None) -> type[FakeWidget]:
@@ -287,6 +290,31 @@ def headless_tk_modules(
         mp.setitem(sys.modules, "tkinter.filedialog", fake_tk.filedialog)
         mp.setitem(sys.modules, "tkinter.messagebox", fake_tk.messagebox)
         yield tuple(importlib.import_module(name) for name in names), HeadlessTclError
+
+
+@contextmanager
+def isolated_fake_tk_views(
+    monkeypatch: pytest.MonkeyPatch,
+    fake_tk: Any,
+    *names: str,
+    photo_image_factory: Any = None,
+) -> Iterator[tuple[Any, ...]]:
+    """隔离 ``apps.tk.views*`` 与 ``tkinter*`` 缓存并以假 Tk 重载目标视图模块，退出原样恢复。"""
+    with restore_imported_modules(), monkeypatch.context() as mp:
+        for key in list(sys.modules):
+            if key == "apps.tk.views" or key.startswith("apps.tk.views."):
+                mp.delitem(sys.modules, key, raising=False)
+        apps_tk_pkg = sys.modules.get("apps.tk")
+        if apps_tk_pkg is not None and hasattr(apps_tk_pkg, "views"):
+            mp.delattr(apps_tk_pkg, "views")
+        mp.setitem(sys.modules, "tkinter", fake_tk)
+        mp.setitem(sys.modules, "tkinter.ttk", fake_tk.ttk)
+        mp.setitem(sys.modules, "tkinter.filedialog", fake_tk.filedialog)
+        mp.setitem(sys.modules, "tkinter.messagebox", fake_tk.messagebox)
+        mods = tuple(importlib.import_module(name) for name in names)
+        if photo_image_factory is not None:
+            mp.setattr("PIL.ImageTk.PhotoImage", photo_image_factory)
+        yield mods
 
 
 @contextmanager
