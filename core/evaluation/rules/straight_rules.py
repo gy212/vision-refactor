@@ -33,7 +33,7 @@ def measure_punch_extension(
     sh, el, wr, *_ = sides_for_stance(role, ctx.stance)
     torso = chain_torso(lm, mask)
     values, valid = joint_angle(lm, mask, (sh, el, wr), torso)
-    return values < ctx.params.punch_elbow, valid, {"出拳手肘的夹角": (values, "度")}
+    return values < ctx.params.punch_elbow, valid, {"出拳手肘夹角": (values, "度")}
 
 
 def measure_extension_at_peak(
@@ -68,7 +68,7 @@ def measure_arm_torso_angle(
     return (
         np.abs(values - 90) > ctx.params.punch_level_deviation,
         valid,
-        {"出拳手臂与身体的夹角": (values, "度")},
+        {"出拳手臂与身体夹角": (values, "度")},
     )
 
 
@@ -78,11 +78,11 @@ def measure_punch_preelbow(
     """后手直拳独有起动前禁抬肘判定（贴肋直出，不先抬肘）。"""
     sh, el, *_ = sides_for_stance(role, ctx.stance)
     torso = chain_torso(lm, mask)
-    values, valid = relative_height(lm, mask, sh, el, torso)
+    below, valid = relative_height(lm, mask, el, sh, torso)
     return (
-        values > ctx.params.punch_elbow_raise,
+        below < -float(ctx.params.punch_elbow_raise),
         valid,
-        {"起动前肘高于肩": (values, "躯干长度")},
+        {"起动前肘在肩下距离": (below, "倍上身长")},
     )
 
 

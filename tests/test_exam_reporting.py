@@ -587,12 +587,17 @@ def test_review_overrides_and_unable_death_reason_preserved():
         "&lt;script&gt;alert(1)&lt;/script&gt;",
         "视频可见明显外展",
         "人工核实高度达标",
-        "前手肘角：中位72.00，范围68.00～76.00 °",
+        "前手肘角：中位 72.0°（范围 68.0°～76.0°）",
     ):
         assert expected in html_out
     assert "通过：<strong>2</strong>项" not in html_out
     assert "<script" not in html_out
     assert "扣 -7分" in text_out or "-7分" in text_out
+    assert model.candidate_checks[0].essential_lines == (
+        "前手肘角：中位 72.0°（范围 68.0°～76.0°）",
+    )
+    assert model.candidate_checks[0].detail_lines == ("观察机位：正面",)
+    assert model.candidate_checks[0].audit_lines
     for expected_txt in (
         "考官判违规",
         "考官判通过",
@@ -602,7 +607,11 @@ def test_review_overrides_and_unable_death_reason_preserved():
         "镜头视角偏斜造成误判",
         "视频可见明显外展",
         "人工核实高度达标",
-        "前手肘角：中位72.00，范围68.00～76.00 °",
+        "前手肘角：中位 72.0°（范围 68.0°～76.0°）",
+        "依据：",
+        "必要测量数据：",
+        "详细数据：",
+        "复核记录：",
     ):
         assert expected_txt in text_out
 
@@ -754,6 +763,7 @@ def test_score_exam_to_report_model_preserves_event_times_and_real_l3_html():
     assert "未保存逐次动作时间" not in joined
     html_single = render_exam_html(model)
     assert "0/0" not in html_single and "未知规格" not in html_single
+    assert all("不能称为双视角一致" not in c.measurements_summary for c in model.all_checks)
 
     # 兼容仅含 views/timingSource 的 timing_diagnostics 形状
     td_only = build_exam_report_model(

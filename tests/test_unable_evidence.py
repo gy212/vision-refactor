@@ -52,7 +52,31 @@ def test_unable_keeps_actual_frames_and_missing_points_across_outputs(monkeypatc
     assert requested
     assert "未能判定的取帧" in rendered
     assert "左脚尖0/" in rendered
-    assert "查看所选画面与测量" in rendered
+    assert "查看所选画面与测量" not in rendered
+    assert "<script" not in rendered
+    assert f"<strong>标准：</strong>{practice['standard']}" in rendered
+    assert f"暂无法判断：{practice['reason']}" in rendered
+    assert "未采集到有效物理测量值（详见无法判断原因）" in rendered
+    assert "观察机位：正面" in rendered
+    assert "detail-tab-1" in rendered
+    assert rendered.count("<details") == 2
+
+
+def test_real_evaluate_series_to_html_subpage_end_to_end():
+    """真实 evaluate_series 输出经 HTML 渲染后具备分层纯 CSS 子页、压平 unable 与页脚注释。"""
+    from core.reporting.html import render_html_report
+
+    views = _paired_views()
+    views["front"]["valid_mask"][:, 31] = False
+    record = make_html_test_record(action="step_straight_combo")
+    record["result"] = evaluate_series("step_straight_combo", "left", deepcopy(views))
+    html_out = render_html_report(record)
+
+    assert "<script" not in html_out
+    assert "查看所选画面与测量" not in html_out and "视角基础权重" not in html_out
+    assert "注：报告中“1 倍上身长”指肩到胯的躯干长度。" in html_out
+    assert "必要数据" in html_out and "详细" in html_out
+    assert "未采集到有效物理测量值（详见无法判断原因）" in html_out
 
 
 @pytest.mark.parametrize("view", ["front", "side"])

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Literal
 
 import numpy as np
 
@@ -240,7 +240,13 @@ def _hook_private_blueprints(att_role: str) -> tuple[CheckBlueprint, ...]:
 
 
 def _kick_guard_blueprints(
-    phase: str, guard_role: str, *, guard_drop_key: str, guard_back_key: str, include_jaw: bool
+    phase: str,
+    guard_role: str,
+    *,
+    kick_role: Literal["front", "rear"],
+    guard_drop_key: str,
+    guard_back_key: str,
+    include_jaw: bool,
 ) -> list[CheckBlueprint]:
     items = [
         CheckBlueprint(
@@ -250,7 +256,7 @@ def _kick_guard_blueprints(
             "wrist_shoulder_drop",
             KICK_SOURCE,
             _bind(guard_shoulder_drop=guard_drop_key),
-            standard_renderer=kick_guard_drop_standard,
+            standard_renderer=kick_guard_drop_standard(kick_role),
         ),
         CheckBlueprint(
             "guard_back",
@@ -259,7 +265,7 @@ def _kick_guard_blueprints(
             "elbow_behind_body",
             KICK_SOURCE,
             _bind(guard_back=guard_back_key),
-            standard_renderer=kick_guard_back_standard,
+            standard_renderer=kick_guard_back_standard(kick_role),
         ),
         CheckBlueprint(
             "guard_elbow",
@@ -289,7 +295,12 @@ def _kick_guard_blueprints(
 
 
 def _low_kick_blueprints(
-    role: str, *, guard_drop_key: str, guard_back_key: str, include_jaw: bool, include_retract: bool
+    role: Literal["front", "rear"],
+    *,
+    guard_drop_key: str,
+    guard_back_key: str,
+    include_jaw: bool,
+    include_retract: bool,
 ) -> tuple[CheckBlueprint, ...]:
     guard_role = "rear" if role == "front" else "front"
     items: list[CheckBlueprint] = []
@@ -303,6 +314,7 @@ def _low_kick_blueprints(
             _kick_guard_blueprints(
                 phase,
                 guard_role,
+                kick_role=role,
                 guard_drop_key=guard_drop_key,
                 guard_back_key=guard_back_key,
                 include_jaw=include_jaw,

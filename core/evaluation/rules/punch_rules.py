@@ -91,7 +91,7 @@ def measure_punch_predrop(
         return empty_result(len(lm))
     position, base_position, _, valid = rel
     values = position[:, 1] - np.median(base_position[:, 1])
-    return values > ctx.params.punch_drop, valid, {"起动前向下预摆距离": (values, "躯干长度")}
+    return values > ctx.params.punch_drop, valid, {"起动前拳头下沉距离": (values, "倍上身长")}
 
 
 def measure_punch_prepull(
@@ -115,7 +115,7 @@ def measure_punch_prepull(
     valid &= facing != 0
     if facing == 0:
         ctx.measurement_issues.append("起始护位的鼻与髋部位置不足以确定面朝方向")
-    return values > ctx.params.punch_pull, valid, {"起动前向后预摆距离": (values, "躯干长度")}
+    return values > ctx.params.punch_pull, valid, {"起动前向后拉手距离": (values, "倍上身长")}
 
 
 def measure_punch_recover(
@@ -130,7 +130,7 @@ def measure_punch_recover(
         torso,
         wr,
         max_dist=ctx.params.punch_recovery,
-        label="收回后手腕距口部",
+        label="收回后手腕离嘴边距离",
     )
 
 
@@ -142,7 +142,7 @@ def measure_wrist_shoulder_height_gap(
     torso = chain_torso(lm, mask)
     height, valid = relative_height(lm, mask, wr, sh, torso)
     gap = np.abs(height)
-    return gap > ctx.params.shoulder_height, valid, {"拳肩高度差": (gap, "躯干长度")}
+    return gap > ctx.params.shoulder_height, valid, {"拳肩高度差": (gap, "倍上身长")}
 
 
 def measure_punch_unrecovered(

@@ -25,18 +25,7 @@ from core.evaluation import (
 from core.evaluation.action_catalog import DERIVED_SEGMENTS, action_definition, motion_segments
 from core.evaluation.body_sides import sides_for_stance
 from core.evaluation.hook_events import hook_reference, observe_hook
-from core.evaluation.measures.feet import (
-    measure_foot_forward_displacement,
-    measure_punch_heel_pivot,
-    measure_rear_foot_overtake,
-    measure_step_feet_together,
-    measure_step_landing_lag,
-)
-from core.evaluation.measures.hooks import (
-    measure_hook_arm_bend,
-    measure_hook_forearm_level,
-    measure_hook_over_center,
-)
+from core.evaluation.measures import feet as _FEET, hooks as _HOOKS
 from core.evaluation.measures.motion import measure_punch_post_peak_hold
 from core.evaluation.measures.posture import measure_hip_turn_width, measure_trunk_lean_sagittal
 from core.evaluation.measures.torso import chain_torso
@@ -45,23 +34,24 @@ from core.evaluation.paired_torso import FRONTAL_PROJECTION_RATIO, paired_torso_
 from core.evaluation.punch_events import preceding_punch
 from core.evaluation.rules.engine import evaluate_rules
 from core.evaluation.rules.spec import RuleContext
+from core.evaluation.rules.verdict_summary import summarize_check_verdict
 from core.evaluation.scoring import exam_pool
 from core.evaluation.step_reps import step_combo_windows
-from core.pose.landmarks import (
-    L_HEEL,
-    L_HIP,
-    L_SHOULDER,
-    L_WRIST,
-    MOUTH_L,
-    MOUTH_R,
-    NOSE,
-    R_HEEL,
-    R_HIP,
-    R_SHOULDER,
-)
+from core.pose import landmarks as LM
 from core.pose.raw_series import Pose33RawSeries
 from core.reporting import build_report_model, group_action_issues
 
+L_HEEL, L_HIP, L_SHOULDER, L_WRIST = LM.L_HEEL, LM.L_HIP, LM.L_SHOULDER, LM.L_WRIST
+MOUTH_L, MOUTH_R, NOSE = LM.MOUTH_L, LM.MOUTH_R, LM.NOSE
+R_HEEL, R_HIP, R_SHOULDER = LM.R_HEEL, LM.R_HIP, LM.R_SHOULDER
+measure_foot_forward_displacement = _FEET.measure_foot_forward_displacement
+measure_punch_heel_pivot = _FEET.measure_punch_heel_pivot
+measure_rear_foot_overtake = _FEET.measure_rear_foot_overtake
+measure_step_feet_together = _FEET.measure_step_feet_together
+measure_step_landing_lag = _FEET.measure_step_landing_lag
+measure_hook_arm_bend = _HOOKS.measure_hook_arm_bend
+measure_hook_forearm_level = _HOOKS.measure_hook_forearm_level
+measure_hook_over_center = _HOOKS.measure_hook_over_center
 FPS = 30.0
 
 
@@ -233,6 +223,47 @@ def test_hook_arm_bend_distinguishes_tight_normal_and_straight(stance, facing):
     assert valid_miss.tolist() == [True, False, True, True]
 
 
+def test_hook_arm_bend_multi_rep_reports_failing_wrist_side():
+    cfg = FeedbackConfig()
+    lm_rep = np.repeat(_stance_pose("left", "side")[None], 10, axis=0)
+    f_sh, f_el, f_wr, *_ = sides_for_stance("front", "left")
+    lm_rep[:, [f_sh, f_el], :2] = [(0.50, 0.25), (0.70, 0.25)]
+    lm_rep[:4, f_wr, :2] = (0.82, 0.25 + math.sqrt(0.16**2 - 0.12**2))
+    lm_rep[4:, f_wr, :2] = (0.634, 0.25 + math.sqrt(0.09**2 - 0.066**2))
+    scope = "front_hook:finish"
+    insts = {scope: ((1, np.arange(4)), (2, np.arange(4, 10)))}
+    ctx = RuleContext(
+        "side",
+        "front_hook",
+        "left",
+        {scope: np.arange(10)},
+        np.arange(4),
+        cfg,
+        phase_instances=insts,
+    )
+    outs = evaluate_rules(
+        lm_rep, np.ones((10, 33), bool), rule_profile("front_hook", "left", cfg), context=ctx
+    )
+    out = next(o for o in outs if o.spec.code == "front_hook:finish:front:hook_arm_bend")
+    meas = [
+        {
+            "view": "side",
+            "violationRatio": out.violation_ratio,
+            "values": out.measurements,
+            "instances": out.instances,
+            "verdictMode": out.verdict_mode,
+        }
+    ]
+    reason = summarize_check_verdict(status=out.state, measurements=meas)
+    v0, v1 = out.instances[0]["values"][0], out.instances[1]["values"][0]
+    assert out.state == "violation" and v0["exceeded"] is True and v1["exceeded"] is False
+    assert (
+        v0["targetText"] == "手腕在肘前 ≤ 0.70 倍大臂"
+        and v1["targetText"] == "手腕在肘后 ≤ 0.50 倍大臂"
+    )
+    assert all(tok in reason for tok in ("第 1 次", "手腕在肘前", "0.80", "≤ 0.70"))
+
+
 def test_hook_forearm_level_and_over_center_symmetries_and_bounds():
     lm = np.repeat(_stance_pose("left", "front")[None], 4, axis=0)
     mask = np.ones((4, 33), dtype=bool)
@@ -341,7 +372,8 @@ def test_rear_punch_hip_turn_uses_side_view_without_front_false_positive():
     )
     out_ok = evaluate_rules(lm_seq, mask_seq, profile, context=ctx)
     hip_out = next(o for o in out_ok if o.spec.code == "rear_straight:finish:rear:hip_turn")
-    assert hip_out.state == "pass" and hip_out.measurements[0]["name"] == "侧面两髋水平宽比值"
+    assert hip_out.state == "pass" and hip_out.measurements[0]["name"] == "侧面两胯收窄后宽度占比"
+    assert hip_out.measurements[0]["unit"] == "%"
 
     lm_bad = np.concatenate([base_s, base_s[:4]], axis=0)
     out_bad = evaluate_rules(lm_bad, mask_seq, profile, context=ctx)
@@ -353,7 +385,8 @@ def test_rear_punch_hip_turn_uses_side_view_without_front_false_positive():
     _, _, front_details = measure_hip_turn_width(
         base_s[:3], m3, chain_torso(base_s[:3], m3), base_s, m5, chain_torso(base_s, m5)
     )
-    assert "正面两髋水平宽比值" in front_details
+    assert "正面两胯收窄后宽度占比" in front_details
+    assert front_details["正面两胯收窄后宽度占比"][1] == "%"
 
 
 def test_c40_post_peak_recovery_handles_normal_held_and_delayed_drop():
@@ -588,7 +621,7 @@ def test_step_progression_tail_retreat_and_sparse_gaps_regressions():
     lm_hy = np.repeat(_stance_pose("left", "side")[None], n_sp, axis=0)
     mask_hy = np.ones((n_sp, 33), dtype=bool)
     mask_hy[:, r_ak] = False
-    for idx, x_val in (
+    pts = (
         (0, 0.40),
         (1, 0.40),
         (7, 0.48),
@@ -597,7 +630,8 @@ def test_step_progression_tail_retreat_and_sparse_gaps_regressions():
         (25, 0.54),
         (28, 0.54),
         (29, 0.54),
-    ):
+    )
+    for idx, x_val in pts:
         mask_hy[idx, r_ak] = True
         lm_hy[idx, r_ak, 0] = x_val
     with warnings.catch_warnings(record=True) as caught_hy:
@@ -623,51 +657,48 @@ def test_step_hook_combo_end_to_end_practice_and_step_defects(stance):
     res = evaluate_series("step_hook_combo", stance, views)
     assert len(res["checks"]) == 65 and res["repetitions"]["detected"] == 2
     by_id = {c["id"]: c for c in res["checks"]}
-    for cid in (
+    cids = (
         "step_footwork:motion:rear:step_follow_missing",
         "step_footwork:motion:rear:step_overtake",
         "step_footwork:motion::step_late_landing",
         "step_footwork:motion::step_feet_together",
         "combo_transition:motion::combo_punch_pause",
         "rear_hook:motion:rear:punch_unrecovered",
-    ):
-        assert by_id[cid]["status"] == "not_observed"
-
-    stage_titles = [
+    )
+    assert all(by_id[cid]["status"] == "not_observed" for cid in cids)
+    assert {"组合拳衔接", "上步步法"} <= {
         s.title
         for s in build_report_model(
             {"action": "step_hook_combo", "stance": stance, "result": res}
         ).phases
-    ]
-    assert "组合拳衔接" in stage_titles and "上步步法" in stage_titles
+    }
 
-    bad_res = evaluate_series(
-        "step_hook_combo",
-        stance,
-        _make_step_hook_views(
-            stance=stance, reps=2, rear_follow_disp=0.01, feet_together=True, hold_last_rear=True
+    defect_cases = (
+        (
+            {"rear_follow_disp": 0.01, "feet_together": True, "hold_last_rear": True},
+            (
+                "step_footwork:motion::step_feet_together",
+                "step_footwork:motion:rear:step_follow_missing",
+                "rear_hook:motion:rear:punch_unrecovered",
+            ),
+        ),
+        (
+            {"rear_overtake_offset": 0.06, "rear_land_lag_s": 0.35, "delayed_drop_rear": True},
+            (
+                "step_footwork:motion:rear:step_overtake",
+                "step_footwork:motion::step_late_landing",
+                "rear_hook:motion:rear:punch_unrecovered",
+            ),
         ),
     )
-    bad_by_id = {c["id"]: c for c in bad_res["checks"]}
-    assert bad_by_id["step_footwork:motion::step_feet_together"]["status"] == "candidate"
-    assert bad_by_id["step_footwork:motion:rear:step_follow_missing"]["status"] == "candidate"
-    assert bad_by_id["rear_hook:motion:rear:punch_unrecovered"]["status"] == "candidate"
-
-    ov_res = evaluate_series(
-        "step_hook_combo",
-        stance,
-        _make_step_hook_views(
-            stance=stance,
-            reps=2,
-            rear_overtake_offset=0.06,
-            rear_land_lag_s=0.35,
-            delayed_drop_rear=True,
-        ),
-    )
-    ov_by_id = {c["id"]: c for c in ov_res["checks"]}
-    assert ov_by_id["step_footwork:motion:rear:step_overtake"]["status"] == "candidate"
-    assert ov_by_id["step_footwork:motion::step_late_landing"]["status"] == "candidate"
-    assert ov_by_id["rear_hook:motion:rear:punch_unrecovered"]["status"] == "candidate"
+    for kw, expected_ids in defect_cases:
+        cur_by_id = {
+            c["id"]: c
+            for c in evaluate_series(
+                "step_hook_combo", stance, _make_step_hook_views(stance=stance, reps=2, **kw)
+            )["checks"]
+        }
+        assert all(cur_by_id[k]["status"] == "candidate" for k in expected_ids)
 
 
 def test_step_hook_combo_exam_pool_stepwise_scoring_and_issue_grouping(monkeypatch, tmp_path):
@@ -727,12 +758,10 @@ def test_step_hook_combo_exam_pool_stepwise_scoring_and_issue_grouping(monkeypat
         ]
         for chk in pair:
             chk.update(status="candidate", review="pending", reason="触发", evidence=[])
-        grouped = group_action_issues(
-            build_report_model(
-                {"action": "front_hook", "stance": "left", "result": {"checks": pair}}
-            ).candidate_checks,
-            "front_hook",
+        model = build_report_model(
+            {"action": "front_hook", "stance": "left", "result": {"checks": pair}}
         )
+        grouped = group_action_issues(model.candidate_checks, "front_hook")
         assert len(grouped) == 1 and len(grouped[0].members) == 2
 
 
@@ -749,16 +778,14 @@ def test_c48_guard_jaw_on_rear_punches_three_state_boundaries_and_punch_vs_kick_
     cfg = FeedbackConfig()
     lm_f = np.repeat(_stance_pose("left", "front")[None], 8, axis=0)
     lm_f[4:, L_WRIST, :2] = (0.70, 0.45)
-    profile = rule_profile("rear_straight", "left", cfg)
-    ctx_f = RuleContext(
-        view="front",
-        action="rear_straight",
-        stance="left",
-        phase_windows={"stance:start": np.arange(4), "rear_straight:finish": np.arange(4, 8)},
-        baseline=np.arange(4),
-        params=cfg,
+    wins = {"stance:start": np.arange(4), "rear_straight:finish": np.arange(4, 8)}
+    ctx_f = RuleContext("front", "rear_straight", "left", wins, np.arange(4), cfg)
+    out_c48 = evaluate_rules(
+        lm_f,
+        np.ones(lm_f.shape[:2], bool),
+        rule_profile("rear_straight", "left", cfg),
+        context=ctx_f,
     )
-    out_c48 = evaluate_rules(lm_f, np.ones(lm_f.shape[:2], bool), profile, context=ctx_f)
     assert (
         next(o for o in out_c48 if o.spec.code == "rear_straight:finish:front:guard_jaw").state
         == "violation"
@@ -767,16 +794,6 @@ def test_c48_guard_jaw_on_rear_punches_three_state_boundaries_and_punch_vs_kick_
     frontal_views = _make_step_hook_views(stance="left", reps=2)
     frontal_views["front"]["landmarks"][:, [L_SHOULDER, R_SHOULDER], 0] = (0.65, 0.35)
     frontal_views["side"]["landmarks"][:, [L_SHOULDER, R_SHOULDER], 0] = (0.51, 0.49)
-    res_frontal = evaluate_series("step_hook_combo", "left", frontal_views)
-    assert (
-        next(c for c in res_frontal["checks"] if c["code"] == "step_feet_together")["status"]
-        == "unable"
-    )
-
-    res_single = evaluate_series(
-        "step_hook_combo", "left", {"side": _make_step_hook_views(stance="left", reps=1)["side"]}
-    )
-    assert (
-        next(c for c in res_single["checks"] if c["code"] == "step_feet_together")["status"]
-        == "unable"
-    )
+    for v_in in (frontal_views, {"side": _make_step_hook_views(stance="left", reps=1)["side"]}):
+        chks = evaluate_series("step_hook_combo", "left", v_in)["checks"]
+        assert next(c for c in chks if c["code"] == "step_feet_together")["status"] == "unable"

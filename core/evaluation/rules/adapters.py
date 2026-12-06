@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
+from copy import deepcopy
 from dataclasses import dataclass
 
 
@@ -45,6 +46,10 @@ class RuleCheck:
     measurements: tuple[dict, ...] = ()
     evidence_details: tuple[dict, ...] = ()
     evidence_catalog: tuple[dict, ...] = ()
+    verdict_mode: str = "frame_ratio"
+    trigger_ratio: float = 0.0
+    settled_frames: int | None = None
+    instances: tuple[dict, ...] = ()
 
 
 def to_rule_check(
@@ -89,6 +94,10 @@ def to_rule_check(
         measurements=outcome.measurements,
         evidence_details=evidence.details,
         evidence_catalog=tuple(evidence.frames.values()),
+        verdict_mode=outcome.verdict_mode,
+        trigger_ratio=float(outcome.trigger_ratio),
+        settled_frames=outcome.settled_frames,
+        instances=outcome.instances,
     )
 
 
@@ -115,7 +124,11 @@ def to_practice_check(
         "validRatio": quality,
         "violationRatio": outcome.violation_ratio if count else None,
         "baseWeight": base_weight,
-        "values": list(outcome.measurements),
+        "values": [deepcopy(item) for item in outcome.measurements],
+        "verdictMode": outcome.verdict_mode,
+        "triggerRatio": float(outcome.trigger_ratio),
+        "settledFrames": outcome.settled_frames,
+        "instances": [deepcopy(item) for item in outcome.instances],
     }
     check["measurements"].append(measurement)
     bundle = build_rule_evidence(

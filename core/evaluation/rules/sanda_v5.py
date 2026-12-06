@@ -45,7 +45,12 @@ from core.evaluation.rules.rule_definitions import (
     resolve_blueprint,
     resolve_rule,
 )
-from core.evaluation.rules.rule_descriptions import PARTS, PRIMARY_VIEW, render_rule_meta
+from core.evaluation.rules.rule_descriptions import (
+    PARTS,
+    PRIMARY_VIEW,
+    format_rule_standard,
+    render_rule_meta,
+)
 from core.evaluation.rules.spec import RuleProfile, RuleSpec
 from core.evaluation.view_weights import practice_view_weights
 
@@ -82,6 +87,7 @@ __all__ = [
     "catalog_checks",
     "select_practice_checks",
     "check_view_weights",
+    "format_rule_standard",
     "rule_profile",
 ]
 

@@ -114,7 +114,7 @@ def measure_hip_turn_rule(
         baseline_mask,
         base_torso,
         max_ratio=ctx.params.hip_turn_width_ratio,
-        label=f"{view_word}两髋水平宽比值",
+        label=f"{view_word}两胯收窄后宽度占比",
     )
 
 

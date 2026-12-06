@@ -40,7 +40,8 @@ from core.evaluation.measures.feet import (
 from core.evaluation.paired_torso import paired_torso_check, paired_torso_measurements
 from core.evaluation.rules import feedback_config as feedback_config_mod
 from core.evaluation.rules import rule_descriptions as rule_descriptions_mod
-from core.evaluation.rules.rule_definitions import resolve_blueprint
+from core.evaluation.rules import rule_targets as rule_targets_mod
+from core.evaluation.rules.rule_definitions import CheckBlueprint, resolve_blueprint
 from core.evaluation.rules.sanda_v5 import default_front_weights
 from core.evaluation.rules.segment_blueprints import SEGMENT_CHECK_BLUEPRINTS
 from core.evaluation.rules.spec import RuleContext
@@ -133,6 +134,10 @@ def test_catalog_covers_48_specs_aligned_defaults_and_plain_descriptions():
 def test_ssot_removes_legacy_param_dicts_and_aligns_low_kick_scopes() -> None:
     for legacy_dict_name in ("PARAMS", "HOOK_GUARD_PARAMS", "HOOK_SHOULDER_PARAMS", "KICK_PARAMS"):
         assert not hasattr(rule_descriptions_mod, legacy_dict_name)
+    assert not hasattr(rule_targets_mod, "BLUEPRINT_OVERRIDES")
+    bp_fields = {f.name for f in fields(CheckBlueprint)}
+    assert "param_overrides" not in bp_fields
+    assert "standard_key" not in bp_fields
 
     assert isinstance(RULE_THRESHOLD_DEFAULTS, Mapping)
     assert len(RULE_THRESHOLD_DEFAULTS) == 48

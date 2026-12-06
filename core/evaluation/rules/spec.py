@@ -132,7 +132,11 @@ class RuleOutcome:
     total_frames: int
     detail: str = ""
     missing_landmarks: tuple[str, ...] = ()
-    # 证据帧（序列帧下标，首/中/末代表帧）与测量值摘要（名称、单位、中位数、最小、最大）。
+    # 证据帧（序列帧下标，首/中/末代表帧）与测量值摘要（名称、单位、中位数、最小、最大及实测依据）。
     evidence_frames: tuple[int, ...] = ()
     measurements: tuple[dict, ...] = ()
     evidence_instances: tuple[RuleEvidence, ...] = ()
+    verdict_mode: str = "frame_ratio"
+    trigger_ratio: float = 0.0
+    settled_frames: int | None = None
+    instances: tuple[dict, ...] = ()

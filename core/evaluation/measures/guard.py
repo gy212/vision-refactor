@@ -26,11 +26,11 @@ def measure_guard_shoulder_drop(
     guard_shoulder: int,
     max_drop: float,
     *,
-    label: str = "护手腕相对肩下垂",
+    label: str = "护手腕掉到肩下距离",
 ) -> tuple[np.ndarray, np.ndarray, dict]:
-    """公共护手掉肩测量：护手腕低于同侧肩超过 max_drop 倍躯干长判掉落。"""
+    """公共护手掉肩测量：护手腕低于同侧肩超过 max_drop 倍上身长判掉落。"""
     drop, valid = relative_height(lm, mask, guard_wrist, guard_shoulder, torso)
-    return drop > max_drop, valid, {label: (drop, "躯干长度")}
+    return drop > max_drop, valid, {label: (drop, "倍上身长")}
 
 
 def measure_guard_jaw_distance(
@@ -40,15 +40,15 @@ def measure_guard_jaw_distance(
     guard_wrist: int,
     max_dist: float = 0.34,
     *,
-    label: str = "护手腕到下颚距离",
+    label: str = "护手腕离嘴边距离",
 ) -> tuple[np.ndarray, np.ndarray, dict]:
-    """公共护手护颚测量：手腕距嘴中点超过 max_dist 倍躯干长判未护住下颚。"""
+    """公共护手护颚测量：手腕距嘴中点超过 max_dist 倍上身长判未护住下颚。"""
     mouth = series_mouth(lm)
     dist = distance_to(lm, guard_wrist, mouth) / np.maximum(torso, 1e-4)
     valid = (
         mask[:, [guard_wrist, MOUTH_L, MOUTH_R]].all(axis=1) & (torso > 1e-4) & np.isfinite(dist)
     )
-    return dist > max_dist, valid, {label: (dist, "躯干长度")}
+    return dist > max_dist, valid, {label: (dist, "倍上身长")}
 
 
 def measure_guard_elbow_height(
@@ -59,11 +59,11 @@ def measure_guard_elbow_height(
     guard_elbow: int,
     max_raise: float,
     *,
-    label: str = "肘高于肩",
+    label: str = "肘在肩下距离",
 ) -> tuple[np.ndarray, np.ndarray, dict]:
-    """公共护手抬肘高度测量：肘相对肩高度超过 max_raise 倍躯干长判抬肘。"""
-    height, valid = relative_height(lm, mask, guard_shoulder, guard_elbow, torso)
-    return height > max_raise, valid, {label: (height, "躯干长度")}
+    """公共护手抬肘高度测量：肘在肩下距离小于 -max_raise 倍上身长判抬肘。"""
+    below, valid = relative_height(lm, mask, guard_elbow, guard_shoulder, torso)
+    return below < -float(max_raise), valid, {label: (below, "倍上身长")}
 
 
 def measure_guard_elbow_flare(
@@ -121,7 +121,7 @@ def measure_guard_elbow_behind_side(
         & (torso > 1e-4)
         & (body_length > 1e-4)
     )
-    return values > max_back, valid, {"护手肘退到身体后方": (values, "躯干长度")}
+    return values > max_back, valid, {"护手肘退到身后距离": (values, "倍上身长")}
 
 
 def measure_guard_elbow_behind_front(
@@ -157,4 +157,4 @@ def measure_guard_elbow_behind_front(
     values = np.sum((lm[:, guard_shoulder, :3] - lm[:, guard_elbow, :3]) * direction, axis=1)
     values *= facing / np.maximum(torso, 1e-4)
     valid = mask[:, required].all(axis=1) & (length > 1e-4) & (torso > 1e-4) & (facing != 0)
-    return values > max_back, valid, {"估计护手肘退到身体后方": (values, "身体长度")}
+    return values > max_back, valid, {"护手肘退到身后距离": (values, "倍上身长")}

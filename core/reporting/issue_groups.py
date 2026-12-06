@@ -5,6 +5,10 @@ from __future__ import annotations
 from dataclasses import replace
 
 from core.media.segment_layout import VIEW_LABELS
+from core.reporting.measurement_display import (
+    build_check_measurement_view,
+    format_check_detail_text,
+)
 from core.reporting.practice_types import REVIEW_LABELS, GroupedReason, NormalizedCheck
 
 _ATTACK_SEGMENTS = frozenset(
@@ -100,22 +104,27 @@ def group_action_issues(checks: list[NormalizedCheck], action: str) -> list[Norm
             result.append(group[0])
             continue
         review_code, review_label = _merged_review(group)
+        merged = replace(
+            group[0],
+            phase_label="、".join(c.phase_label for c in group),
+            reason="\n".join(f"{c.phase_label}：{c.reason}" for c in group),
+            evidence_refs=list(dict.fromkeys(ref for c in group for ref in c.evidence_refs)),
+            audit_logs=[entry for c in group for entry in c.audit_logs],
+            evidence_details=[entry for c in group for entry in c.evidence_details],
+            members=tuple(group),
+            review=review_code,
+            review_display=review_label,
+            deduction_points=sum(c.deduction_points for c in group),
+            applied_deduction=sum(c.applied_deduction for c in group),
+        )
+        mview = build_check_measurement_view(merged)
         result.append(
             replace(
-                group[0],
-                phase_label="、".join(c.phase_label for c in group),
-                reason="\n".join(f"{c.phase_label}：{c.reason}" for c in group),
-                evidence_refs=list(dict.fromkeys(ref for c in group for ref in c.evidence_refs)),
-                measurements_summary="\n\n".join(
-                    f"{c.phase_label}\n{c.measurements_summary}" for c in group
-                ),
-                audit_logs=[entry for c in group for entry in c.audit_logs],
-                evidence_details=[entry for c in group for entry in c.evidence_details],
-                members=tuple(group),
-                review=review_code,
-                review_display=review_label,
-                deduction_points=sum(c.deduction_points for c in group),
-                applied_deduction=sum(c.applied_deduction for c in group),
+                merged,
+                essential_lines=mview.essential_lines,
+                detail_lines=mview.detail_lines,
+                audit_lines=mview.audit_lines,
+                measurements_summary=format_check_detail_text(merged),
             )
         )
     return result

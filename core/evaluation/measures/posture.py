@@ -63,7 +63,7 @@ def measure_head_down(
     cur_ok = mask[:, [NOSE, L_SHOULDER, R_SHOULDER]].all(axis=1) & (torso > 1e-4)
     cur_mid = 0.5 * (lm[:, L_SHOULDER, 1] + lm[:, R_SHOULDER, 1])
     drop = (lm[:, NOSE, 1] - cur_mid) / np.maximum(torso, 1e-4) - base_med
-    return drop > max_drop, cur_ok, {"鼻相对肩中点下压增量": (drop, "躯干长度")}
+    return drop > max_drop, cur_ok, {"鼻尖相对站姿下沉量": (drop, "倍上身长")}
 
 
 def measure_body_lean(
@@ -97,7 +97,7 @@ def measure_trunk_lean_sagittal(
     dy = hp_mid[:, 1] - sh_mid[:, 1]
     angles = np.degrees(np.arctan2(dx, dy))
     valid = mask[:, [L_SHOULDER, R_SHOULDER, L_HIP, R_HIP]].all(axis=1) & (length > 1e-4)
-    return angles > max_angle, valid, {"侧面躯干相对竖直倾角": (angles, "度")}
+    return angles > max_angle, valid, {"侧面躯干前后倾角": (angles, "度")}
 
 
 def measure_hip_turn_width(
@@ -109,9 +109,9 @@ def measure_hip_turn_width(
     base_torso: np.ndarray,
     max_ratio: float = 0.80,
     *,
-    label: str = "正面两髋水平宽比值",
+    label: str = "正面两胯收窄后宽度占比",
 ) -> tuple[np.ndarray, np.ndarray, dict]:
-    """翻胯/转胯判定：相对基线双髋水平宽比值仍大于 max_ratio 判未充分转胯。"""
+    """翻胯/转胯判定：相对基线双髋水平宽占比仍大于 max_ratio * 100% 判未充分转胯。"""
     base_ok = baseline_mask[:, L_HIP] & baseline_mask[:, R_HIP] & (base_torso > 1e-4)
     if not base_ok.any():
         empty = np.zeros(len(lm), dtype=bool)
@@ -120,4 +120,4 @@ def measure_hip_turn_width(
     base_med = max(float(np.median(base_w)), 1e-4)
     cur_ok = mask[:, L_HIP] & mask[:, R_HIP] & (torso > 1e-4)
     ratio = np.abs(lm[:, R_HIP, 0] - lm[:, L_HIP, 0]) / np.maximum(torso, 1e-4) / base_med
-    return ratio > max_ratio, cur_ok, {label: (ratio, "倍基线")}
+    return ratio > max_ratio, cur_ok, {label: (ratio * 100.0, "%")}

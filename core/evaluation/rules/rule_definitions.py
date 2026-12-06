@@ -19,7 +19,7 @@ from core.evaluation.rules.guard_rules import (
 from core.evaluation.rules.hook_rules import build_hook_check, hook_landmarks
 from core.evaluation.rules.kick_rules import build_kick_check, kick_landmarks
 from core.evaluation.rules.punch_rules import build_punch_check, punch_landmarks
-from core.evaluation.rules.rule_descriptions import render_rule_meta
+from core.evaluation.rules.rule_descriptions import format_rule_standard, render_rule_meta
 from core.evaluation.rules.segment_blueprints import (
     SEGMENT_CHECK_BLUEPRINTS,
     STANCE_END_BLUEPRINTS,
@@ -50,6 +50,7 @@ __all__ = [
     "resolve_blueprint",
     "resolve_rule",
     "describe_rule",
+    "format_rule_standard",
 ]
 
 RuleDomain = Literal["stance", "guard", "punch", "body_posture", "step", "straight", "hook", "kick"]

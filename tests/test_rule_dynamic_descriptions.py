@@ -26,9 +26,13 @@ from core.evaluation import (
     series_from_raw,
     threshold_spec,
 )
+from core.evaluation.rules.engine import evaluate_rules
 from core.evaluation.rules.rule_definitions import resolve_blueprint, resolve_rule
 from core.evaluation.rules.rule_descriptions import RULES, render_rule_meta
+from core.evaluation.rules.rule_targets import effective_rule_params, metric_target_text
 from core.evaluation.rules.segment_blueprints import SEGMENT_CHECK_BLUEPRINTS
+from core.evaluation.rules.spec import RuleContext
+from core.evaluation.rules.verdict_summary import summarize_check_verdict
 from core.evaluation.scoring import freeze_exam_rule_config
 from tests import golden_harness as H
 from tests.test_exam_rule_snapshot import _tilted_punch_series
@@ -55,7 +59,7 @@ def _index_by_id(checks: list[dict]) -> dict[str, dict]:
     return {item["id"]: item for item in checks}
 
 
-def test_default_catalog_has_zero_jargon_zero_colloquial_estimates_and_46_standards() -> None:
+def test_default_catalog_has_zero_jargon_zero_colloquial_estimates_and_48_standards() -> None:
     left = catalog_checks("left")
     right = catalog_checks("right")
     assert len(left) == 144
@@ -64,6 +68,9 @@ def test_default_catalog_has_zero_jargon_zero_colloquial_estimates_and_46_standa
 
     for item in (*left, *right):
         text = f"{item['name']} {item['standard']}"
+        assert item["standard"].count("；判定：") == 1, (
+            f"{item['id']} 非两段式标准: {item['standard']}"
+        )
         for term in FORBIDDEN_JARGON:
             assert term not in text, f"{item['id']} 含禁用黑话 {term!r}: {text}"
         for est in COLLOQUIAL_ESTIMATES:
@@ -72,7 +79,7 @@ def test_default_catalog_has_zero_jargon_zero_colloquial_estimates_and_46_standa
     left_standards = {item["standard"] for item in left}
     right_standards = {item["standard"] for item in right}
     assert left_standards == right_standards
-    assert len(left_standards) == 46
+    assert len(left_standards) == 48
 
     defaults = FeedbackConfig()
     for code, expected in RULES.items():
@@ -89,12 +96,19 @@ def test_representative_thresholds_render_dynamically_without_cross_talk() -> No
         "stance:start:front:stance_elbow"
     ]
     assert elbow_chk["name"] == "前手肘角不在85°～130°"
-    assert "85°～130°" in elbow_chk["standard"]
-    assert "小于 85°" in elbow_chk["standard"] and "大于 130°" in elbow_chk["standard"]
+    assert "前手肘角保持在 85°～130°" in elbow_chk["standard"]
     assert elbow_chk["parameterOverrides"] == {
         "stance_elbow_min": 85.0,
         "stance_elbow_max": 130.0,
     }
+
+    # 1b) stance_rear_guard_max：标准文案与 parameterOverrides 同步更新
+    cfg_rear = FeedbackConfig(stance_rear_guard_max=0.38)
+    rear_chk = _index_by_id(build_checks("stance", "left", cfg=cfg_rear))[
+        "stance:start:rear:stance_rear_guard"
+    ]
+    assert "0.38 倍上身长" in rear_chk["standard"]
+    assert rear_chk["parameterOverrides"]["stance_rear_guard_max"] == pytest.approx(0.38)
 
     # 2) stance_knee_max：实战式与拳法共享段同步更新
     cfg_knee = FeedbackConfig(stance_knee_max=172.0)
@@ -114,23 +128,38 @@ def test_representative_thresholds_render_dynamically_without_cross_talk() -> No
         "stance:start::stance_torso"
     ]
     assert f"{ratio_25:.2f} 倍" in torso_chk["standard"]
-    assert "侧身不足 25°" in torso_chk["standard"]
+    assert "约侧身 ≥ 25°" in torso_chk["standard"]
     assert torso_chk["parameterOverrides"]["stance_torso_frontal_ratio"] == pytest.approx(ratio_25)
 
-    # 4) elbow_raise / punch_elbow_raise：正向、零值、高过肩负显示值均有清晰中文表达
+    # 4) elbow_raise / punch_elbow_raise：负值、零值、正值三态均自然表达且零负红线
     cfg_raise_below = FeedbackConfig(elbow_raise=-0.12, punch_elbow_raise=-0.05)
     by_raise = _index_by_id(catalog_checks("left", cfg=cfg_raise_below))
-    assert "低于肩膀至少 12%" in by_raise["front_straight:motion:rear:guard_elbow"]["standard"]
-    assert "低于肩膀至少 5%" in by_raise["rear_straight:prepare:rear:punch_preelbow"]["standard"]
+    assert (
+        "肘在肩下距离 ≥ 0.12 倍上身长"
+        in by_raise["front_straight:motion:rear:guard_elbow"]["standard"]
+    )
+    assert (
+        "起动前肘在肩下距离 ≥ 0.05 倍上身长"
+        in by_raise["rear_straight:prepare:rear:punch_preelbow"]["standard"]
+    )
 
-    cfg_raise_zero = FeedbackConfig(elbow_raise=0.0)
+    cfg_raise_zero = FeedbackConfig(elbow_raise=0.0, punch_elbow_raise=0.0)
     by_zero = _index_by_id(catalog_checks("left", cfg=cfg_raise_zero))
-    assert "高过肩膀即算抬肘" in by_zero["front_straight:motion:rear:guard_elbow"]["standard"]
+    assert (
+        "肘在肩下距离 ≥ 0 倍上身长（不高于肩）"
+        in by_zero["front_straight:motion:rear:guard_elbow"]["standard"]
+    )
+    assert (
+        "起动前肘在肩下距离 ≥ 0 倍上身长（不高于肩）"
+        in by_zero["rear_straight:prepare:rear:punch_preelbow"]["standard"]
+    )
 
     cfg_raise_above = FeedbackConfig(elbow_raise=0.06, punch_elbow_raise=0.08)
     by_above = _index_by_id(catalog_checks("left", cfg=cfg_raise_above))
-    assert "高过肩膀超过 6%" in by_above["front_straight:motion:rear:guard_elbow"]["standard"]
-    assert "高过肩膀超过 8%" in by_above["rear_straight:prepare:rear:punch_preelbow"]["standard"]
+    guard_above_std = by_above["front_straight:motion:rear:guard_elbow"]["standard"]
+    pre_above_std = by_above["rear_straight:prepare:rear:punch_preelbow"]["standard"]
+    assert "肘至多高于肩 0.06 倍上身长" in guard_above_std and "-0.06" not in guard_above_std
+    assert "起动前肘至多高于肩 0.08 倍上身长" in pre_above_std and "-0.08" not in pre_above_std
 
     # 5) shoulder_height vs hook_shoulder_height：直拳齐肩与摆拳齐肩互不串扰
     cfg_sh = FeedbackConfig(shoulder_height=0.22)
@@ -155,14 +184,19 @@ def test_representative_thresholds_render_dynamically_without_cross_talk() -> No
         "shoulder_height"
     ] == pytest.approx(0.17)
 
-    # 6) kick_guard_drop_side vs kick_guard_drop_front vs guard_shoulder_drop：三者互不串扰
+    # 6) kick_guard_drop_side vs kick_guard_drop_front vs guard_shoulder_drop：三者独立拆分、互不串扰
     cfg_drop_side = FeedbackConfig(kick_guard_drop_side=0.40)
     by_ds = _index_by_id(catalog_checks("left", cfg=cfg_drop_side))
     f_kick_ds = by_ds["front_low_kick:finish:rear:guard_shoulder"]
     r_kick_ds = by_ds["rear_low_kick:finish:front:guard_shoulder"]
     assert f_kick_ds["parameterOverrides"]["guard_shoulder_drop"] == pytest.approx(0.40)
     assert r_kick_ds["parameterOverrides"]["guard_shoulder_drop"] == pytest.approx(0.25)
-    assert "0.40 倍" in f_kick_ds["standard"] and "0.25 倍" in f_kick_ds["standard"]
+    assert "前低鞭腿" in f_kick_ds["standard"] and "0.40 倍上身长" in f_kick_ds["standard"]
+    assert "0.25" not in f_kick_ds["standard"]
+    assert (
+        r_kick_ds["standard"]
+        == default_by_id["rear_low_kick:finish:front:guard_shoulder"]["standard"]
+    )
     assert (
         by_ds["front_straight:finish:rear:guard_shoulder"]["standard"]
         == default_by_id["front_straight:finish:rear:guard_shoulder"]["standard"]
@@ -174,7 +208,12 @@ def test_representative_thresholds_render_dynamically_without_cross_talk() -> No
     r_kick_df = by_df["rear_low_kick:finish:front:guard_shoulder"]
     assert f_kick_df["parameterOverrides"]["guard_shoulder_drop"] == pytest.approx(0.35)
     assert r_kick_df["parameterOverrides"]["guard_shoulder_drop"] == pytest.approx(0.28)
-    assert "0.35 倍" in r_kick_df["standard"] and "0.28 倍" in r_kick_df["standard"]
+    assert "后低鞭腿" in r_kick_df["standard"] and "0.28 倍上身长" in r_kick_df["standard"]
+    assert "0.35" not in r_kick_df["standard"]
+    assert (
+        f_kick_df["standard"]
+        == default_by_id["front_low_kick:finish:rear:guard_shoulder"]["standard"]
+    )
     assert (
         by_df["front_straight:finish:rear:guard_shoulder"]["standard"]
         == default_by_id["front_straight:finish:rear:guard_shoulder"]["standard"]
@@ -360,3 +399,153 @@ def test_end_to_end_practice_judge_exam_and_dual_sync_dynamic_text(tmp_path: Pat
         c for c in dual_explicit.side_rule_checks if c.check_id == "stance:start:front:stance_elbow"
     )
     assert explicit_elbow.name == "前手肘角不在78°～142°"
+
+
+def test_rule_targets_wire_all_nine_thresholds_and_elbow_raise_three_states() -> None:
+    """9 项动态绑定/实战式阈值均实时同步至 rule_targets，抬肘负/零/正三态均不输出负红线。"""
+    ratio_25 = threshold_spec("stance_torso_frontal_ratio").from_display(25.0)
+    custom_cfg = FeedbackConfig(
+        stance_elbow_min=85.0,
+        stance_elbow_max=130.0,
+        stance_rear_guard_max=0.38,
+        stance_torso_frontal_ratio=ratio_25,
+        hook_shoulder_height=0.26,
+        kick_guard_drop_side=0.42,
+        kick_guard_drop_front=0.28,
+        kick_guard_back_side=0.40,
+        kick_guard_back_front=0.22,
+        kick_guard_jaw_dist=0.44,
+    )
+    assert metric_target_text("前手肘角", custom_cfg) == "85～130°"
+    assert metric_target_text("后手肘离上身中段距离", custom_cfg) == "≤ 0.38 倍上身长"
+    # P2-2：stance_torso 肩宽比目标与标准文案统一为 2 位小数，同时保留 head_down_drop 3 位小数精度
+    assert metric_target_text("正面与侧面肩宽比", FeedbackConfig()) == "≤ 1.73 倍"
+    assert metric_target_text("正面与侧面肩宽比", custom_cfg) == f"≤ {ratio_25:.2f} 倍"
+    assert (
+        metric_target_text("鼻尖相对站姿下沉量", FeedbackConfig(head_down_drop=0.035))
+        == "≤ 0.035 倍上身长"
+    )
+    for cfg_case, expected_lim in (
+        (FeedbackConfig(), "≤ 1.73 倍"),
+        (custom_cfg, f"≤ {ratio_25:.2f} 倍"),
+    ):
+        torso_std = _index_by_id(build_checks("stance", "left", cfg=cfg_case))[
+            "stance:start::stance_torso"
+        ]["standard"]
+        assert expected_lim in torso_std
+        lm_t = np.zeros((4, 33, 4), dtype=float)
+        mask_t = np.ones((4, 33), dtype=bool)
+        ctx_t = RuleContext(
+            view="front",
+            action="stance",
+            stance="left",
+            phase_windows={"stance:start": np.arange(4)},
+            baseline=np.arange(4),
+            params=cfg_case,
+            paired_torso=(np.full(4, 2.5), np.ones(4, dtype=bool)),
+        )
+        out_t = next(
+            o
+            for o in evaluate_rules(
+                lm_t, mask_t, rule_profile("stance", "left", cfg_case), context=ctx_t
+            )
+            if o.spec.code == "stance:start::stance_torso"
+        )
+        assert out_t.measurements[0]["targetText"] == expected_lim
+        reason_t = summarize_check_verdict(
+            status=out_t.state,
+            measurements=[
+                {
+                    "view": "front",
+                    "verdictMode": out_t.verdict_mode,
+                    "violationRatio": out_t.violation_ratio,
+                    "values": out_t.measurements,
+                    "instances": out_t.instances,
+                }
+            ],
+        )
+        assert f"要求 {expected_lim}" in reason_t
+        assert "1.732" not in reason_t and "2.145" not in reason_t
+
+    # 6 项经 param_bindings 重映射的规则均经 effective_rule_params 实时反映自定义值
+    remapped_cases = (
+        ("rear_hook", "rear_hook:finish:rear:shoulder_level", "拳肩高度差", "≤ 0.26 倍上身长"),
+        (
+            "front_low_kick",
+            "front_low_kick:finish:rear:guard_shoulder",
+            "护手腕掉到肩下距离",
+            "≤ 0.42 倍上身长",
+        ),
+        (
+            "rear_low_kick",
+            "rear_low_kick:finish:front:guard_shoulder",
+            "护手腕掉到肩下距离",
+            "≤ 0.28 倍上身长",
+        ),
+        (
+            "front_low_kick",
+            "front_low_kick:finish:rear:guard_back",
+            "护手肘退到身后距离",
+            "≤ 0.40 倍上身长",
+        ),
+        (
+            "rear_low_kick",
+            "rear_low_kick:finish:front:guard_back",
+            "护手肘退到身后距离",
+            "≤ 0.22 倍上身长",
+        ),
+        (
+            "rear_low_kick",
+            "rear_low_kick:finish:front:guard_jaw",
+            "护手腕离嘴边距离",
+            "≤ 0.44 倍上身长",
+        ),
+    )
+    for action, code, metric_name, expected_target in remapped_cases:
+        spec = next(r for r in rule_profile(action, "left", custom_cfg).rules if r.code == code)
+        ctx = RuleContext(view="side", action=action, stance="left", params=custom_cfg)
+        eff = effective_rule_params(spec, ctx)
+        assert metric_target_text(metric_name, eff) == expected_target
+
+    # 抬肘负/零/正三态 targetText 与 summarize_check_verdict 无负红线
+    for metric_name, field_name in (
+        ("肘在肩下距离", "elbow_raise"),
+        ("起动前肘在肩下距离", "punch_elbow_raise"),
+    ):
+        assert (
+            metric_target_text(metric_name, FeedbackConfig(**{field_name: -0.14}))
+            == "≥ 0.14 倍上身长"
+        )
+        assert (
+            metric_target_text(metric_name, FeedbackConfig(**{field_name: 0.0}))
+            == "≥ 0 倍上身长，不高于肩"
+        )
+        pos_target = metric_target_text(metric_name, FeedbackConfig(**{field_name: 0.06}))
+        assert pos_target == "肘至多高于肩 0.06 倍上身长"
+        assert "-0.06" not in pos_target
+
+    reason = summarize_check_verdict(
+        status="candidate",
+        measurements=[
+            {
+                "view": "side",
+                "verdictMode": "frame_ratio",
+                "violationRatio": 0.8,
+                "values": [
+                    {
+                        "name": "肘在肩下距离",
+                        "unit": "倍上身长",
+                        "median": -0.10,
+                        "verdictValue": -0.10,
+                        "verdictLabel": "实测中位",
+                        "targetText": metric_target_text(
+                            "肘在肩下距离", FeedbackConfig(elbow_raise=0.06)
+                        ),
+                        "exceeded": True,
+                    }
+                ],
+            }
+        ],
+    )
+    assert "要求 肘至多高于肩 0.06 倍上身长" in reason
+    assert "-0.06" not in reason

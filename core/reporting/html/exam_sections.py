@@ -8,7 +8,15 @@ import math
 from string import Template
 
 from core.reporting.html.icons import status_icon
-from core.reporting.html.sanitize import format_audit_divs, safe_clean
+from core.reporting.html.measurement_tabs import (
+    check_has_details,
+    make_tab_id_allocator,
+    render_audit_block,
+    render_incomplete_row,
+    render_issue_details,
+    render_revoked_row,
+)
+from core.reporting.html.sanitize import safe_clean
 from core.reporting.html.timeline import generate_phase_timeline_svg
 from core.reporting.issue_groups import group_action_issues
 from core.reporting.practice_types import (
@@ -146,7 +154,7 @@ def _render_violation_section(
     *,
     fill_fn: Callable[..., str],
     evidence_grid_fn: Callable[[NormalizedCheck], str],
-    issue_details_fn: Callable[[NormalizedCheck], str],
+    next_tab_id: Callable[[], str],
 ) -> str:
     issues = group_action_issues(violations, action)
     if issues:
@@ -155,8 +163,15 @@ def _render_violation_section(
             extras = []
             if check.evidence_refs:
                 extras.append(evidence_grid_fn(check))
-            if check.measurements_summary or check.audit_logs or check.members:
-                extras.append(issue_details_fn(check))
+            if check_has_details(check):
+                extras.append(
+                    render_issue_details(
+                        check,
+                        fill_fn=fill_fn,
+                        next_tab_id=next_tab_id,
+                        exam_mode=True,
+                    )
+                )
             cards.append(
                 fill_fn(
                     "issue_card",
@@ -191,37 +206,20 @@ def _unable_section(
     unable: list[NormalizedCheck],
     *,
     fill_fn: Callable[..., str],
-    incomplete_details_fn: Callable[[NormalizedCheck], str],
+    evidence_grid_fn: Callable[[NormalizedCheck], str],
+    next_tab_id: Callable[[], str],
 ) -> str:
-    rows = []
-    for c in unable:
-        review_tag = (
-            '<span class="issue-tag tag-review-needed">待复核</span>' if c.needs_review else ""
+    rows = [
+        render_incomplete_row(
+            c,
+            fill_fn=fill_fn,
+            evidence_grid_fn=evidence_grid_fn,
+            next_tab_id=next_tab_id,
+            exam_mode=True,
         )
-        rows.append(
-            fill_fn(
-                "incomplete_row",
-                icon=status_icon("unable", 14),
-                segment=safe_clean(c.segment_label),
-                phase=safe_clean(c.phase_label),
-                name=safe_clean(c.name),
-                body_part=safe_clean(c.body_part),
-                status=f"{safe_clean(c.status_display)}{review_tag}",
-                reason=safe_clean(c.reason),
-                extras=incomplete_details_fn(c),
-            )
-        )
+        for c in unable
+    ]
     return fill_fn("incomplete_section", open="open", count=len(unable), rows="\n".join(rows))
-
-
-def _audit_notes_html(audit_logs: list[dict]) -> str:
-    if not audit_logs:
-        return ""
-    return (
-        '\n              <div style="flex-basis: 100%; margin-top: 6px; font-size: 12px; color: var(--color-muted);">'
-        + "".join(format_audit_divs(audit_logs))
-        + "</div>"
-    )
 
 
 def _passed_section(passed: list[NormalizedCheck]) -> str:
@@ -232,12 +230,13 @@ def _passed_section(passed: list[NormalizedCheck]) -> str:
             if c.review_display
             else '<div style="color: var(--color-ok);">通过</div>'
         )
-        notes_html = _audit_notes_html(c.audit_logs)
+        notes_html = render_audit_block(c, extra_class="row-audit-block", indent="              ")
         row_style = ' style="flex-wrap: wrap;"' if notes_html else ""
+        notes_suffix = f"\n{notes_html}" if notes_html else ""
         rows.append(
             f'            <li class="item-row"{row_style}>\n'
             f"              <div>{status_icon('pass', 14)} <strong>{safe_clean(c.segment_label)}/{safe_clean(c.phase_label)}</strong> · {safe_clean(c.name)}</div>\n"
-            f"              <div>{badge}</div>{notes_html}\n"
+            f"              <div>{badge}</div>{notes_suffix}\n"
             "            </li>"
         )
     return (
@@ -251,17 +250,15 @@ def _passed_section(passed: list[NormalizedCheck]) -> str:
     )
 
 
-def _revoked_section(revoked: list[NormalizedCheck]) -> str:
-    rows = []
-    for c in revoked:
-        notes_html = _audit_notes_html(c.audit_logs)
-        row_style = ' style="flex-wrap: wrap;"' if notes_html else ""
-        rows.append(
-            f'            <li class="item-row"{row_style}>\n'
-            f"              <div>{status_icon('revoked', 14)} <del>{safe_clean(c.segment_label)}/{safe_clean(c.phase_label)} · {safe_clean(c.name)}</del></div>\n"
-            f'              <div style="color: #6B7280;">已撤销（原扣 -{_pts(c.deduction_points)}分 → 0分）</div>{notes_html}\n'
-            "            </li>"
+def _revoked_section(revoked: list[NormalizedCheck], *, fill_fn: Callable[..., str]) -> str:
+    rows = [
+        render_revoked_row(
+            c,
+            fill_fn=fill_fn,
+            status_text=f"已撤销（原扣 -{_pts(c.deduction_points)}分 → 0分）",
         )
+        for c in revoked
+    ]
     return (
         '    <section class="revoked-section">\n'
         "      <details open>\n"
@@ -280,17 +277,23 @@ def _render_exam_status_sections(
     revoked: list[NormalizedCheck],
     *,
     fill_fn: Callable[..., str],
-    incomplete_details_fn: Callable[[NormalizedCheck], str],
+    evidence_grid_fn: Callable[[NormalizedCheck], str],
+    next_tab_id: Callable[[], str],
 ) -> list[str]:
     sections: list[str] = []
     if unable:
         sections.append(
-            _unable_section(unable, fill_fn=fill_fn, incomplete_details_fn=incomplete_details_fn)
+            _unable_section(
+                unable,
+                fill_fn=fill_fn,
+                evidence_grid_fn=evidence_grid_fn,
+                next_tab_id=next_tab_id,
+            )
         )
     if passed:
         sections.append(_passed_section(passed))
     if revoked:
-        sections.append(_revoked_section(revoked))
+        sections.append(_revoked_section(revoked, fill_fn=fill_fn))
     return sections
 
 
@@ -328,8 +331,7 @@ def _render_single_action_body(
     *,
     fill_fn: Callable[..., str],
     evidence_grid_fn: Callable[[NormalizedCheck], str],
-    issue_details_fn: Callable[[NormalizedCheck], str],
-    incomplete_details_fn: Callable[[NormalizedCheck], str],
+    next_tab_id: Callable[[], str],
 ) -> list[str]:
     violations = [c for c in checks if c.status == "violation"]
     unable = [c for c in checks if c.status == "unable"]
@@ -341,14 +343,15 @@ def _render_single_action_body(
             action,
             fill_fn=fill_fn,
             evidence_grid_fn=evidence_grid_fn,
-            issue_details_fn=issue_details_fn,
+            next_tab_id=next_tab_id,
         ),
         *_render_exam_status_sections(
             unable,
             passed,
             revoked,
             fill_fn=fill_fn,
-            incomplete_details_fn=incomplete_details_fn,
+            evidence_grid_fn=evidence_grid_fn,
+            next_tab_id=next_tab_id,
         ),
     ]
 
@@ -358,11 +361,11 @@ def render_exam_sections(
     *,
     fill_fn: Callable[..., str],
     evidence_grid_fn: Callable[[NormalizedCheck], str],
-    issue_details_fn: Callable[[NormalizedCheck], str],
-    incomplete_details_fn: Callable[[NormalizedCheck], str],
     diagnostics_section_html: str,
+    next_tab_id: Callable[[], str] | None = None,
 ) -> list[str]:
     """渲染考试正文：单动作直接展开，多动作按动作分区并附子分与分段诊断。"""
+    tab_id_fn = make_tab_id_allocator() if next_tab_id is None else next_tab_id
     if len(model.action_sections) <= 1:
         action = model.action_sections[0].action if model.action_sections else model.header.action
         checks = (
@@ -373,8 +376,7 @@ def render_exam_sections(
             action,
             fill_fn=fill_fn,
             evidence_grid_fn=evidence_grid_fn,
-            issue_details_fn=issue_details_fn,
-            incomplete_details_fn=incomplete_details_fn,
+            next_tab_id=tab_id_fn,
         )
         blocks.append(diagnostics_section_html)
         return blocks
@@ -397,8 +399,7 @@ def render_exam_sections(
                 sec.action,
                 fill_fn=fill_fn,
                 evidence_grid_fn=evidence_grid_fn,
-                issue_details_fn=issue_details_fn,
-                incomplete_details_fn=incomplete_details_fn,
+                next_tab_id=tab_id_fn,
             ),
         ]
         if sec.timing_diagnostics:
@@ -431,9 +432,8 @@ def exam_template_fields(
     *,
     fill_fn: Callable[..., str],
     evidence_grid_fn: Callable[[NormalizedCheck], str],
-    issue_details_fn: Callable[[NormalizedCheck], str],
-    incomplete_details_fn: Callable[[NormalizedCheck], str],
     diagnostics_section_html: str,
+    next_tab_id: Callable[[], str] | None = None,
 ) -> dict[str, object]:
     """组装考试图文报告模板所需的全部占位符字典。"""
     header = model.header
@@ -470,9 +470,8 @@ def exam_template_fields(
         model,
         fill_fn=fill_fn,
         evidence_grid_fn=evidence_grid_fn,
-        issue_details_fn=issue_details_fn,
-        incomplete_details_fn=incomplete_details_fn,
         diagnostics_section_html=diagnostics_section_html,
+        next_tab_id=next_tab_id,
     )
     return {
         "page_title": f"散打考试评定报告 - {student_id}",

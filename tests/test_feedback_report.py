@@ -1,35 +1,28 @@
 """Unit tests for core.feedback_report and HTML export integration."""
 
-from datetime import datetime, timezone
+from dataclasses import replace
 import html
 from pathlib import Path
 import re
-from types import SimpleNamespace
-from uuid import uuid4
 
 import cv2
 import numpy as np
-from PIL import Image
 import pytest
 
-from core.evaluation import ACTIONS, PHASES, STANCES, build_checks
-from core.reporting import practice_report_renderers
+from core.evaluation import ACTIONS, PHASES
 from core.services import HistoryStore as FeedbackHistory
 from core.reporting import (
-    StatusCounts,
-    HeadlineSummary,
     NormalizedCheck,
     PhaseTimelineItem,
-    GroupedReason,
-    NormalizedReportModel,
+    StatusCounts,
+    build_check_measurement_view,
     build_report_model,
-    get_headline_summary,
-    group_checks_by_reason,
     extract_evidence_frame,
-    frame_to_data_uri,
-    format_local_datetime,
+    format_check_detail_text,
     format_report,
-    resolve_record_video_path,
+    practice_report_renderers,
+    render_model_html,
+    render_report_text,
 )
 from core.reporting.html import generate_phase_timeline_svg, render_html_report
 
@@ -44,6 +37,18 @@ def make_synthetic_check(
     reason: str = "前手大小臂夹角不足90°",
     evidence: list[str] | None = None,
 ) -> dict:
+    eff_w = {} if status == "unable" else {"front": 0.5, "side": 0.5}
+    sup = None if status == "unable" else 0.8
+    vals = [dict(name="肘角", median=82.5, min=78.0, max=88.0, unit="°")]
+    meas = [dict(view="front", validFrames=20, totalFrames=24, violationRatio=0.8, values=vals)]
+    fus = dict(
+        method="action_rule_quality_weighted_v1",
+        baseWeights={"front": 0.5, "side": 0.5},
+        effectiveWeights=eff_w,
+        support=sup,
+        threshold=0.5,
+        calibrationStatus="unvalidated",
+    )
     return {
         "id": f"{segment}:{phase}:{role}:{code}",
         "code": code,
@@ -59,31 +64,8 @@ def make_synthetic_check(
         "review": review,
         "reason": reason,
         "evidence": ["front:0"] if evidence is None else evidence,
-        "measurements": [
-            {
-                "view": "front",
-                "validFrames": 20,
-                "totalFrames": 24,
-                "violationRatio": 0.8,
-                "values": [
-                    {
-                        "name": "肘角",
-                        "median": 82.5,
-                        "min": 78.0,
-                        "max": 88.0,
-                        "unit": "°",
-                    }
-                ],
-            }
-        ],
-        "fusion": {
-            "method": "action_rule_quality_weighted_v1",
-            "baseWeights": {"front": 0.5, "side": 0.5},
-            "effectiveWeights": {} if status == "unable" else {"front": 0.5, "side": 0.5},
-            "support": None if status == "unable" else 0.8,
-            "threshold": 0.5,
-            "calibrationStatus": "unvalidated",
-        },
+        "measurements": meas,
+        "fusion": fus,
     }
 
 
@@ -99,26 +81,15 @@ def make_synthetic_record(
 ) -> dict:
     if checks is None:
         checks = [
+            make_synthetic_check("stance_elbow", phase="start", status="candidate"),
+            make_synthetic_check("guard_low", "front_straight", "motion", status="not_observed"),
             make_synthetic_check(
-                code="stance_elbow", phase="start", status="candidate", review="pending"
+                "guard_back", "rear_straight", "motion", status="unable", reason="侧面视角被遮挡"
             ),
             make_synthetic_check(
-                code="guard_low",
-                segment="front_straight",
-                phase="motion",
-                status="not_observed",
-            ),
-            make_synthetic_check(
-                code="guard_back",
-                segment="rear_straight",
-                phase="motion",
-                status="unable",
-                reason="侧面视角被遮挡",
-            ),
-            make_synthetic_check(
-                code="punch_extension",
-                segment="front_straight",
-                phase="finish",
+                "punch_extension",
+                "front_straight",
+                "finish",
                 status="unable",
                 reason="正面手肘关键点遮挡",
             ),
@@ -128,20 +99,42 @@ def make_synthetic_record(
         # 33 MediaPipe landmarks
         lms = [[0.5, 0.5, 0.0, 1.0] for _ in range(33)]
         # Add distinct position for wrist/elbow
-        lms[11] = [0.4, 0.3, 0.0, 1.0]
-        lms[13] = [0.35, 0.45, 0.0, 1.0]
-        lms[15] = [0.3, 0.4, 0.0, 1.0]
-        evidence = [
-            {
-                "id": "front:0",
-                "view": "front",
-                "frame": 0,
-                "timeSeconds": 0.125,
-                "landmarks": lms,
-                "validMask": [True] * 33,
-            }
-        ]
+        lms[11], lms[13], lms[15] = (
+            [0.4, 0.3, 0.0, 1.0],
+            [0.35, 0.45, 0.0, 1.0],
+            [0.3, 0.4, 0.0, 1.0],
+        )
+        ev = dict(
+            id="front:0",
+            view="front",
+            frame=0,
+            timeSeconds=0.125,
+            landmarks=lms,
+            validMask=[True] * 33,
+        )
+        evidence = [ev]
 
+    pw = [
+        dict(segment=s, phase=p, ranges=[r])
+        for s, p, r in (
+            ("stance", "start", [0.0, 0.35]),
+            ("front_straight", "motion", [0.35, 0.75]),
+            ("front_straight", "finish", [0.70, 0.80]),
+            ("rear_straight", "motion", [0.80, 1.20]),
+            ("rear_straight", "finish", [1.15, 1.25]),
+            ("stance", "end", [1.25, 1.60]),
+        )
+    ]
+    diag_f = {"phaseSource": "own_view", "bodyValidFrames": 45, "totalFrames": 48, "reason": "正常"}
+    diag_f["jointValidRatios"] = [1.0] * 33
+    cap_f = {
+        "width": 640,
+        "height": 480,
+        "sourceFps": 30.0,
+        "sourceFrames": 48,
+        "analyzedFrames": 48,
+    }
+    cap_f.update({"inferenceWidth": 256, "inferenceHeight": 256, "analysisSeconds": 0.5})
     return {
         "schemaVersion": 1,
         "id": "a" * 32,
@@ -168,58 +161,10 @@ def make_synthetic_record(
             "needsRerecord": needs_rerecord,
             "checks": checks,
             "evidence": evidence,
-            "phaseWindows": {
-                "front": [
-                    {"segment": "stance", "phase": "start", "ranges": [[0.0, 0.35]]},
-                    {
-                        "segment": "front_straight",
-                        "phase": "motion",
-                        "ranges": [[0.35, 0.75]],
-                    },
-                    {
-                        "segment": "front_straight",
-                        "phase": "finish",
-                        "ranges": [[0.70, 0.80]],
-                    },
-                    {
-                        "segment": "rear_straight",
-                        "phase": "motion",
-                        "ranges": [[0.80, 1.20]],
-                    },
-                    {
-                        "segment": "rear_straight",
-                        "phase": "finish",
-                        "ranges": [[1.15, 1.25]],
-                    },
-                    {"segment": "stance", "phase": "end", "ranges": [[1.25, 1.60]]},
-                ]
-            },
-            "diagnostics": {
-                "front": {
-                    "phaseSource": "own_view",
-                    "bodyValidFrames": 45,
-                    "totalFrames": 48,
-                    "jointValidRatios": [1.0] * 33,
-                    "reason": "正常",
-                }
-            },
-            "capture": {
-                "front": {
-                    "width": 640,
-                    "height": 480,
-                    "sourceFps": 30.0,
-                    "sourceFrames": 48,
-                    "analyzedFrames": 48,
-                    "inferenceWidth": 256,
-                    "inferenceHeight": 256,
-                    "analysisSeconds": 0.5,
-                }
-            },
-            "alignment": {
-                "method": "action_peaks",
-                "sideOffsetSeconds": 0.02,
-                "reliable": True,
-            },
+            "phaseWindows": {"front": pw},
+            "diagnostics": {"front": diag_f},
+            "capture": {"front": cap_f},
+            "alignment": {"method": "action_peaks", "sideOffsetSeconds": 0.02, "reliable": True},
             "reviewHistory": [],
         },
     }
@@ -257,6 +202,10 @@ def test_status_counts_conservation_law():
     assert c.not_observed_count == 1
     assert c.unable_count == 2
     assert c.verify_conservation()
+    cand = model.candidate_checks[0]
+    assert cand.essential_lines == ("肘角：中位 82.5°（范围 78.0°～88.0°）",)
+    assert cand.detail_lines == ("观察机位：正面", "有效帧 20/24，超标帧占比 80%")
+    assert cand.audit_lines == ()
 
     # 2. Teacher confirms the candidate
     rec["result"]["checks"][0]["review"] = "confirmed"
@@ -294,70 +243,36 @@ def test_status_counts_conservation_law():
 
 
 @pytest.mark.parametrize(
-    "checks,needs_rerecord,expected_title,expected_level",
+    "specs,needs_rerecord,expected_title,expected_level",
     [
-        # Level 1: All unable
+        ([("c1", "unable"), ("c2", "unable")], True, "本次未能完成有效判断", "error"),
         (
-            [
-                make_synthetic_check(code="c1", status="unable"),
-                make_synthetic_check(code="c2", status="unable"),
-            ],
-            True,
-            "本次未能完成有效判断",
-            "error",
-        ),
-        # Level 2: Zero candidates, unable > 0, not_observed > 0
-        (
-            [
-                make_synthetic_check(code="c1", status="not_observed"),
-                make_synthetic_check(code="c2", status="unable"),
-            ],
+            [("c1", "not_observed"), ("c2", "unable")],
             False,
             "分析完成，部分项目暂无法判断",
             "warning",
         ),
-        # Level 3: Candidate > 0, unable > 0
+        ([("c1", "candidate"), ("c2", "unable")], False, "分析完成，部分项目暂无法判断", "warning"),
         (
-            [
-                make_synthetic_check(code="c1", status="candidate"),
-                make_synthetic_check(code="c2", status="unable"),
-            ],
-            False,
-            "分析完成，部分项目暂无法判断",
-            "warning",
-        ),
-        # Level 4: Candidate > 0, unable == 0
-        (
-            [
-                make_synthetic_check(code="c1", status="candidate"),
-                make_synthetic_check(code="c2", status="not_observed"),
-            ],
+            [("c1", "candidate"), ("c2", "not_observed")],
             False,
             "发现疑似动作问题，请核对依据",
             "warning",
         ),
-        # Level 5: Candidate == 0, unable == 0, not_observed > 0
         (
-            [
-                make_synthetic_check(code="c1", status="not_observed"),
-                make_synthetic_check(code="c2", status="not_observed"),
-            ],
+            [("c1", "not_observed"), ("c2", "not_observed")],
             False,
             "已检查项目未发现问题",
             "success",
         ),
-        # Level 6: Only teacher-revoked items remain
-        (
-            [
-                make_synthetic_check(code="c1", status="candidate", review="revoked"),
-            ],
-            False,
-            "候选问题已全部撤销",
-            "info",
-        ),
+        ([("c1", "candidate", "revoked")], False, "候选问题已全部撤销", "info"),
     ],
 )
-def test_headline_priority_hierarchy(checks, needs_rerecord, expected_title, expected_level):
+def test_headline_priority_hierarchy(specs, needs_rerecord, expected_title, expected_level):
+    checks = [
+        make_synthetic_check(code=s[0], status=s[1], review=s[2] if len(s) > 2 else "pending")
+        for s in specs
+    ]
     rec = make_synthetic_record(checks=checks, needs_rerecord=needs_rerecord)
     model = build_report_model(rec)
     assert model.headline.title == expected_title
@@ -741,7 +656,8 @@ def test_format_report_handles_unknown_status_missing_labels_and_timeline_empty_
     )
     assert "（试用）" not in text
     assert "未完成判断的项目" in text
-    assert "后手摆拳 / 动作过程 / 全身：非手护位偏低；旧状态提示" in text
+    assert "后手摆拳 / 动作过程 / 全身：非手护位偏低" in text
+    assert "依据：旧状态提示" in text
 
     svg = generate_phase_timeline_svg(
         [
@@ -781,6 +697,97 @@ def test_format_report_handles_unknown_status_missing_labels_and_timeline_empty_
     assert "#F8FAFC" in svg
     assert ">—<" in svg
     assert ">✓<" in svg
+
+
+def test_single_metric_overall_pass_keeps_total_and_verdict_label_clean():
+    """P1-3 L4: 单指标多轮次总体通过保留总体实测值，并验证超标帧中位文案无冗余标点。"""
+    val = {"name": "肘在肩下距离", "unit": "倍上身长", "median": 0.40, "min": 0.08, "max": 0.40}
+    val.update({"targetText": "≥ 0.18 倍上身长", "representativeValue": 0.40, "verdictValue": 0.40})
+    val.update({"verdictLabel": "实测中位", "exceeded": False})
+    ok_item = {"name": "肘在肩下距离", "unit": "倍上身长", "value": 0.40, "exceeded": False}
+    bad_item = {"name": "肘在肩下距离", "unit": "倍上身长", "value": 0.08, "exceeded": True}
+    reps = [
+        {"repetition": i, "passed": i != 2, "values": [bad_item if i == 2 else ok_item]}
+        for i in (1, 2, 3)
+    ]
+    meas = {"view": "front", "verdictMode": "settled_tail", "triggerRatio": 0.30, "validFrames": 30}
+    meas.update({"totalFrames": 30, "violationRatio": 0.20, "values": [val], "instances": reps})
+    view = build_check_measurement_view(
+        {
+            "id": "rear_straight:motion:front:guard_elbow",
+            "status": "not_observed",
+            "measurements": [meas],
+        }
+    )
+    assert view.essential_lines == (
+        "肘在肩下距离：0.40 倍上身长（截图帧 0.40 倍上身长；要求 ≥ 0.18 倍上身长）",
+    )
+    assert "第 1 次：0.40 倍上身长（达标）" in view.detail_lines
+    assert "第 2 次：0.08 倍上身长（未达标）" in view.detail_lines
+    assert "第 3 次：0.40 倍上身长（达标）" in view.detail_lines
+
+    viol_val = {**val, "min": 0.06, "max": 0.45, "representativeValue": 0.08, "verdictValue": 0.08}
+    viol_val.update({"verdictLabel": "超标帧中位", "exceeded": True})
+    viol_m = {
+        "view": "front",
+        "verdictMode": "frame_ratio",
+        "triggerRatio": 0.30,
+        "validFrames": 10,
+    }
+    viol_m.update({"totalFrames": 10, "violationRatio": 0.40, "values": [viol_val]})
+    assert build_check_measurement_view({"measurements": [viol_m]}).essential_lines == (
+        "肘在肩下距离：超标帧中位 0.08 倍上身长（截图帧 0.08 倍上身长；要求 ≥ 0.18 倍上身长）",
+    )
+
+
+def test_peak_reach_verdict_mode_and_single_normalized_check_ssot():
+    """P1-6 L4 + P1-7: peak_reach 口径文案独立渲染；单条 NormalizedCheck 在模型/文本/HTML 间复用 SSOT。"""
+    peak_m = {"view": "side", "verdictMode": "peak_reach", "validFrames": 8, "totalFrames": 8}
+    peak_view = build_check_measurement_view({"measurements": [peak_m]})
+    assert any("单次动作内至少有一帧达到红线即通过" in line for line in peak_view.detail_lines)
+    assert all("按有效帧超标占比判定" not in line for line in peak_view.detail_lines)
+
+    base = build_report_model(make_synthetic_record(checks=[]))
+    nc = NormalizedCheck(
+        id="stance:start:front:stance_elbow",
+        code="stance_elbow",
+        name="前手肘角",
+        body_part="前侧臂肘（左）",
+        segment="stance",
+        segment_label="实战式",
+        phase="start",
+        phase_label="开始实战式",
+        standard="前手自然架起微屈；判定：前手肘角保持在 80°～135°",
+        source="",
+        status="candidate",
+        status_display="发现疑似问题",
+        review="confirmed",
+        review_display="教师已确认",
+        reason="前手肘角实测中位 75.0°",
+        measurements=[],
+        fusion=None,
+        audit_logs=[],
+        members=(),
+        essential_lines=("前手肘角：75.0°（要求 80°～135°）",),
+        detail_lines=("观察机位：正面",),
+        audit_lines=("2026-10-01 复核为「已确认」；原因：确认",),
+    )
+    mview = build_check_measurement_view(nc)
+    assert (mview.essential_lines, mview.detail_lines, mview.audit_lines) == (
+        nc.essential_lines,
+        nc.detail_lines,
+        nc.audit_lines,
+    )
+    detail_txt = format_check_detail_text(nc)
+    assert "前手肘角：75.0°（要求 80°～135°）" in detail_txt and "观察机位：正面" in detail_txt
+    model = replace(
+        base, counts=StatusCounts(1, 1, 1, 0, 0, 0, 0), candidate_checks=[nc], all_checks=[nc]
+    )
+    assert "\n".join(f"  {line}" for line in detail_txt.splitlines()) in render_report_text(model)
+    html_out = render_model_html(model)
+    assert all(
+        line in html_out for line in (*nc.essential_lines, *nc.detail_lines, *nc.audit_lines)
+    )
 
 
 def test_custom_threshold_notice_in_practice_model_and_text_equivalence_classes():
