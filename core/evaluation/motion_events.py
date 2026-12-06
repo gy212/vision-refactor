@@ -274,7 +274,9 @@ def excursion_events(
         if start is None:
             if sig_returned:
                 armed, rest, need_ret_rise = True, index, False
-            elif ret_returned or (need_ret_rise and not (has_ret and ret_val > rise)):
+            elif ret_returned:
+                armed, rest, need_ret_rise = True, index, True
+            elif need_ret_rise and not (has_ret and ret_val > rise):
                 rest = index
             elif value > rise and armed:
                 start = _onset_index(signal, times, index, rest, fall, policy)
