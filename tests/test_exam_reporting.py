@@ -786,3 +786,110 @@ def test_score_exam_to_report_model_preserves_event_times_and_real_l3_html():
         }
     )
     assert any("事件1：" in line for line in td_only.action_sections[0].timing_diagnostics)
+
+
+def test_exam_report_custom_threshold_notice_snapshot_fallback_and_template_only():
+    """考试模型、文本与 HTML 在冻结自定义阈值下准确展示提示；默认或 template_only 模式零提示。"""
+    from dataclasses import asdict
+    from threading import Event
+    from core.evaluation import ExamScoringConfig, FeedbackConfig, score_exam
+    from core.evaluation.scoring import freeze_exam_rule_config
+    from core.pose import Pose33RawSeries
+    from core.workflows import ExamCandidate, ExamResultRow, ExamScorebook, build_row_report_model
+    from tests.test_rule_evidence_entries import _paired_views
+
+    # 1. 默认与无 rule_config：考试模型、文本与 HTML 均无提示
+    default_payload = _make_single_exam_scoring(scoring_mode="rules_only", similarity_score=None)
+    assert build_exam_report_model(default_payload).header.custom_threshold_note == ""
+    assert "自定义规则参数" not in render_report_text(default_payload)
+    assert "custom-threshold-notice" not in render_exam_html(default_payload)
+
+    default_payload["rule_config"] = asdict(FeedbackConfig())
+    assert build_exam_report_model(default_payload).header.custom_threshold_note == ""
+
+    # 2. 真实 score_exam() 冻结自定义阈值 -> build_exam_report_model -> 文本 & HTML 一致呈现
+    views = _paired_views()
+    custom_rule_cfg = FeedbackConfig(stance_elbow_min=86.0, elbow_raise=-0.12)
+    frozen_cfg = freeze_exam_rule_config(
+        ExamScoringConfig(
+            actions=("step_straight_combo",), stance="left", scoring_mode="rules_only"
+        ),
+        custom_rule_cfg,
+    )
+    res = score_exam(
+        Path("front.mp4"),
+        Path("side.mp4"),
+        frozen_cfg,
+        raw_series=lambda v, **_k: Pose33RawSeries(
+            views[Path(v).stem]["landmarks"],
+            {
+                "fps": 30.0,
+                "width": 720,
+                "height": 720,
+                "frame_count": len(views[Path(v).stem]["frames"]),
+                "start_frame": 0,
+            },
+        ),
+        stop_evt=Event(),
+    )
+    exam_model = build_exam_report_model(res.exam_scoring, student_id="S2026_81")
+    assert exam_model.header.custom_threshold_note == "本次使用自定义规则参数（已调整 2 项）"
+    assert exam_model.header.custom_threshold_items == (
+        "前手肘角下限：86°（默认 80°）",
+        "护手肘低于肩距离：12%（默认 18%）",
+    )
+    exam_text = render_report_text(exam_model)
+    exam_html = render_exam_html(exam_model)
+    for out in (exam_text, exam_html):
+        assert "本次使用自定义规则参数（已调整 2 项）" in out
+        assert "前手肘角下限：86°（默认 80°）" in out
+        assert "护手肘低于肩距离：12%（默认 18%）" in out
+        for forbidden in _PRACTICE_ONLY_PHRASES:
+            assert forbidden not in out
+    assert 'class="custom-threshold-notice"' in exam_html
+
+    # 3. exam_scoring 缺失 rule_config 时回退读取 exam_config.rule_config（含 ExamScorebook.exam_config）
+    no_snap_scoring = _make_single_exam_scoring(scoring_mode="rules_only", similarity_score=None)
+    fallback_model = build_exam_report_model(
+        no_snap_scoring,
+        exam_config={
+            "scoring_mode": "rules_only",
+            "rule_config": {"trunk_sagittal_lean_angle": 18.0},
+        },
+    )
+    assert fallback_model.header.custom_threshold_note == "本次使用自定义规则参数（已调整 1 项）"
+    assert fallback_model.header.custom_threshold_items == (
+        "出拳上体前倾后仰上限：18°（默认 10°）",
+    )
+
+    book = ExamScorebook(
+        path=None,
+        exam_config=ExamScoringConfig(
+            actions=("front_straight",),
+            scoring_mode="rules_only",
+            rule_config={"trunk_sagittal_lean_angle": 18.0},
+        ),
+    )
+    row = ExamResultRow(
+        candidate=ExamCandidate(1, "S900", "陈考生"),
+        status="completed",
+        combined_score=0.95,
+        combined_percent=95,
+        exam_scoring=no_snap_scoring,
+    )
+    row_model = build_row_report_model(row, scorebook=book)
+    assert row_model.header.custom_threshold_items == ("出拳上体前倾后仰上限：18°（默认 10°）",)
+
+    # 4. template_only 模式即使传入 rule_config 也绝不显示规则阈值提示
+    tpl_only_scoring = _make_single_exam_scoring(
+        scoring_mode="template_only", checks=[], similarity_score=0.92
+    )
+    tpl_only_scoring["rule_config"] = {"stance_elbow_min": 86.0}
+    tpl_model = build_exam_report_model(
+        tpl_only_scoring,
+        exam_config={"scoring_mode": "template_only", "rule_config": {"stance_elbow_min": 86.0}},
+    )
+    assert tpl_model.header.custom_threshold_note == ""
+    assert tpl_model.header.custom_threshold_items == ()
+    assert "自定义规则参数" not in render_report_text(tpl_model)
+    assert "custom-threshold-notice" not in render_exam_html(tpl_model)

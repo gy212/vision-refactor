@@ -231,10 +231,17 @@ class ExamController:
             and not self.host.is_dual_ready()
         ):
             return self._dual.begin(run_id, exam_config)
-        self._commit_and_launch(run_id, exam_config)
-        return True
+        return self._commit_and_launch(run_id, exam_config)
 
-    def _commit_and_launch(self, run_id: str, exam_config: Any) -> None:
+    def _commit_and_launch(self, run_id: str, exam_config: Any) -> bool:
+        try:
+            exam_config = snap.freeze_launch_exam_config(self.scorebook, exam_config)
+        except (ValueError, OSError) as exc:
+            snap.release_exam_locks(self.host, self.executor.ports.occupancy)
+            self._notify_sync()
+            self.view.set_status("开考失败，请检查规则配置文件")
+            self.view.error("无法开考", str(exc))
+            return False
         if self.can_resume_session() and self.session.phase == "aborted":
             self.session.phase = "ready"
         self.exam_config = exam_config
@@ -249,9 +256,17 @@ class ExamController:
         )
         self._index_rows()
         self.host.set_exam_mode(True)
-        self.dispatch(self.session.handle("start_exam", now=time.monotonic(), run_id=resolved_id))
+        self.dispatch(
+            self.session.handle(
+                "start_exam",
+                now=time.monotonic(),
+                run_id=resolved_id,
+                exam_config=exam_config,
+            )
+        )
         self.refresh_rows()
         self.persist_session(force=True)
+        return True
 
     def event(self, name: str) -> None:
         if name == "abort_exam" and self._dual.awaiting:

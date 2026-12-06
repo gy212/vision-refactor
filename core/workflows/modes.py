@@ -13,7 +13,11 @@ from pathlib import Path
 from types import MappingProxyType
 from typing import Any, Literal, TypeVar
 
-from core.evaluation import ExamScoringConfig, validate_exam_scoring_config
+from core.evaluation import (
+    ExamScoringConfig,
+    load_feedback_config,
+    validate_exam_scoring_config,
+)
 from core.pose import missing_model_message
 from core.recording import validate_auto_compare_template_lists
 
@@ -93,6 +97,11 @@ def exam_preflight(ctx: PreflightContext) -> list[str]:
         )
     if ctx.exam_config is not None:
         problems.extend(validate_exam_scoring_config(ctx.exam_config))
+        if ctx.exam_config.scoring_mode != "template_only" and ctx.exam_config.rule_config is None:
+            try:
+                load_feedback_config()
+            except (ValueError, OSError) as exc:
+                problems.append(f"规则配置文件无效，无法开考：{exc}")
     else:
         # 多模板池：正对正、侧对侧，至少一侧非空且模板可用（heavy+pose33_v3）即可开考。
         try:

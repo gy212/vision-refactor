@@ -11,9 +11,11 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Any, Literal
 
+from core.evaluation.scoring import ExamScoringConfig
 from core.workflows.commands import Command, CommandKind
 from core.workflows.exam.boundary import parse_session_config
 from core.workflows.exam.persistence import LoadedExamSession
+from core.workflows.exam.records import build_segment_exam_meta, prepare_session_exam_config
 from core.workflows.exam.scorebook import ExamCandidate, ExamResultRow, local_timestamp
 from core.workflows.presence import PresenceGateConfig, PresenceRecordingCycle
 
@@ -35,6 +37,23 @@ ExamCommand = Command
 
 BEGIN_FAILED_MESSAGE = "开录失败（请确认双摄已运行且空闲）"
 IDLE_PHASES = frozenset({"idle", "ready", "completed", "aborted"})
+
+
+def _update_row_command(
+    row: ExamResultRow,
+    *,
+    status: str | None = None,
+    include_error: bool = True,
+    clear_error: bool = False,
+) -> ExamCommand:
+    payload: dict[str, Any] = {
+        "row_id": row.row_id,
+        "status": row.status if status is None else status,
+    }
+    if include_error:
+        payload["error_code"] = None if clear_error else row.error_code
+        payload["error_message"] = None if clear_error else row.error_message
+    return ExamCommand("UPDATE_ROW", payload)
 
 
 @dataclass
@@ -63,6 +82,8 @@ class ExamSession:
     run_active: bool = False
     # 最近一次站位样本，供界面显示
     present: bool | None = None
+    exam_config: ExamScoringConfig | None = None
+    _resumed_snapshot: bool = field(default=False, init=False, repr=False)
     presence: PresenceRecordingCycle = field(init=False, repr=False)
 
     def __post_init__(self) -> None:
@@ -113,6 +134,8 @@ class ExamSession:
                     row.error_message = None
         self.rows = source_rows
         self.run_id = str(loaded.run_id or "")
+        self.exam_config = loaded.exam_config
+        self._resumed_snapshot = True
         self.run_active = False
         self._reset_transient_state()
         first_pending = self._next_pending_index(0)
@@ -134,6 +157,8 @@ class ExamSession:
         self.pointer = 0
         self.phase = "ready" if self.rows else "idle"
         self.run_id = ""
+        self.exam_config = None
+        self._resumed_snapshot = False
         self.run_active = False
         self._reset_transient_state()
         return []
@@ -187,12 +212,22 @@ class ExamSession:
             return nxt
         return self._next_pending_index(0)
 
-    def _on_start_exam(self, *, now: float, run_id: str = "", **_: Any) -> list[ExamCommand]:
+    def _on_start_exam(
+        self,
+        *,
+        now: float,
+        run_id: str = "",
+        exam_config: ExamScoringConfig | None = None,
+        **_: Any,
+    ) -> list[ExamCommand]:
         if self.phase != "ready" or not self.rows:
             return []
         start_at = self._first_pending_index()
         if start_at is None:
             return []
+        self.exam_config = prepare_session_exam_config(
+            self.exam_config, exam_config, resumed_snapshot=self._resumed_snapshot
+        )
         if run_id:
             self.run_id = run_id
         elif not self.run_id:
@@ -232,7 +267,7 @@ class ExamSession:
             ExamCommand("DISARM_OCCUPANCY"),
             ExamCommand("ANNOUNCE", {"text": text}),
             ExamCommand("SCHEDULE_CALL_GUARD", {"deadline": self.call_guard_deadline}),
-            ExamCommand("UPDATE_ROW", {"row_id": row.row_id, "status": row.status}),
+            _update_row_command(row, include_error=False),
         ]
 
     def _on_call_guard_elapsed(self, *, now: float | None = None, **_: Any) -> list[ExamCommand]:
@@ -261,20 +296,13 @@ class ExamSession:
         # 若与 BEGIN_SEGMENT 同批且 BEGIN 失败触发 begin_failed，外层后续
         # UPDATE_ROW(recording) 会把 failed 盖回 recording。
         # "考试开始"等两路写出首帧（record_started）后才播报（D-27）。
-        return [
-            ExamCommand("BEGIN_SEGMENT", {"row_id": row.row_id, "exam": self._segment_meta(row)})
-        ]
-
-    def _segment_meta(self, row: ExamResultRow) -> dict[str, Any]:
-        """写入片段结果 JSON 的考生信息（``ResultSpec.exam``），录后结果按其中的 run_id 回填台账。"""
-        candidate = row.candidate
-        return {
-            "exam_run_id": str(self.run_id) if self.run_id else None,
-            "student_id": candidate.student_id,
-            "student_name": candidate.name,
-            "student_order": candidate.order,
-            "attempt_index": row.attempt_index,
+        payload: dict[str, Any] = {
+            "row_id": row.row_id,
+            "exam": build_segment_exam_meta(self.run_id, row),
         }
+        if self.exam_config is not None:
+            payload["exam_config"] = self.exam_config
+        return [ExamCommand("BEGIN_SEGMENT", payload)]
 
     def _on_empty_stable(self, **_: Any) -> list[ExamCommand]:
         if self.phase != "recording":
@@ -301,7 +329,7 @@ class ExamSession:
             ExamCommand("ANNOUNCE", {"text": "考试结束"}),
             ExamCommand("DISARM_OCCUPANCY"),
             ExamCommand(end_kind, {"row_id": row.row_id}),
-            ExamCommand("UPDATE_ROW", {"row_id": row.row_id, "status": next_status}),
+            _update_row_command(row, status=next_status, include_error=False),
         ]
 
     def _on_record_started(self, *, now: float, segment: Any = None, **_: Any) -> list[ExamCommand]:
@@ -330,17 +358,7 @@ class ExamSession:
                     },
                 )
             )
-        cmds.append(
-            ExamCommand(
-                "UPDATE_ROW",
-                {
-                    "row_id": row.row_id,
-                    "status": "recording",
-                    "error_code": None,
-                    "error_message": None,
-                },
-            )
-        )
+        cmds.append(_update_row_command(row, status="recording", clear_error=True))
         return cmds
 
     def _on_presence(
@@ -421,15 +439,7 @@ class ExamSession:
             row.record_ended_at = local_timestamp()
             cmds = [
                 ExamCommand("DISARM_OCCUPANCY"),
-                ExamCommand(
-                    "UPDATE_ROW",
-                    {
-                        "row_id": row.row_id,
-                        "status": row.status,
-                        "error_code": row.error_code,
-                        "error_message": row.error_message,
-                    },
-                ),
+                _update_row_command(row),
             ]
             self._advance_pointer_after_row()
             return cmds + self._after_skip_or_done(now)
@@ -482,15 +492,7 @@ class ExamSession:
                 "ANNOUNCE",
                 {"text": (f"{row.candidate.name} 开录失败，请重试上场或跳过")},
             ),
-            ExamCommand(
-                "UPDATE_ROW",
-                {
-                    "row_id": row.row_id,
-                    "status": "failed",
-                    "error_code": row.error_code,
-                    "error_message": row.error_message,
-                },
-            ),
+            _update_row_command(row, status="failed"),
             # 重新武装占用，便于进场稳定后再次 BEGIN（暂停中不武装，恢复时再武装）
             *([] if paused else [ExamCommand("ARM_OCCUPANCY")]),
         ]
@@ -544,17 +546,7 @@ class ExamSession:
                 row.error_code = row.error_code or "exam_aborted"
                 row.error_message = row.error_message or "考试中止"
                 row.record_ended_at = local_timestamp()
-                cmds.append(
-                    ExamCommand(
-                        "UPDATE_ROW",
-                        {
-                            "row_id": row.row_id,
-                            "status": "skipped",
-                            "error_code": row.error_code,
-                            "error_message": row.error_message,
-                        },
-                    )
-                )
+                cmds.append(_update_row_command(row, status="skipped"))
         self.phase = "aborted"
         self._reset_transient_state()
         cmds.append(ExamCommand("UI_UNLOCK_MANUAL_RECORD"))

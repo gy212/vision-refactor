@@ -619,3 +619,78 @@ def test_hybrid_non_unit_weights_rendered_as_normalized_percent(sim_w: float, ru
         if k not in {"effective_similarity_weight", "effective_rule_weight"}
     }
     assert "权重 相似度 40% / 规则 60%" in render_exam_html(no_eff)
+
+
+def test_html_report_custom_threshold_notice_visibility_and_xss_safety():
+    """HTML 报告在默认配置下零多余输出，自定义阈值时安全渲染中文明细并防 XSS 与路径泄漏。"""
+    from dataclasses import asdict, replace
+    from core.evaluation import FeedbackConfig
+    from core.reporting import render_model_html
+
+    default_rec = make_html_test_record()
+    default_html = render_html_report(default_rec)
+    assert "custom-threshold-notice" not in default_html
+    assert "自定义规则参数" not in default_html
+
+    default_rec["result"]["config"] = asdict(FeedbackConfig())
+    assert "custom-threshold-notice" not in render_html_report(default_rec)
+
+    custom_rec = make_html_test_record()
+    custom_rec["result"]["config"] = asdict(
+        FeedbackConfig(stance_elbow_min=85.0, elbow_raise=-0.12, punch_recovery=0.40)
+    )
+    custom_html = render_html_report(custom_rec)
+    assert 'class="custom-threshold-notice"' in custom_html
+    for expected in (
+        "本次使用自定义规则参数（已调整 3 项）",
+        "前手肘角下限：85°（默认 80°）",
+        "护手肘低于肩距离：12%（默认 18%）",
+        "护手与回防护颚距上限：0.40 倍上身长（默认 0.34 倍上身长）",
+    ):
+        assert expected in custom_html
+    assert "http://" not in custom_html.replace("http://www.w3.org/2000/svg", "")
+    assert "https://" not in custom_html
+    notice_chunk = custom_html.split('class="custom-threshold-notice"', 1)[1].split(
+        "</section>", 1
+    )[0]
+    for forbidden in ("得分", "扣分", "合格率", "准确率"):
+        assert forbidden not in notice_chunk
+    for pattern in (
+        r"总分[：:\s]*\d+",
+        r"得分[：:\s]*\d+",
+        r"扣分[：:\s]*\d+",
+        r"合格率[：:\s]*\d+%",
+        r"准确率[：:\s]*\d+%",
+    ):
+        assert not re.search(pattern, custom_html)
+
+    base_model = build_report_model(default_rec)
+    malicious_model = replace(
+        base_model,
+        header=replace(
+            base_model.header,
+            custom_threshold_note=r"<script>alert(1)</script> D:\secret\cfg.json",
+            custom_threshold_items=('"><img src=x onerror=alert(1)>', "/home/user/cfg.json"),
+        ),
+    )
+    safe_html = render_model_html(malicious_model)
+    assert "<script" not in safe_html
+    assert "<img" not in safe_html
+    assert r"D:\secret" not in safe_html
+    assert "/home/user/cfg.json" not in safe_html
+    assert "&lt;script&gt;alert(1)&lt;/script&gt;" in safe_html
+    assert "&lt;img src=x onerror=alert(1)&gt;" in safe_html
+    assert "[已脱敏路径]" in safe_html
+
+    note_only_model = replace(
+        base_model,
+        header=replace(
+            base_model.header, custom_threshold_note="仅摘要说明", custom_threshold_items=()
+        ),
+    )
+    note_only_html = render_model_html(note_only_model)
+    note_only_chunk = note_only_html.split('class="custom-threshold-notice"', 1)[1].split(
+        "</section>", 1
+    )[0]
+    assert "仅摘要说明" in note_only_chunk
+    assert "<ul" not in note_only_chunk

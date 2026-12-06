@@ -15,7 +15,6 @@ from core.evaluation import (
     STANCES,
     ActionTemplateBinding,
     ExamScoringConfig,
-    catalog_checks,
 )
 from core.live import DEFAULT_ROI
 from core.workflows import ExamSessionConfig
@@ -27,7 +26,7 @@ from apps.tk.controllers.exam_setup import (
     template_requirement_summary,
     validate_template_file,
 )
-from apps.tk.controllers.practice_checks import count_enabled_checks
+from apps.tk.controllers.practice_checks import count_catalog_enabled_checks
 from apps.tk.views.widgets import CollapsibleSection, window_exists
 
 
@@ -312,9 +311,7 @@ class ExamSetupSection:
             default_deduction=float(default_deduction),
             rule_deductions=dict(rule_deductions),
         )
-        enabled, total = count_enabled_checks(
-            [item["id"] for item in catalog_checks()], disabled_ids
-        )
+        enabled, total = count_catalog_enabled_checks(disabled_ids)
         extra = f" · {len(rule_deductions)}项自定义" if rule_deductions else ""
         self.rules_btn.configure(
             text=f"规则与扣分（开 {enabled}/{total} · 默认扣{_format_num(default_deduction)}分{extra}）…"

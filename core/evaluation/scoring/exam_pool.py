@@ -5,9 +5,8 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterable, Sequence
+from collections.abc import Callable, Sequence
 from contextlib import nullcontext
-from dataclasses import replace
 from pathlib import Path
 from threading import Event
 from typing import Any
@@ -16,19 +15,22 @@ import numpy as np
 
 from core.evaluation.action_catalog import action_definition
 from core.evaluation.action_timing import side_action_repetitions
-from core.evaluation.rule_checks import judge_views, series_from_raw
+from core.evaluation.rule_checks import series_from_raw
 from core.evaluation.rules.sanda_v5 import DEFAULT_STANCE, FeedbackConfig, load_feedback_config
 from core.evaluation.scoring.exam_config import (
     TEMPLATE_LAYOUT,
     ExamScoringConfig,
     check_pair,
     check_template,
+    exam_rule_snapshot_payload,
+    resolve_exam_rule_config,
     usable_pools,
     usable_template,
     validate_exam_scoring_config,
 )
 from core.evaluation.scoring.exam_deductions import recalculate_exam_scores
 from core.evaluation.scoring.exam_targets import (
+    POSE_VARIANT,
     REP_MARGIN_SECONDS,
     RULE_MARGIN_SECONDS,
     ExamPoolResult,
@@ -38,10 +40,10 @@ from core.evaluation.scoring.exam_targets import (
     collect_exam_template_items,
     evaluate_exam_actions,
     load_rule_cfg_for_exam,
-    pack_rule_reports,
     rep_windows,
     resolve_pool_actions,
     rule_action_for,
+    rule_reports,
     stepwise_detail,
     stepwise_pool_matches,
 )
@@ -56,8 +58,6 @@ from core.foundation.tasks import Cancelled, from_stopped
 from core.pose.extract import FORMAL, formal_engine, pose_cache
 from core.pose.pair_extract import ParallelFlag, extract_pose_pair
 from core.pose.raw_series import extract_pose_raw_series, slice_pose_raw_series
-
-POSE_VARIANT = "heavy"  # 黑盒检测统一走精度最高的 heavy + pose33_v3 链路
 
 PoolCompare = Callable[..., list]
 WindowCompare = Callable[..., list]
@@ -142,35 +142,6 @@ def rule_target(
         "start": int(meta["start_frame"]),
         "end": int(meta["end_frame"]),
     }
-
-
-def rule_reports(
-    front_targets: list[dict],
-    side_targets: list[dict],
-    cfg: FeedbackConfig,
-    *,
-    stance: str = DEFAULT_STANCE,
-    disabled_checks: Iterable[str] | None = None,
-) -> list[dict]:
-    """两池的规则目录动作按指定左右式判定；同一动作的正侧匹配按出现顺序成对，经 ``judge_views`` 共用同步相位。"""
-    cfg = replace(cfg, pose_variant=POSE_VARIANT)
-    judged: dict[int, tuple] = {}
-    unpaired = list(side_targets)
-    for front in front_targets:
-        side = next((t for t in unpaired if t["action"] == front["action"]), None)
-        views = {"front": front["series"]}
-        if side is not None:
-            views["side"] = side["series"]
-        result = judge_views(views, front["action"], stance, cfg, disabled_checks=disabled_checks)
-        judged[id(front)] = result["front"]
-        if side is not None:
-            unpaired.remove(side)
-            judged[id(side)] = result["side"]
-    for side in unpaired:
-        judged[id(side)] = judge_views(
-            {"side": side["series"]}, side["action"], stance, cfg, disabled_checks=disabled_checks
-        )["side"]
-    return pack_rule_reports(front_targets + side_targets, judged, stance)
 
 
 def _check_stop(stop_evt: Event) -> None:
@@ -472,12 +443,10 @@ def score_exam(
     errors = validate_exam_scoring_config(exam_config)
     if errors:
         raise ValueError("；".join(errors))
-    if exam_config.scoring_mode == "template_only":
-        rule_cfg, rule_error = None, ""
-    else:
-        rule_cfg, rule_error = _load_rule_cfg_for_exam(strict=True)
-        if rule_cfg is not None:
-            rule_cfg = replace(rule_cfg, pose_variant=POSE_VARIANT)
+    rule_cfg = resolve_exam_rule_config(
+        exam_config, pose_variant=POSE_VARIANT, loader=load_feedback_config
+    )
+    rule_error = ""
     front_items, side_items = collect_exam_template_items(exam_config)
     front_details, front_score, side_details, side_score, front_raw, side_raw = (
         _run_exam_config_pools(
@@ -508,6 +477,9 @@ def score_exam(
         rule_deductions=exam_config.rule_deductions,
         stance=exam_config.stance,
     )
+    rule_snapshot = exam_rule_snapshot_payload(exam_config, rule_cfg)
+    if rule_snapshot is not None:
+        exam_scoring["rule_config"] = rule_snapshot
     return ExamPoolResult(
         front_score,
         side_score,

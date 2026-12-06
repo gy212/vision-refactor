@@ -196,6 +196,7 @@ def fuse_exam_view_checks(
         stance,
         pose_variant=cfg.pose_variant,
         disabled_checks=tuple(disabled_checks or ()),
+        cfg=cfg,
     )
     action_label = ACTIONS.get(action, action)
     fused: list[dict[str, Any]] = []

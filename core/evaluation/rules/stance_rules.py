@@ -56,11 +56,11 @@ def stance_landmarks(strategy: str, role: str, stance: str, view: str = "front")
 def measure_stance_elbow(
     role: str, lm: np.ndarray, mask: np.ndarray, ctx: RuleContext
 ) -> tuple[np.ndarray, np.ndarray, dict]:
-    """前手肘角范围判定（下限由参数控制，上限 135°）。"""
+    """前手肘角范围判定（下限与上限均由参数控制）。"""
     sh, el, wr, *_ = sides_for_stance(role, ctx.stance)
     torso = chain_torso(lm, mask)
     angles, valid = joint_angle(lm, mask, (sh, el, wr), torso)
-    bad = (angles < ctx.params.stance_elbow_min) | (angles > 135)
+    bad = (angles < ctx.params.stance_elbow_min) | (angles > ctx.params.stance_elbow_max)
     return bad, valid, {"前手肘角": (angles, "度")}
 
 
@@ -81,7 +81,11 @@ def measure_stance_rear_guard(
     sh, el, _, hip, *_ = sides_for_stance(role, ctx.stance)
     torso = chain_torso(lm, mask)
     values, valid = elbow_body_distance(lm, mask, sh, el, hip, torso)
-    return values > 0.5, valid, {"肘离身体中部的距离": (values, "躯干长度")}
+    return (
+        values > ctx.params.stance_rear_guard_max,
+        valid,
+        {"肘离身体中部的距离": (values, "躯干长度")},
+    )
 
 
 def measure_stance_knee(

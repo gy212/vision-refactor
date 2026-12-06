@@ -14,7 +14,12 @@ _REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
-from core.evaluation import FeedbackConfig, evaluate_series, series_from_raw  # noqa: E402
+from core.evaluation import (  # noqa: E402
+    FeedbackConfig,
+    evaluate_series,
+    series_from_raw,
+    threshold_spec,
+)
 from core.evaluation.body_sides import sides_for_stance  # noqa: E402
 from core.evaluation.kick_events import segment_kick_events  # noqa: E402
 from core.evaluation.kick_phases import kick_combo_windows  # noqa: E402
@@ -27,7 +32,7 @@ from core.evaluation.measures.feet import (  # noqa: E402
 from core.evaluation.measures.guard import measure_guard_elbow_flare  # noqa: E402
 from core.evaluation.rules.engine import evaluate_rules  # noqa: E402
 from core.evaluation.rules.kick_rules import kick_landmarks  # noqa: E402
-from core.evaluation.rules.rule_descriptions import KICK_PARAMS, PARAMS, PRIMARY_VIEW  # noqa: E402
+from core.evaluation.rules.rule_descriptions import PRIMARY_VIEW  # noqa: E402
 from core.evaluation.rules.sanda_v5 import (  # noqa: E402
     RULE_VERSION,
     build_checks,
@@ -102,13 +107,14 @@ def _stance_frame(stance: str = "left", view: str = "side") -> np.ndarray:
 
 def test_opt1_and_opt2_knee_179_and_guard_elbow_flare_45_shared_thresholds():
     assert RULE_VERSION == "sanda-rules-mediapipe-2026-11-22-v5.22"
-    assert PARAMS["stance_knee_max"] == 179.0
-    assert KICK_PARAMS["kick_guard_elbow_flare"] == 45.0
-    assert FeedbackConfig().kick_guard_elbow_flare == 45.0
+    cfg = FeedbackConfig()
+    assert threshold_spec("stance_knee_max").default_internal == 179.0
+    assert cfg.stance_knee_max == 179.0
+    assert threshold_spec("kick_guard_elbow_flare").default_internal == 45.0
+    assert cfg.kick_guard_elbow_flare == 45.0
     assert len(catalog_checks("left")) == 144
 
     # 优化 ①：179° 阈值统一生效于实战式起止与全部拳法复用段
-    cfg = FeedbackConfig()
     for action, seg, phase in (
         ("stance", "stance", "start"),
         ("stance", "stance", "end"),
