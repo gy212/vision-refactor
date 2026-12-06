@@ -355,6 +355,16 @@ def _occlusion_drift_mask(
     return drift
 
 
+def _mask_arm_signals(
+    arm: _SideArm, drift_mask: np.ndarray | None
+) -> tuple[np.ndarray, np.ndarray | None]:
+    if drift_mask is None:
+        return arm.reach, arm.mid_aligned
+    masked_reach = np.where(drift_mask, np.nan, arm.reach)
+    masked_mid = None if arm.mid_aligned is None else np.where(drift_mask, np.nan, arm.mid_aligned)
+    return masked_reach, masked_mid
+
+
 def _side_arm_events(
     arm: _SideArm,
     drift_mask: np.ndarray | None,
@@ -362,8 +372,14 @@ def _side_arm_events(
     baseline: np.ndarray,
     stable: list[np.ndarray],
     cfg,
+    *,
+    reach: np.ndarray | None = None,
+    return_signal: np.ndarray | None = None,
 ) -> list[MotionEvent]:
-    reach = np.where(drift_mask, np.nan, arm.reach) if drift_mask is not None else arm.reach
+    if reach is None:
+        reach, mid_signal = _mask_arm_signals(arm, drift_mask)
+    else:
+        mid_signal = arm.mid_aligned if return_signal is None else return_signal
     rise, fall = arm.initial + arm.rise, arm.initial + arm.fall
     events = reach_events(
         reach,
@@ -373,7 +389,7 @@ def _side_arm_events(
         cfg,
         rise=rise,
         fall=fall,
-        return_signal=arm.mid_aligned,
+        return_signal=mid_signal,
         drift_mask=drift_mask,
     )
     return settled_returns(events, reach, times, stable, cfg, rise=rise, fall=fall)
@@ -419,16 +435,22 @@ def observe_side_punch(
     swap_mask = _swap_label_mask(lm, times, this, opp, wr_dist, both_valid)
     this_drift = _occlusion_drift_mask(times, both_valid, this, opp, near_opp, swap_mask)
     opp_drift = _occlusion_drift_mask(times, both_valid, opp, this, near_this, swap_mask)
-    this_events = _side_arm_events(this, this_drift, times, baseline, stable, cfg)
-    opp_events = _side_arm_events(opp, opp_drift, times, baseline, stable, cfg)
+    masked_reach, masked_mid = _mask_arm_signals(this, this_drift)
+    opp_reach, opp_mid = _mask_arm_signals(opp, opp_drift)
+    this_events = _side_arm_events(
+        this, this_drift, times, baseline, stable, cfg, reach=masked_reach, return_signal=masked_mid
+    )
+    opp_events = _side_arm_events(
+        opp, opp_drift, times, baseline, stable, cfg, reach=opp_reach, return_signal=opp_mid
+    )
     overlap_any = near_opp | near_this | this_drift
     filtered = [
         trim_event_before_peak(
             ev,
             opp_events,
-            this.reach,
+            masked_reach,
             this.initial,
-            this.mid_aligned,
+            masked_mid,
             times,
             cfg,
             rise=rise,
@@ -447,32 +469,7 @@ def observe_side_punch(
             drift=this_drift,
         )
     ]
-    return PunchObservation(this.reach, this.initial, filtered)
-
-
-def observe_punch(
-    relative: np.ndarray,
-    times: np.ndarray,
-    baseline: np.ndarray,
-    cfg,
-    *,
-    facing: float,
-    rise: float,
-    fall: float,
-    stable: list[np.ndarray],
-) -> PunchObservation:
-    """前后手共用前伸识别；阈值与是否按稳定护位结束由调用方明确提供。"""
-    reach = relative[:, 0] * facing
-    if np.isnan(reach[baseline]).all():
-        return PunchObservation(reach, float("nan"), [])
-    initial = float(np.nanmedian(reach[baseline]))
-    events = reach_events(
-        reach, relative[:, 1], times, baseline, cfg, rise=initial + rise, fall=initial + fall
-    )
-    events = settled_returns(
-        events, reach, times, stable, cfg, rise=initial + rise, fall=initial + fall
-    )
-    return PunchObservation(reach, initial, events)
+    return PunchObservation(masked_reach, this.initial, filtered)
 
 
 def preceding_punch(

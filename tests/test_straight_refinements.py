@@ -697,3 +697,73 @@ def test_side_twist_retraction_does_not_swallow_rear_peak_and_boundaries(punch_k
         )
         == 1
     )
+
+
+@pytest.mark.parametrize("punch_kind", ["straight", "hook"])
+def test_side_drift_mask_propagates_to_tail_trim_and_hook_peak(punch_kind: str) -> None:
+    """半回撤期间对侧手短时漂移必须屏蔽为 NaN 并透传至拖尾裁剪与摆拳定峰。"""
+    n, cfg = 90, FeedbackConfig()
+    times = np.arange(n, dtype=float) / 30.0
+    baseline = np.arange(15)
+    f_sh, f_el, f_wr, *_ = sides_for_stance("front", "left")
+    r_sh, r_el, r_wr, *_ = sides_for_stance("rear", "left")
+
+    # 1) 审查反例：前手 25..36 出拳后 35..65 保持半回撤（35 回撤至 0.133、36..65 为 0.147），
+    #    后手 40..70 在帧 55 达峰，前手肘腕于 52..56（0.167s < 0.25s）漂移至后手肘腕。
+    lm_trim = np.repeat(_side_guard_pose("left")[None], n, axis=0)
+    base_s = lm_trim[0].copy()
+    for i in range(25, 35):
+        u = np.sin(np.pi * (i - 25) / 10.0)
+        lm_trim[i, f_el, :2] = (base_s[f_el, 0] + 0.10 * u, 0.30)
+        lm_trim[i, f_wr, :2] = (base_s[f_wr, 0] + 0.20 * u, 0.30)
+    lm_trim[35, f_wr, :2] = (base_s[f_wr, 0] + 0.040, 0.36)  # ext = 0.133（<= hook settle_cap）
+    lm_trim[36:66, f_wr, :2] = (base_s[f_wr, 0] + 0.044, 0.36)  # ext = 0.147（微低半回撤护位）
+    for i in range(40, 71):
+        u = np.sin(np.pi * (i - 40) / 30.0)
+        lm_trim[i, r_el, :2] = (base_s[r_el, 0] + 0.12 * u, 0.28)
+        lm_trim[i, r_wr, :2] = (base_s[r_wr, 0] + 0.24 * u, 0.28)
+    lm_trim[52:57, f_el, :2] = lm_trim[52:57, r_el, :2]
+    lm_trim[52:57, f_wr, :2] = lm_trim[52:57, r_wr, :2]
+    mask = np.ones((n, 33), dtype=bool)
+    torso = chain_torso(lm_trim, mask)
+    observer = observe_straight if punch_kind == "straight" else observe_hook
+    obs_f = observer(
+        lm_trim, mask, times, torso, baseline, [baseline], "front", "left", cfg, "side"
+    )
+    obs_r = observer(lm_trim, mask, times, torso, baseline, [baseline], "rear", "left", cfg, "side")
+    assert len(obs_f.events) == 1 and len(obs_r.events) == 1
+    assert np.isnan(obs_f.reach[52:57]).all()
+    assert obs_f.events[0].end == 35 < obs_r.events[0].peak
+
+    # 2) observe_hook._refine_hook_peak 必须跳过 this_drift 帧，不把微缩假小臂当峰值。
+    if punch_kind == "hook":
+        lm_pk = np.repeat(_side_guard_pose("left")[None], n, axis=0)
+        for i, dx in zip(
+            range(22, 33),
+            (0.041, 0.060, 0.070, 0.080, 0.096, 0.080, 0.070, 0.065, 0.060, 0.058, 0.041),
+            strict=True,
+        ):
+            el_dx = 0.086 if i == 26 else 0.040
+            lm_pk[i, f_el, :2] = (base_s[f_el, 0] + el_dx, 0.30)
+            lm_pk[i, f_wr, :2] = (base_s[f_wr, 0] + dx, 0.30)
+        lm_pk[30:38, r_el, :2] = (base_s[r_el, 0] + 0.12, 0.22)
+        lm_pk[30:38, r_wr, :2] = (base_s[r_wr, 0] + 0.24, 0.22)
+        lm_pk[33:36, f_wr, :2] = lm_pk[33:36, r_wr, :2]
+        lm_pk[33:36, f_el, :2] = lm_pk[33:36, r_wr, :2] - np.array([0.005, 0.0])
+        lm_pk[36, f_wr, :2] = (base_s[f_wr, 0] + 0.041, 0.30)
+        obs_h = observe_hook(
+            lm_pk,
+            mask,
+            times,
+            chain_torso(lm_pk, mask),
+            baseline,
+            [baseline],
+            "front",
+            "left",
+            cfg,
+            "side",
+        )
+        assert len(obs_h.events) == 1
+        assert np.isnan(obs_h.reach[33:36]).all()
+        assert obs_h.events[0].peak not in {33, 34, 35}
+        assert obs_h.events[0].peak == 26
