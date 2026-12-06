@@ -344,12 +344,25 @@ def _commit_feedback_payload(path: Path, payload: dict[str, Any]) -> FeedbackCon
     return result
 
 
-def save_rule_threshold_overrides(overrides: Mapping[str, float]) -> FeedbackConfig:
-    """校验阈值并差量写入 ``feedback_config.json``；保留已有非阈值手工键，无覆盖时清理文件。"""
+def _load_preserved_manual_keys(path: Path, *, ignore_invalid: bool) -> dict[str, Any]:
+    try:
+        existing = _read_raw_feedback_config(path)
+    except ValueError:
+        if not ignore_invalid:
+            raise
+        return {}
+    return {k: v for k, v in existing.items() if k not in _THRESHOLD_KEYS}
+
+
+def save_rule_threshold_overrides(
+    overrides: Mapping[str, float],
+    *,
+    overwrite_invalid: bool = False,
+) -> FeedbackConfig:
+    """校验阈值并差量写入 ``feedback_config.json``；默认遇损坏文件报错，确认后可覆盖修复。"""
     validated = validate_rule_threshold_values(overrides)
     path = feedback_config_path()
-    existing = _read_raw_feedback_config(path)
-    preserved = {k: v for k, v in existing.items() if k not in _THRESHOLD_KEYS}
+    preserved = _load_preserved_manual_keys(path, ignore_invalid=overwrite_invalid)
     diff_overrides = {
         spec.key: float(validated[spec.key])
         for spec in RULE_THRESHOLD_SPECS
@@ -361,12 +374,22 @@ def save_rule_threshold_overrides(overrides: Mapping[str, float]) -> FeedbackCon
             abs_tol=_CLOSE_TOL,
         )
     }
-    return _commit_feedback_payload(path, {**preserved, **diff_overrides})
+    try:
+        return _commit_feedback_payload(path, {**preserved, **diff_overrides})
+    except ValueError:
+        if not overwrite_invalid or not preserved:
+            raise
+        return _commit_feedback_payload(path, diff_overrides)
 
 
-def reset_rule_threshold_overrides() -> FeedbackConfig:
-    """清除全部 48 项可调阈值覆盖并保留其他手工配置键；无剩余键时删除配置文件。"""
+def reset_rule_threshold_overrides(*, force: bool = False) -> FeedbackConfig:
+    """清除全部 48 项可调阈值覆盖；``force=True`` 时在损坏或含非法非阈值键时直接删除文件。"""
     path = feedback_config_path()
-    existing = _read_raw_feedback_config(path)
-    preserved = {k: v for k, v in existing.items() if k not in _THRESHOLD_KEYS}
-    return _commit_feedback_payload(path, preserved)
+    preserved = _load_preserved_manual_keys(path, ignore_invalid=force)
+    try:
+        return _commit_feedback_payload(path, preserved)
+    except ValueError:
+        if not force:
+            raise
+        path.unlink(missing_ok=True)
+        return FeedbackConfig()

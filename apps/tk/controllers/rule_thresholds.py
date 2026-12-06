@@ -7,6 +7,7 @@
 
 from __future__ import annotations
 
+import logging
 import math
 from collections.abc import Mapping
 
@@ -31,6 +32,14 @@ _CROSS_CONSTRAINT_PAIRS: tuple[tuple[str, str], ...] = (
     ("stance_elbow_min", "stance_elbow_max"),
     ("stance_width_min", "stance_width_max"),
 )
+_logger = logging.getLogger(__name__)
+
+
+def _describe_load_error(exc: ValueError | OSError) -> str:
+    detail = str(exc).strip()
+    if isinstance(exc, OSError):
+        return f"读取规则配置文件失败：{detail}" if detail else "读取规则配置文件失败"
+    return detail or "规则配置文件格式或参数无效"
 
 
 def _format_number(value: float, digits: int) -> str:
@@ -84,14 +93,20 @@ class RuleThresholdsController:
     """管理设置弹窗「规则参数」页签的草稿输入、脏状态、校验与差量落盘。"""
 
     def __init__(self, initial_config: FeedbackConfig | None = None) -> None:
+        self._load_error: str = ""
         self._baseline_config: FeedbackConfig = (
-            load_feedback_config() if initial_config is None else initial_config
+            self._load_config_safe() if initial_config is None else initial_config
         )
         self._baseline_values: dict[str, float] = {}
         self._baseline_display: dict[str, float] = {}
         self._baseline_texts: dict[str, str] = {}
         self.draft_texts: dict[str, str] = {}
         self._apply_baseline(self._baseline_config)
+
+    @property
+    def load_error(self) -> str:
+        """最近一次从磁盘加载配置失败的可读中文错误；正常加载时为空串。"""
+        return self._load_error
 
     @property
     def specs(self) -> tuple[ThresholdSpec, ...]:
@@ -145,9 +160,19 @@ class RuleThresholdsController:
         }
         self.draft_texts = dict(self._baseline_texts)
 
+    def _load_config_safe(self) -> FeedbackConfig:
+        try:
+            cfg = load_feedback_config()
+        except (ValueError, OSError) as exc:
+            _logger.warning("加载规则配置文件失败，已按出厂默认值显示：%s", exc, exc_info=True)
+            self._load_error = _describe_load_error(exc)
+            return FeedbackConfig()
+        self._load_error = ""
+        return cfg
+
     def reload(self) -> FeedbackConfig:
-        """从磁盘重新加载最新生效配置并重置基线与草稿。"""
-        cfg = load_feedback_config()
+        """从磁盘重新加载最新生效配置并重置基线与草稿；文件损坏时记录错误并回退默认。"""
+        cfg = self._load_config_safe()
         self._apply_baseline(cfg)
         return cfg
 
@@ -290,18 +315,21 @@ class RuleThresholdsController:
                 errors.append(str(exc))
         return parsed, errors
 
-    def save(self) -> FeedbackConfig:
-        """校验全部 48 项后差量原子写盘，刷新基线并清除脏状态。"""
+    def save(self, *, overwrite_invalid: bool | None = None) -> FeedbackConfig:
+        """校验全部 48 项后差量原子写盘，刷新基线、清除脏状态与加载错误。"""
         parsed, errors = self.parse_and_validate()
         if errors:
             raise ValueError("\n".join(errors))
-        saved = save_rule_threshold_overrides(parsed)
+        allow_overwrite = bool(self._load_error) if overwrite_invalid is None else overwrite_invalid
+        saved = save_rule_threshold_overrides(parsed, overwrite_invalid=allow_overwrite)
+        self._load_error = ""
         self._apply_baseline(saved)
         return saved
 
-    def reset_to_defaults(self) -> FeedbackConfig:
-        """清除全部 48 项阈值覆盖、刷新表单回出厂默认并清除脏状态。"""
-        cfg = reset_rule_threshold_overrides()
+    def reset_to_defaults(self, *, force: bool = False) -> FeedbackConfig:
+        """清除全部 48 项阈值覆盖、刷新表单回出厂默认并清除脏状态与加载错误。"""
+        cfg = reset_rule_threshold_overrides(force=force)
+        self._load_error = ""
         self._apply_baseline(cfg)
         return cfg
 

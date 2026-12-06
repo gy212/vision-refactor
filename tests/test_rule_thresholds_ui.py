@@ -409,3 +409,252 @@ def test_settings_dialog_tabs_and_close_confirm_branches(monkeypatch, headless_t
         assert dlg_io_err.is_open()
         io_tab.discard_changes()
         assert dlg_io_err.request_close() is True
+
+
+@pytest.mark.parametrize(
+    "corrupt_payload",
+    [
+        "{broken json",
+        json.dumps({"stance_elbow_min": "oops"}),
+        json.dumps({"pose_variant": "ultra"}),
+    ],
+    ids=["broken_json", "invalid_threshold", "invalid_non_threshold_key"],
+)
+def test_controller_tolerates_corrupt_config_and_repairs_on_save(corrupt_payload: str):
+    cfg_path = feedback_config_path()
+    cfg_path.write_text(corrupt_payload, encoding="utf-8")
+
+    ctrl = RuleThresholdsController()
+    assert ctrl.load_error
+    assert ctrl.saved_config == FeedbackConfig()
+    assert ctrl.draft_texts["stance_elbow_min"] == "80"
+    assert not ctrl.is_dirty()
+
+    # 存在 load_error 时直接保存：自动覆盖修复并清空 load_error（无修改全默认时清理坏文件）
+    saved_default = ctrl.save()
+    assert saved_default == FeedbackConfig()
+    assert ctrl.load_error == ""
+    assert not cfg_path.exists()
+
+    # 再次写入坏配置后修改并保存：写入合法差量且清空 load_error
+    cfg_path.write_text(corrupt_payload, encoding="utf-8")
+    reloaded = ctrl.reload()
+    assert reloaded == FeedbackConfig()
+    assert ctrl.load_error
+    ctrl.set_draft("stance_elbow_min", "74")
+    saved_custom = ctrl.save()
+    assert saved_custom.stance_elbow_min == pytest.approx(74.0)
+    assert ctrl.load_error == ""
+    assert load_feedback_config().stance_elbow_min == pytest.approx(74.0)
+
+    # reload() 回到健康文件后自动清空 load_error
+    cfg_path.write_text(corrupt_payload, encoding="utf-8")
+    ctrl.reload()
+    assert ctrl.load_error
+    cfg_path.unlink()
+    ctrl.reload()
+    assert ctrl.load_error == ""
+
+
+def test_controller_tolerates_os_error_on_load(monkeypatch):
+    def fail_load():
+        raise OSError("权限不足")
+
+    monkeypatch.setattr("apps.tk.controllers.rule_thresholds.load_feedback_config", fail_load)
+    ctrl = RuleThresholdsController()
+    assert "权限不足" in ctrl.load_error
+    assert ctrl.saved_config == FeedbackConfig()
+    assert ctrl.draft_texts["stance_elbow_min"] == "80"
+
+
+@pytest.mark.parametrize(
+    "corrupt_payload",
+    [
+        "{broken json",
+        json.dumps({"stance_elbow_min": "oops"}),
+        json.dumps({"pose_variant": "ultra"}),
+    ],
+    ids=["broken_json", "invalid_threshold", "invalid_non_threshold_key"],
+)
+def test_settings_dialog_and_tab_recover_from_corrupt_config_on_open(
+    monkeypatch, headless_tk, corrupt_payload: str
+):
+    cfg_path = feedback_config_path()
+    cfg_path.write_text(corrupt_payload, encoding="utf-8")
+
+    with headless_tk.modules(
+        "apps.tk.views.settings_dialog",
+        "apps.tk.views.rule_thresholds_tab",
+        "apps.tk.views.widgets",
+    ) as ((dlg_mod, tab_mod, widgets_mod), tcl_error):
+        base_widget = headless_tk.widget(tcl_error=tcl_error)
+
+        class FakeNotebook(type(base_widget)):
+            def __init__(self, *args: Any, **kwargs: Any) -> None:
+                super().__init__(*args, **kwargs)
+                self.tabs: list[tuple[Any, str]] = []
+                self.selected: Any = None
+
+            def add(self, child: Any, *, text: str = "", **_kw: Any) -> None:
+                self.tabs.append((child, text))
+                if self.selected is None:
+                    self.selected = child
+
+            def select(self, tab_id: Any = None) -> Any:
+                if tab_id is None:
+                    return self.selected
+                self.selected = tab_id
+                return None
+
+        headless_tk.patch_widgets(
+            dlg_mod,
+            tab_mod,
+            widgets_mod,
+            tcl_error=tcl_error,
+            ttk_overrides={"Notebook": FakeNotebook},
+        )
+        dlg = dlg_mod.SettingsDialog(
+            headless_tk.widget(tcl_error=tcl_error),
+            lambda cb: cb(),
+            current_pose="lite",
+            hands_enabled=True,
+        )
+        assert [title for _child, title in dlg.notebook.tabs] == ["模型管理", "规则参数"]
+        assert "姿态模型：lite　手部检测：开启" in dlg.current_model_var.get()
+        dlg.refresh_states()
+
+        tab = dlg.rule_thresholds_tab
+        assert tab.controller.load_error
+        assert "检测到规则配置文件损坏" in tab.load_error_var.get()
+        assert tab.controller.load_error in tab.load_error_var.get()
+        assert tab.entry_vars["stance_elbow_min"].get() == "80"
+
+        # 保存后立即覆盖修复坏文件并自动隐藏告警条
+        tab.set_value("stance_elbow_min", "75")
+        assert tab.save() is True
+        assert tab.controller.load_error == ""
+        assert tab.load_error_var.get() == ""
+        assert load_feedback_config().stance_elbow_min == pytest.approx(75.0)
+        assert dlg.request_close() is True
+
+        # 坏配置下打开后点「一键恢复出厂默认」同样可自救清空坏文件并隐藏告警条
+        cfg_path.write_text(corrupt_payload, encoding="utf-8")
+        dlg_reset = dlg_mod.SettingsDialog(
+            headless_tk.widget(tcl_error=tcl_error),
+            lambda cb: cb(),
+            current_pose="lite",
+            hands_enabled=True,
+        )
+        tab_reset = dlg_reset.rule_thresholds_tab
+        assert tab_reset.controller.load_error
+        assert "检测到规则配置文件损坏" in tab_reset.load_error_var.get()
+        monkeypatch.setattr(tab_mod.messagebox, "askyesno", lambda *_a, **_k: True, raising=False)
+        assert tab_reset.reset_defaults() is True
+        assert tab_reset.controller.load_error == ""
+        assert tab_reset.load_error_var.get() == ""
+        assert not cfg_path.exists()
+        assert tab_reset.entry_vars["stance_elbow_min"].get() == "80"
+        assert dlg_reset.request_close() is True
+
+
+@pytest.mark.parametrize(
+    "corrupt_payload",
+    [
+        "{broken json",
+        json.dumps({"pose_variant": "ultra"}),
+    ],
+    ids=["broken_json", "invalid_non_threshold_key"],
+)
+def test_post_open_corruption_reset_and_save_never_leak_value_error(
+    monkeypatch, headless_tk, corrupt_payload: str
+):
+    cfg_path = feedback_config_path()
+
+    # 1) 控制器层：开窗后磁盘文件被改坏，默认 reset/save 严格抛 ValueError；force=True 成功清理
+    ctrl = RuleThresholdsController()
+    assert ctrl.load_error == ""
+    cfg_path.write_text(corrupt_payload, encoding="utf-8")
+    with pytest.raises(ValueError):
+        ctrl.save()
+    with pytest.raises(ValueError):
+        ctrl.reset_to_defaults()
+    assert cfg_path.read_text(encoding="utf-8") == corrupt_payload
+
+    reset_cfg = ctrl.reset_to_defaults(force=True)
+    assert reset_cfg == FeedbackConfig()
+    assert ctrl.load_error == ""
+    assert not cfg_path.exists()
+
+    # 2) 视图层：reset_defaults() / save() 捕获 ValueError 弹确认框，绝不向 Tk 主循环泄漏异常
+    with headless_tk.modules(
+        "apps.tk.views.settings_dialog",
+        "apps.tk.views.rule_thresholds_tab",
+        "apps.tk.views.widgets",
+    ) as ((dlg_mod, tab_mod, widgets_mod), tcl_error):
+        headless_tk.patch_widgets(dlg_mod, tab_mod, widgets_mod, tcl_error=tcl_error)
+        tab = tab_mod.RuleThresholdsTab(headless_tk.widget(tcl_error=tcl_error))
+        assert tab.load_error_var.get() == ""
+
+        # 开窗后文件被写坏，重置二次确认点“是”后，坏文件确认框点“否”：保持不动、不抛错
+        cfg_path.write_text(corrupt_payload, encoding="utf-8")
+        answers = iter([True, False])
+        prompts: list[tuple[str, str]] = []
+        monkeypatch.setattr(
+            tab_mod.messagebox,
+            "askyesno",
+            lambda t, m, **_k: prompts.append((t, m)) or next(answers),
+            raising=False,
+        )
+        assert tab.reset_defaults() is False
+        assert len(prompts) == 2
+        assert prompts[1][0] == "配置文件损坏"
+        assert cfg_path.read_text(encoding="utf-8") == corrupt_payload
+
+        # 坏文件确认框点“是”：强制清理损坏文件并恢复默认值
+        prompts.clear()
+        monkeypatch.setattr(
+            tab_mod.messagebox,
+            "askyesno",
+            lambda t, m, **_k: prompts.append((t, m)) or True,
+            raising=False,
+        )
+        assert tab.reset_defaults() is True
+        assert len(prompts) == 2
+        assert not cfg_path.exists()
+        assert tab.controller.load_error == ""
+        assert tab.load_error_var.get() == ""
+        assert tab.entry_vars["stance_elbow_min"].get() == "80"
+
+        # 强制清理阶段若仍遇 OSError：弹窗报错且不抛异常
+        cfg_path.write_text(corrupt_payload, encoding="utf-8")
+        real_reset = tab.controller.reset_to_defaults
+
+        def fail_force_reset(*, force: bool = False):
+            if force:
+                raise OSError("文件被占用")
+            return real_reset(force=force)
+
+        monkeypatch.setattr(tab.controller, "reset_to_defaults", fail_force_reset)
+        errors: list[tuple[str, str]] = []
+        monkeypatch.setattr(
+            tab_mod.messagebox,
+            "showerror",
+            lambda t, m, **_k: errors.append((t, m)),
+            raising=False,
+        )
+        assert tab.reset_defaults() is False
+        assert errors and "文件被占用" in errors[-1][1]
+        assert cfg_path.read_text(encoding="utf-8") == corrupt_payload
+
+        # 开窗后文件被写坏时保存：点“否”拒绝覆盖保留现场；点“是”覆盖修复
+        monkeypatch.setattr(tab.controller, "reset_to_defaults", real_reset)
+        tab.set_value("stance_elbow_min", "73")
+        monkeypatch.setattr(tab_mod.messagebox, "askyesno", lambda *_a, **_k: False, raising=False)
+        assert tab.save() is False
+        assert cfg_path.read_text(encoding="utf-8") == corrupt_payload
+
+        monkeypatch.setattr(tab_mod.messagebox, "askyesno", lambda *_a, **_k: True, raising=False)
+        assert tab.save() is True
+        assert load_feedback_config().stance_elbow_min == pytest.approx(73.0)
+        assert tab.controller.load_error == ""
+        assert tab.load_error_var.get() == ""

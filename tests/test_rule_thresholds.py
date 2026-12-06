@@ -576,3 +576,65 @@ def test_stance_torso_frontal_ratio_decoupled_from_step_feet_together():
     )
     torso_chk = next(c for c in res["checks"] if c["id"] == "stance:start::stance_torso")
     assert torso_chk["status"] == "not_observed"
+
+
+def test_corrupt_config_overwrite_invalid_and_force_reset_contracts():
+    cfg_path = feedback_config_path()
+
+    # 1) 损坏 JSON：默认严格抛错不丢文件；overwrite_invalid=True / force=True 可覆盖或清理
+    cfg_path.write_text("{broken json", encoding="utf-8")
+    with pytest.raises(ValueError):
+        save_rule_threshold_overrides({"stance_elbow_min": 75.0})
+    with pytest.raises(ValueError):
+        reset_rule_threshold_overrides()
+    assert cfg_path.read_text(encoding="utf-8") == "{broken json"
+
+    clean_cfg = save_rule_threshold_overrides({}, overwrite_invalid=True)
+    assert clean_cfg == FeedbackConfig()
+    assert not cfg_path.exists()
+
+    cfg_path.write_text("{broken json", encoding="utf-8")
+    repaired_cfg = save_rule_threshold_overrides({"stance_elbow_min": 75.0}, overwrite_invalid=True)
+    assert repaired_cfg.stance_elbow_min == pytest.approx(75.0)
+    assert json.loads(cfg_path.read_text(encoding="utf-8")) == {"stance_elbow_min": 75.0}
+
+    cfg_path.write_text("{broken json", encoding="utf-8")
+    forced_cfg = reset_rule_threshold_overrides(force=True)
+    assert forced_cfg == FeedbackConfig()
+    assert not cfg_path.exists()
+
+    # 2) 非法非阈值键：默认拒写拒删；overwrite_invalid=True / force=True 可放弃损坏内容完成修复
+    bad_manual_text = json.dumps({"sample_fps": 12.0, "pose_variant": "ultra"})
+    cfg_path.write_text(bad_manual_text, encoding="utf-8")
+    with pytest.raises(ValueError):
+        save_rule_threshold_overrides({"stance_elbow_min": 74.0})
+    with pytest.raises(ValueError):
+        reset_rule_threshold_overrides()
+    assert cfg_path.read_text(encoding="utf-8") == bad_manual_text
+
+    saved_clean = save_rule_threshold_overrides({"stance_elbow_min": 74.0}, overwrite_invalid=True)
+    assert saved_clean == FeedbackConfig(stance_elbow_min=74.0)
+    assert json.loads(cfg_path.read_text(encoding="utf-8")) == {"stance_elbow_min": 74.0}
+
+    cfg_path.write_text(json.dumps({"pose_variant": "ultra"}), encoding="utf-8")
+    assert reset_rule_threshold_overrides(force=True) == FeedbackConfig()
+    assert not cfg_path.exists()
+
+    # 3) 仅阈值损坏且含合法手工非阈值键：修复/重置阈值同时保留合法手工键
+    cfg_path.write_text(
+        json.dumps({"sample_fps": 12.0, "stance_elbow_min": "oops"}),
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError):
+        load_feedback_config()
+    saved_with_manual = save_rule_threshold_overrides({"stance_elbow_min": 76.0})
+    assert saved_with_manual.sample_fps == pytest.approx(12.0)
+    assert saved_with_manual.stance_elbow_min == pytest.approx(76.0)
+
+    cfg_path.write_text(
+        json.dumps({"sample_fps": 12.0, "stance_elbow_min": "oops"}),
+        encoding="utf-8",
+    )
+    reset_with_manual = reset_rule_threshold_overrides()
+    assert reset_with_manual == FeedbackConfig(sample_fps=12.0)
+    assert json.loads(cfg_path.read_text(encoding="utf-8")) == {"sample_fps": 12.0}

@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import logging
+from collections.abc import Callable
 from dataclasses import dataclass
 from tkinter import Canvas, StringVar, TclError, messagebox, ttk
 from typing import Any
@@ -58,7 +59,9 @@ class RuleThresholdsTab:
         self.controller = RuleThresholdsController() if controller is None else controller
         self.frame = ttk.Frame(parent, padding=10)
         self._syncing = False
+        self._load_error_visible = False
 
+        self.load_error_var = StringVar(self.frame, value="")
         self.status_var = StringVar(self.frame, value="")
         self.feedback_var = StringVar(self.frame, value="修改参数后请点击「保存」生效")
         self.search_var = StringVar(self.frame, value="")
@@ -84,12 +87,22 @@ class RuleThresholdsTab:
     def _build_header(self) -> None:
         header = ttk.Frame(self.frame)
         header.pack(fill="x", pady=(0, 6))
-        ttk.Label(
+        self.load_error_banner = ttk.Labelframe(header, text="规则配置告警", padding=(10, 6))
+        self.load_error_label = ttk.Label(
+            self.load_error_banner,
+            textvariable=self.load_error_var,
+            foreground="#B91C1C",
+            wraplength=690,
+            anchor="w",
+        )
+        self.load_error_label.pack(fill="x", anchor="w")
+        self._intro_label = ttk.Label(
             header,
             text="仅调节动作标准判定阈值，不影响切段、滤波或权重；保存后立即用于下次练习与新开考试。",
             foreground="#475569",
             wraplength=720,
-        ).pack(anchor="w")
+        )
+        self._intro_label.pack(anchor="w")
         self.status_label = ttk.Label(header, textvariable=self.status_var, foreground="#1E293B")
         self.status_label.pack(anchor="w", pady=(4, 0))
 
@@ -264,12 +277,29 @@ class RuleThresholdsTab:
         row.title_lbl.configure(text=title, foreground=color)
         row.badge_lbl.configure(text=badge, foreground=badge_color)
 
+    def _refresh_load_error_banner(self) -> None:
+        err = self.controller.load_error.strip()
+        if err:
+            self.load_error_var.set(
+                "检测到规则配置文件损坏，当前按默认值显示；"
+                f"点击「保存」或「一键恢复出厂默认」可覆盖修复：{err}"
+            )
+            if not self._load_error_visible:
+                self.load_error_banner.pack(fill="x", pady=(0, 6), before=self._intro_label)
+                self._load_error_visible = True
+        else:
+            self.load_error_var.set("")
+            if self._load_error_visible:
+                self.load_error_banner.pack_forget()
+                self._load_error_visible = False
+
     def _refresh_status(self) -> None:
         self.status_var.set(self.controller.status_text())
         color = "#B45309" if self.controller.is_dirty() else "#1E293B"
         self.status_label.configure(foreground=color)
 
     def _refresh_all_indicators(self) -> None:
+        self._refresh_load_error_banner()
         for key in self._rows:
             self._refresh_row_indicator(key)
         self._refresh_status()
@@ -344,28 +374,78 @@ class RuleThresholdsTab:
         self.sync_from_vars()
         return self.controller.is_dirty()
 
+    def _show_error_box(self, title: str, message: str) -> None:
+        if window_exists(self.frame):
+            messagebox.showerror(title, message, parent=self._parent_window())
+
+    def _confirm_repair_action(
+        self,
+        *,
+        prompt_detail: str,
+        action: Callable[[], object],
+        error_title: str,
+        os_error_prefix: str,
+        value_error_prefix: str,
+    ) -> bool:
+        if not window_exists(self.frame):
+            return False
+        confirmed = messagebox.askyesno("配置文件损坏", prompt_detail, parent=self._parent_window())
+        if not confirmed or not window_exists(self.frame):
+            return False
+        try:
+            action()
+        except OSError as exc:
+            self._show_error_box(error_title, f"{os_error_prefix}{exc}")
+            return False
+        except ValueError as exc:
+            self._show_error_box(error_title, f"{value_error_prefix}{exc}")
+            return False
+        return True
+
+    def _handle_save_value_error(self, exc: ValueError) -> bool:
+        _, form_errors = self.controller.parse_and_validate()
+        if form_errors:
+            lines = [line for line in str(exc).splitlines() if line.strip()]
+            detail = "\n".join(lines[:_MAX_ERROR_LINES])
+            if len(lines) > _MAX_ERROR_LINES:
+                detail += f"\n……另有 {len(lines) - _MAX_ERROR_LINES} 项错误，请逐项核对。"
+            self._show_error_box("规则参数无效", detail)
+            return False
+        return self._confirm_repair_action(
+            prompt_detail=(
+                f"检测到规则配置文件已损坏或含无效设置，无法保留其他手工配置项：\n{exc}\n\n"
+                "是否用当前规则参数覆盖修复该配置文件？"
+            ),
+            action=lambda: self.controller.save(overwrite_invalid=True),
+            error_title="保存失败",
+            os_error_prefix="写入规则参数配置失败，请检查文件读写权限：",
+            value_error_prefix="覆盖修复规则配置文件失败：",
+        )
+
+    def _confirm_force_reset(self, exc: ValueError) -> bool:
+        return self._confirm_repair_action(
+            prompt_detail=(
+                f"检测到规则配置文件已损坏或含无效设置，无法保留其他手工配置项：\n{exc}\n\n"
+                "是否强制清空该配置文件并恢复全部出厂默认值？"
+            ),
+            action=lambda: self.controller.reset_to_defaults(force=True),
+            error_title="恢复默认失败",
+            os_error_prefix="更新规则参数配置失败，请检查文件读写权限：",
+            value_error_prefix="清理损坏规则配置失败：",
+        )
+
     def save(self) -> bool:
-        """校验全部 48 项并差量落盘；校验或写盘失败时弹窗报错并返回 ``False``。"""
+        """校验全部 48 项并差量落盘；校验、文件损坏或写盘失败时弹窗处理并返回是否成功。"""
         if not window_exists(self.frame):
             return False
         self.sync_from_vars()
         try:
             self.controller.save()
         except ValueError as exc:
-            lines = [line for line in str(exc).splitlines() if line.strip()]
-            detail = "\n".join(lines[:_MAX_ERROR_LINES])
-            if len(lines) > _MAX_ERROR_LINES:
-                detail += f"\n……另有 {len(lines) - _MAX_ERROR_LINES} 项错误，请逐项核对。"
-            if window_exists(self.frame):
-                messagebox.showerror("规则参数无效", detail, parent=self._parent_window())
-            return False
+            if not self._handle_save_value_error(exc):
+                return False
         except OSError as exc:
-            if window_exists(self.frame):
-                messagebox.showerror(
-                    "保存失败",
-                    f"写入规则参数配置失败，请检查文件读写权限：{exc}",
-                    parent=self._parent_window(),
-                )
+            self._show_error_box("保存失败", f"写入规则参数配置失败，请检查文件读写权限：{exc}")
             return False
 
         if not window_exists(self.frame):
@@ -390,13 +470,11 @@ class RuleThresholdsTab:
             return False
         try:
             self.controller.reset_to_defaults()
+        except ValueError as exc:
+            if not self._confirm_force_reset(exc):
+                return False
         except OSError as exc:
-            if window_exists(self.frame):
-                messagebox.showerror(
-                    "恢复默认失败",
-                    f"更新规则参数配置失败，请检查文件读写权限：{exc}",
-                    parent=self._parent_window(),
-                )
+            self._show_error_box("恢复默认失败", f"更新规则参数配置失败，请检查文件读写权限：{exc}")
             return False
 
         if not window_exists(self.frame):
