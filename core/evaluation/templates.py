@@ -280,7 +280,7 @@ def _canonicalize_legacy_template_features(
     layout: str,
     normalizer_version: str,
 ) -> np.ndarray:
-    """将无新方向标记的历史 v3 / body_core_v1 模板按正立（-Y 朝上）统一旋正。"""
+    """将无统一躯干正立标记的历史 v3 / body_core_v1 模板按肩髋向量旋正至 ``-Y`` 朝上。"""
     if raw_meta.get(AXIS_ORIENTATION_KEY) == AXIS_ORIENTATION_UPRIGHT:
         return features
     canonical_layout = canonical_feature_layout(layout)

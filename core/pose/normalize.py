@@ -14,9 +14,9 @@ from core.pose.layouts import (
 )
 from core.pose.validity import DEFAULT_VALID_CONF_THR, derive_valid_mask
 
-# 统一正立坐标系约定标记（Issue #99）：肩轴与躯干轴均保持 -Y 朝上（肩在髋上）。
+# 统一躯干正立坐标系约定标记（Issue #99）：统一将躯干向量 sh_c - hip_c 旋至 -Y 朝上，保留肩线相对倾角。
 AXIS_ORIENTATION_KEY: str = "axis_orientation"
-AXIS_ORIENTATION_UPRIGHT: str = "upright_v1"
+AXIS_ORIENTATION_UPRIGHT: str = "torso_upright_v1"
 _ANCHOR_INDICES: tuple[int, int, int, int] = (11, 12, 23, 24)
 
 
@@ -65,31 +65,41 @@ def orient_pose_features_upright(
     *,
     layout: FeatureLayoutSpec | str | None = None,
 ) -> np.ndarray:
-    """将归一化特征中倒置（肩中点 y > 髋中点 y）的帧绕原点旋转 180°（取反）统一为正立（-Y 朝上）。
+    """将归一化特征按肩/髋中点向量 ``sh_c - hip_c`` 绕原点旋正至 ``-Y`` 朝上（躯干竖直）。
 
-    输入 ``(T, J, 2)`` 或 ``(J, 2)``；已正立帧、肩髋 y 相等（如全零补帧）及锚点非有限帧保持不变。
+    输入 ``(T, J, 2)`` 或 ``(J, 2)``；与 ``normalize_pose_xy_v3`` / ``normalize_pose_body_core_v1``
+    共用同一 ``_v3_rotation_transpose`` 旋转定义，可将按旧肩轴旋转（含倒置与斜肩旋转差）的
+    历史模板还原至统一躯干正立坐标系；全零补帧与锚点非有限帧保持不变。
     """
     arr = np.asarray(features)
     if arr.ndim not in (2, 3):
         raise ValueError(f"Unsupported features shape: {arr.shape}")
-    frame_shape = arr.shape if arr.ndim == 2 else arr.shape[1:]
+    is_single = arr.ndim == 2
+    frame_shape = arr.shape if is_single else arr.shape[1:]
     spec = _resolve_layout_spec(frame_shape, layout)
     l_sh, r_sh, l_hip, r_hip = _anchor_joint_indices(spec)
 
-    out = arr.copy()
-    if arr.ndim == 2:
-        sh_y = 0.5 * (float(out[l_sh, 1]) + float(out[r_sh, 1]))
-        hip_y = 0.5 * (float(out[l_hip, 1]) + float(out[r_hip, 1]))
-        if np.isfinite(sh_y) and np.isfinite(hip_y) and sh_y > hip_y:
-            out = -out
-        return out
+    seq = arr[None, :, :].copy() if is_single else arr.copy()
+    if seq.shape[0] == 0:
+        return seq[0] if is_single else seq
 
-    sh_y_arr = 0.5 * (out[:, l_sh, 1].astype(np.float64) + out[:, r_sh, 1].astype(np.float64))
-    hip_y_arr = 0.5 * (out[:, l_hip, 1].astype(np.float64) + out[:, r_hip, 1].astype(np.float64))
-    flipped = np.isfinite(sh_y_arr) & np.isfinite(hip_y_arr) & (sh_y_arr > hip_y_arr)
-    if flipped.any():
-        out[flipped] = -out[flipped]
-    return out
+    with np.errstate(all="ignore"):
+        sh_c = 0.5 * (seq[:, l_sh, :].astype(np.float64) + seq[:, r_sh, :].astype(np.float64))
+        hip_c = 0.5 * (seq[:, l_hip, :].astype(np.float64) + seq[:, r_hip, :].astype(np.float64))
+        torso_f64 = np.linalg.norm(sh_c - hip_c, axis=1).astype(np.float64)
+        torso_fin = np.isfinite(torso_f64)
+        need = torso_fin & (torso_f64 >= 1e-6)
+        if need.any():
+            rot_t = _v3_rotation_transpose(
+                sh_c[need], hip_c[need], torso_f64[need], torso_fin[need]
+            )
+            if np.issubdtype(seq.dtype, np.floating):
+                rot_t = rot_t.astype(seq.dtype, copy=False)
+                seq[need] = np.matmul(seq[need], rot_t)
+            else:
+                seq = seq.astype(np.float32, copy=False)
+                seq[need] = np.matmul(seq[need], rot_t)
+    return seq[0] if is_single else seq
 
 
 def mirror_pose_features(
@@ -273,7 +283,7 @@ def normalize_pose_xy_v3(
     *,
     valid_conf_thr: float = DEFAULT_VALID_CONF_THR,
 ) -> np.ndarray | None:
-    """v3 单帧姿态归一化（躯干主尺度 + 前/侧自适应正立旋转 + 锚点有效性校验），输出 ``(22, 2)``。"""
+    """v3 单帧姿态归一化（躯干主尺度 + 统一躯干正立对齐 ``-Y`` + 锚点有效性校验），输出 ``(22, 2)``。"""
     out, _j_valid = normalize_pose_xy_v3_with_mask(pose_landmarks, valid_conf_thr=valid_conf_thr)
     return out
 
@@ -295,46 +305,25 @@ def normalize_pose_xy_v3_with_mask(
 
 
 def _v3_rotation_transpose(
-    ls: np.ndarray,
-    rs: np.ndarray,
     sh_c: np.ndarray,
     hip_c: np.ndarray,
-    sh_w_f64: np.ndarray,
     torso_f64: np.ndarray,
     torso_fin: np.ndarray,
 ) -> np.ndarray:
-    """按 v3 前/侧自适应策略计算每帧转置旋转矩阵 ``(M, 2, 2) float32``（与单帧 ``R.T`` 逐位一致）。
+    """按统一躯干正立策略计算每帧转置旋转矩阵 ``(M, 2, 2) float32``（与单帧 ``R.T`` 逐位一致）。
 
-    两种参考轴统一保持正立（``-Y`` 朝上，肩在髋上）：
-    - 侧视（``width_ratio < 0.35``）：将躯干向量 ``sh_c - hip_c`` 旋至 ``-Y``（``-pi/2``）；
-    - 正/斜视（``width_ratio >= 0.35``）：将无向肩线 ``±(ls - rs)`` 旋至 ``+X``（``0``），
-      选取满足 ``u × (sh_c - hip_c) < 0`` 的有向肩向量，使旋转后躯干落入 ``-Y`` 上半平面；
-      当叉积为 0 或非有限（躯干退化/共线）时取 ``u_x >= 0`` 分支以最小旋转保持正立。
+    统一将躯干向量 ``sh_c - hip_c`` 旋至 ``-Y``（``-pi/2``，肩在髋正上方），
+    保留肩线相对倾角并消除宽长比跨阈值切轴导致的跳变；仅当躯干非有限或过短
+    （``< 1e-6``）时回退单位矩阵不旋转。
     """
-    width_ratio = np.where(torso_fin, sh_w_f64 / (torso_f64 + 1e-6), 0.0)
-    use_shoulders = width_ratio >= 0.35
-
-    sh_v = ls - rs
     torso_v = sh_c - hip_c
-    sh_x = sh_v[:, 0].astype(np.float64)
-    sh_y = sh_v[:, 1].astype(np.float64)
-    torso_x = torso_v[:, 0].astype(np.float64)
-    torso_y = torso_v[:, 1].astype(np.float64)
-    cross = sh_x * torso_y - sh_y * torso_x
-    flip_sh = np.where(np.isfinite(cross) & (cross != 0.0), cross > 0.0, sh_x < 0.0)
-    sh_aligned = np.where(flip_sh[:, None], rs - ls, sh_v)
-
-    v = np.where(use_shoulders[:, None], sh_aligned, torso_v)
-    target = np.where(use_shoulders, 0.0, -float(np.pi) / 2.0)
-
-    v_norm_f64 = np.linalg.norm(v, axis=1).astype(np.float64)
-    no_rot = (~np.isfinite(v_norm_f64)) | (v_norm_f64 < 1e-6)
-    ang = np.arctan2(v[:, 1].astype(np.float64), v[:, 0].astype(np.float64))
-    rot = target - ang
+    no_rot = (~torso_fin) | (torso_f64 < 1e-6)
+    ang = np.arctan2(torso_v[:, 1].astype(np.float64), torso_v[:, 0].astype(np.float64))
+    rot = (-float(np.pi) / 2.0) - ang
     ca = np.where(no_rot, 1.0, np.cos(rot)).astype(np.float32)
     sa = np.where(no_rot, 0.0, np.sin(rot)).astype(np.float32)
 
-    rot_t = np.empty((ls.shape[0], 2, 2), dtype=np.float32)
+    rot_t = np.empty((sh_c.shape[0], 2, 2), dtype=np.float32)
     rot_t[:, 0, 0] = ca
     rot_t[:, 0, 1] = sa
     rot_t[:, 1, 0] = -sa
@@ -427,11 +416,8 @@ def _normalize_v3_selected_batch(
         cand, pts = cand[s_keep], pts[s_keep]
         sub_j_valid = j_valid_keep[s_keep]
         rot_t = _v3_rotation_transpose(
-            ls[s_keep],
-            rs[s_keep],
             sh_c[s_keep],
             hip_c[s_keep],
-            sh_w_f64[s_keep],
             torso_f64[s_keep],
             torso_fin[s_keep],
         )
@@ -519,7 +505,7 @@ def normalize_pose_body_core_v1(
     valid_mask: np.ndarray | None = None,
     valid_conf_thr: float = DEFAULT_VALID_CONF_THR,
 ) -> np.ndarray | None:
-    """``body_core_v1`` 共享 normalizer（12 点核心布局），与 v3 复用同一归一化与锚点校验核。"""
+    """``body_core_v1`` 共享 normalizer（12 点核心布局），与 v3 复用同一躯干正立归一化与锚点校验核。"""
     with np.errstate(all="ignore"):
         pts = _single_frame_landmark_array(pose_landmarks)
     if pts is None:
