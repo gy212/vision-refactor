@@ -115,6 +115,8 @@ from core.evaluation.scoring.exam_deductions import (
     apply_review_override,
     fuse_exam_view_checks,
     recalculate_exam_scores,
+    summarize_exam_action_scores,
+    unit_score_to_percent,
 )
 from core.evaluation.scoring.exam_pool import (
     ExamPoolResult,
@@ -334,9 +336,11 @@ __all__ = [
     "split_view_suffix",
     "subsequence_dtw",
     "subsequence_dtw_with_path",
+    "summarize_exam_action_scores",
     "template_features",
     "threshold_groups",
     "threshold_spec",
+    "unit_score_to_percent",
     "usable_template",
     "valid_mask_from_raw",
     "validate_exam_scoring_config",

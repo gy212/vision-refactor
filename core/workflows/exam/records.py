@@ -14,6 +14,7 @@ from core.evaluation import (
     ActionTemplateBinding,
     ExamScoringConfig,
     exam_config as eval_exam_config,
+    unit_score_to_percent,
 )
 from core.foundation.atomic_io import JsonUtf8Chunks, atomic_write_json
 from core.foundation.jsonable import to_jsonable
@@ -27,8 +28,8 @@ from core.workflows.exam.boundary import (
     require_nonneg_float,
     require_str_seq,
     safe_seq,
-    sanitize_exam_scoring_containers,
 )
+from core.workflows.exam.scoring_integrity import sanitize_exam_scoring_containers
 
 EXAM_SESSION_FILENAME = "exam_session.json"
 EXAM_SESSION_SCHEMA_VERSION = 1
@@ -368,12 +369,20 @@ def row_from_dict(raw: Mapping[str, Any], *, warnings: list[str] | None = None) 
     row_label = f"成绩行 {candidate.student_id}"
     if raw_scoring is not None and not isinstance(raw_scoring, Mapping):
         field_warnings.append(f"{row_label} exam_scoring 字段格式无效，已忽略")
+    raw_comb = raw.get("combined_score")
+    if raw_comb is None:
+        raw_comb = es.get("combined_score")
+    raw_pct = raw.get("combined_percent")
+    if raw_pct is None:
+        raw_pct = es.get("combined_percent")
     combined_score, combined_percent = parse_exam_score_pair(
-        raw.get("combined_score", es.get("combined_score")),
-        raw.get("combined_percent", es.get("combined_percent")),
+        raw_comb,
+        raw_pct,
         label=row_label,
         warnings=field_warnings,
     )
+    if combined_percent is None and combined_score is not None:
+        combined_percent = unit_score_to_percent(combined_score)
     if exam_scoring is not None:
         sanitize_exam_scoring_containers(
             exam_scoring,
@@ -445,6 +454,15 @@ def derive_roster_from_rows(rows: Sequence[ExamResultRow]) -> list[ExamCandidate
 def select_latest_attempt_row(rows: Sequence[ExamResultRow]) -> ExamResultRow:
     """按尝试次数最大者择优，并列时稳定取最后一行。"""
     return max(reversed(rows), key=lambda r: r.attempt_index)
+
+
+def resolve_row_combined_percent(row: ExamResultRow) -> int | None:
+    """返回考生行百分制综合分；缺 ``combined_percent`` 但有有效 ``combined_score`` 时按统一取整规则补齐。"""
+    if row.combined_percent is not None:
+        return int(row.combined_percent)
+    if row.combined_score is not None:
+        return unit_score_to_percent(row.combined_score)
+    return None
 
 
 def is_scored_completed_row(row: ExamResultRow) -> bool:

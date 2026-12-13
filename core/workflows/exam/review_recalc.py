@@ -1,23 +1,22 @@
 # -*- coding: utf-8 -*-
-"""考试复核改判重算与明细完整性保护：手动复核与历史回填共用的受损明细识别和保分重算。"""
+"""考试复核改判重算：手动复核与历史回填共用的受损保分重算与复核目标校验。"""
 
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 from copy import deepcopy
-import re
-from typing import Any
+from typing import Any, TypeVar
 
-from core.evaluation import ACTIONS, recalculate_exam_scores
+from core.evaluation import ACTIONS, recalculate_exam_scores, summarize_exam_action_scores
 from core.workflows.exam.boundary import (
     parse_finite_float,
     parse_finite_int,
     parse_unit_score,
     safe_seq,
 )
-from core.workflows.exam.records import ExamResultRow
+from core.workflows.exam.scoring_integrity import inspect_exam_scoring_integrity
 
-_ACTION_CHECKS_FIELD_RE = re.compile(r"^exam_scoring\.actions\[(\d+)\]\.checks(?:\[\d+\])?$")
+_RowT = TypeVar("_RowT", bound=Any)
 _PRESERVED_EXTRA_KEYS = (
     "capture",
     "diagnostics",
@@ -31,68 +30,9 @@ _PRESERVED_EXTRA_KEYS = (
 )
 
 
-def _is_valid_seq(value: Any) -> bool:
-    return isinstance(value, Sequence) and not isinstance(value, (str, bytes, bytearray, Mapping))
-
-
-def _append_unique(items: list[str], value: str) -> None:
+def _add_unique(items: list[str], value: str) -> None:
     if value and value not in items:
         items.append(value)
-
-
-def inspect_exam_scoring_integrity(
-    scoring: Mapping[str, Any],
-) -> tuple[list[str], dict[int, list[str]]]:
-    """检查 ``exam_scoring`` 持久化损坏标记与实时容器结构，区分顶层与单动作损坏字段。"""
-    top_corrupted: list[str] = []
-    action_corrupted: dict[int, list[str]] = {}
-
-    raw_actions = scoring.get("actions")
-    actions_list: list[Any] | None = None
-    if raw_actions is not None:
-        if not _is_valid_seq(raw_actions):
-            _append_unique(top_corrupted, "exam_scoring.actions")
-        else:
-            actions_list = list(raw_actions)
-
-    for raw_field in safe_seq(scoring.get("corrupted_detail_fields")):
-        field_path = str(raw_field or "").strip()
-        if not field_path:
-            continue
-        match = _ACTION_CHECKS_FIELD_RE.match(field_path)
-        if match is not None and actions_list is not None:
-            idx = int(match.group(1))
-            if 0 <= idx < len(actions_list):
-                _append_unique(action_corrupted.setdefault(idx, []), field_path)
-                continue
-        _append_unique(top_corrupted, field_path)
-
-    if actions_list is None:
-        return top_corrupted, action_corrupted
-
-    for idx, act in enumerate(actions_list):
-        if not isinstance(act, Mapping):
-            _append_unique(top_corrupted, f"exam_scoring.actions[{idx}]")
-            continue
-        persisted = [str(f or "").strip() for f in safe_seq(act.get("corrupted_fields")) if f]
-        if act.get("checks_corrupted") and not persisted:
-            persisted = [f"exam_scoring.actions[{idx}].checks"]
-        for fp in persisted:
-            _append_unique(action_corrupted.setdefault(idx, []), fp)
-        raw_checks = act.get("checks")
-        if raw_checks is not None:
-            if not _is_valid_seq(raw_checks):
-                _append_unique(
-                    action_corrupted.setdefault(idx, []), f"exam_scoring.actions[{idx}].checks"
-                )
-            else:
-                for c_idx, chk in enumerate(raw_checks):
-                    if not isinstance(chk, Mapping) or not str(chk.get("check_id") or "").strip():
-                        _append_unique(
-                            action_corrupted.setdefault(idx, []),
-                            f"exam_scoring.actions[{idx}].checks[{c_idx}]",
-                        )
-    return top_corrupted, action_corrupted
 
 
 def _effective_sim_weight(scoring_mode: str, sim_weight: float, rule_weight: float) -> float:
@@ -154,7 +94,12 @@ def recalculate_exam_scoring_checked(
     stance: str,
 ) -> dict[str, Any]:
     """带明细完整性保护的重算入口：保留未复核受损动作的原始有效分，缺可靠依据时拒改。"""
-    top_corrupted, action_corrupted = inspect_exam_scoring_integrity(old_scoring)
+    top_corrupted, action_corrupted = inspect_exam_scoring_integrity(
+        old_scoring,
+        scoring_mode=scoring_mode,
+        similarity_weight=similarity_weight,
+        rule_weight=rule_weight,
+    )
     if top_corrupted:
         fields = "、".join(top_corrupted)
         raise ValueError(f"评分明细字段损坏（{fields}），缺少可靠重算依据，已拒绝覆盖成绩")
@@ -179,7 +124,7 @@ def recalculate_exam_scoring_checked(
         act_id = str(act.get("action") or "")
         field_text = "、".join(fields)
         for fp in fields:
-            _append_unique(all_corrupted_fields, fp)
+            _add_unique(all_corrupted_fields, fp)
         if act_id in target_actions:
             raise ValueError(
                 f"动作 {act_id!r} 的评分明细字段损坏（{field_text}），缺少可靠重算依据，已拒绝覆盖成绩"
@@ -191,6 +136,8 @@ def recalculate_exam_scoring_checked(
             raise ValueError(
                 f"动作 {act_id!r} 的评分明细字段损坏（{field_text}）且缺少原始有效分值，已拒绝覆盖成绩"
             )
+        preserved["checks_corrupted"] = True
+        preserved["corrupted_fields"] = list(fields)
         preserved_by_idx[idx] = preserved
 
     intact_indices = [i for i in range(len(actions)) if i not in preserved_by_idx]
@@ -213,37 +160,29 @@ def recalculate_exam_scoring_checked(
         preserved_by_idx[i] if i in preserved_by_idx else recalc_by_idx[i]
         for i in range(len(actions))
     ]
-    combined_score = float(sum(a["final_score"] for a in final_actions) / len(final_actions))
-    combined_percent = max(0, min(100, int(round(combined_score * 100.0))))
-    sim_vals = [a["similarity_score"] for a in final_actions if a["similarity_score"] is not None]
-    rule_vals = [a["rule_score"] for a in final_actions if a["rule_score"] is not None]
     out = dict(recalc_intact)
-    out.update(
-        {
-            "similarity_score": float(sum(sim_vals) / len(sim_vals)) if sim_vals else None,
-            "rule_score": float(sum(rule_vals) / len(rule_vals)) if rule_vals else None,
-            "combined_score": combined_score,
-            "combined_percent": combined_percent,
-            "violation_count": sum(a["violation_count"] for a in final_actions),
-            "pass_count": sum(a["pass_count"] for a in final_actions),
-            "unable_count": sum(a["unable_count"] for a in final_actions),
-            "needs_review_count": sum(a["needs_review_count"] for a in final_actions),
-            "total_deduction_points": float(
-                sum(a["total_deduction_points"] for a in final_actions)
-            ),
-            "actions": final_actions,
-            "corrupted_detail_fields": all_corrupted_fields,
-        }
-    )
+    out.update(summarize_exam_action_scores(final_actions))
+    out["corrupted_detail_fields"] = all_corrupted_fields
     return out
 
 
 def _validate_review_override_target(
-    old_scoring: Any, action: str, check_id: str
+    old_scoring: Any,
+    action: str,
+    check_id: str,
+    *,
+    scoring_mode: str | None = None,
+    similarity_weight: float | None = None,
+    rule_weight: float | None = None,
 ) -> Mapping[str, Any]:
     if not isinstance(old_scoring, Mapping):
         raise ValueError("该考生行尚无考试规则评分明细，无法复核改判")
-    top_corrupted, action_corrupted = inspect_exam_scoring_integrity(old_scoring)
+    top_corrupted, action_corrupted = inspect_exam_scoring_integrity(
+        old_scoring,
+        scoring_mode=scoring_mode,
+        similarity_weight=similarity_weight,
+        rule_weight=rule_weight,
+    )
     if top_corrupted:
         fields = "、".join(top_corrupted)
         raise ValueError(f"评分明细字段损坏（{fields}），缺少可靠重算依据，已拒绝覆盖成绩")
@@ -269,10 +208,10 @@ def _validate_review_override_target(
 
 
 def _write_back_reviewed_row(
-    row: ExamResultRow,
+    row: _RowT,
     reviews_copy: dict[str, dict[str, dict[str, Any]]],
     updated_scoring: dict[str, Any],
-) -> ExamResultRow:
+) -> _RowT:
     use_id_keys = any(
         str(act.get("action") or "") in row.action_scores
         and str(act.get("action_label") or "") not in row.action_scores
@@ -301,16 +240,35 @@ def _write_back_reviewed_row(
 
 
 def apply_row_review_override(
-    row: ExamResultRow,
+    row: _RowT,
     action: str,
     check_id: str,
     verdict: str | None,
     note: str = "",
     *,
     exam_config: Mapping[str, Any] | None = None,
-) -> ExamResultRow:
+) -> _RowT:
     """应用或撤销考官复核改判，经完整性校验后调用 ``recalculate_exam_scores``（SSOT）回写行字段。"""
-    old_scoring = _validate_review_override_target(row.exam_scoring, action, check_id)
+    cfg = exam_config or {}
+    raw_scoring = row.exam_scoring if isinstance(row.exam_scoring, Mapping) else {}
+
+    def _cfg_num(key: str, default: float) -> float:
+        val = parse_finite_float(raw_scoring.get(key))
+        if val is None:
+            val = parse_finite_float(cfg.get(key))
+        return default if val is None else val
+
+    scoring_mode = str(raw_scoring.get("scoring_mode") or cfg.get("scoring_mode") or "hybrid")
+    sim_w = _cfg_num("similarity_weight", 0.4)
+    rule_w = _cfg_num("rule_weight", 0.6)
+    old_scoring = _validate_review_override_target(
+        row.exam_scoring,
+        action,
+        check_id,
+        scoring_mode=scoring_mode,
+        similarity_weight=sim_w,
+        rule_weight=rule_w,
+    )
 
     reviews_copy = deepcopy(row.reviews)
     recalc_reviews = deepcopy(row.reviews)
@@ -325,14 +283,6 @@ def apply_row_review_override(
         reviews_copy.setdefault(action, {})[check_id] = entry
         recalc_reviews.setdefault(action, {})[check_id] = dict(entry)
 
-    cfg = exam_config or {}
-
-    def _cfg_num(key: str, default: float) -> float:
-        val = parse_finite_float(old_scoring.get(key))
-        if val is None:
-            val = parse_finite_float(cfg.get(key))
-        return default if val is None else val
-
     rule_deductions = (
         old_scoring["rule_deductions"]
         if "rule_deductions" in old_scoring and old_scoring["rule_deductions"] is not None
@@ -342,9 +292,9 @@ def apply_row_review_override(
         old_scoring,
         reviews=recalc_reviews,
         target_actions={action},
-        scoring_mode=str(old_scoring.get("scoring_mode") or cfg.get("scoring_mode") or "hybrid"),
-        similarity_weight=_cfg_num("similarity_weight", 0.4),
-        rule_weight=_cfg_num("rule_weight", 0.6),
+        scoring_mode=scoring_mode,
+        similarity_weight=sim_w,
+        rule_weight=rule_w,
         default_deduction=_cfg_num("default_deduction", 5.0),
         rule_deductions=rule_deductions,
         stance=str(old_scoring.get("stance") or cfg.get("stance") or "left"),
@@ -355,41 +305,79 @@ def apply_row_review_override(
     return _write_back_reviewed_row(row, reviews_copy, updated_scoring)
 
 
+def _missing_review_targets(
+    actions: Sequence[Any], reviews: Mapping[str, Mapping[str, Any]]
+) -> list[str]:
+    missing: list[str] = []
+    for act_id, check_map in reviews.items():
+        if not isinstance(check_map, Mapping):
+            continue
+        matched = [
+            act
+            for act in actions
+            if isinstance(act, Mapping) and str(act.get("action") or "") == str(act_id)
+        ]
+        for cid in check_map:
+            if not any(
+                isinstance(chk, Mapping) and str(chk.get("check_id") or "") == str(cid)
+                for act in matched
+                for chk in safe_seq(act.get("checks"))
+            ):
+                _add_unique(missing, f"{act_id}.{cid}")
+    return missing
+
+
 def reapply_saved_row_reviews(
-    row: ExamResultRow,
+    row: Any,
     scoring_dict: dict[str, Any],
     *,
     label: str = "",
     warnings: list[str] | None = None,
-) -> dict[str, Any]:
-    """历史回填时应用已保存复核；遇不可靠明细损坏时拒绝覆盖分值并记录精确字段告警。"""
+) -> tuple[dict[str, Any], bool]:
+    """历史回填时应用已保存复核；返回 ``(scoring_dict, applied_ok)``，失败时记录精确告警。"""
     if not row.reviews:
-        return scoring_dict
-    top_corrupted, _ = inspect_exam_scoring_integrity(scoring_dict)
-    if not top_corrupted and not safe_seq(scoring_dict.get("actions")):
-        return scoring_dict
+        return scoring_dict, True
     sim_w = parse_finite_float(scoring_dict.get("similarity_weight"), min_val=0.0)
     rule_w = parse_finite_float(scoring_dict.get("rule_weight"), min_val=0.0)
     def_ded = parse_finite_float(scoring_dict.get("default_deduction"), min_val=0.0, max_val=100.0)
+    scoring_mode = str(scoring_dict.get("scoring_mode") or "hybrid")
+    resolved_sim_w = 0.4 if sim_w is None else sim_w
+    resolved_rule_w = 0.6 if rule_w is None else rule_w
     try:
+        top_corrupted, _ = inspect_exam_scoring_integrity(
+            scoring_dict,
+            scoring_mode=scoring_mode,
+            similarity_weight=resolved_sim_w,
+            rule_weight=resolved_rule_w,
+        )
+        if not top_corrupted and not safe_seq(scoring_dict.get("actions")):
+            raise ValueError(
+                "评分明细字段缺失（exam_scoring.actions），无法应用已保存复核，已拒绝覆盖成绩"
+            )
         updated = recalculate_exam_scoring_checked(
             scoring_dict,
             reviews=row.reviews,
             target_actions={str(k) for k in row.reviews},
-            scoring_mode=str(scoring_dict.get("scoring_mode") or "hybrid"),
-            similarity_weight=0.4 if sim_w is None else sim_w,
-            rule_weight=0.6 if rule_w is None else rule_w,
+            scoring_mode=scoring_mode,
+            similarity_weight=resolved_sim_w,
+            rule_weight=resolved_rule_w,
             default_deduction=5.0 if def_ded is None else def_ded,
             rule_deductions=scoring_dict.get("rule_deductions"),
             stance=str(scoring_dict.get("stance") or "left"),
         )
-    except ValueError as exc:
+        missing_targets = _missing_review_targets(updated.get("actions") or (), row.reviews)
+        if missing_targets:
+            target_text = "、".join(missing_targets)
+            raise ValueError(
+                f"评分明细缺少已复核检查项（{target_text}），缺少可靠重算依据，已拒绝覆盖成绩"
+            )
+    except (ValueError, TypeError) as exc:
         msg = f"{label} {exc}".strip()
         if warnings is not None:
-            _append_unique(warnings, msg)
-        _append_unique(row.warnings, msg)
-        return scoring_dict
+            _add_unique(warnings, msg)
+        _add_unique(row.warnings, msg)
+        return scoring_dict, False
     for key, val in scoring_dict.items():
         if key not in updated:
             updated[key] = deepcopy(val)
-    return updated
+    return updated, True

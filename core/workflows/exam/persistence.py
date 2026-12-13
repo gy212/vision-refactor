@@ -11,7 +11,7 @@ import logging
 from pathlib import Path
 from typing import Any
 
-from core.evaluation import ACTIONS, ExamScoringConfig
+from core.evaluation import ACTIONS, ExamScoringConfig, unit_score_to_percent
 from core.media.segment_layout import SegmentLayout
 from core.workflows.exam.boundary import (
     extract_action_scores,
@@ -23,7 +23,6 @@ from core.workflows.exam.boundary import (
     relocate_exam_video_path,
     safe_seq,
     safe_seq_checked,
-    sanitize_exam_scoring_containers,
     sanitize_session_config,
 )
 from core.workflows.exam.records import (
@@ -34,10 +33,12 @@ from core.workflows.exam.records import (
     derive_roster_from_rows,
     exam_config_from_dict,
     exam_config_to_dict,
+    is_scored_completed_row,
     row_from_dict,
     write_session_snapshot,
 )
 from core.workflows.exam.review_recalc import reapply_saved_row_reviews
+from core.workflows.exam.scoring_integrity import sanitize_exam_scoring_containers
 from core.workflows.exam.scorebook import ExamScorebook
 from core.workflows.exam.snapshot_cache import build_session_snapshot
 from core.workflows.exam.xlsx_recovery import recover_rows_from_xlsx
@@ -156,7 +157,7 @@ def _apply_completed_result_json(
         raw_scoring_copy = deepcopy(dict(raw_es))
         bf_warnings: list[str] = []
         sanitize_exam_scoring_containers(raw_scoring_copy, label=tag, warnings=bf_warnings)
-        scoring_dict = reapply_saved_row_reviews(
+        scoring_dict, reviews_applied = reapply_saved_row_reviews(
             row, raw_scoring_copy, label=tag, warnings=bf_warnings
         )
         for msg in bf_warnings:
@@ -164,6 +165,8 @@ def _apply_completed_result_json(
                 warnings.append(msg)
             if msg not in row.warnings:
                 row.warnings.append(msg)
+        if not reviews_applied and is_scored_completed_row(row):
+            return
         comb, pct = parse_exam_score_pair(
             scoring_dict.get("combined_score"),
             scoring_dict.get("combined_percent"),
@@ -175,7 +178,7 @@ def _apply_completed_result_json(
                 warnings.append(f"{tag} 缺少有效的综合成绩，已拒绝改写为 completed")
             return
         comb = float(pct) / 100.0 if comb is None and pct is not None else comb
-        pct = int(round(comb * 100.0)) if pct is None and comb is not None else pct
+        pct = unit_score_to_percent(comb) if pct is None and comb is not None else pct
         scoring_dict["combined_score"] = comb
         scoring_dict["combined_percent"] = pct
         row.exam_scoring = scoring_dict
@@ -192,16 +195,21 @@ def _apply_completed_result_json(
             scoring_dict.get("actions"), action_labels=ACTIONS, score_key="final_score"
         )
     else:
-        comb, pct = parse_exam_score_pair(
-            result.get("combined_score"),
-            result.get("combined_percent"),
-            label=tag,
-            warnings=warnings,
-        )
+        if row.reviews and is_scored_completed_row(row):
+            msg = f"{tag} 缺少 exam_scoring 明细，无法应用已保存复核，已保留原成绩"
+            if warnings is not None and msg not in warnings:
+                warnings.append(msg)
+            if msg not in row.warnings:
+                row.warnings.append(msg)
+            return
+        raw_comb, raw_pct = result.get("combined_score"), result.get("combined_percent")
+        comb, pct = parse_exam_score_pair(raw_comb, raw_pct, label=tag, warnings=warnings)
         if comb is None and pct is None:
             if warnings is not None:
                 warnings.append(f"{tag} 缺少有效的综合成绩，已拒绝改写为 completed")
             return
+        if pct is None and comb is not None and raw_pct is None:
+            pct = unit_score_to_percent(comb)
         if pct is not None:
             row.combined_percent = pct
         if comb is not None:

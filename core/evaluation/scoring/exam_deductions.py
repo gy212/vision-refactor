@@ -465,6 +465,39 @@ def _recalculate_action(
     return out
 
 
+def unit_score_to_percent(score: float) -> int:
+    """将 ``[0.0, 1.0]`` 单位制综合分按统一取整规则换算为 ``[0, 100]`` 百分制整数分。"""
+    return max(0, min(100, int(round(float(score) * 100.0))))
+
+
+def summarize_exam_action_scores(actions: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
+    """汇总动作评分列表为统一综合分、百分制分、相似度/规则均分与扣分统计（SSOT）。"""
+    action_list = [a if isinstance(a, dict) else dict(a) for a in actions]
+    if action_list:
+        combined_score = float(sum(float(a["final_score"]) for a in action_list) / len(action_list))
+    else:
+        combined_score = 0.0
+    combined_percent = unit_score_to_percent(combined_score)
+    sim_vals = [
+        float(a["similarity_score"]) for a in action_list if a["similarity_score"] is not None
+    ]
+    rule_vals = [float(a["rule_score"]) for a in action_list if a["rule_score"] is not None]
+    return {
+        "similarity_score": float(sum(sim_vals) / len(sim_vals)) if sim_vals else None,
+        "rule_score": float(sum(rule_vals) / len(rule_vals)) if rule_vals else None,
+        "combined_score": combined_score,
+        "combined_percent": combined_percent,
+        "violation_count": sum(int(a["violation_count"]) for a in action_list),
+        "pass_count": sum(int(a["pass_count"]) for a in action_list),
+        "unable_count": sum(int(a["unable_count"]) for a in action_list),
+        "needs_review_count": sum(int(a["needs_review_count"]) for a in action_list),
+        "total_deduction_points": float(
+            sum(float(a["total_deduction_points"]) for a in action_list)
+        ),
+        "actions": action_list,
+    }
+
+
 def recalculate_exam_scores(
     action_results: Sequence[Mapping[str, Any]],
     *,
@@ -503,13 +536,6 @@ def recalculate_exam_scores(
         )
         for act_res in action_results
     ]
-    if recalc_actions:
-        combined_score = float(sum(a["final_score"] for a in recalc_actions) / len(recalc_actions))
-    else:
-        combined_score = 0.0
-    combined_percent = max(0, min(100, int(round(combined_score * 100.0))))
-    sim_vals = [a["similarity_score"] for a in recalc_actions if a["similarity_score"] is not None]
-    rule_vals = [a["rule_score"] for a in recalc_actions if a["rule_score"] is not None]
     return {
         "scoring_mode": scoring_mode,
         "stance": resolved_stance,
@@ -519,14 +545,5 @@ def recalculate_exam_scores(
         "effective_rule_weight": norm_rule_w,
         "default_deduction": default_ded,
         "rule_deductions": deduction_map,
-        "similarity_score": float(sum(sim_vals) / len(sim_vals)) if sim_vals else None,
-        "rule_score": float(sum(rule_vals) / len(rule_vals)) if rule_vals else None,
-        "combined_score": combined_score,
-        "combined_percent": combined_percent,
-        "violation_count": sum(a["violation_count"] for a in recalc_actions),
-        "pass_count": sum(a["pass_count"] for a in recalc_actions),
-        "unable_count": sum(a["unable_count"] for a in recalc_actions),
-        "needs_review_count": sum(a["needs_review_count"] for a in recalc_actions),
-        "total_deduction_points": float(sum(a["total_deduction_points"] for a in recalc_actions)),
-        "actions": recalc_actions,
+        **summarize_exam_action_scores(recalc_actions),
     }

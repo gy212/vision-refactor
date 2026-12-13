@@ -9,7 +9,7 @@ from pathlib import Path
 import re
 from typing import TYPE_CHECKING, Any
 
-from core.evaluation import ACTIONS, PHASES
+from core.evaluation import ACTIONS, PHASES, unit_score_to_percent
 from core.foundation.atomic_io import atomic_target
 from core.reporting import (
     REVIEW_LABELS,
@@ -20,7 +20,7 @@ from core.reporting import (
     export_exam_html,
 )
 from core.workflows.exam.boundary import relocate_exam_video_path
-from core.workflows.exam.records import ExamResultRow
+from core.workflows.exam.records import ExamResultRow, resolve_row_combined_percent
 
 _logger = logging.getLogger(__name__)
 _FORMULA_PREFIXES = ("=", "+", "-", "@")
@@ -155,12 +155,13 @@ def row_to_export_values(
         if row.error_code and row.error_message
         else str(row.error_code or row.error_message or "")
     )
+    export_pct = resolve_row_combined_percent(row)
     values: list[Any] = [
         row.candidate.order,
         row.candidate.student_id,
         row.candidate.name,
         row.candidate.class_name,
-        row.combined_percent if row.combined_percent is not None else "",
+        export_pct if export_pct is not None else "",
         _format_front_side_export(row.front_score),
         _format_front_side_export(row.side_score),
         row.status,
@@ -410,7 +411,11 @@ def write_scorebook_xlsx(path: Path | str, rows: Iterable[ExamResultRow]) -> Non
 
 
 def _fallback_exam_scoring(row: ExamResultRow) -> dict[str, Any]:
-    if row.status not in {"completed", "superseded"} and row.combined_percent is None:
+    if (
+        row.status not in {"completed", "superseded"}
+        and row.combined_percent is None
+        and row.combined_score is None
+    ):
         raise ValueError(f"考生「{row.candidate.name}」尚未完成评定，无法生成报告")
     combined = (
         float(row.combined_score)
@@ -443,7 +448,9 @@ def _fallback_exam_scoring(row: ExamResultRow) -> dict[str, Any]:
         "rule_score": row.rule_score,
         "combined_score": combined,
         "combined_percent": int(
-            row.combined_percent if row.combined_percent is not None else round(combined * 100.0)
+            row.combined_percent
+            if row.combined_percent is not None
+            else unit_score_to_percent(combined)
         ),
         "violation_count": int(row.violation_count),
         "pass_count": int(row.pass_count),
