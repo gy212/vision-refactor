@@ -219,6 +219,8 @@ def sanitize_coverage_instances(
     coverage: Mapping[str, Any],
     scope: str,
     views: Sequence[str],
+    *,
+    has_observed_frames: bool = False,
 ) -> tuple[dict[str, Any], ...]:
     """录像覆盖不足覆写为 unable 时保留逐次时段、实测与缺测原因，清空判定标记并归因录像缺帧。"""
     expected_slots, rep_notes, phase_notes = _collect_coverage_slots(coverage, scope, views)
@@ -253,12 +255,16 @@ def sanitize_coverage_instances(
     for rep, slot in sorted(expected_slots.items()):
         if rep in seen_reps or slot.get("covered", True):
             continue
+        obs = slot.get("observedFrames")
+        obs_count = obs if isinstance(obs, int) and not isinstance(obs, bool) and obs >= 0 else 0
+        if obs_count > 0 and has_observed_frames:
+            continue
         entry: dict[str, Any] = {
             "repetition": rep,
             "passed": None,
             "measured": False,
             "validFrames": 0,
-            "totalFrames": 0,
+            "totalFrames": obs_count,
             "values": [],
             "reason": _append_reason("", rep_notes.get(rep) or phase_notes),
         }

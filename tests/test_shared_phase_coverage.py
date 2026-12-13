@@ -5,14 +5,28 @@ from copy import deepcopy
 import numpy as np
 import pytest
 
-from core.evaluation import FeedbackConfig, evaluate_series, judge_views, phase_windows, rule_series
+from core.evaluation import (
+    FeedbackConfig,
+    evaluate_series,
+    judge_views,
+    phase_windows,
+    rule_profile,
+    rule_series,
+)
 from core.evaluation.action_timing import shared_timeline
 from core.evaluation.kick_phases import kick_combo_windows
+from core.evaluation.rules.engine import evaluate_rules
+from core.evaluation.rules.spec import RuleContext
 from core.evaluation.scoring.exam_deductions import fuse_exam_view_checks
 from core.evaluation.stance_windows import settled_stance_windows, zero_event_stance_windows
 from core.evaluation.step_reps import step_combo_windows
-from core.pose.landmarks import L_ELBOW
-from core.reporting import build_exam_report_model, build_report_model
+from core.pose.landmarks import L_ELBOW, MOUTH_L, MOUTH_R, R_WRIST
+from core.reporting import (
+    build_exam_report_model,
+    build_report_model,
+    format_report,
+    render_html_report,
+)
 from tests.test_hook_and_step_rules import stance_pose
 from tests.test_instance_coverage import _combo_signal
 from tests.test_step_straight_combo import _series
@@ -353,3 +367,148 @@ def test_phase_coverage_missing_frame_preserves_other_rep_unmeasured_and_observe
     assert s_rep2["repetition"] == 2 and s_rep2["measured"] is False
     assert "正面录像未覆盖该次阶段（0 帧）" in s_rep2["reason"]
     assert s_rep2["startTime"] < s_rep2["endTime"]
+
+
+def test_single_rep_missing_one_frame_keeps_measured_values_vs_zero_frame_control():
+    """R3 P1-1：单轮动作录像少 1 帧（帧占比/尾窗/峰值规则）须保留已测帧数与实测值，仅 0 帧时记未测到。"""
+    cfg = FeedbackConfig()
+    action = "step_straight_combo"
+    guard_id = "rear_straight:finish:front:guard_elbow"
+    recover_id = "rear_straight:recovered:rear:punch_recover"
+
+    # 1) 单轮 vs 双轮对照同一缺帧（删正面第 59 帧）：第 1 次护肘均须保留 4/4 与 0.43，不得标为未测到
+    for modes in (("ok",), ("ok", "ok")):
+        lm = _combo_signal(modes)
+        front_full = rule_series(lm, range(len(lm)), 30.0, 1.0)
+        keep = [i for i in range(len(lm)) if i != 59]
+        views = {
+            "front": _select(front_full, keep),
+            "side": rule_series(lm, range(len(lm)), 30.0, 1.0),
+        }
+        p_res = evaluate_series(action, "left", deepcopy(views), cfg)
+        p_chk = next(c for c in p_res["checks"] if c["id"] == guard_id)
+        e_checks = fuse_exam_view_checks(
+            judge_views(deepcopy(views), action, "left", cfg), action, "left", cfg
+        )
+        e_chk = next(c for c in e_checks if c["check_id"] == guard_id)
+
+        assert p_chk["status"] == "unable"
+        assert e_chk["machine_status"] == "unable" and e_chk["effective_status"] == "unable"
+        assert e_chk["needs_review"] is True and e_chk["applied_deduction"] == 0.0
+        for meas in (p_chk["measurements"][0], e_chk["measurements"][0]):
+            rep1 = next(it for it in meas["instances"] if it["repetition"] == 1)
+            assert rep1["passed"] is None and rep1["measured"] is True
+            assert rep1["validFrames"] == 4 and rep1["totalFrames"] == 4
+            assert rep1["values"][0]["value"] == pytest.approx(0.433, abs=0.02)
+            assert rep1["values"][0]["exceeded"] is None
+            assert "正面录像未完整覆盖该次阶段（仅 4 帧）" in rep1["reason"]
+            assert rep1["startTime"] < rep1["endTime"]
+        if len(modes) == 1:
+            rec = {"id": "8" * 32, "action": action, "stance": "left", "result": p_res}
+            p_mod = build_report_model(rec)
+            chk_m = next(c for c in p_mod.all_checks if c.id == guard_id)
+            assert not any("未测到轮次" in line for line in chk_m.essential_lines)
+            assert any(
+                "第 1 次" in line
+                and "0.43 倍上身长" in line
+                and "正面录像未完整覆盖该次阶段（仅 4 帧）" in line
+                for line in chk_m.detail_lines
+            )
+            only_rec = {**rec, "result": {**p_res, "checks": [p_chk]}}
+            assert "未测到" not in format_report(only_rec)
+            assert "未测到" not in render_html_report(only_rec)
+
+    # 2) 单轮尾窗规则（punch_recover）缺 1 帧（删正面第 76 帧）同样保留尾窗实测 0.10（6/6），不标未测到
+    lm_rec_s = _combo_signal(("ok",))
+    lm_rec_f = _combo_signal(("ok",))
+    lm_rec_f[:, [MOUTH_L, MOUTH_R], :2] = (0.58, 0.29)
+    lm_rec_f[75:79, R_WRIST, :2] = (0.58, 0.47)
+    lm_rec_f[79:82, R_WRIST, :2] = (0.58, 0.32)
+    f_rec_full = rule_series(lm_rec_f, range(len(lm_rec_f)), 30.0, 1.0)
+    keep_rec = [i for i in range(len(lm_rec_f)) if i != 76]
+    rec_p = evaluate_series(
+        action,
+        "left",
+        {
+            "front": _select(f_rec_full, keep_rec),
+            "side": rule_series(lm_rec_s, range(len(lm_rec_s)), 30.0, 1.0),
+        },
+        cfg,
+    )
+    rec_chk = next(c for c in rec_p["checks"] if c["id"] == recover_id)
+    assert rec_chk["status"] == "unable"
+    r1 = rec_chk["measurements"][0]["instances"][0]
+    assert r1["repetition"] == 1 and r1["measured"] is True and r1["passed"] is None
+    assert r1["validFrames"] == 6 and r1["totalFrames"] == 6
+    assert r1["values"][0]["value"] == pytest.approx(0.10, abs=0.01)
+    assert "正面录像未完整覆盖该次阶段（仅 6 帧）" in r1["reason"]
+
+    # 3) 反例：单轮整次 0 帧（正面删除第 58..62 帧）仍明确按 0 帧未测到补记
+    lm_zero = _combo_signal(("ok",))
+    f_zero_full = rule_series(lm_zero, range(len(lm_zero)), 30.0, 1.0)
+    keep_zero = [i for i in range(len(lm_zero)) if i not in range(58, 63)]
+    zero_p = evaluate_series(
+        action,
+        "left",
+        {
+            "front": _select(f_zero_full, keep_zero),
+            "side": rule_series(lm_zero, range(len(lm_zero)), 30.0, 1.0),
+        },
+        cfg,
+    )
+    zero_chk = next(c for c in zero_p["checks"] if c["id"] == guard_id)
+    assert zero_chk["status"] == "unable"
+    z1 = zero_chk["measurements"][0]["instances"][0]
+    assert z1["repetition"] == 1 and z1["measured"] is False and z1["passed"] is None
+    assert z1["validFrames"] == 0 and z1["totalFrames"] == 0 and z1["values"] == []
+    assert "正面录像未覆盖该次阶段（0 帧）" in z1["reason"]
+
+    # 4) 单轮峰值规则（punch_extension）缺 1 帧（4/4 有效）同样保留 180.0° 与录像缺覆盖原因
+    lm_pk = _combo_signal(("ok",))
+    ctx_pk = RuleContext(
+        view="side",
+        action=action,
+        stance="left",
+        phase_windows={"front_straight:finish": np.array([43, 44, 46, 47])},
+        phase_instances={"front_straight:finish": ((1, np.array([43, 44, 46, 47])),)},
+        phase_coverage={
+            "front_straight:finish": {
+                "views": {
+                    "side": {
+                        "complete": False,
+                        "reason": "侧面录像未完整覆盖第 1 次动作的击出阶段（1.433–1.567 秒）",
+                        "instances": [
+                            {
+                                "segment": "front_straight",
+                                "phase": "finish",
+                                "repetition": 1,
+                                "start": 43 / 30.0,
+                                "end": 47 / 30.0,
+                                "covered": False,
+                                "observedFrames": 4,
+                            }
+                        ],
+                    }
+                }
+            }
+        },
+        baseline=np.arange(17, 24),
+        params=cfg,
+    )
+    pk_out = next(
+        o
+        for o in evaluate_rules(
+            lm_pk,
+            np.asarray(lm_pk[:, :, 3] > 0.5, bool),
+            rule_profile(action, "left", cfg),
+            context=ctx_pk,
+        )
+        if o.spec.code == "front_straight:finish:front:punch_extension"
+    )
+    assert pk_out.state == "unable" and pk_out.valid_frames == 4 and pk_out.total_frames == 4
+    p1 = pk_out.instances[0]
+    assert p1["repetition"] == 1 and p1["measured"] is True and p1["passed"] is None
+    assert p1["validFrames"] == 4 and p1["totalFrames"] == 4
+    assert p1["values"][0]["value"] == pytest.approx(180.0, abs=0.5)
+    assert p1["values"][0]["exceeded"] is None
+    assert "侧面录像未完整覆盖该次阶段（仅 4 帧）" in p1["reason"]

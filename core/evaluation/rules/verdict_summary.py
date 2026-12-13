@@ -10,6 +10,7 @@ from typing import Any
 
 import numpy as np
 
+from core.evaluation.phase_alignment import missing_phase_coverage
 from core.evaluation.rules import rule_targets as rt
 from core.evaluation.rules.feedback_config import FeedbackConfig
 from core.evaluation.rules.instance_coverage import (
@@ -199,10 +200,19 @@ def build_verdict_metadata(
     if need_exc_fb and not any(summaries[i]["exceeded"] for i in active_idx):
         _apply_exceeded_fallback(env, summaries, active_idx, raw_masks)
 
+    has_coverage_gap = bool(
+        missing_phase_coverage(ctx.phase_coverage, spec.scope, spec.required_views or (ctx.view,))
+    )
     emit_instances = (
         has_explicit_reps
         and bool(rep_entries)
-        and (agg.per_instance or env.is_peak_reach or len(groups) > 1 or has_unmeasured)
+        and (
+            agg.per_instance
+            or env.is_peak_reach
+            or len(groups) > 1
+            or has_unmeasured
+            or has_coverage_gap
+        )
     )
     return tuple(summaries), tuple(rep_entries) if emit_instances else ()
 

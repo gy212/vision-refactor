@@ -545,7 +545,11 @@ def evaluate_rules(
                 for item in outcome.measurements
             )
             sanitized_instances = sanitize_coverage_instances(
-                outcome.instances, context.phase_coverage, spec.scope, views
+                outcome.instances,
+                context.phase_coverage,
+                spec.scope,
+                views,
+                has_observed_frames=outcome.valid_frames > 0,
             )
             outcome = replace(
                 outcome,
