@@ -48,6 +48,8 @@ from core.foundation import find_active_range, load_npz, motion_energy, trimmed_
 from core.pose import BODY_CORE_V1, POSE33_V3
 from core.media import DecodeOptions, open_video
 from core.pose import (
+    AXIS_ORIENTATION_KEY,
+    AXIS_ORIENTATION_UPRIGHT,
     DEFAULT_VALID_CONF_THR,
     as_landmark_objects,
     derive_valid_mask,
@@ -311,6 +313,7 @@ def _write_fixture_body_core_template(path: Path, raw: np.ndarray, *, fps: float
         "backend": "mediapipe",
         "feature_layout": BODY_CORE_V1.name,
         "normalizer_version": "body_core_v1",
+        AXIS_ORIENTATION_KEY: AXIS_ORIENTATION_UPRIGHT,
         "running_mode": "video",
         "calibration_status": CALIBRATION_STATUS_UNVALIDATED,
         "calibration_note": BODY_CORE_CALIBRATION_NOTE,

@@ -32,9 +32,21 @@ if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
 from core.evaluation import (  # noqa: E402
+    COMPARE,
+    EXAM_POOL_TEMPLATES,
     LEGACY_DEFAULT_FEATURE_LAYOUT,
+    ONLINE,
     compare_dual_templates as compare_video_to_dual_templates,
+    load_template,
+    match_video,
     normalize_template_meta,
+)
+from core.pose import (  # noqa: E402
+    AXIS_ORIENTATION_KEY,
+    AXIS_ORIENTATION_UPRIGHT,
+    BODY_CORE_V1,
+    normalize_pose_body_core_v1,
+    normalize_pose_xy_v3_batch,
 )
 from core.services import compare_video as compare_video_to_template, create_template_from_video  # noqa: E402
 from core.evaluation.templates import template_meta_defaults  # noqa: E402
@@ -93,6 +105,7 @@ def test_new_template_has_all_metadata_fields(tmp_path):
     assert meta["model_name"] == "pose_landmarker_full"
     assert meta["feature_layout"] == EXPECTED_FEATURE_LAYOUT
     assert meta["normalizer_version"] == "v3"
+    assert meta[AXIS_ORIENTATION_KEY] == AXIS_ORIENTATION_UPRIGHT
     assert meta["confidence_kind"] == "visibility"
     assert meta["validity_policy"] == "visibility_thr"
     assert float(meta["valid_conf_thr"]) == pytest.approx(0.5, abs=1e-9)
@@ -138,11 +151,11 @@ def test_normalize_accepts_transitional_feature_layout_name():
 # 2) 向后兼容：缺新字段的 legacy 模板仍能加载并比对
 # --------------------------------------------------------------------------- #
 def _make_legacy_template(src: Path, dst: Path) -> dict:
-    """复制已提交模板，剥掉 Issue #6 新增的全部新字段，另存为 legacy 模板。"""
+    """复制已提交模板，剥掉 Issue #6 与 #99 新增字段，另存为 legacy 模板。"""
     d = np.load(src, allow_pickle=True)
     features = d["features"]
     meta = dict(d["meta"].item())
-    for key in _ISSUE6_FIELDS:
+    for key in (*_ISSUE6_FIELDS, AXIS_ORIENTATION_KEY):
         meta.pop(key, None)
     meta["feature_layout"] = LEGACY_FEATURE_LAYOUT
     np.savez_compressed(dst, features=features, meta=np.array(meta, dtype=object))
@@ -180,7 +193,9 @@ def test_missing_feature_layout_metadata_preserves_legacy_runtime_fallback(tmp_p
         captured["normalizer"] = normalizer.__name__
         return np.zeros((40, 22, 2), dtype=np.float32), FPS, None
 
-    monkeypatch.setattr("core.evaluation.matching.engine.extract_features", fake_extract)  # P3：比对迁入 evaluation
+    monkeypatch.setattr(
+        "core.evaluation.matching.engine.extract_features", fake_extract
+    )  # P3：比对迁入 evaluation
     compare_video_to_template(legacy_tpl, STUDENT, pose_variant="full")
 
     # The normalized metadata is filled for downstream visibility, but runtime matching must still
@@ -270,3 +285,203 @@ def test_mixed_legacy_and_new_layout_aliases_match(tmp_path):
 
     assert res is not None
     assert 0 <= int(res.combined_percent) <= 100
+
+
+# --------------------------------------------------------------------------- #
+# 3) Issue #99：旧版倒置/斜肩旋转 pose33_v3 / body_core_v1 模板读取自动旋正兼容
+# --------------------------------------------------------------------------- #
+def _legacy_pre99_features(raw: np.ndarray, *, source_indices: tuple[int, ...]) -> np.ndarray:
+    """按修复前（origin/main）的旧 0.35 切轴与 rs-ls 规则生成真实历史模板特征（含倒置与斜肩旋转差）。"""
+    pts = np.asarray(raw, dtype=np.float32)[:, :33, :2]
+    ls, rs, lh, rh = pts[:, 11], pts[:, 12], pts[:, 23], pts[:, 24]
+    sh_c, hip_c = 0.5 * (ls + rs), 0.5 * (lh + rh)
+    sh_w = np.linalg.norm(ls - rs, axis=1).astype(np.float64)
+    hip_w = np.linalg.norm(lh - rh, axis=1).astype(np.float64)
+    torso = np.linalg.norm(sh_c - hip_c, axis=1).astype(np.float64)
+    scale = np.where(torso >= 0.02, torso, np.maximum(sh_w, hip_w)).astype(np.float32)
+    use_sh = (sh_w / (torso + 1e-6)) >= 0.35
+    v = np.where(use_sh[:, None], rs - ls, sh_c - hip_c)
+    target = np.where(use_sh, 0.0, -float(np.pi) / 2.0)
+    ang = np.arctan2(v[:, 1].astype(np.float64), v[:, 0].astype(np.float64))
+    rot = target - ang
+    ca, sa = np.cos(rot).astype(np.float32), np.sin(rot).astype(np.float32)
+    rot_t = np.empty((pts.shape[0], 2, 2), dtype=np.float32)
+    rot_t[:, 0, 0] = ca
+    rot_t[:, 0, 1] = sa
+    rot_t[:, 1, 0] = -sa
+    rot_t[:, 1, 1] = ca
+    shifted = (pts[:, list(source_indices), :] - hip_c[:, None, :]) / scale[:, None, None]
+    return np.clip(np.matmul(shifted, rot_t), -5.0, 5.0).astype(np.float32)
+
+
+def _legacy_flipped_v3(raw: np.ndarray) -> np.ndarray:
+    return _legacy_pre99_features(raw, source_indices=tuple(range(11, 33)))
+
+
+@pytest.mark.parametrize(
+    ("contract", "extra_meta"),
+    [
+        (COMPARE, {"feature_layout": EXPECTED_FEATURE_LAYOUT, "normalizer_version": "v3"}),
+        (COMPARE, {"feature_layout": LEGACY_FEATURE_LAYOUT}),
+        (
+            EXAM_POOL_TEMPLATES,
+            {
+                "pose_variant": "heavy",
+                "feature_layout": EXPECTED_FEATURE_LAYOUT,
+                "normalizer_version": "v3",
+            },
+        ),
+        (
+            ONLINE,
+            {
+                "pose_variant": "heavy",
+                "feature_layout": EXPECTED_FEATURE_LAYOUT,
+                "normalizer_version": "v3",
+            },
+        ),
+    ],
+)
+def test_load_template_canonicalizes_legacy_v3_flipped_frames(tmp_path, contract, extra_meta):
+    """缺 axis_orientation 标记的旧版 v3 模板（含混合倒置、斜肩旋转与零补帧）读取后精确旋正至新坐标系。"""
+    side_raw = _load_raw("side_src_raw.npz")[15:47]
+    expected_new, ok = normalize_pose_xy_v3_batch(side_raw)
+    assert ok.all()
+    legacy_feats = _legacy_flipped_v3(side_raw)
+    # 确认样本确实同时包含倒置帧（sh_y > hip_y）与正立帧（sh_y < hip_y）
+    sh_y = legacy_feats[:, 0:2, 1].mean(axis=1)
+    hip_y = legacy_feats[:, 12:14, 1].mean(axis=1)
+    assert (sh_y > hip_y).any() and (sh_y < hip_y).any()
+
+    # 头部拼一帧全零补帧，验证不触发误翻
+    zero_pad = np.zeros((1, 22, 2), dtype=np.float32)
+    disk_feats = np.concatenate([zero_pad, legacy_feats], axis=0)
+    expected_full = np.concatenate([zero_pad, expected_new], axis=0)
+
+    tpl_path = tmp_path / "legacy_side.npz"
+    meta = {"fps": FPS, **extra_meta}
+    assert AXIS_ORIENTATION_KEY not in meta
+    np.savez_compressed(tpl_path, features=disk_feats, meta=np.array(meta, dtype=object))
+
+    loaded = load_template(tpl_path, contract)
+    assert AXIS_ORIENTATION_KEY not in loaded.raw_meta
+    assert loaded.meta[AXIS_ORIENTATION_KEY] == AXIS_ORIENTATION_UPRIGHT
+    np.testing.assert_allclose(loaded.features, expected_full, atol=1e-5)
+    np.testing.assert_array_equal(loaded.features[0], 0.0)
+
+
+def test_load_template_canonicalizes_legacy_body_core_v1(tmp_path):
+    """缺 axis_orientation 标记的旧版 body_core_v1 模板（含斜肩旋转与倒置）读取时精确还原。"""
+    front_raw = _load_raw("front_src_raw.npz")[:12]
+    expected = np.stack([normalize_pose_body_core_v1(row) for row in front_raw], axis=0)
+    legacy_feats = _legacy_pre99_features(front_raw, source_indices=BODY_CORE_V1.source_indices)
+    tpl_path = tmp_path / "legacy_bc.npz"
+    meta = {
+        "feature_layout": BODY_CORE_V1.name,
+        "normalizer_version": "body_core_v1",
+        "backend": "mediapipe",
+    }
+    np.savez_compressed(tpl_path, features=legacy_feats, meta=np.array(meta, dtype=object))
+
+    loaded = load_template(tpl_path, COMPARE)
+    assert loaded.meta[AXIS_ORIENTATION_KEY] == AXIS_ORIENTATION_UPRIGHT
+    np.testing.assert_allclose(loaded.features, expected, atol=1e-5)
+
+
+def test_load_template_respects_upright_marker_and_leaves_v1_v2_untouched(tmp_path):
+    """带新方向标记的模板与历史 v1/v2 模板不被旧版旋正规则改动。"""
+    inverted = np.zeros((4, 22, 2), dtype=np.float32)
+    inverted[:, 0:2, 1] = 1.0  # 显式 sh_y > hip_y
+    inverted[:, 12:14, 1] = 0.0
+    inverted[:, 16:18, 1] = -1.2
+
+    marked_tpl = tmp_path / "marked_new.npz"
+    np.savez_compressed(
+        marked_tpl,
+        features=inverted,
+        meta=np.array(
+            {
+                "feature_layout": EXPECTED_FEATURE_LAYOUT,
+                "normalizer_version": "v3",
+                AXIS_ORIENTATION_KEY: AXIS_ORIENTATION_UPRIGHT,
+            },
+            dtype=object,
+        ),
+    )
+    np.testing.assert_array_equal(load_template(marked_tpl, COMPARE).features, inverted)
+
+    for fname, layout in (
+        ("legacy_v1.npz", LEGACY_DEFAULT_FEATURE_LAYOUT),
+        ("legacy_v2.npz", "pose_indices_11_32_xy_rot_scale_norm_v2"),
+    ):
+        p = tmp_path / fname
+        np.savez_compressed(
+            p,
+            features=inverted,
+            meta=np.array({"feature_layout": layout}, dtype=object),
+        )
+        np.testing.assert_array_equal(load_template(p, COMPARE).features, inverted)
+
+
+def test_legacy_upside_down_template_matches_new_student_video_and_cross_stance(tmp_path):
+    """历史倒置正面/侧面模板与新归一化学员视频（含正面镜像换架）直接匹配满分。"""
+    front_raw = _load_raw("front_src_raw.npz")[60:90]
+    side_raw = _load_raw("side_src_raw.npz")[15:47]
+
+    legacy_front = tmp_path / "legacy_front_heavy.npz"
+    legacy_side = tmp_path / "legacy_side_heavy.npz"
+    for path, raw in ((legacy_front, front_raw), (legacy_side, side_raw)):
+        legacy_feats = _legacy_flipped_v3(raw)
+        np.savez_compressed(
+            path,
+            features=legacy_feats,
+            meta=np.array(
+                {
+                    "pose_variant": "heavy",
+                    "feature_layout": EXPECTED_FEATURE_LAYOUT,
+                    "normalizer_version": "v3",
+                    "running_mode": "video",
+                    "stance": "left",
+                    "fps": FPS,
+                },
+                dtype=object,
+            ),
+        )
+
+    # 构造正面镜像右式学员视频（x -> 1 - x 且左右点互换）与侧面跨左右式学员视频（仅互换左右点）
+    front_right_raw = front_raw.copy()
+    front_right_raw[..., 0] = 1.0 - front_right_raw[..., 0]
+    side_right_raw = side_raw.copy()
+    for arr in (front_right_raw, side_right_raw):
+        for a in range(11, 33, 2):
+            tmp = arr[:, a].copy()
+            arr[:, a] = arr[:, a + 1]
+            arr[:, a + 1] = tmp
+
+    H.clear_registry()
+    H.register_video("golden://legacy_front_stu.mp4", front_raw, fps=FPS)
+    H.register_video("golden://legacy_front_right.mp4", front_right_raw, fps=FPS)
+    H.register_video("golden://legacy_side_stu.mp4", side_raw, fps=FPS)
+    H.register_video("golden://legacy_side_right.mp4", side_right_raw, fps=FPS)
+    try:
+        with H.replay_context():
+            m_front = match_video([legacy_front], "golden://legacy_front_stu.mp4", view="front")[0]
+            m_side = match_video([legacy_side], "golden://legacy_side_stu.mp4", view="side")[0]
+            m_cross_front = match_video(
+                [legacy_front],
+                "golden://legacy_front_right.mp4",
+                target_stance="right",
+                view="front",
+            )[0]
+            m_cross_side = match_video(
+                [legacy_side],
+                "golden://legacy_side_right.mp4",
+                target_stance="right",
+                view="side",
+            )[0]
+    finally:
+        H.clear_registry()
+
+    assert m_front.score == pytest.approx(1.0, abs=1e-4)
+    assert m_side.score == pytest.approx(1.0, abs=1e-4)
+    assert m_cross_front.score >= 0.999
+    assert m_cross_side.score == pytest.approx(1.0, abs=1e-4)
