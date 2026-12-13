@@ -157,28 +157,61 @@ def resolve_exam_score_pair(
     return comb, pct, True
 
 
-def is_explicit_unavailable_actions(raw_actions: Any) -> tuple[bool, list[str]]:
-    """无 ``exam_scoring`` 时校验 ``action_scores`` 是否全部显式标记为模板不可用，并收集原因。"""
-    items = safe_seq(raw_actions)
+def is_explicit_unavailable_exam_scoring(scoring_dict: Mapping[str, Any]) -> bool:
+    """严格校验 ``exam_scoring`` 是否为合法的显式无分记录（仅允许 ``template_only`` 且各字段一致）。"""
+    if str(scoring_dict.get("scoring_mode") or "").strip() != "template_only":
+        return False
+    if scoring_dict.get("similarity_unavailable") is not True:
+        return False
+    if "combined_score" not in scoring_dict or scoring_dict["combined_score"] is not None:
+        return False
+    if "combined_percent" not in scoring_dict or scoring_dict["combined_percent"] is not None:
+        return False
+    actions = safe_seq(scoring_dict.get("actions"))
+    if not actions:
+        return False
+    top_reason = str(scoring_dict.get("similarity_unavailable_reason") or "").strip()
+    act_reasons: list[str] = []
+    for item in actions:
+        if not isinstance(item, Mapping):
+            return False
+        if "final_score" not in item or item["final_score"] is not None:
+            return False
+        if item.get("similarity_score") is not None or item.get("score") is not None:
+            return False
+        if item.get("similarity_unavailable") is not True and item.get("available") is not False:
+            return False
+        r = str(
+            item.get("similarity_unavailable_reason") or item.get("unavailable_reason") or ""
+        ).strip()
+        if r:
+            act_reasons.append(r)
+    return bool(top_reason or act_reasons)
+
+
+def is_explicit_unavailable_actions(result: Mapping[str, Any]) -> tuple[bool, list[str]]:
+    """无 ``exam_scoring`` 时严格校验 ``result`` 显式空分键与全部 ``action_scores`` 不可用状态及原因。"""
+    if "combined_score" not in result or result["combined_score"] is not None:
+        return False, []
+    if "combined_percent" not in result or result["combined_percent"] is not None:
+        return False, []
+    items = safe_seq(result.get("action_scores"))
     if not items:
         return False, []
     reasons: list[str] = []
     for item in items:
         if not isinstance(item, Mapping):
             return False, []
-        if item.get("score") is not None:
+        if "score" not in item or item["score"] is not None:
+            return False, []
+        if item.get("available") is not False and item.get("similarity_unavailable") is not True:
             return False, []
         reason = str(
             item.get("unavailable_reason") or item.get("similarity_unavailable_reason") or ""
         ).strip()
-        explicit = (
-            item.get("available") is False
-            or bool(item.get("similarity_unavailable"))
-            or bool(reason)
-        )
-        if not explicit:
+        if not reason:
             return False, []
-        if reason and reason not in reasons:
+        if reason not in reasons:
             reasons.append(reason)
     return True, reasons
 

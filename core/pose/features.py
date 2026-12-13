@@ -54,7 +54,11 @@ def extract_features_with_mask(
         raise RuntimeError("视频为空或无法读取帧")
     zero_shape = tuple(int(x) for x in layout.shape)
     feats, valid_mask = seq.features_with_mask(normalizer, zero_shape, swap_lr=swap_lr)
-    views = seq.view_scores(GapPolicy.HOLD_LAST).copy() if compute_view else None
+    views = (
+        seq.view_scores(GapPolicy.HOLD_LAST, require_valid_anchors=True).copy()
+        if compute_view
+        else None
+    )
     return feats.copy(), valid_mask.copy(), seq.meta.fps, views
 
 

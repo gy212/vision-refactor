@@ -733,3 +733,36 @@ def test_template_creation_with_preview_cancel_preserves_existing_npz_and_previe
     assert not list(tmp_path.glob("_tmp_*"))
     assert not list(tmp_path.glob("*.bak"))
     assert not list(tmp_path.glob("*.tmp"))
+
+
+def test_create_template_rejects_heavy_occlusion_without_overwriting_existing(tmp_path):
+    """[P1-3] 重度遮挡素材（6/22 关节可见）在写盘前被匹配层覆盖判据拒绝，既有模板保持可用不被覆写。"""
+    from core.evaluation import load_template
+    from core.services.template_quality import TemplateQualityError
+
+    front_raw = np.asarray(np.load(FIX_DIR / "front_src_raw.npz")["landmarks"], dtype=np.float32)
+    good_raw = front_raw[:24].copy()
+    occ_raw = front_raw[:24].copy()
+    occ_raw[:, :, 3] = 0.0
+    occ_raw[:, [11, 12, 13, 14, 23, 24], 3] = 0.95  # 仅肩髋双肘 6/22 可见
+
+    target = tmp_path / "action_heavy.npz"
+    H.clear_registry()
+    H.register_video("golden://p13_good.mp4", good_raw, fps=30.0)
+    H.register_video("golden://p13_occ.mp4", occ_raw, fps=30.0)
+    try:
+        with H.replay_context():
+            create_template_from_video(
+                "golden://p13_good.mp4", out_path=target, auto_crop=False, overwrite=True
+            )
+            before_bytes = target.read_bytes()
+            with pytest.raises(TemplateQualityError, match="有效关节覆盖不达标"):
+                create_template_from_video(
+                    "golden://p13_occ.mp4", out_path=target, auto_crop=False, overwrite=True
+                )
+    finally:
+        H.clear_registry()
+
+    assert target.read_bytes() == before_bytes
+    reloaded = load_template(target)
+    assert reloaded.valid_mask is not None and reloaded.valid_mask.dtype == np.bool_

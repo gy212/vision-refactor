@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import math
+from collections import deque
 from collections.abc import Callable
 from dataclasses import dataclass
 from threading import Event
@@ -40,16 +41,43 @@ def normalize_feature_mask(
     *,
     label: str,
 ) -> np.ndarray | None:
-    """校验并转为 ``(T, J)`` bool 掩码；``None`` 原样返回。"""
+    """校验并返回 ``(T, J)`` bool 掩码（拒收非 bool 数值/NaN/对象数组）；``None`` 原样返回。"""
     if mask is None:
         return None
-    arr = np.asarray(mask, dtype=bool)
+    raw = np.asarray(mask)
+    if raw.dtype != np.bool_:
+        raise ValueError(f"{label} valid_mask 必须为 bool 布尔掩码，实际 dtype={raw.dtype}")
     feat = np.asarray(features)
     if feat.ndim != 3:
         raise ValueError(f"{label} 传入 valid_mask 时特征必须为 (T, J, D)，实际 {feat.shape}")
-    if arr.shape != feat.shape[:2]:
-        raise ValueError(f"{label} 有效掩码形状 {arr.shape} 与特征 {feat.shape[:2]} 不一致")
-    return arr
+    if raw.shape != feat.shape[:2]:
+        raise ValueError(f"{label} 有效掩码形状 {raw.shape} 与特征 {feat.shape[:2]} 不一致")
+    return raw.astype(bool, copy=False)
+
+
+def check_template_mask_coverage(
+    features: np.ndarray,
+    valid_mask: np.ndarray | None,
+) -> tuple[bool, int, int, float, str]:
+    """复用匹配层单帧/整段覆盖门槛校验模板掩码，返回 ``(usable, valid_n, total_n, ratio, reason)``。"""
+    n = int(features.shape[0]) if features.ndim >= 1 else 0
+    if n <= 0:
+        return False, 0, 0, 0.0, "模板有效姿态帧不足（空序列），无法用于模板比对"
+    qm = normalize_feature_mask(valid_mask, features, label="query")
+    if qm is None:
+        return True, n, n, 1.0, ""
+    min_j = min_valid_joints(int(features.shape[1]))
+    q_valid_n = int(np.count_nonzero(np.count_nonzero(qm, axis=1) >= min_j))
+    q_ratio = float(q_valid_n) / float(n)
+    if q_valid_n == 0 or q_ratio < MIN_MATCH_VALID_RATIO:
+        return (
+            False,
+            q_valid_n,
+            n,
+            q_ratio,
+            f"模板有效姿态帧覆盖不足（{q_valid_n}/{n} 帧，需 ≥ {MIN_MATCH_VALID_RATIO * 100:.0f}%）",
+        )
+    return True, q_valid_n, n, q_ratio, ""
 
 
 def _raise_if_dtw_cancelled(stop_evt: _DtwCancelSignal | None) -> None:
@@ -254,16 +282,208 @@ def _unavailable_query(
     )
 
 
-def _local_valid_span_count(s_frame_valid: np.ndarray, s_indices: set[int]) -> int:
-    """统计对齐路径所落学员侧连续有效观测段内的有效帧总数。"""
-    m = int(s_frame_valid.shape[0])
-    left = min(s_indices)
-    while left > 0 and bool(s_frame_valid[left - 1]):
+def _local_comparable_span(s_comp_local: np.ndarray, rel_indices: set[int]) -> tuple[int, int, int]:
+    """返回对齐路径所落严格连续共同可比段的起止下标与有效帧数 ``(left, right, count)``。"""
+    seg_len = int(s_comp_local.shape[0])
+    left = min(rel_indices)
+    while left > 0 and bool(s_comp_local[left - 1]):
         left -= 1
-    right = max(s_indices)
-    while right + 1 < m and bool(s_frame_valid[right + 1]):
+    right = max(rel_indices)
+    while right + 1 < seg_len and bool(s_comp_local[right + 1]):
         right += 1
-    return int(np.count_nonzero(s_frame_valid[left : right + 1]))
+    return left, right, int(np.count_nonzero(s_comp_local[left : right + 1]))
+
+
+def _extract_candidate_spans(
+    s_comp: np.ndarray,
+    *,
+    min_distinct: int,
+    offset: int = 0,
+    max_gap: int = 2,
+) -> list[tuple[int, int]]:
+    """按共同可比帧序列提取满足有效帧数与占比门槛的候选区间 ``[(start, end), ...]``。"""
+    idx = np.flatnonzero(s_comp)
+    if idx.size < min_distinct:
+        return []
+    runs: list[tuple[int, int]] = []
+    run_s = run_e = int(idx[0])
+    for pos in idx[1:]:
+        p = int(pos)
+        if p == run_e + 1:
+            run_e = p
+        else:
+            runs.append((run_s, run_e))
+            run_s = run_e = p
+    runs.append((run_s, run_e))
+
+    merged: list[tuple[int, int]] = [runs[0]]
+    for a, b in runs[1:]:
+        prev_a, prev_b = merged[-1]
+        if a - prev_b - 1 <= max_gap:
+            cand_valid = int(np.count_nonzero(s_comp[prev_a : b + 1]))
+            if float(cand_valid) / float(b - prev_a + 1) >= MIN_MATCH_VALID_RATIO:
+                merged[-1] = (prev_a, b)
+                continue
+        merged.append((a, b))
+
+    out: list[tuple[int, int]] = []
+    for a, b in merged:
+        cnt = int(np.count_nonzero(s_comp[a : b + 1]))
+        if cnt >= min_distinct and float(cnt) / float(b - a + 1) >= MIN_MATCH_VALID_RATIO:
+            out.append((offset + a, offset + b))
+    return out
+
+
+def _enqueue_remaining_spans(
+    queue: deque[tuple[int, int]],
+    s_comp_any: np.ndarray,
+    *,
+    seg_s: int,
+    seg_e: int,
+    excl_l: int,
+    excl_r: int,
+    min_distinct: int,
+) -> None:
+    """将 ``[seg_s, seg_e]`` 剔除不合格孤岛 ``[excl_l, excl_r]`` 后的合格子段重新入队。"""
+    if excl_l > seg_s:
+        queue.extend(
+            _extract_candidate_spans(
+                s_comp_any[seg_s:excl_l], min_distinct=min_distinct, offset=seg_s
+            )
+        )
+    if excl_r < seg_e:
+        queue.extend(
+            _extract_candidate_spans(
+                s_comp_any[excl_r + 1 : seg_e + 1],
+                min_distinct=min_distinct,
+                offset=excl_r + 1,
+            )
+        )
+
+
+def _evaluate_candidate_span(
+    local_cost: np.ndarray,
+    comparable: np.ndarray,
+    *,
+    seg_s: int,
+    seg_e: int,
+    min_distinct: int,
+    stop_evt: Event | None,
+) -> tuple[QueryMatch | None, tuple[int, int] | None, tuple[str, float, int]]:
+    """在单个候选区间 ``[seg_s, seg_e]`` 执行 DTW 并核验共同可比覆盖，返回匹配、待剔除孤岛与失败信息。"""
+    n = int(local_cost.shape[0])
+    cost, rel_s, rel_e, rel_path = _run_subsequence_dp(
+        local_cost[:, seg_s : seg_e + 1], stop_evt=stop_evt
+    )
+    if not rel_path:
+        return None, None, ("有效姿态对齐路径为空，无法计算模板相似度", 0.0, 0)
+    path = [(i, seg_s + rj) for (i, rj) in rel_path]
+    comp_pairs = [(i, j) for (i, j) in path if bool(comparable[i, j])]
+    covered_q = len({i for (i, _j) in comp_pairs})
+    valid_ratio = min(float(len(comp_pairs)) / float(len(path)), float(covered_q) / float(n))
+    if valid_ratio < MIN_MATCH_VALID_RATIO:
+        reason = (
+            f"对齐段有效姿态覆盖不足（有效对齐 {covered_q}/{n} 帧、{valid_ratio * 100:.0f}%，"
+            f"需 ≥ {MIN_MATCH_VALID_RATIO * 100:.0f}%），无法计算可靠相似度"
+        )
+        excl = (seg_s + rel_s, seg_s + rel_e) if (rel_s > 0 or seg_s + rel_e < seg_e) else None
+        return None, excl, (reason, valid_ratio, covered_q)
+
+    s_indices = {j for (_i, j) in comp_pairs}
+    covered_s = len(s_indices)
+    if covered_s < min_distinct:
+        q_matched = sorted({i for (i, _j) in comp_pairs})
+        need_q = max(1, int(math.ceil(len(q_matched) * MIN_MATCH_VALID_RATIO)))
+        s_comp_local = np.count_nonzero(comparable[q_matched, seg_s : seg_e + 1], axis=0) >= need_q
+        rel_indices = {j - seg_s for j in s_indices}
+        loc_l, loc_r, local_valid = _local_comparable_span(s_comp_local, rel_indices)
+        if local_valid < min_distinct:
+            reason = (
+                f"对齐段共同可比连续有效姿态帧不足（路径仅覆盖 {covered_s} 帧、所在共同可比段"
+                f" {local_valid} 帧，需至少 {min_distinct} 帧），无法计算可靠相似度"
+            )
+            excl = (seg_s + loc_l, seg_s + loc_r)
+            return (
+                None,
+                excl,
+                (reason, min(valid_ratio, float(local_valid) / float(n)), local_valid),
+            )
+
+    return (
+        QueryMatch(
+            float(cost),
+            float(avg_cost_of(cost, n)),
+            int(seg_s + rel_s),
+            int(seg_s + rel_e),
+            available=True,
+            valid_frame_ratio=valid_ratio,
+            valid_frames=covered_q,
+        ),
+        None,
+        ("", valid_ratio, covered_s),
+    )
+
+
+def _search_best_candidate(
+    local_cost: np.ndarray,
+    comparable: np.ndarray,
+    s_comp_any: np.ndarray,
+    candidates: list[tuple[int, int]],
+    *,
+    min_distinct: int,
+    stop_evt: Event | None,
+) -> QueryMatch:
+    """遍历合格候选段（不合格孤岛剔除后重入队），在合格解中取总代价最低者。"""
+    m = int(local_cost.shape[1])
+    queue: deque[tuple[int, int]] = deque(candidates)
+    seen: set[tuple[int, int]] = set(candidates)
+    best: QueryMatch | None = None
+    best_fail: tuple[str, float, int] = (
+        "对齐段共同可比有效姿态覆盖不足，无法计算可靠相似度",
+        0.0,
+        0,
+    )
+    evals = 0
+    max_evals = max(16, m)
+    while queue and evals < max_evals:
+        _raise_if_dtw_cancelled(stop_evt)
+        seg_s, seg_e = queue.popleft()
+        evals += 1
+        cand, excl, fail_info = _evaluate_candidate_span(
+            local_cost,
+            comparable,
+            seg_s=seg_s,
+            seg_e=seg_e,
+            min_distinct=min_distinct,
+            stop_evt=stop_evt,
+        )
+        if cand is not None:
+            if best is None or cand.cost < best.cost:
+                best = cand
+            continue
+        if fail_info[1] >= best_fail[1]:
+            best_fail = fail_info
+        if excl is not None:
+            before = len(queue)
+            _enqueue_remaining_spans(
+                queue,
+                s_comp_any,
+                seg_s=seg_s,
+                seg_e=seg_e,
+                excl_l=excl[0],
+                excl_r=excl[1],
+                min_distinct=min_distinct,
+            )
+            deduped = [span for span in list(queue)[before:] if span not in seen]
+            for _ in range(len(queue) - before):
+                queue.pop()
+            for span in deduped:
+                seen.add(span)
+                queue.append(span)
+
+    if best is not None:
+        return best
+    return _unavailable_query(best_fail[0], valid_ratio=best_fail[1], valid_frames=best_fail[2])
 
 
 def evaluate_masked_query(
@@ -274,7 +494,7 @@ def evaluate_masked_query(
     seq_mask: np.ndarray | None = None,
     stop_evt: Event | None = None,
 ) -> QueryMatch:
-    """查询特征 ``query`` 对视频特征 ``seq`` 做一次子序列 DTW（提供掩码时校验单帧与整段有效覆盖）。"""
+    """查询特征 ``query`` 对视频特征 ``seq`` 做一次子序列 DTW（先按共同观测覆盖筛候选段，再按代价选优）。"""
     n = int(query.shape[0]) if query.ndim >= 1 else 0
     m = int(seq.shape[0]) if seq.ndim >= 1 else 0
     if n <= 0 or m <= 0:
@@ -298,19 +518,12 @@ def evaluate_masked_query(
         qm = np.ones((n, n_joints), dtype=bool)
     if sm is None:
         sm = np.ones((m, n_joints), dtype=bool)
+    q_ok, q_valid_n, _q_tot, q_ratio, q_reason = check_template_mask_coverage(query, qm)
+    if not q_ok:
+        return _unavailable_query(q_reason, valid_ratio=q_ratio, valid_frames=q_valid_n)
+
     min_j = min_valid_joints(n_joints)
-
-    q_valid_n = int(np.count_nonzero(np.count_nonzero(qm, axis=1) >= min_j))
-    q_ratio = float(q_valid_n) / float(n)
-    if q_valid_n == 0 or q_ratio < MIN_MATCH_VALID_RATIO:
-        return _unavailable_query(
-            f"模板有效姿态帧覆盖不足（{q_valid_n}/{n} 帧，需 ≥ {MIN_MATCH_VALID_RATIO * 100:.0f}%）",
-            valid_ratio=q_ratio,
-            valid_frames=q_valid_n,
-        )
-
-    s_frame_valid = np.count_nonzero(sm, axis=1) >= min_j
-    s_valid_n = int(np.count_nonzero(s_frame_valid))
+    s_valid_n = int(np.count_nonzero(np.count_nonzero(sm, axis=1) >= min_j))
     min_distinct = min(n, max(MIN_SEQ_VALID_FRAMES, int(math.ceil(n * MIN_SEQ_COVERAGE_RATIO))))
     if s_valid_n == 0:
         return _unavailable_query(
@@ -325,39 +538,31 @@ def evaluate_masked_query(
             valid_frames=s_valid_n,
         )
 
-    cost, start, end, path, comparable = subsequence_dtw_masked(
-        query, seq, query_mask=qm, seq_mask=sm, stop_evt=stop_evt
-    )
-    if not path:
-        return _unavailable_query("有效姿态对齐路径为空，无法计算模板相似度")
-
-    comp_pairs = [(i, j) for (i, j) in path if bool(comparable[i, j])]
-    covered_q = len({i for (i, _j) in comp_pairs})
-    valid_ratio = min(float(len(comp_pairs)) / float(len(path)), float(covered_q) / float(n))
-    if valid_ratio < MIN_MATCH_VALID_RATIO:
+    _raise_if_dtw_cancelled(stop_evt)
+    local_cost, comparable = dtw_local_cost_and_comparable(query, seq, query_mask=qm, seq_mask=sm)
+    s_comp_any = comparable.any(axis=0)
+    s_comp_n = int(np.count_nonzero(s_comp_any))
+    if s_comp_n < min_distinct:
         return _unavailable_query(
-            f"对齐段有效姿态覆盖不足（有效对齐 {covered_q}/{n} 帧、{valid_ratio * 100:.0f}%，"
-            f"需 ≥ {MIN_MATCH_VALID_RATIO * 100:.0f}%），无法计算可靠相似度",
-            valid_ratio=valid_ratio,
-            valid_frames=covered_q,
+            f"与模板共同可比的有效姿态帧不足（仅 {s_comp_n}/{m} 帧满足共同关节覆盖，"
+            f"需至少 {min_distinct} 帧）",
+            valid_ratio=float(s_comp_n) / float(n),
+            valid_frames=s_comp_n,
         )
-    s_indices = {j for (_i, j) in comp_pairs}
-    covered_s = len(s_indices)
-    if covered_s < min_distinct:
-        local_valid = _local_valid_span_count(s_frame_valid, s_indices)
-        if local_valid < min_distinct:
-            return _unavailable_query(
-                f"对齐段学员侧连续有效姿态帧不足（路径仅覆盖 {covered_s} 帧、所在有效段 {local_valid} 帧，"
-                f"需至少 {min_distinct} 帧），无法计算可靠相似度",
-                valid_ratio=min(valid_ratio, float(local_valid) / float(n)),
-                valid_frames=local_valid,
-            )
-    return QueryMatch(
-        float(cost),
-        float(avg_cost_of(cost, n)),
-        int(start),
-        int(end),
-        available=True,
-        valid_frame_ratio=valid_ratio,
-        valid_frames=covered_q,
+
+    candidates = _extract_candidate_spans(s_comp_any, min_distinct=min_distinct)
+    if not candidates:
+        return _unavailable_query(
+            f"录像中不存在满足连续共同可比覆盖的候选段（需至少 {min_distinct} 帧且有效占比 ≥ "
+            f"{MIN_MATCH_VALID_RATIO * 100:.0f}%）",
+            valid_ratio=float(s_comp_n) / float(m),
+            valid_frames=s_comp_n,
+        )
+    return _search_best_candidate(
+        local_cost,
+        comparable,
+        s_comp_any,
+        candidates,
+        min_distinct=min_distinct,
+        stop_evt=stop_evt,
     )

@@ -166,92 +166,6 @@ def mirror_joint_valid_mask(
     return out
 
 
-def normalize_pose_xy_v1(pose_landmarks) -> np.ndarray | None:
-    """
-    Legacy normalization (v1) kept for backward compatibility with older templates.
-    """
-    if pose_landmarks is None:
-        return None
-
-    lm = pose_landmarks
-
-    # BlazePose indices
-    L_SHOULDER, R_SHOULDER = 11, 12
-    L_HIP, R_HIP = 23, 24
-
-    pts = _landmark_xy_array(lm, range(33))
-    ls, rs = pts[L_SHOULDER], pts[R_SHOULDER]
-    lh, rh = pts[L_HIP], pts[R_HIP]
-
-    center = 0.5 * (lh + rh)
-    if not np.isfinite(center).all():
-        center = 0.5 * (ls + rs)
-
-    scale = float(np.linalg.norm(ls - rs))
-    if not np.isfinite(scale) or scale < 1e-6:
-        scale = float(np.linalg.norm(lh - rh))
-    if not np.isfinite(scale) or scale < 1e-6:
-        return None
-
-    v = rs - ls
-    ang = float(np.arctan2(v[1], v[0]))
-    ca, sa = float(np.cos(-ang)), float(np.sin(-ang))
-    R = np.array([[ca, -sa], [sa, ca]], dtype=np.float32)
-
-    out = _transform_xy_points(pts[11:33], center=center, scale=scale, rot=R, clip=None)
-    if not np.isfinite(out).all():
-        return None
-    return out
-
-
-def normalize_pose_xy(pose_landmarks) -> np.ndarray | None:
-    """
-    Convert pose landmarks into a normalized feature tensor.
-
-    Output shape: (22, 2) for landmark indices 11..32 (face removed).
-    Normalization:
-      - translate by hip center (or shoulder center fallback)
-      - scale by shoulder width (or hip width fallback)
-      - rotate to make shoulders horizontal (when available)
-    """
-    if pose_landmarks is None:
-        return None
-
-    lm = pose_landmarks
-
-    # BlazePose indices
-    L_SHOULDER, R_SHOULDER = 11, 12
-    L_HIP, R_HIP = 23, 24
-
-    pts = _landmark_xy_array(lm, range(33))
-    ls, rs = pts[L_SHOULDER], pts[R_SHOULDER]
-    lh, rh = pts[L_HIP], pts[R_HIP]
-
-    center = 0.5 * (lh + rh)
-    if not np.isfinite(center).all():
-        center = 0.5 * (ls + rs)
-
-    # In normalized image coords, shoulder/hip width should not be extremely tiny.
-    # A very small scale usually means a bad detection and causes numeric blow-ups.
-    min_scale = 0.02
-    scale = float(np.linalg.norm(ls - rs))
-    if (not np.isfinite(scale)) or (scale < min_scale):
-        scale = float(np.linalg.norm(lh - rh))
-    if (not np.isfinite(scale)) or (scale < min_scale):
-        return None
-
-    # rotation (align shoulders horizontally)
-    v = rs - ls
-    ang = float(np.arctan2(v[1], v[0]))  # radians
-    ca, sa = float(np.cos(-ang)), float(np.sin(-ang))
-    R = np.array([[ca, -sa], [sa, ca]], dtype=np.float32)
-
-    out = _transform_xy_points(pts[11:33], center=center, scale=scale, rot=R, clip=5.0)
-    if (not np.isfinite(out).all()) or float(np.max(np.abs(out))) > 5.0:
-        return None
-    return out
-
-
 def _single_frame_landmark_array(pose_landmarks) -> np.ndarray | None:
     """将单帧 landmark 转为 ``(33, 4)``（含 visibility）或 ``(33, 2)`` 数组，非法输入返回 ``None``。"""
     if pose_landmarks is None:
@@ -276,6 +190,115 @@ def _single_frame_landmark_array(pose_landmarks) -> np.ndarray | None:
             arr[j, 3] = float(getattr(lm, "visibility", 0.0))
         return arr
     return _landmark_xy_array(pose_landmarks, range(33))
+
+
+def pose_anchors_valid(
+    pose_landmarks,
+    *,
+    valid_conf_thr: float = DEFAULT_VALID_CONF_THR,
+) -> bool:
+    """判断单帧双肩/双髋归一化锚点 ``(11, 12, 23, 24)`` 是否全部有效且坐标有限。"""
+    with np.errstate(all="ignore"):
+        pts = _single_frame_landmark_array(pose_landmarks)
+        if pts is None:
+            return False
+        if not np.isfinite(pts[list(_ANCHOR_INDICES), :2]).all():
+            return False
+        if pts.shape[1] >= 4:
+            vm = derive_valid_mask(pts[:33, :4], float(valid_conf_thr))
+            return bool(vm[list(_ANCHOR_INDICES)].all())
+    return True
+
+
+def _normalize_legacy_xy_with_mask(
+    pose_landmarks,
+    *,
+    min_scale: float,
+    clip: float | None,
+    valid_conf_thr: float = DEFAULT_VALID_CONF_THR,
+) -> tuple[np.ndarray | None, np.ndarray]:
+    """v1 / v2 共用单帧归一化：保留历史坐标变换，并统一校验锚点有效性、屏蔽无效非锚点。"""
+    with np.errstate(all="ignore"):
+        pts_raw = _single_frame_landmark_array(pose_landmarks)
+        if pts_raw is None:
+            return None, np.zeros((22,), dtype=bool)
+        if pts_raw.shape[1] >= 4:
+            lm_valid = derive_valid_mask(pts_raw[:33, :4], float(valid_conf_thr))
+            if not bool(lm_valid[list(_ANCHOR_INDICES)].all()):
+                return None, np.zeros((22,), dtype=bool)
+            j_valid = lm_valid[11:33].copy()
+        else:
+            j_valid = np.ones((22,), dtype=bool)
+
+        pts = np.asarray(pts_raw[:33, :2], dtype=np.float32)
+        ls, rs, lh, rh = pts[11], pts[12], pts[23], pts[24]
+        center = 0.5 * (lh + rh)
+        if not np.isfinite(center).all():
+            center = 0.5 * (ls + rs)
+        scale = float(np.linalg.norm(ls - rs))
+        if (not np.isfinite(scale)) or (scale < min_scale):
+            scale = float(np.linalg.norm(lh - rh))
+        if (not np.isfinite(scale)) or (scale < min_scale):
+            return None, np.zeros((22,), dtype=bool)
+
+        v = rs - ls
+        ang = float(np.arctan2(v[1], v[0]))
+        ca, sa = float(np.cos(-ang)), float(np.sin(-ang))
+        rot = np.array([[ca, -sa], [sa, ca]], dtype=np.float32)
+
+        raw_out = _transform_xy_points(pts[11:33], center=center, scale=scale, rot=rot, clip=None)
+        masked = np.where(j_valid[:, None], raw_out, np.float32(0.0))
+        if clip is not None:
+            out = np.clip(masked, -float(clip), float(clip)).astype(np.float32, copy=False)
+            if (not np.isfinite(out).all()) or float(np.max(np.abs(out))) > float(clip):
+                return None, np.zeros((22,), dtype=bool)
+        else:
+            out = masked.astype(np.float32, copy=False)
+            if not np.isfinite(out).all():
+                return None, np.zeros((22,), dtype=bool)
+    return out, j_valid
+
+
+def normalize_pose_xy_v1_with_mask(
+    pose_landmarks,
+    *,
+    valid_conf_thr: float = DEFAULT_VALID_CONF_THR,
+) -> tuple[np.ndarray | None, np.ndarray]:
+    """v1 单帧归一化并返回 ``(features[(22,2)] 或 None, joint_valid[(22,)])``。"""
+    return _normalize_legacy_xy_with_mask(
+        pose_landmarks, min_scale=1e-6, clip=None, valid_conf_thr=valid_conf_thr
+    )
+
+
+def normalize_pose_xy_v1(
+    pose_landmarks,
+    *,
+    valid_conf_thr: float = DEFAULT_VALID_CONF_THR,
+) -> np.ndarray | None:
+    """Legacy normalization (v1) kept for backward compatibility with older templates."""
+    out, _j_valid = normalize_pose_xy_v1_with_mask(pose_landmarks, valid_conf_thr=valid_conf_thr)
+    return out
+
+
+def normalize_pose_xy_with_mask(
+    pose_landmarks,
+    *,
+    valid_conf_thr: float = DEFAULT_VALID_CONF_THR,
+) -> tuple[np.ndarray | None, np.ndarray]:
+    """v2 单帧归一化并返回 ``(features[(22,2)] 或 None, joint_valid[(22,)])``。"""
+    return _normalize_legacy_xy_with_mask(
+        pose_landmarks, min_scale=0.02, clip=5.0, valid_conf_thr=valid_conf_thr
+    )
+
+
+def normalize_pose_xy(
+    pose_landmarks,
+    *,
+    valid_conf_thr: float = DEFAULT_VALID_CONF_THR,
+) -> np.ndarray | None:
+    """Convert pose landmarks into a normalized feature tensor (v2, shape ``(22, 2)``)."""
+    out, _j_valid = normalize_pose_xy_with_mask(pose_landmarks, valid_conf_thr=valid_conf_thr)
+    return out
 
 
 def normalize_pose_xy_v3(

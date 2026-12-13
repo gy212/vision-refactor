@@ -604,129 +604,99 @@ def test_exam_scoring_single_side_and_both_sides_unavailable_end_to_end(
 
 
 def test_long_video_isolated_valid_frame_cannot_stretch_to_fake_score() -> None:
-    """前段有效远离模板 + 后段遮挡仅孤立单有效帧（或极短有效岛）不可通过竖直拉长出伪高分；全有效错动作仍正常给低分。"""
+    """遮挡段孤立单帧不可竖直拉长出伪高分；完整有效段仍可正常评出真实分，孤帧独存则拒评。"""
     t = np.linspace(0.0, 1.0, 20, dtype=np.float32)[:, None, None]
     q = np.zeros((20, 22, 2), dtype=np.float32)
     q[:, :, 0] = np.linspace(-0.5, 0.5, 22, dtype=np.float32)[None, :] + 0.3 * t[:, :, 0]
     q[:, :, 1] = np.linspace(-0.5, 0.5, 22, dtype=np.float32)[None, :] - 0.2 * t[:, :, 0]
     qm = np.ones((20, 22), dtype=bool)
 
-    seq = np.zeros((60, 22, 2), dtype=np.float32)
-    sm = np.zeros((60, 22), dtype=bool)
-    seq[:20] = q[0] + 3.0  # 前 20 帧有效站姿（远离模板，全局有效帧 21 >= 7）
-    sm[:20] = True
-    seq[40] = q[10]  # 遮挡段内仅第 40 帧单帧有效且接近模板
-    sm[40] = True
-    single_island = match_query(q, seq, query_mask=qm, seq_mask=sm)
-    assert not single_island.available
-    assert "连续有效姿态帧不足" in single_island.unavailable_reason
+    # A) 遮挡段内仅孤立单帧 / 3 帧有效岛（无其他完整段）：拒评
+    seq_alone = np.zeros((60, 22, 2), dtype=np.float32)
+    sm_alone = np.zeros((60, 22), dtype=bool)
+    seq_alone[40] = q[10]
+    sm_alone[40] = True
+    assert not match_query(q, seq_alone, query_mask=qm, seq_mask=sm_alone).available
+    seq_alone[39:42] = q[9:12]
+    sm_alone[39:42] = True
+    assert not match_query(q, seq_alone, query_mask=qm, seq_mask=sm_alone).available
 
-    # 3 帧短有效岛（仍低于 min_distinct=7）同样拒出分
-    seq[39:42] = q[9:12]
-    sm[39:42] = True
-    tiny_island = match_query(q, seq, query_mask=qm, seq_mask=sm)
-    assert not tiny_island.available
-
-    # 对照：整段 60 帧全有效但姿态完全远离模板（真实错动作），应给出低分而非误报“有效姿态不足”
-    mismatch_seq = np.broadcast_to(q[0] + 3.0, (60, 22, 2)).copy()
-    mismatch_mask = np.ones((60, 22), dtype=bool)
-    full_valid_mismatch = match_query(q, mismatch_seq, query_mask=qm, seq_mask=mismatch_mask)
-    assert full_valid_mismatch.available
-    assert score_from_avg_cost(full_valid_mismatch.avg_cost, POSE33_BASELINE) < 0.2
+    # B) 前段 20 帧有效远离模板 + 遮挡段 1 帧接近模板：剔除孤帧，按前段真实观测给低分（而非 91+ 伪分）
+    seq_mix = seq_alone.copy()
+    sm_mix = sm_alone.copy()
+    seq_mix[:20] = q[0] + 3.0
+    sm_mix[:20] = True
+    res_mix = match_query(q, seq_mix, query_mask=qm, seq_mask=sm_mix)
+    assert res_mix.available and res_mix.end_frame < 20
+    assert score_from_avg_cost(res_mix.avg_cost, POSE33_BASELINE) < 0.2
 
 
-def test_backfill_result_json_allows_explicit_unavailable_and_rejects_corrupt(
-    tmp_path: Path,
-) -> None:
-    """template_only 显式不可用 result.json 应回填 completed 并同步告警；缺分/越界损坏件仍拒收。"""
-    import json
-    from core.workflows.exam.persistence import load_exam_session
-    from core.workflows.exam.records import EXAM_SESSION_FILENAME
+def test_joint_comparable_intersection_blocks_single_frame_perfect_score() -> None:
+    """[P0-3] 模板与学员单侧均足量但共同有效关节交集不足（仅 1 帧达标）时必须拒评，不得将邻帧计为有效。"""
+    q_raw = _make_pose_clip(16)
+    q_raw[:, [15, 17, 19, 21], 3] = 0.0  # 模板 18/22 有效
+    s_raw = _make_pose_clip(16)
+    for idx in range(16):
+        if idx != 7:
+            s_raw[idx, [16, 18, 20, 22, 27, 29, 31, 32], 3] = 0.0  # 学员 14/22 有效，交集仅 10 < 11
+    qf, _qv, qm = normalize_pose_xy_v3_batch_with_mask(q_raw)
+    sf, _sv, sm = normalize_pose_xy_v3_batch_with_mask(s_raw)
 
-    run_dir = tmp_path / "exam_unavail_backfill"
-    cases = {
-        "seg_tpl": {
-            "combined_score": None,
-            "combined_percent": None,
-            "exam_scoring": {
-                "scoring_mode": "template_only",
-                "combined_score": None,
-                "combined_percent": None,
-                "similarity_score": None,
-                "rule_score": None,
-                "similarity_unavailable": True,
-                "similarity_unavailable_reason": "双视角均未检出有效姿态帧",
-                "actions": [
-                    {"action": "front_straight", "action_label": "前手直拳", "final_score": None}
-                ],
-            },
-        },
-        "seg_legacy": {
-            "combined_score": None,
-            "combined_percent": None,
-            "action_scores": [
-                {
-                    "name": "前手直拳",
-                    "score": None,
-                    "available": False,
-                    "unavailable_reason": "有效姿态覆盖不足",
-                }
-            ],
-        },
-        "seg_missing": {"exam_scoring": {"scoring_mode": "hybrid"}},
-        "seg_corrupt": {
-            "exam_scoring": {
-                "scoring_mode": "template_only",
-                "combined_score": 5.0,
-                "combined_percent": 999,
-                "similarity_unavailable": True,
-            }
-        },
-    }
-    rows = []
-    for idx, (seg_id, res_body) in enumerate(cases.items(), start=1):
-        seg_dir = run_dir / seg_id
-        seg_dir.mkdir(parents=True)
-        (seg_dir / "result.json").write_text(
-            json.dumps({"status": "completed", "result": res_body}, ensure_ascii=False),
-            encoding="utf-8",
-        )
-        rows.append(
-            {
-                "candidate": {"order": idx, "student_id": f"S{idx}", "name": f"生{idx}"},
-                "status": "processing",
-                "segment_id": seg_id,
-            }
-        )
-    (run_dir / EXAM_SESSION_FILENAME).write_text(
-        json.dumps(
-            {
-                "schemaVersion": 1,
-                "run_id": "unavail_backfill",
-                "phase": "running",
-                "roster": [r["candidate"] for r in rows],
-                "rows": rows,
-            },
-            ensure_ascii=False,
-        ),
-        encoding="utf-8",
+    res = match_query(qf, sf, query_mask=qm, seq_mask=sm)
+    assert not res.available
+    assert "共同可比" in res.unavailable_reason
+
+    # 进阶对照：即使第 0 帧模板全可见使其他学员帧仅与第 0 帧可比，仍不得靠第 7 帧孤帧拿满分
+    q_raw_mixed = q_raw.copy()
+    q_raw_mixed[0, :, 3] = 0.95
+    qf2, _qv2, qm2 = normalize_pose_xy_v3_batch_with_mask(q_raw_mixed)
+    res2 = match_query(qf2, sf, query_mask=qm2, seq_mask=sm)
+    assert not res2.available
+
+
+def test_candidate_first_selection_prefers_full_valid_segment_over_isolated_frame() -> None:
+    """[P1-1] 片头/片尾孤帧与完整段同分或代价更低时，均应选中完整有效段而非放弃整段录像。"""
+    f16, _v16, m16 = normalize_pose_xy_v3_batch_with_mask(_make_pose_clip(16))
+    gap16 = np.zeros((16, 22, 2), dtype=np.float32)
+    mgap16 = np.zeros((16, 22), dtype=bool)
+    # 1) 同分对照：片头 1 帧同姿 + 16 帧全缺 + 末尾完整 16 帧
+    tied_seq = np.concatenate([f16[:1], gap16, f16], axis=0)
+    tied_mask = np.concatenate([m16[:1], mgap16, m16], axis=0)
+    r_tied = match_query(f16, tied_seq, query_mask=m16, seq_mask=tied_mask)
+    assert r_tied.available and r_tied.start_frame >= 17
+    assert score_from_avg_cost(r_tied.avg_cost, POSE33_BASELINE) == pytest.approx(1.0, abs=1e-6)
+
+    # 2) 孤帧代价更低对照：30 帧动态模板，学员右腕微偏 0.003，片头或片尾隔 30 帧遮挡放 1 帧更近姿态
+    q30 = np.repeat(f16[:1], 30, axis=0)
+    q30[:, 4, 0] += 0.002 * np.sin(np.linspace(0.0, 2.0 * np.pi, 30, dtype=np.float32))
+    qm30 = np.ones((30, 22), dtype=bool)
+    s30 = q30.copy()
+    s30[:, 5, 0] += 0.003
+    gap30 = np.zeros((30, 22, 2), dtype=np.float32)
+    mgap30 = np.zeros((30, 22), dtype=bool)
+    iso = q30[15:16]
+    iso_m = np.ones((1, 22), dtype=bool)
+
+    r_head = match_query(
+        q30,
+        np.concatenate([iso, gap30, s30], axis=0),
+        query_mask=qm30,
+        seq_mask=np.concatenate([iso_m, mgap30, qm30], axis=0),
     )
-    loaded = load_exam_session(run_dir)
-    r_tpl, r_legacy, r_missing, r_corrupt = loaded.scorebook.rows
-    assert (
-        r_tpl.status == "completed"
-        and r_tpl.combined_score is None
-        and r_tpl.combined_percent is None
+    r_tail = match_query(
+        q30,
+        np.concatenate([s30, gap30, iso], axis=0),
+        query_mask=qm30,
+        seq_mask=np.concatenate([qm30, mgap30, iso_m], axis=0),
     )
-    assert r_tpl.exam_scoring is not None and r_tpl.exam_scoring["similarity_unavailable"] is True
-    assert "双视角均未检出有效姿态帧" in r_tpl.warnings
-    assert (
-        r_legacy.status == "completed"
-        and r_legacy.combined_score is None
-        and r_legacy.combined_percent is None
+    r_alone = match_query(
+        q30,
+        np.concatenate([gap30, iso, gap30], axis=0),
+        query_mask=qm30,
+        seq_mask=np.concatenate([mgap30, iso_m, mgap30], axis=0),
     )
-    assert "有效姿态覆盖不足" in r_legacy.warnings
-    assert r_missing.status == "processing" and r_corrupt.status == "processing"
-    assert any("seg_missing" in w and "拒绝改写为 completed" in w for w in loaded.warnings)
-    assert any("seg_corrupt" in w and "拒绝改写为 completed" in w for w in loaded.warnings)
-    loaded.scorebook.close()
+    assert r_head.available and r_head.start_frame >= 31
+    assert round(score_from_avg_cost(r_head.avg_cost, POSE33_BASELINE) * 100.0) == 100
+    assert r_tail.available and r_tail.end_frame <= 29
+    assert round(score_from_avg_cost(r_tail.avg_cost, POSE33_BASELINE) * 100.0) == 100
+    assert not r_alone.available

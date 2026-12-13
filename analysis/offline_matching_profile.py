@@ -1,11 +1,5 @@
 # -*- coding: utf-8 -*-
-"""Offline matching profile harness for S5 Issue #44.
-
-This module profiles the existing offline matching algorithms without changing
-their scoring semantics. It intentionally lives under ``analysis/`` and imports
-private helpers from the production modules so the profile can mirror the hot
-path while keeping timers out of core scoring code.
-"""
+"""Offline matching profile harness for S5 Issue #44 (staged vs production timing)."""
 
 from __future__ import annotations
 
@@ -59,8 +53,10 @@ from core.pose import (
     normalize_pose_body_core_v1,
     normalize_pose_xy,
     normalize_pose_xy_v1,
+    normalize_pose_xy_v1_with_mask,
     normalize_pose_xy_v3,
     normalize_pose_xy_v3_with_mask,
+    normalize_pose_xy_with_mask,
     pose_view_score,
 )
 
@@ -90,12 +86,16 @@ def _accumulate_pose33(
     feats: list[np.ndarray] = []
     masks: list[np.ndarray] = []
     views: list[float] = []
-    last_view = 0.0
-    zero = np.zeros(tuple(int(x) for x in POSE33_V3.shape), dtype=np.float32)
+    last_view, zero = 0.0, np.zeros(tuple(int(x) for x in POSE33_V3.shape), dtype=np.float32)
+    norm_with_mask = {
+        normalize_pose_xy_v3: normalize_pose_xy_v3_with_mask,
+        normalize_pose_xy: normalize_pose_xy_with_mask,
+        normalize_pose_xy_v1: normalize_pose_xy_v1_with_mask,
+    }.get(normalizer)
     for pose_landmarks in poses:
         with stages.time("feature_normalization_pose33"):
-            if normalizer is normalize_pose_xy_v3:
-                f, m = normalize_pose_xy_v3_with_mask(pose_landmarks)
+            if norm_with_mask is not None:
+                f, m = norm_with_mask(pose_landmarks)
             else:
                 f = normalizer(pose_landmarks)
                 m = np.full((POSE33_V3.shape[0],), f is not None, dtype=bool)
@@ -104,15 +104,12 @@ def _accumulate_pose33(
         feats.append(f)
         masks.append(m)
         with stages.time("view_score"):
-            v = pose_view_score(pose_landmarks)
+            v = pose_view_score(pose_landmarks, valid_conf_thr=DEFAULT_VALID_CONF_THR)
         last_view = float(v) if v is not None else last_view
         views.append(last_view)
     if not feats:
-        return (
-            np.zeros((0, *POSE33_V3.shape), dtype=np.float32),
-            np.zeros((0,), dtype=np.float32),
-            np.zeros((0, POSE33_V3.shape[0]), dtype=bool),
-        )
+        z_f = np.zeros((0, *POSE33_V3.shape), dtype=np.float32)
+        return z_f, np.zeros((0,), dtype=np.float32), np.zeros((0, POSE33_V3.shape[0]), dtype=bool)
     return (
         np.stack(feats).astype(np.float32),
         np.asarray(views, dtype=np.float32),
@@ -127,8 +124,11 @@ def _normalize_pose33_from_raw(
     stages: StageSet,
     normalizer: Callable[[Any], np.ndarray | None],
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    poses = (as_landmark_objects(row) for row in np.asarray(landmarks, dtype=np.float32))
-    return _accumulate_pose33(poses, stages=stages, normalizer=normalizer)
+    return _accumulate_pose33(
+        (as_landmark_objects(row) for row in np.asarray(landmarks, dtype=np.float32)),
+        stages=stages,
+        normalizer=normalizer,
+    )
 
 
 def _extract_pose33_from_video(
@@ -139,8 +139,9 @@ def _extract_pose33_from_video(
     stages: StageSet,
     normalizer: Callable[[Any], np.ndarray | None],
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, float]:
-    end = None if limit_frames is None else int(limit_frames) - 1
-    source = open_video(video_path, DecodeOptions(end=end))
+    source = open_video(
+        video_path, DecodeOptions(end=None if limit_frames is None else int(limit_frames) - 1)
+    )
     pipe = None
 
     def _iter_poses():
@@ -151,11 +152,11 @@ def _extract_pose33_from_video(
             if frame is None:
                 break
             with stages.time("model_inference_mediapipe_pose"):
-                yield pipe.infer(frame.bgr, timestamp_ms=frame.t_ms)[0]
+                pose_landmarks, _hands = pipe.infer(frame.bgr, timestamp_ms=frame.t_ms)
+            yield pose_landmarks
 
     try:
-        fps = source.meta.fps
-        pipe = create_engine(formal_engine(pose_variant))
+        fps, pipe = source.meta.fps, create_engine(formal_engine(pose_variant))
         feats, views, masks = _accumulate_pose33(
             _iter_poses(), stages=stages, normalizer=normalizer
         )
@@ -550,24 +551,17 @@ def run_video_profile(
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(
-        description="S5 offline DTW / sequence extraction profiler (Issue #44)"
-    )
+    parser = argparse.ArgumentParser(description="S5 offline DTW profiler (Issue #44)")
     parser.add_argument(
-        "--fixture-smoke",
-        action="store_true",
-        help="Run deterministic fixture profile without models/videos",
+        "--fixture-smoke", action="store_true", help="Deterministic fixture profile"
     )
-    parser.add_argument("--front-template", default=None)
-    parser.add_argument("--side-template", default=None)
-    parser.add_argument("--video", default=None)
+    for flag in ("--front-template", "--side-template", "--video"):
+        parser.add_argument(flag, default=None)
     parser.add_argument("--pose-variant", default="full", choices=["lite", "full", "heavy"])
     parser.add_argument("--limit-frames", type=int, default=None)
     parser.add_argument("--out", default="outputs/offline_matching_profile_issue44")
     args = parser.parse_args(argv)
-
-    out_dir = (_REPO_ROOT / args.out).resolve()
-    runs: list[dict[str, Any]] = []
+    out_dir, runs = (_REPO_ROOT / args.out).resolve(), []
     if args.fixture_smoke or not (args.front_template and args.side_template and args.video):
         runs.append(run_fixture_profile(out_dir))
     if args.front_template and args.side_template and args.video:
@@ -582,17 +576,20 @@ def main(argv: list[str] | None = None) -> int:
         )
     records = [rec for run in runs for rec in run["records"]]
     summary = summarize(records)
-    payload = {
-        "generated_at": time.strftime("%Y-%m-%d %H:%M:%S"),
-        "environment": _profile_env(),
-        "runs": [{"profile_kind": r["profile_kind"], "records": len(r["records"])} for r in runs],
-        "summary": summary,
-        "decision_table": decision_table(summary),
-        "records": records,
-    }
-    json_path, csv_path = write_profile(out_dir, payload)
-    print(f"[offline-profile] written: {json_path}")
-    print(f"[offline-profile] written: {csv_path}")
+    json_path, csv_path = write_profile(
+        out_dir,
+        {
+            "generated_at": time.strftime("%Y-%m-%d %H:%M:%S"),
+            "environment": _profile_env(),
+            "runs": [
+                {"profile_kind": r["profile_kind"], "records": len(r["records"])} for r in runs
+            ],
+            "summary": summary,
+            "decision_table": decision_table(summary),
+            "records": records,
+        },
+    )
+    print(f"[offline-profile] written: {json_path}\n[offline-profile] written: {csv_path}")
     return 0
 
 

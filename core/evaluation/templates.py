@@ -265,10 +265,12 @@ def _read(
         declared = data["meta"].item() if (not contract.optional_meta or "meta" in data) else None
         valid_mask: np.ndarray | None = None
         if "valid_mask" in data:
-            raw_mask = np.asarray(data["valid_mask"], dtype=bool)
-            if features.ndim == 3 and raw_mask.shape != features.shape[:2]:
+            raw_mask = np.asarray(data["valid_mask"])
+            if raw_mask.dtype != np.bool_:
+                raise ValueError(f"valid_mask 必须为 bool 布尔掩码，实际 dtype={raw_mask.dtype}")
+            if features.ndim != 3 or raw_mask.shape != features.shape[:2]:
                 raise ValueError(f"valid_mask 形状 {raw_mask.shape} 与特征 {features.shape} 不一致")
-            valid_mask = raw_mask
+            valid_mask = raw_mask.astype(bool, copy=False)
     return features, declared, dict(declared or {}), valid_mask
 
 

@@ -75,7 +75,10 @@ def test_decision_table_defers_exact_dtw_when_not_dominant():
     by_option = {row["option"]: row for row in rows}
     assert by_option["FastDTW"]["decision"] == "defer"
     assert by_option["Raw/feature cache"]["decision"] == "candidate_separate_issue"
-    assert "Separate" in by_option["Numba exact DTW"]["required_guard"] or "Separate" in by_option["Numba exact DTW"]["reason"]
+    assert (
+        "Separate" in by_option["Numba exact DTW"]["required_guard"]
+        or "Separate" in by_option["Numba exact DTW"]["reason"]
+    )
 
 
 def test_dual_template_normalizer_follows_template_metadata(tmp_path):
@@ -99,9 +102,17 @@ def test_dual_template_normalizer_follows_template_metadata(tmp_path):
 
 def test_issue44_does_not_modify_core_dtw_or_baselines():
     diff_paths = [
-        _REPO_ROOT / "core" / "evaluation" / "matching" / "dtw.py",  # P3：DTW 原在 core/pose_features.py
+        _REPO_ROOT
+        / "core"
+        / "evaluation"
+        / "matching"
+        / "dtw.py",  # P3：DTW 原在 core/pose_features.py
         _REPO_ROOT / "core" / "pose" / "layouts.py",  # P2：原 core/feature_layout.py
-        _REPO_ROOT / "core" / "evaluation" / "matching" / "body_core.py",  # P9：原 core/body_core_compare.py
+        _REPO_ROOT
+        / "core"
+        / "evaluation"
+        / "matching"
+        / "body_core.py",  # P9：原 core/body_core_compare.py
     ]
     # Regression intent: this issue adds profiling/reporting only. The test keeps
     # the expected source of Issue #44 edits away from DTW, baselines, thresholds.
@@ -116,3 +127,55 @@ def _fake_pose33_features():
 
     rng = np.random.default_rng(44)
     return rng.standard_normal((12, 22, 2)).astype(np.float32)
+
+
+def test_video_profile_generator_does_not_charge_view_score_time_to_inference(monkeypatch):
+    """[P2] 生成器先退出推理计时上下文再 yield，消费方 view_score 耗时不计入推理阶段。"""
+    import time
+    from types import SimpleNamespace
+    import numpy as np
+
+    base_frame = np.asarray(
+        np.load(_REPO_ROOT / "tests" / "fixtures" / "pose33_v3" / "front_src_raw.npz")["landmarks"][
+            10
+        ],
+        dtype=np.float32,
+    )
+
+    class _FastPipe:
+        def infer(self, _bgr, *, timestamp_ms=0):
+            return base_frame, []
+
+        def close(self) -> None:
+            pass
+
+    class _FakeSource:
+        meta = SimpleNamespace(fps=30.0)
+
+        def __iter__(self):
+            return iter([SimpleNamespace(bgr=None, t_ms=0)])
+
+        def close(self) -> None:
+            pass
+
+    orig_vs = offline_matching_profile.pose_view_score
+
+    def _slow_view_score(lm, **kwargs):
+        time.sleep(0.06)
+        return orig_vs(lm, **kwargs)
+
+    monkeypatch.setattr(offline_matching_profile, "open_video", lambda *_a, **_k: _FakeSource())
+    monkeypatch.setattr(offline_matching_profile, "create_engine", lambda *_a, **_k: _FastPipe())
+    monkeypatch.setattr(offline_matching_profile, "pose_view_score", _slow_view_score)
+
+    fix_dir = _REPO_ROOT / "tests" / "fixtures" / "pose33_v3"
+    run = offline_matching_profile.run_video_profile(
+        front_template=fix_dir / "front_template.npz",
+        side_template=fix_dir / "side_template.npz",
+        video_path=Path("fake.mp4"),
+        pose_variant="full",
+        limit_frames=1,
+    )
+    by_stage = {r["stage"]: float(r["seconds"]) for r in run["records"][0]["stages"]}
+    assert by_stage["view_score"] >= 0.05
+    assert by_stage["model_inference_mediapipe_pose"] < 0.02

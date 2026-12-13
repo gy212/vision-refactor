@@ -9,6 +9,7 @@ from pathlib import Path
 
 import numpy as np
 
+from core.evaluation import check_template_mask_coverage
 from core.evaluation.templates import VIEW_SUFFIXES, split_view_suffix
 from core.foundation.paths import templates_dir
 from core.foundation.signal import find_active_range, motion_energy
@@ -69,9 +70,7 @@ class TemplateQualityReport:
 class TemplateQualityError(ValueError):
     """截取区间帧数不足、全为空帧或骨架有效率不达标时抛出的拒绝异常。"""
 
-    def __init__(
-        self, message: str, *, report: TemplateQualityReport | None = None
-    ) -> None:
+    def __init__(self, message: str, *, report: TemplateQualityReport | None = None) -> None:
         super().__init__(message)
         self.report: TemplateQualityReport | None = report
 
@@ -115,9 +114,7 @@ def sanitize_action_name(action_name: str) -> str:
     return name
 
 
-def validate_frame_bounds(
-    n_frames: int, start: int | None, end: int | None
-) -> tuple[int, int]:
+def validate_frame_bounds(n_frames: int, start: int | None, end: int | None) -> tuple[int, int]:
     """校验并解析闭区间起止帧 ``(start_i, end_i)``，越界或 ``start > end`` 时抛 ``ValueError``。"""
     total = int(n_frames)
     if total <= 0:
@@ -145,9 +142,7 @@ def planned_template_paths(
     out: dict[str, Path] = {}
     for view in views:
         if view not in VIEW_SUFFIXES:
-            raise ValueError(
-                f"不支持的模板视角：{view!r}（可选：{sorted(VIEW_SUFFIXES)}）"
-            )
+            raise ValueError(f"不支持的模板视角：{view!r}（可选：{sorted(VIEW_SUFFIXES)}）")
         out[view] = target_dir / f"{name}{VIEW_SUFFIXES[view]}.npz"
     return out
 
@@ -158,6 +153,7 @@ def assess_template_quality(
     start_i: int,
     end_i: int,
     *,
+    seg_valid_mask: np.ndarray | None = None,
     validate_quality: bool = True,
 ) -> TemplateQualityReport:
     """评估截取区间内的骨架检出率、躯干核心点/四肢点有效率与静止告警。"""
@@ -167,16 +163,10 @@ def assess_template_quality(
         detected_frames = int(np.count_nonzero(seg_detected))
         detected_ratio = float(detected_frames / max(1, frame_count))
         seg_lm = pose_seq.landmarks[start_i : end_i + 1]
-        valid_mask = (
-            derive_valid_mask(seg_lm, DEFAULT_VALID_CONF_THR) & seg_detected[:, None]
-        )
-        core_valid_frames = int(
-            np.count_nonzero(np.all(valid_mask[:, _CORE_INDICES], axis=1))
-        )
+        valid_mask = derive_valid_mask(seg_lm, DEFAULT_VALID_CONF_THR) & seg_detected[:, None]
+        core_valid_frames = int(np.count_nonzero(np.all(valid_mask[:, _CORE_INDICES], axis=1)))
         core_valid_ratio = float(core_valid_frames / max(1, frame_count))
-        limb_valid_ratio = (
-            float(np.mean(valid_mask[:, _LIMB_INDICES])) if frame_count > 0 else 0.0
-        )
+        limb_valid_ratio = float(np.mean(valid_mask[:, _LIMB_INDICES])) if frame_count > 0 else 0.0
     else:
         nonzero = (
             int(np.count_nonzero(np.max(np.abs(seg_feats), axis=(1, 2)) >= 1e-6))
@@ -203,6 +193,14 @@ def assess_template_quality(
         if seg_energy.size > 0 and float(np.percentile(seg_energy, 90)) < 0.01:
             warnings.append("截取片段几乎静止，动作幅度和运动能量极低")
 
+    mask_usable, mask_reason = True, ""
+    if seg_valid_mask is not None:
+        mask_usable, _vn, _tn, _ratio, mask_reason = check_template_mask_coverage(
+            seg_feats, seg_valid_mask
+        )
+        if not mask_usable and mask_reason:
+            warnings.append(mask_reason)
+
     report = TemplateQualityReport(
         frame_count=frame_count,
         detected_frames=detected_frames,
@@ -224,13 +222,17 @@ def assess_template_quality(
                 report=report,
             )
         if pose_seq is not None and (
-            detected_ratio < MIN_DETECTED_RATIO
-            or core_valid_ratio < MIN_CORE_VALID_RATIO
+            detected_ratio < MIN_DETECTED_RATIO or core_valid_ratio < MIN_CORE_VALID_RATIO
         ):
             raise TemplateQualityError(
                 "截取区间骨架质量不达标："
                 f"检出率 {detected_ratio * 100:.1f}%（需 ≥ {MIN_DETECTED_RATIO * 100:.0f}%），"
                 f"躯干核心有效率 {core_valid_ratio * 100:.1f}%（需 ≥ {MIN_CORE_VALID_RATIO * 100:.0f}%）",
+                report=report,
+            )
+        if not mask_usable:
+            raise TemplateQualityError(
+                f"截取区间模板有效关节覆盖不达标，无法用于比对：{mask_reason}",
                 report=report,
             )
     return report
@@ -320,9 +322,7 @@ def analyze_template_auto_crop(
         smooth_frames = max(3, int(round(0.30 * fps_value)))
         kernel = np.ones(smooth_frames, dtype=np.float32) / float(smooth_frames)
         smoothed = (
-            np.convolve(values, kernel, mode="same")
-            if values.size >= smooth_frames
-            else values
+            np.convolve(values, kernel, mode="same") if values.size >= smooth_frames else values
         )
         active = smoothed > float(np.percentile(smoothed, 70))
         runs: list[tuple[int, int]] = []
@@ -337,9 +337,7 @@ def analyze_template_auto_crop(
             runs.append((run_start, int(active.size - 1)))
 
         min_active_frames = max(2, int(round(0.15 * fps_value)))
-        runs = [
-            (start, end) for start, end in runs if end - start + 1 >= min_active_frames
-        ]
+        runs = [(start, end) for start, end in runs if end - start + 1 >= min_active_frames]
         merge_gap_frames = max(1, int(round(2.0 * fps_value)))
         merged: list[tuple[int, int]] = []
         for start, end in runs:

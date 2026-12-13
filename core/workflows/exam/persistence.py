@@ -17,6 +17,7 @@ from core.workflows.exam.boundary import (
     collect_similarity_warnings,
     extract_action_scores,
     is_explicit_unavailable_actions,
+    is_explicit_unavailable_exam_scoring,
     merge_unique_warnings,
     parse_finite_float,
     parse_finite_int,
@@ -181,7 +182,7 @@ def _apply_completed_result_json(
             scoring_dict.get("combined_score"),
             scoring_dict.get("combined_percent"),
             label=tag,
-            allow_unavailable=bool(scoring_dict.get("similarity_unavailable")),
+            allow_unavailable=is_explicit_unavailable_exam_scoring(scoring_dict),
             warnings=warnings,
         )
         if not ok:
@@ -202,7 +203,7 @@ def _apply_completed_result_json(
         )
         row.warnings = collect_similarity_warnings(scoring_dict, row.warnings)
     else:
-        all_unavail, unavail_reasons = is_explicit_unavailable_actions(result.get("action_scores"))
+        all_unavail, unavail_reasons = is_explicit_unavailable_actions(result)
         comb, pct, ok = resolve_exam_score_pair(
             result.get("combined_score"),
             result.get("combined_percent"),

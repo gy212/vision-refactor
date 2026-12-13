@@ -207,7 +207,12 @@ def _prepare_template_payload(
     seg_feats = features[start_i : end_i + 1]
     seg_mask = None if valid_mask is None else valid_mask[start_i : end_i + 1].copy()
     quality = assess_template_quality(
-        pose_seq, seg_feats, start_i, end_i, validate_quality=validate_quality
+        pose_seq,
+        seg_feats,
+        start_i,
+        end_i,
+        seg_valid_mask=seg_mask,
+        validate_quality=validate_quality,
     )
     meta = _build_template_meta(
         video_path,

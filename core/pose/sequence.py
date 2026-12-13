@@ -14,9 +14,12 @@ from enum import Enum
 import numpy as np
 
 from core.pose.landmarks import swap_raw_landmarks_lr
+from core.pose.layouts import resolve_layout_by_shape
 from core.pose.normalize import normalize_pose_xy_v3, normalize_pose_xy_v3_batch_with_mask
-from core.pose.validity import DEFAULT_VALID_CONF_THR
+from core.pose.validity import DEFAULT_VALID_CONF_THR, derive_valid_mask
 from core.pose.view_score import pose_view_score
+
+_ANCHOR_INDICES: tuple[int, int, int, int] = (11, 12, 23, 24)
 
 
 def _normalize_rows_with_mask(
@@ -28,7 +31,7 @@ def _normalize_rows_with_mask(
     valid_conf_thr: float = DEFAULT_VALID_CONF_THR,
     swap_lr: bool = False,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """批量归一化 ``rows`` 中 ``detected`` 为真的帧，并返回逐帧与逐关节有效掩码。"""
+    """批量归一化 ``rows`` 中 ``detected`` 为真的帧，在分派前统一按 ``derive_valid_mask`` 判定锚点与局部关节。"""
     shape = tuple(int(x) for x in zero_shape)
     n_joints = int(shape[0])
     src = swap_raw_landmarks_lr(rows) if (swap_lr and int(rows.shape[0]) > 0) else rows
@@ -40,13 +43,34 @@ def _normalize_rows_with_mask(
     out = np.zeros((n, *shape), dtype=np.float32)
     valid = np.zeros((n,), dtype=bool)
     j_valid = np.zeros((n, n_joints), dtype=bool)
-    for t in np.flatnonzero(detected):
+    det_idx = np.flatnonzero(detected)
+    if det_idx.size == 0:
+        return out, valid, j_valid
+    has_vis = src.ndim == 3 and src.shape[1] >= 33 and src.shape[2] >= 4
+    lm_valid = derive_valid_mask(src[det_idx, :33, :4], float(valid_conf_thr)) if has_vis else None
+    layout_spec = resolve_layout_by_shape(shape) if has_vis else None
+    src_idx = (
+        np.asarray(layout_spec.source_indices, dtype=np.intp)
+        if layout_spec is not None and len(layout_spec.source_indices) == n_joints
+        else None
+    )
+    for k, t in enumerate(det_idx):
         idx = int(t)
+        if lm_valid is not None and not bool(lm_valid[k, _ANCHOR_INDICES].all()):
+            continue
         f = normalizer(src[idx])
-        if f is not None:
-            out[idx] = f
-            valid[idx] = True
+        if f is None:
+            continue
+        arr_f = np.asarray(f, dtype=np.float32)
+        if lm_valid is not None and src_idx is not None:
+            row_j = lm_valid[k, src_idx]
+            if arr_f.ndim == 2 and arr_f.shape[0] == n_joints:
+                arr_f = np.where(row_j[:, None], arr_f, np.float32(0.0))
+            j_valid[idx] = row_j
+        else:
             j_valid[idx, :] = True
+        out[idx] = arr_f
+        valid[idx] = True
     return out, valid, j_valid
 
 
@@ -289,21 +313,28 @@ class PoseSequence:
 
     # ------------------------------------------------------------------ 视角分数
 
-    def view_scores(self, gap: GapPolicy) -> np.ndarray:
+    def view_scores(self, gap: GapPolicy, *, require_valid_anchors: bool = False) -> np.ndarray:
         """逐帧视角分数 float32；``HOLD_LAST`` 沿用上一值（首个之前为 0），``NAN`` 记为 NaN。"""
-        key = ("view", gap)
+        key = ("view", gap, bool(require_valid_anchors))
         if key not in self._cache:
-            self._cache[key] = self._view_scores(gap)
+            self._cache[key] = self._view_scores(
+                gap, require_valid_anchors=bool(require_valid_anchors)
+            )
         return self._cache[key]
 
-    def _score(self, t: int):
-        return pose_view_score(self._frame(self.landmarks, self.detected, t))
+    def _score(self, t: int, *, require_valid_anchors: bool = False):
+        thr = float(self.meta.valid_conf_thr) if require_valid_anchors else None
+        return pose_view_score(self._frame(self.landmarks, self.detected, t), valid_conf_thr=thr)
 
-    def _view_scores(self, gap: GapPolicy) -> np.ndarray:
+    def _view_scores(self, gap: GapPolicy, *, require_valid_anchors: bool = False) -> np.ndarray:
         if gap is GapPolicy.NAN:
             vs = []
             for t in range(len(self)):
-                s = self._score(t) if self.detected[t] else None
+                s = (
+                    self._score(t, require_valid_anchors=require_valid_anchors)
+                    if self.detected[t]
+                    else None
+                )
                 vs.append(float("nan") if (s is None or not np.isfinite(s)) else float(s))
             return np.asarray(vs, dtype=np.float32)
         if gap is not GapPolicy.HOLD_LAST:
@@ -312,7 +343,7 @@ class PoseSequence:
             views: list[float] = []
             last_view = 0.0
             for t in range(len(self)):
-                v = self._score(t)
+                v = self._score(t, require_valid_anchors=require_valid_anchors)
                 if v is None:
                     v = last_view
                 else:
@@ -325,7 +356,7 @@ class PoseSequence:
             for t in range(seg.seg_start, seg.seg_end + 1):
                 if not self.decoded[t]:
                     break
-                v = self._score(t)
+                v = self._score(t, require_valid_anchors=require_valid_anchors)
                 if v is None:
                     v = float(last_seg or 0.0)
                 else:

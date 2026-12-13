@@ -21,6 +21,7 @@ from core.evaluation.matching.body_core import (
 from core.evaluation.matching.dtw import (
     MIN_MATCH_VALID_RATIO,
     MIN_VALID_JOINT_RATIO,
+    check_template_mask_coverage,
     subsequence_dtw,
     subsequence_dtw_masked,
     subsequence_dtw_with_path,
@@ -343,6 +344,7 @@ __all__ = [
     "split_front_side",
     "split_front_side_segments",
     "split_view_suffix",
+    "check_template_mask_coverage",
     "subsequence_dtw",
     "subsequence_dtw_masked",
     "subsequence_dtw_with_path",
