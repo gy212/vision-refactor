@@ -481,10 +481,11 @@ def _reconcile_single_measurement(
     )
     updated["instances"] = inst_list
     measured_count = sum(1 for it in inst_list if not is_unmeasured_instance(it))
-    replacement_lbl = "实测最高达" if measured_count == 1 else "实测最高至少"
-    for val in updated.get("values") or ():
-        if isinstance(val, dict) and val.get("verdictLabel") == "各次最高至少":
-            val["verdictLabel"] = replacement_lbl
+    if measured_count > 0:
+        replacement_lbl = "实测最高达" if measured_count == 1 else "实测最高至少"
+        for val in updated.get("values") or ():
+            if isinstance(val, dict) and val.get("verdictLabel") in {"各次最高至少", "最高达"}:
+                val["verdictLabel"] = replacement_lbl
     return updated, True
 
 

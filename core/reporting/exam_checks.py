@@ -116,6 +116,7 @@ def _resolve_exam_measurements_and_reason(
     check: Mapping[str, Any],
     *,
     eff: str,
+    machine: str,
     segment: str,
     phase: str,
     skip_reason: str,
@@ -128,13 +129,13 @@ def _resolve_exam_measurements_and_reason(
     measurements = [dict(m) for m in (check.get("measurements") or ()) if isinstance(m, Mapping)]
     raw_fusion = check.get("fusion")
     fusion = dict(raw_fusion) if isinstance(raw_fusion, Mapping) else None
-    if eff != "unable" and measurements and shared_phase_instances:
+    if machine != "unable" and measurements and shared_phase_instances:
         measurements, reconciled = reconcile_measurement_instances(
             measurements, shared_phase_instances, segment=segment, phase=phase
         )
         if reconciled:
             raw_reason = summarize_check_verdict(
-                status=eff, measurements=measurements, fusion=fusion
+                status=machine, measurements=measurements, fusion=fusion
             )
     reason = raw_reason or desc_reason or _default_exam_reason(eff, skip_reason)
     standard = raw_standard or (raw_desc if raw_reason else "")
@@ -177,6 +178,7 @@ def normalize_exam_check(
     measurements, fusion, reason, standard = _resolve_exam_measurements_and_reason(
         check,
         eff=eff,
+        machine=machine,
         segment=segment,
         phase=phase,
         skip_reason=skip_reason,
