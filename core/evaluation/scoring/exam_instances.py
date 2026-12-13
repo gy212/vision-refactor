@@ -12,17 +12,22 @@ import numpy as np
 
 from core.evaluation.action_catalog import ACTION_DEFINITIONS, is_static_action
 from core.evaluation.matching.dtw import subsequence_dtw_with_path
-from core.evaluation.phase_alignment import TIME_BOUNDARY_TOLERANCE_SECONDS
 from core.evaluation.rule_checks import ACTION_BY_NAME
+from core.evaluation.scoring.exam_alignment_meta import (
+    SimultaneousCoverage,
+    check_simultaneous_coverage,
+)
 from core.evaluation.scoring.exam_clock import (
-    MIN_DETECTED_RATIO,
     ViewClock,
     cached_pose_sequence,
     clock_time_bounds,
     clock_tol,
+    match_bounds,
     project_seconds_to_view,
+    span_focus,
     span_to_seconds,
     spans_agree,
+    spans_overlap,
 )
 from core.evaluation.templates import (
     COMPARE,
@@ -41,17 +46,6 @@ _DEFAULT_MERGE_GAP_SECONDS = 0.25
 
 
 @dataclass(frozen=True)
-class SimultaneousCoverage:
-    """双机位在同一物理时段内的同步时间覆盖与同时人体检出核对结论。"""
-
-    covered: bool
-    front_window: tuple[int, int] | None
-    side_window: tuple[int, int] | None
-    joint_detected_ratio: float
-    reason: str = ""
-
-
-@dataclass(frozen=True)
 class ActionInstance:
     """双机位统一物理时间轴上的单个候选动作实例（整轮窗口 + 核心动作段）。"""
 
@@ -67,124 +61,44 @@ class DynamicMatchEvidence:
     is_dynamic: bool
     front_feats: np.ndarray | None = None
     side_feats: np.ndarray | None = None
+    front_tpl_feats: np.ndarray | None = None
+    side_tpl_feats: np.ndarray | None = None
+    front_core: tuple[int, int] | None = None
+    side_core: tuple[int, int] | None = None
     front_active_sec: tuple[float, float] | None = None
     side_active_sec: tuple[float, float] | None = None
     merge_gap_s: float = _DEFAULT_MERGE_GAP_SECONDS
 
 
-def _decoded_samples_in_span(
-    clock: ViewClock,
-    start_s: float,
-    end_s: float,
-    bounds_frames: tuple[int, int] | None,
-    tol: float,
-) -> tuple[np.ndarray, np.ndarray]:
-    assert clock.times is not None
-    idx = np.flatnonzero((clock.times >= start_s - tol) & (clock.times <= end_s + tol))
-    if bounds_frames is not None:
-        idx = idx[(idx >= bounds_frames[0]) & (idx <= bounds_frames[1])]
-    if clock.decoded is not None:
-        idx = idx[clock.decoded[idx]]
-    det = np.ones(len(idx), dtype=bool) if clock.detected is None else clock.detected[idx]
-    return clock.times[idx], det
+def slice_has_dynamic_motion(seq_feats: np.ndarray, start_frame: int, end_frame: int) -> bool:
+    """判断给定特征切片内是否存在超过护位抖动阈值的真实动态动作。"""
+    if len(seq_feats) < 2:
+        return False
+    lo = max(0, min(len(seq_feats) - 1, int(start_frame)))
+    hi = max(lo, min(len(seq_feats) - 1, int(end_frame)))
+    if hi <= lo:
+        return False
+    sub = np.asarray(seq_feats[lo : hi + 1], dtype=np.float32)
+    d0 = np.linalg.norm(sub - sub[0], axis=(1, 2))
+    step = np.linalg.norm(np.diff(sub, axis=0), axis=(1, 2))
+    return float(d0.max()) >= _MIN_DYNAMIC_DISP or float(step.max()) >= _MIN_DYNAMIC_VEL
 
 
-def _one_way_joint_detected(
-    src_clock: ViewClock,
-    dst_clock: ViewClock,
-    start_s: float,
-    end_s: float,
-    *,
-    src_bounds: tuple[int, int] | None,
-    dst_bounds: tuple[int, int] | None,
-    tol: float,
-) -> tuple[float, int, int]:
-    t_src, det_src = _decoded_samples_in_span(src_clock, start_s, end_s, src_bounds, tol)
-    half_dst = 0.5 / dst_clock.fps + tol
-    t_dst, det_dst = _decoded_samples_in_span(
-        dst_clock, start_s - half_dst, end_s + half_dst, dst_bounds, tol
-    )
-    if len(t_src) == 0 or len(t_dst) == 0:
-        return 0.0, 0, len(t_src)
-    pos = np.searchsorted(t_dst, t_src, side="left")
-    right_i = np.minimum(pos, len(t_dst) - 1)
-    left_i = np.maximum(pos - 1, 0)
-    use_left = np.abs(t_src - t_dst[left_i]) <= np.abs(t_dst[right_i] - t_src)
-    nearest = np.where(use_left, left_i, right_i)
-    near_ok = np.abs(t_src - t_dst[nearest]) <= half_dst
-    both = det_src & near_ok & det_dst[nearest]
-    return float(both.mean()), int(both.sum()), len(t_src)
-
-
-def check_simultaneous_coverage(
-    front_clock: ViewClock,
-    side_clock: ViewClock,
-    start_s: float,
-    end_s: float,
-    *,
-    front_bounds: tuple[int, int] | None = None,
-    side_bounds: tuple[int, int] | None = None,
-) -> SimultaneousCoverage:
-    """核对正侧在 ``[start_s, end_s]`` 内的同步时间覆盖与同时人体检出（排除互补遮挡）。"""
-    f_proj = project_seconds_to_view(
-        start_s,
-        end_s,
-        front_clock,
-        src_from_ms=side_clock.from_ms,
-        bounds_frames=front_bounds,
-        view_label="正面",
-    )
-    s_proj = project_seconds_to_view(
-        start_s,
-        end_s,
-        side_clock,
-        src_from_ms=front_clock.from_ms,
-        bounds_frames=side_bounds,
-        view_label="侧面",
-    )
-    if not f_proj.covered or f_proj.frame_window is None:
-        return SimultaneousCoverage(
-            False, f_proj.frame_window, s_proj.frame_window, 0.0, f_proj.reason
-        )
-    if not s_proj.covered or s_proj.frame_window is None:
-        return SimultaneousCoverage(
-            False, f_proj.frame_window, s_proj.frame_window, 0.0, s_proj.reason
-        )
-    joint_ratio = 1.0
-    if (
-        front_clock.times is not None
-        and side_clock.times is not None
-        and (front_clock.detected is not None or side_clock.detected is not None)
-    ):
-        tol = clock_tol(front_clock, side_clock)
-        r_f, cnt_f, n_f = _one_way_joint_detected(
-            front_clock,
-            side_clock,
-            start_s,
-            end_s,
-            src_bounds=front_bounds,
-            dst_bounds=side_bounds,
-            tol=tol,
-        )
-        r_s, cnt_s, n_s = _one_way_joint_detected(
-            side_clock,
-            front_clock,
-            start_s,
-            end_s,
-            src_bounds=side_bounds,
-            dst_bounds=front_bounds,
-            tol=tol,
-        )
-        joint_ratio = min(r_f, r_s)
-        min_needed = min(2, n_f, n_s)
-        if joint_ratio < MIN_DETECTED_RATIO - TIME_BOUNDARY_TOLERANCE_SECONDS or (
-            min_needed > 0 and min(cnt_f, cnt_s) < min_needed
-        ):
-            msg = f"双机位在 {start_s:.2f}–{end_s:.2f} 秒缺少同时有效人体检出（共同检出率 {joint_ratio * 100:.0f}%）"
-            return SimultaneousCoverage(
-                False, f_proj.frame_window, s_proj.frame_window, joint_ratio, msg
-            )
-    return SimultaneousCoverage(True, f_proj.frame_window, s_proj.frame_window, joint_ratio)
+__all__ = [
+    "ActionInstance",
+    "DynamicMatchEvidence",
+    "SimultaneousCoverage",
+    "check_simultaneous_coverage",
+    "detect_view_motion_bursts",
+    "discover_action_instances",
+    "inspect_dynamic_match_evidence",
+    "is_known_static_action",
+    "matched_active_span",
+    "project_instance_windows",
+    "slice_has_dynamic_motion",
+    "template_active_core",
+    "verify_matched_pair",
+]
 
 
 def is_known_static_action(action: str | None) -> bool:
@@ -369,6 +283,10 @@ def inspect_dynamic_match_evidence(
         is_dynamic=True,
         front_feats=f_feats,
         side_feats=s_feats,
+        front_tpl_feats=f_tpl.features,
+        side_tpl_feats=s_tpl.features,
+        front_core=f_core[:2] if f_core is not None else None,
+        side_core=s_core[:2] if s_core is not None else None,
         front_active_sec=f_active_sec,
         side_active_sec=s_active_sec,
         merge_gap_s=merge_gap_s,
@@ -446,6 +364,7 @@ def _merge_dual_bursts(
     *,
     merge_gap_s: float,
     forbidden_split: tuple[tuple[float, float], tuple[float, float]] | None,
+    tol: float,
 ) -> list[tuple[float, float]]:
     if not bursts:
         return []
@@ -457,7 +376,7 @@ def _merge_dual_bursts(
         if can_merge and forbidden_split is not None:
             a, b = forbidden_split
             cand = (p_s, max(p_e, e_t))
-            if spans_agree(cand, a) and spans_agree(cand, b):
+            if spans_overlap(cand, a, tol=tol) and spans_overlap(cand, b, tol=tol):
                 can_merge = False
         if can_merge:
             merged[-1] = (p_s, max(p_e, e_t))
@@ -550,14 +469,20 @@ def discover_action_instances(
         ),
     ]
     merged = _merge_dual_bursts(
-        bursts, merge_gap_s=evidence.merge_gap_s, forbidden_split=disjoint_cores
+        bursts, merge_gap_s=evidence.merge_gap_s, forbidden_split=disjoint_cores, tol=tol
     )
     if disjoint_cores is not None:
         a_c, b_c = disjoint_cores
-        if len(merged) < 2 or any(
-            spans_agree(m, a_c, tol=tol) and spans_agree(m, b_c, tol=tol) for m in merged
-        ):
-            merged = sorted([a_c, b_c])
+        spans_both = any(
+            spans_overlap(m, a_c, tol=tol) and spans_overlap(m, b_c, tol=tol) for m in merged
+        )
+        if len(merged) < 2 or spans_both:
+            others = [
+                m
+                for m in merged
+                if not spans_overlap(m, a_c, tol=tol) and not spans_overlap(m, b_c, tol=tol)
+            ]
+            merged = sorted([*others, a_c, b_c])
     if not merged:
         return []
 
@@ -592,3 +517,74 @@ def discover_action_instances(
             src = "shared_overlap"
         instances.append(ActionInstance(window_s=(win_s, win_e), active_s=burst, source=src))
     return instances
+
+
+def _matched_active_or_span(
+    match: Any,
+    clock: ViewClock,
+    seq_feats: Any,
+    tpl_feats: Any,
+    core: tuple[int, int] | None,
+) -> tuple[tuple[float, float], bool]:
+    s_f, e_f, _ = match_bounds(match)
+    raw_sec = span_to_seconds(clock, s_f, e_f)
+    if seq_feats is None:
+        return raw_sec, False
+    is_dyn = slice_has_dynamic_motion(seq_feats, s_f, e_f)
+    if is_dyn and tpl_feats is not None and core is not None:
+        act_f = matched_active_span(tpl_feats, seq_feats, s_f, e_f, core)
+        if act_f is not None:
+            return span_to_seconds(clock, act_f[0], act_f[1]), True
+    return raw_sec, is_dyn
+
+
+def _pair_mismatch(label: str, f_sp: tuple[float, float], s_sp: tuple[float, float]) -> str:
+    return (
+        f"双机位子窗重匹配后{label}"
+        f"（正面 {f_sp[0]:.2f}–{f_sp[1]:.2f} 秒，侧面 {s_sp[0]:.2f}–{s_sp[1]:.2f} 秒）"
+    )
+
+
+def verify_matched_pair(
+    f_res: Any,
+    s_res: Any,
+    front_clock: ViewClock,
+    side_clock: ViewClock,
+    evidence: DynamicMatchEvidence,
+    *,
+    front_bounds: tuple[int, int] | None = None,
+    side_bounds: tuple[int, int] | None = None,
+) -> tuple[bool, tuple[float, float], str]:
+    """硬不变式：核对正侧匹配结果指向同一次动作实例且具备双机位同时有效人体检出覆盖。"""
+    f_sec = span_to_seconds(front_clock, *match_bounds(f_res)[:2])
+    s_sec = span_to_seconds(side_clock, *match_bounds(s_res)[:2])
+    tol = clock_tol(front_clock, side_clock)
+    f_cmp, s_cmp, f_dyn, s_dyn = f_sec, s_sec, False, False
+    if evidence.is_dynamic and evidence.front_feats is not None and evidence.side_feats is not None:
+        f_cmp, f_dyn = _matched_active_or_span(
+            f_res, front_clock, evidence.front_feats, evidence.front_tpl_feats, evidence.front_core
+        )
+        s_cmp, s_dyn = _matched_active_or_span(
+            s_res, side_clock, evidence.side_feats, evidence.side_tpl_feats, evidence.side_core
+        )
+    if f_dyn and s_dyn:
+        if not spans_agree(f_cmp, s_cmp, tol=tol):
+            return False, f_cmp, _pair_mismatch("实际动作阶段仍不一致", f_cmp, s_cmp)
+        v_span = span_focus(f_cmp, s_cmp, tol)
+    elif f_dyn != s_dyn:
+        v_span = f_cmp if f_dyn else s_cmp
+        if not spans_overlap(f_sec, s_sec, tol=tol):
+            return False, v_span, _pair_mismatch("区间不重叠", f_sec, s_sec)
+    else:
+        if not spans_agree(f_sec, s_sec, tol=tol):
+            return False, f_sec, _pair_mismatch("区间不一致", f_sec, s_sec)
+        v_span = span_focus(f_sec, s_sec, tol)
+    cov = check_simultaneous_coverage(
+        front_clock,
+        side_clock,
+        v_span[0],
+        v_span[1],
+        front_bounds=front_bounds,
+        side_bounds=side_bounds,
+    )
+    return (True, v_span, "") if cov.covered else (False, v_span, cov.reason)

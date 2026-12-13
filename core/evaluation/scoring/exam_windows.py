@@ -227,7 +227,8 @@ def _evaluate_partition_candidate(
     side_video: Path | None,
     front_clock: ViewClock,
     side_clock: ViewClock,
-    window_matcher: WindowMatcher | None,
+    rematch_matcher: WindowMatcher | None,
+    align_matcher: WindowMatcher | None,
     order_meta: Mapping[str, Any],
     *,
     front_raw: Any = None,
@@ -244,10 +245,10 @@ def _evaluate_partition_candidate(
     f_wins = project_partition_to_clock(actions, partition, front_clock)
     s_wins = project_partition_to_clock(actions, partition, side_clock)
     f_cand = _rematch_view_for_windows(
-        front_items, f_init, front_video, "front", f_wins, window_matcher
+        front_items, f_init, front_video, "front", f_wins, rematch_matcher
     )
     s_cand = _rematch_view_for_windows(
-        side_items, s_init, side_video, "side", s_wins, window_matcher
+        side_items, s_init, side_video, "side", s_wins, rematch_matcher
     )
     f_idx_by_act = {act: i for i, (act, _) in enumerate(front_items)}
     s_idx_by_act = {act: i for i, (act, _) in enumerate(side_items)}
@@ -267,7 +268,7 @@ def _evaluate_partition_candidate(
                 side_video=side_video,
                 front_clock=front_clock,
                 side_clock=side_clock,
-                window_matcher=window_matcher,
+                window_matcher=align_matcher,
                 front_bounds=f_wins.get(act),
                 side_bounds=s_wins.get(act),
                 independent_front=f_init.get(fi),
@@ -307,9 +308,9 @@ def _select_eval_partitions(
     front_clock: ViewClock,
     side_clock: ViewClock,
     matcher: WindowMatcher | None,
-) -> tuple[list[PhysicalPartition], WindowMatcher | None]:
+) -> tuple[list[PhysicalPartition], WindowMatcher | None, WindowMatcher | None]:
     if agreed is not None:
-        return [agreed], None
+        return [agreed], None, matcher
     if matcher is None:
         fallback = (
             candidates[0]
@@ -320,8 +321,8 @@ def _select_eval_partitions(
             )
             else build_equal_partition(actions, front_clock, side_clock)
         )
-        return [fallback], None
-    return candidates, matcher
+        return [fallback], None, None
+    return candidates, matcher, matcher
 
 
 def can_rematch_windows(
@@ -467,7 +468,7 @@ def prepare_multi_action_pools(
         target_stance=target_stance,
         stop_evt=stop_evt,
     )
-    eval_parts, active_matcher = _select_eval_partitions(
+    eval_parts, rematch_matcher, align_matcher = _select_eval_partitions(
         actions, agreed, candidates, order_meta, front_clock, side_clock, matcher
     )
     evaluated = [
@@ -482,7 +483,8 @@ def prepare_multi_action_pools(
             side_video,
             front_clock,
             side_clock,
-            active_matcher,
+            rematch_matcher,
+            align_matcher,
             order_meta,
             front_raw=front_raw,
             side_raw=side_raw,

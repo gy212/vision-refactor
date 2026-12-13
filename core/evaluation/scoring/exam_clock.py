@@ -268,6 +268,29 @@ def spans_agree(
     )
 
 
+def spans_overlap(
+    span_a: tuple[float, float],
+    span_b: tuple[float, float],
+    *,
+    tol: float = TIME_BOUNDARY_TOLERANCE_SECONDS,
+) -> bool:
+    """判断两个物理秒区间是否存在时间重叠或包含关系（允许零长点落在另一区间内，不要求高 IoU）。"""
+    ov = min(span_a[1], span_b[1]) - max(span_a[0], span_b[0])
+    if span_a[1] <= span_a[0] + tol or span_b[1] <= span_b[0] + tol:
+        return ov >= -tol
+    return ov > 0.0
+
+
+def span_focus(
+    span_a: tuple[float, float], span_b: tuple[float, float], tol: float
+) -> tuple[float, float]:
+    """返回两区间的有效交集；交集过窄时回落两区间并集，供同时覆盖核对共用。"""
+    lo, hi = max(span_a[0], span_b[0]), min(span_a[1], span_b[1])
+    if hi <= lo + tol:
+        return min(span_a[0], span_b[0]), max(span_a[1], span_b[1])
+    return lo, hi
+
+
 def _expand_single_frame_window(
     times: np.ndarray,
     win_s: int,

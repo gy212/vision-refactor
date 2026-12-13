@@ -388,7 +388,7 @@ def _unique_action_notes(actions: Sequence[Mapping[str, Any]], key: str) -> str:
 def _attach_similarity_meta(
     payload: dict[str, Any], recalc_actions: Sequence[Mapping[str, Any]]
 ) -> None:
-    unavail = [a for a in recalc_actions if a.get("similarity_unavailable")]
+    unavail = [a for a in recalc_actions if a.get("similarity_unavailable") is True]
     if unavail:
         payload["similarity_unavailable"] = True
         payload["similarity_unavailable_reason"] = (
@@ -478,7 +478,7 @@ def _recalculate_action(
 
     raw_align = act_res.get("dual_alignment")
     align_unresolved = isinstance(raw_align, Mapping) and raw_align.get("same_instance") is False
-    sim_unavailable = bool(act_res.get("similarity_unavailable")) or (
+    sim_unavailable = (act_res.get("similarity_unavailable") is True) or (
         sim_score is None and align_unresolved
     )
     final_score = _resolve_action_final_score(

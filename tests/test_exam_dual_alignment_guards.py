@@ -27,12 +27,49 @@ from core.workflows.exam.persistence import load_exam_session
 from core.workflows.exam.records import apply_row_review_override
 from core.workflows.exam.registry import apply_segment_update
 from tests.test_exam_dual_alignment import (
+    _combo_punch_clip,
     _expected_dtw_score,
     _inject_pose_cache,
     _punch_clip,
     _save_tpl,
 )
 from tests.test_exam_pool_scoring import _synth_side_punch_clip
+
+
+def _corrupt_es(
+    *,
+    mode: str = "template_only",
+    unavail: object = True,
+    reason: str = "伪造",
+    act_unavail: object | None = None,
+    act_reason: str | None = None,
+    act_score: float | None = None,
+) -> dict[str, object]:
+    return {
+        "status": "completed",
+        "result": {
+            "exam_scoring": {
+                "scoring_mode": mode,
+                "similarity_unavailable": unavail,
+                "similarity_unavailable_reason": reason,
+                "combined_score": None,
+                "combined_percent": None,
+                "actions": [
+                    {
+                        "action": "front_straight",
+                        "stance": "left",
+                        "final_score": act_score,
+                        "similarity_score": act_score,
+                        "similarity_unavailable": unavail if act_unavail is None else act_unavail,
+                        "similarity_unavailable_reason": (
+                            reason if act_reason is None else act_reason
+                        ),
+                        "checks": [],
+                    }
+                ],
+            }
+        },
+    }
 
 
 def _stance_clip(fps: float = 30.0, duration_s: float = 2.0) -> np.ndarray:
@@ -408,88 +445,10 @@ def test_unaligned_vs_genuine_low_score_reporting_recalc_and_persistence(tmp_pat
     run_dir = tmp_path / "exam_run_p11"
     corrupt_cases = {
         "seg_missing_key": {"status": "completed", "result": {"combined_score": None}},
-        "seg_str_false": {
-            "status": "completed",
-            "result": {
-                "exam_scoring": {
-                    "scoring_mode": "template_only",
-                    "similarity_unavailable": "false",
-                    "similarity_unavailable_reason": "伪造",
-                    "combined_score": None,
-                    "combined_percent": None,
-                    "actions": [
-                        {
-                            "action": "front_straight",
-                            "final_score": None,
-                            "similarity_unavailable": True,
-                            "similarity_unavailable_reason": "伪造",
-                        }
-                    ],
-                }
-            },
-        },
-        "seg_hybrid_none": {
-            "status": "completed",
-            "result": {
-                "exam_scoring": {
-                    "scoring_mode": "hybrid",
-                    "similarity_unavailable": True,
-                    "similarity_unavailable_reason": "混合模式不允许缺总分",
-                    "combined_score": None,
-                    "combined_percent": None,
-                    "actions": [
-                        {
-                            "action": "front_straight",
-                            "final_score": None,
-                            "similarity_unavailable": True,
-                            "similarity_unavailable_reason": "混合模式不允许缺总分",
-                        }
-                    ],
-                }
-            },
-        },
-        "seg_inconsistent_act": {
-            "status": "completed",
-            "result": {
-                "exam_scoring": {
-                    "scoring_mode": "template_only",
-                    "similarity_unavailable": True,
-                    "similarity_unavailable_reason": "不一致",
-                    "combined_score": None,
-                    "combined_percent": None,
-                    "actions": [
-                        {
-                            "action": "front_straight",
-                            "final_score": 0.9,
-                            "similarity_score": 0.9,
-                            "similarity_unavailable": True,
-                            "similarity_unavailable_reason": "不一致",
-                        }
-                    ],
-                }
-            },
-        },
-        "seg_empty_reason": {
-            "status": "completed",
-            "result": {
-                "exam_scoring": {
-                    "scoring_mode": "template_only",
-                    "similarity_unavailable": True,
-                    "similarity_unavailable_reason": "   ",
-                    "combined_score": None,
-                    "combined_percent": None,
-                    "actions": [
-                        {
-                            "action": "front_straight",
-                            "final_score": None,
-                            "similarity_score": None,
-                            "similarity_unavailable": True,
-                            "similarity_unavailable_reason": "",
-                        }
-                    ],
-                }
-            },
-        },
+        "seg_str_false": _corrupt_es(unavail="false", act_unavail=True, reason="伪造"),
+        "seg_hybrid_none": _corrupt_es(mode="hybrid", reason="混合模式不允许缺总分"),
+        "seg_inconsistent_act": _corrupt_es(reason="不一致", act_score=0.9),
+        "seg_empty_reason": _corrupt_es(reason="   ", act_reason=""),
     }
     seg_ok = run_dir / "seg_unavail"
     seg_ok.mkdir(parents=True)
@@ -584,9 +543,223 @@ def test_unaligned_vs_genuine_low_score_reporting_recalc_and_persistence(tmp_pat
         scoring_mode="template_only",
     )
     multi_model = build_exam_report_model(multi_es, student_id="S005", student_name="孙七")
+    assert "评定完成" not in multi_model.headline.title
+    assert "部分动作" in multi_model.headline.title and "复核" in multi_model.headline.title
+    assert "92 分" in multi_model.headline.title
+    assert multi_model.headline.status_tone == "notice" and multi_model.headline.level == "warning"
+    assert multi_es["similarity_unavailable_reason"] in multi_model.headline.subtitle
     multi_txt = render_report_text(multi_model)
     multi_html = render_exam_html(multi_model)
     assert "动作 1" in multi_txt and "动作 2" in multi_txt
     assert "无法判定" in multi_txt and "2.00–3.50 秒" in multi_txt
     assert "动作 1：" in multi_html and "动作 2：" in multi_html
     assert "无法判定" in multi_html and "2.00–3.50 秒" in multi_html
+
+
+def test_tight_five_round_merged_burst_and_tail_never_forge_cross_round_100(
+    tmp_path: Path,
+) -> None:
+    """[P0-1] 5 轮零间隔连打合并为宽簇 + 尾段双轮紧凑簇时，严禁跨轮拼出 100 分。"""
+    f_good, f_dev = _punch_clip("front")[12:48], _punch_clip("front", deviated=True)[12:48]
+    s_good, s_dev = _punch_clip("side")[12:48], _punch_clip("side", deviated=True)[12:48]
+    f_tpl, q_f = _save_tpl(tmp_path / "tight_f.npz", f_good, view="front")
+    s_tpl, q_s = _save_tpl(tmp_path / "tight_s.npz", s_good, view="side")
+    tail_pause = np.repeat(f_good[:1], 30, axis=0)
+    s_tail_pause = np.repeat(s_good[:1], 30, axis=0)
+    expected_best = max(
+        0.5 * (_expected_dtw_score(q_f, f_dev) + _expected_dtw_score(q_s, s_good)),
+        0.5 * (_expected_dtw_score(q_f, f_good) + _expected_dtw_score(q_s, s_dev)),
+    )
+    assert expected_best < 0.99
+
+    # 前 5 轮零间隔合并为 1 个 5.8s 宽簇（正面第 5 轮标准、侧面第 1 轮标准）+ 尾簇内含 2 轮错位标准动作
+    front_seq = np.concatenate([f_dev, f_dev, f_dev, f_dev, f_good, tail_pause, f_dev, f_good])
+    side_seq = np.concatenate([s_good, s_dev, s_dev, s_dev, s_dev, s_tail_pause, s_good, s_dev])
+    cfg = ExamScoringConfig(
+        actions=("front_straight",),
+        scoring_mode="template_only",
+        templates={"front_straight": ActionTemplateBinding("front_straight", f_tpl, s_tpl)},
+    )
+    f_vid, s_vid = tmp_path / "tight_f.mp4", tmp_path / "tight_s.mp4"
+    with pose_cache():
+        _inject_pose_cache(f_vid, front_seq)
+        _inject_pose_cache(s_vid, side_seq)
+        res = score_exam(f_vid, s_vid, cfg, parallel=False, stop_evt=Event())
+
+    assert res.combined_percent is not None and res.combined_percent < 100
+    assert res.combined_score == pytest.approx(expected_best, abs=1e-4)
+    assert res.front_segment is not None and res.side_segment is not None
+    assert min(res.front_segment[1], res.side_segment[1]) >= max(
+        res.front_segment[0], res.side_segment[0]
+    )
+    assert res.exam_scoring is not None
+    align = res.exam_scoring["actions"][0]["dual_alignment"]
+    assert align["same_instance"] is True and align["conflict"] is True
+    assert align["status"] == "realigned"
+
+
+def test_multi_action_leading_guard_overlap_retains_matcher_and_realigns(tmp_path: Path) -> None:
+    """[P0-2] 多动作中动作 1 含 60 帧起始护位重叠且顺序一致时，仍须启用子窗重匹配完成同次重对齐。"""
+    f_a1 = _combo_punch_clip("front", rear_hand=False)
+    s_a1 = _combo_punch_clip("side", rear_hand=False)
+    s_a1_dev = _punch_clip("side", deviated=True)
+    f_a2 = _combo_punch_clip("front", rear_hand=True)
+    s_a2 = _combo_punch_clip("side", rear_hand=True)
+    f_guard = np.repeat(f_a1[:1], 60, axis=0)
+    s_guard = np.repeat(s_a1[:1], 60, axis=0)
+    pause_f = np.repeat(f_a1[:1], 45, axis=0)
+    pause_s = np.repeat(s_a1[:1], 45, axis=0)
+
+    f_tpl1, q_f1 = _save_tpl(tmp_path / "ma_f1.npz", np.concatenate([f_guard, f_a1]), view="front")
+    s_tpl1, q_s1 = _save_tpl(tmp_path / "ma_s1.npz", np.concatenate([s_guard, s_a1]), view="side")
+    f_tpl2, _ = _save_tpl(tmp_path / "ma_f2.npz", f_a2, view="front")
+    s_tpl2, _ = _save_tpl(tmp_path / "ma_s2.npz", s_a2, view="side")
+
+    front_seq = np.concatenate([f_guard, f_a1, pause_f, f_a2])
+    side_seq = np.concatenate([s_a1, s_a1_dev, pause_s, s_a2])
+    expected_a1 = max(
+        0.5 * (_expected_dtw_score(q_f1, f_guard) + _expected_dtw_score(q_s1, s_a1)),
+        0.5 * (_expected_dtw_score(q_f1, f_a1) + _expected_dtw_score(q_s1, s_a1_dev)),
+    )
+    assert expected_a1 < 0.995
+
+    cfg = ExamScoringConfig(
+        actions=("front_straight", "rear_straight"),
+        scoring_mode="template_only",
+        templates={
+            "front_straight": ActionTemplateBinding("front_straight", f_tpl1, s_tpl1),
+            "rear_straight": ActionTemplateBinding("rear_straight", f_tpl2, s_tpl2),
+        },
+    )
+    f_vid, s_vid = tmp_path / "ma_lg_f.mp4", tmp_path / "ma_lg_s.mp4"
+    with pose_cache():
+        _inject_pose_cache(f_vid, front_seq)
+        _inject_pose_cache(s_vid, side_seq)
+        res = score_exam(f_vid, s_vid, cfg, parallel=False, stop_evt=Event())
+
+    assert res.exam_scoring is not None
+    by_act = {a["action"]: a for a in res.exam_scoring["actions"]}
+    act1, act2 = by_act["front_straight"], by_act["rear_straight"]
+    assert act1["dual_alignment"]["status"] == "realigned"
+    assert act1["dual_alignment"]["same_instance"] is True
+    assert "未启用子窗重匹配" not in act1.get("alignment_note", "")
+    assert act1["similarity_score"] == pytest.approx(expected_a1, abs=1e-4)
+    assert act2["similarity_score"] == pytest.approx(1.0, abs=1e-4)
+    assert res.combined_score == pytest.approx(0.5 * (expected_a1 + 1.0), abs=1e-4)
+
+
+def test_dual_repetitions_enforces_simultaneous_detection_coverage(tmp_path: Path) -> None:
+    """[P1-3] 组合拳双侧均有逐次窗但正面动作期零人体检出（靠补帧出分）时，必须拦下伪高分。"""
+    combo_full = _synth_side_punch_clip((1.5, 3.5), seconds=6.0)
+    f_tpl, _ = _save_tpl(tmp_path / "上步前后手直拳组合_正面.npz", combo_full[40:75], view="front")
+    s_tpl, _ = _save_tpl(tmp_path / "上步前后手直拳组合_侧面.npz", combo_full[40:75], view="side")
+    f_vid, s_vid = tmp_path / "dup_rep_f.mp4", tmp_path / "dup_rep_s.mp4"
+
+    det_zero_act = np.ones(len(combo_full), dtype=bool)
+    det_zero_act[20:] = False
+    cfg_tpl = ExamScoringConfig(
+        actions=("step_straight_combo",),
+        scoring_mode="template_only",
+        templates={
+            "step_straight_combo": ActionTemplateBinding("step_straight_combo", f_tpl, s_tpl)
+        },
+    )
+    with pose_cache():
+        _inject_pose_cache(f_vid, combo_full, detected=det_zero_act)
+        _inject_pose_cache(s_vid, combo_full)
+        res_tpl = score_exam(f_vid, s_vid, cfg_tpl, parallel=False, stop_evt=Event())
+        res_pool = score_exam_pools(
+            [f_tpl],
+            [s_tpl],
+            f_vid,
+            s_vid,
+            compare_windows=match_video_windows,
+            parallel=False,
+            stop_evt=Event(),
+        )
+    assert res_tpl.combined_score is None and res_tpl.combined_percent is None
+    assert res_tpl.side_score == pytest.approx(1.0)
+    assert res_tpl.exam_scoring is not None
+    assert res_tpl.exam_scoring["similarity_unavailable"] is True
+    act0 = res_tpl.exam_scoring["actions"][0]
+    assert act0["dual_alignment"]["same_instance"] is False
+    assert len(act0["repetitions"]) == 2
+    assert res_tpl.side_segment == (act0["repetitions"][0]["start"], act0["repetitions"][-1]["end"])
+    assert res_pool.combined_score is None and res_pool.combined_percent is None
+    assert res_pool.side_score == pytest.approx(1.0)
+
+    # 仅第 1 次同时检出、第 2 次正面未检出：只按共同覆盖的第 1 次计双面分，且保留侧面 1.0
+    det_first_only = np.ones(len(combo_full), dtype=bool)
+    det_first_only[90:] = False
+    with pose_cache():
+        _inject_pose_cache(f_vid, combo_full, detected=det_first_only)
+        _inject_pose_cache(s_vid, combo_full)
+        res_part = score_exam(f_vid, s_vid, cfg_tpl, parallel=False, stop_evt=Event())
+    assert res_part.combined_score is not None and res_part.side_score == pytest.approx(1.0)
+    assert res_part.exam_scoring is not None
+    align_p = res_part.exam_scoring["actions"][0]["dual_alignment"]
+    assert align_p["same_instance"] is True and align_p["conflict"] is True
+    assert align_p["covered_repetitions"] == 1 and align_p["total_repetitions"] == 2
+
+
+def test_corrupt_str_false_and_saved_reviews_cannot_wash_into_completed(tmp_path: Path) -> None:
+    """[P1-4] 字符串 'false' 与空原因损坏载荷即便行上带考官复核记录，也严禁被洗白成 completed。"""
+    with pytest.raises(ValueError, match="缺少 similarity_score"):
+        recalculate_exam_scores(
+            [
+                {
+                    "action": "front_straight",
+                    "stance": "left",
+                    "similarity_score": None,
+                    "similarity_unavailable": "false",
+                    "checks": [],
+                }
+            ],
+            scoring_mode="template_only",
+        )
+    fake_row = {
+        "status": "completed",
+        "exam_scoring": {
+            "scoring_mode": "template_only",
+            "similarity_unavailable": "false",
+            "similarity_score": None,
+            "combined_percent": None,
+        },
+    }
+    assert format_score_table_row(fake_row)[4] != "无法判定"
+
+    run_dir = tmp_path / "exam_run_wash"
+    bad_payloads = {
+        "seg_str_false_rev": _corrupt_es(unavail="false", reason=""),
+        "seg_empty_reason_rev": _corrupt_es(unavail=True, reason=""),
+    }
+    for seg_id, payload in bad_payloads.items():
+        seg_dir = run_dir / seg_id
+        seg_dir.mkdir(parents=True)
+        (seg_dir / "result.json").write_text(
+            json.dumps(payload, ensure_ascii=False), encoding="utf-8"
+        )
+    book = ExamScorebook(run_id="run_wash", run_dir=run_dir)
+    book.load_candidates(
+        [
+            ExamCandidate(order=1, student_id="W1", name="损1"),
+            ExamCandidate(order=2, student_id="W2", name="损2"),
+        ]
+    )
+    for idx, seg_id in enumerate(bad_payloads):
+        row = book.rows[idx]
+        book.bind_segment(row, segment_id=seg_id, segment_dir=str(run_dir / seg_id))
+        book.update_row(
+            row,
+            status="processing",
+            reviews={"front_straight::chk_1": {"override_status": "pass", "note": "人工核验"}},
+        )
+    book.save_session()
+    book.close(flush=False)
+
+    loaded = load_exam_session(run_dir)
+    assert loaded is not None
+    by_sid = {r.candidate.student_id: r for r in loaded.scorebook.rows}
+    loaded.scorebook.close(flush=False)
+    assert by_sid["W1"].status == "processing" and by_sid["W2"].status == "processing"
+    assert sum("缺少有效的综合成绩" in w for w in loaded.warnings) == 2

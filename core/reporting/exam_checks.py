@@ -245,7 +245,7 @@ def extract_action_similarity_meta(
     """提取单动作的模板相似度不可用标记、不可用原因与对齐备注（含双侧时段）。"""
     dual_align = item.get("dual_alignment")
     align_unres = isinstance(dual_align, Mapping) and dual_align.get("same_instance") is False
-    sim_unavail = bool(item.get("similarity_unavailable")) or (sim_pct is None and align_unres)
+    sim_unavail = (item.get("similarity_unavailable") is True) or (sim_pct is None and align_unres)
     span_txt = format_dual_alignment_spans(dual_align)
     unavail_reason = str(
         item.get("similarity_unavailable_reason")

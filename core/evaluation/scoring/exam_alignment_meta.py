@@ -7,14 +7,30 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
+import numpy as np
+
 from core.evaluation.action_catalog import ACTIONS
+from core.evaluation.phase_alignment import TIME_BOUNDARY_TOLERANCE_SECONDS
 from core.evaluation.scoring.exam_clock import (
+    MIN_DETECTED_RATIO,
     ViewClock,
     clock_tol,
     match_bounds,
+    project_seconds_to_view,
     span_to_seconds,
     spans_agree,
 )
+
+
+@dataclass(frozen=True)
+class SimultaneousCoverage:
+    """双机位在同一物理时段内的同步时间覆盖与同时人体检出核对结论。"""
+
+    covered: bool
+    front_window: tuple[int, int] | None
+    side_window: tuple[int, int] | None
+    joint_detected_ratio: float
+    reason: str = ""
 
 
 @dataclass(frozen=True)
@@ -205,3 +221,144 @@ def pack_alignment_result(
         preserve_front=preserve_front,
         preserve_side=preserve_side,
     )
+
+
+def _decoded_samples_in_span(
+    clock: ViewClock,
+    start_s: float,
+    end_s: float,
+    bounds_frames: tuple[int, int] | None,
+    tol: float,
+) -> tuple[np.ndarray, np.ndarray]:
+    assert clock.times is not None
+    idx = np.flatnonzero((clock.times >= start_s - tol) & (clock.times <= end_s + tol))
+    if bounds_frames is not None:
+        idx = idx[(idx >= bounds_frames[0]) & (idx <= bounds_frames[1])]
+    if clock.decoded is not None:
+        idx = idx[clock.decoded[idx]]
+    det = np.ones(len(idx), dtype=bool) if clock.detected is None else clock.detected[idx]
+    return clock.times[idx], det
+
+
+def _one_way_joint_detected(
+    src_clock: ViewClock,
+    dst_clock: ViewClock,
+    start_s: float,
+    end_s: float,
+    *,
+    src_bounds: tuple[int, int] | None,
+    dst_bounds: tuple[int, int] | None,
+    tol: float,
+) -> tuple[float, int, int]:
+    t_src, det_src = _decoded_samples_in_span(src_clock, start_s, end_s, src_bounds, tol)
+    half_dst = 0.5 / dst_clock.fps + tol
+    t_dst, det_dst = _decoded_samples_in_span(
+        dst_clock, start_s - half_dst, end_s + half_dst, dst_bounds, tol
+    )
+    if len(t_src) == 0 or len(t_dst) == 0:
+        return 0.0, 0, len(t_src)
+    pos = np.searchsorted(t_dst, t_src, side="left")
+    right_i = np.minimum(pos, len(t_dst) - 1)
+    left_i = np.maximum(pos - 1, 0)
+    use_left = np.abs(t_src - t_dst[left_i]) <= np.abs(t_dst[right_i] - t_src)
+    nearest = np.where(use_left, left_i, right_i)
+    near_ok = np.abs(t_src - t_dst[nearest]) <= half_dst
+    both = det_src & near_ok & det_dst[nearest]
+    return float(both.mean()), int(both.sum()), len(t_src)
+
+
+def check_simultaneous_coverage(
+    front_clock: ViewClock,
+    side_clock: ViewClock,
+    start_s: float,
+    end_s: float,
+    *,
+    front_bounds: tuple[int, int] | None = None,
+    side_bounds: tuple[int, int] | None = None,
+) -> SimultaneousCoverage:
+    """核对正侧在 ``[start_s, end_s]`` 内的同步时间覆盖与同时人体检出（排除互补遮挡）。"""
+    f_proj = project_seconds_to_view(
+        start_s,
+        end_s,
+        front_clock,
+        src_from_ms=side_clock.from_ms,
+        bounds_frames=front_bounds,
+        view_label="正面",
+    )
+    s_proj = project_seconds_to_view(
+        start_s,
+        end_s,
+        side_clock,
+        src_from_ms=front_clock.from_ms,
+        bounds_frames=side_bounds,
+        view_label="侧面",
+    )
+    if not f_proj.covered or f_proj.frame_window is None:
+        return SimultaneousCoverage(
+            False, f_proj.frame_window, s_proj.frame_window, 0.0, f_proj.reason
+        )
+    if not s_proj.covered or s_proj.frame_window is None:
+        return SimultaneousCoverage(
+            False, f_proj.frame_window, s_proj.frame_window, 0.0, s_proj.reason
+        )
+    joint_ratio = 1.0
+    if (
+        front_clock.times is not None
+        and side_clock.times is not None
+        and (front_clock.detected is not None or side_clock.detected is not None)
+    ):
+        tol = clock_tol(front_clock, side_clock)
+        r_f, cnt_f, n_f = _one_way_joint_detected(
+            front_clock,
+            side_clock,
+            start_s,
+            end_s,
+            src_bounds=front_bounds,
+            dst_bounds=side_bounds,
+            tol=tol,
+        )
+        r_s, cnt_s, n_s = _one_way_joint_detected(
+            side_clock,
+            front_clock,
+            start_s,
+            end_s,
+            src_bounds=side_bounds,
+            dst_bounds=front_bounds,
+            tol=tol,
+        )
+        joint_ratio = min(r_f, r_s)
+        min_needed = min(2, n_f, n_s)
+        if joint_ratio < MIN_DETECTED_RATIO - TIME_BOUNDARY_TOLERANCE_SECONDS or (
+            min_needed > 0 and min(cnt_f, cnt_s) < min_needed
+        ):
+            msg = f"双机位在 {start_s:.2f}–{end_s:.2f} 秒缺少同时有效人体检出（共同检出率 {joint_ratio * 100:.0f}%）"
+            return SimultaneousCoverage(
+                False, f_proj.frame_window, s_proj.frame_window, joint_ratio, msg
+            )
+    return SimultaneousCoverage(True, f_proj.frame_window, s_proj.frame_window, joint_ratio)
+
+
+def detail_effective_score(detail: Mapping[str, Any]) -> float | None:
+    """读取明细有效分：存在未消解冲突时返回 None，部分覆盖逐次动作优先用 ``paired_dual_score``。"""
+    align = detail.get("dual_alignment")
+    if isinstance(align, Mapping):
+        if align.get("same_instance") is False:
+            return None
+        paired = align.get("paired_dual_score")
+        if paired is not None:
+            return float(paired)
+    raw = detail.get("score")
+    return None if raw is None else float(raw)
+
+
+def summarize_pool_combined(
+    action_scores: Sequence[Mapping[str, Any]],
+) -> tuple[float | None, int | None]:
+    """汇总双池有效动作均分与百分制分；全为未对齐冲突时返回 ``(None, None)``。"""
+    all_scores = [s for d in action_scores if (s := detail_effective_score(d)) is not None]
+    if all_scores:
+        combined = float(sum(all_scores) / len(all_scores))
+        return combined, max(0, min(100, int(round(combined * 100.0))))
+    if action_scores:
+        return None, None
+    return 0.0, 0

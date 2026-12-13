@@ -389,12 +389,18 @@ def _resolve_action_similarity(
 ) -> tuple[float | None, dict[str, Any] | None, str, bool, str]:
     """按同次对应关系汇总单动作相似度，未对齐时显式标不可用而非伪造 0 分或跨轮合成高分。"""
     if f_detail is not None and s_detail is not None:
-        if "repetitions" in f_detail and "repetitions" in s_detail:
-            return 0.5 * (float(f_detail["score"]) + float(s_detail["score"])), None, "", False, ""
         alignment = f_detail.get("dual_alignment") or s_detail.get("dual_alignment")
         note = str(f_detail.get("alignment_note") or s_detail.get("alignment_note") or "")
         if not isinstance(alignment, Mapping):
             checked = check_unaligned_pair(f_detail, s_detail, front_raw, side_raw, action=action)
+            if checked is None:
+                return (
+                    0.5 * (float(f_detail["score"]) + float(s_detail["score"])),
+                    None,
+                    "",
+                    False,
+                    "",
+                )
             alignment = checked.metadata
             note = checked.conflict_reason
         align_copy = deepcopy(dict(alignment))

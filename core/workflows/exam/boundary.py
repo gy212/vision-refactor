@@ -157,6 +157,22 @@ def resolve_exam_score_pair(
     return comb, pct, True
 
 
+def validate_raw_exam_scoring_pair(
+    raw_es: Mapping[str, Any],
+    *,
+    label: str,
+    warnings: list[str] | None = None,
+) -> tuple[float | None, int | None, bool]:
+    """在复核重算前先校验原始 ``exam_scoring`` 综合分对或显式不可用载荷合法性，防止重算洗白损坏件。"""
+    return resolve_exam_score_pair(
+        raw_es.get("combined_score"),
+        raw_es.get("combined_percent"),
+        label=label,
+        allow_unavailable=is_explicit_unavailable_exam_scoring(raw_es),
+        warnings=warnings,
+    )
+
+
 def is_explicit_unavailable_exam_scoring(scoring_dict: Mapping[str, Any]) -> bool:
     """严格校验 ``exam_scoring`` 是否为合法的纯模板显式不可用载荷（防缺分损坏件冒充完成）。"""
     if str(scoring_dict.get("scoring_mode") or "") != "template_only":

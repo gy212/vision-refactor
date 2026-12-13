@@ -85,14 +85,22 @@ def _exam_headline(summary: ExamScoreSummary, total_checks: int) -> HeadlineSumm
         if summary.similarity_unavailable and summary.scoring_mode == "hybrid"
         else ""
     )
-    if summary.similarity_unavailable and summary.scoring_mode == "template_only" and score is None:
+    if summary.similarity_unavailable and summary.scoring_mode == "template_only":
+        if score is None:
+            return _mk_headline(
+                "模板相似度暂无法评定，请考官复核",
+                summary.similarity_unavailable_reason
+                or "双摄无法对齐至同一次动作或有效姿态不足，未产出模板相似度分。",
+                "unable",
+                "warning",
+                "模板相似度无法判定",
+            )
         return _mk_headline(
-            "模板相似度暂无法评定，请考官复核",
-            summary.similarity_unavailable_reason
-            or "双摄无法对齐至同一次动作或有效姿态不足，未产出模板相似度分。",
-            "unable",
+            f"部分动作模板相似度无法判定，请考官复核（暂定得分 {score_txt}）",
+            f"部分动作模板相似度不可用（{unavail_reason}），当前综合分为已对齐动作的暂计分，请考官复核。",
+            "notice",
             "warning",
-            "模板相似度无法判定",
+            "部分动作模板相似度无法判定",
         )
     if total_checks == 0:
         if summary.scoring_mode == "template_only":
@@ -107,8 +115,8 @@ def _exam_headline(summary: ExamScoreSummary, total_checks: int) -> HeadlineSumm
         return _mk_headline(
             f"考试评定完成（综合得分 {score_txt}）",
             f"本次未记录可展示的规则检查项，请结合模板相似度或原始录像核对。{unavail_suffix}",
-            "info",
-            "info",
+            "notice" if summary.similarity_unavailable else "info",
+            "warning" if summary.similarity_unavailable else "info",
             "考试结果中无规则检查项",
         )
     if summary.violation_count == 0 and summary.pass_count == 0 and summary.unable_count > 0:
@@ -341,7 +349,7 @@ def _build_exam_summary(
     scoring_mode = str(exam_scoring.get("scoring_mode") or "hybrid")
     scoring_mode_label = SCORING_MODE_LABELS.get(scoring_mode, scoring_mode)
 
-    sim_unavail = bool(exam_scoring.get("similarity_unavailable")) or any(
+    sim_unavail = (exam_scoring.get("similarity_unavailable") is True) or any(
         s.similarity_unavailable for s in sections
     )
     combined_raw = finite_float(exam_scoring.get("combined_percent"), allow_str=True)

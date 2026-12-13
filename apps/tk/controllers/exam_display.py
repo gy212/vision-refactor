@@ -175,8 +175,8 @@ def format_score_table_row(row_like: Any) -> tuple[str, ...]:
     total_deduction = _pick_metric(row_like, exam_scoring, "total_deduction_points")
     combined_percent = _pick_metric(row_like, exam_scoring, "combined_percent")
 
-    sim_unavailable = bool(
-        isinstance(exam_scoring, Mapping) and exam_scoring.get("similarity_unavailable")
+    sim_unavailable = (
+        isinstance(exam_scoring, Mapping) and exam_scoring.get("similarity_unavailable") is True
     )
     if sim_score is None and sim_unavailable:
         sim_text = "无法判定"

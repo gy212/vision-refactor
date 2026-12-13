@@ -14,6 +14,7 @@ from core.evaluation.scoring.exam_alignment_meta import (
     PairContext,
     build_conflict_reason,
     build_pair_context,
+    check_simultaneous_coverage,
     pack_alignment_result,
     round_span,
 )
@@ -22,16 +23,17 @@ from core.evaluation.scoring.exam_clock import (
     clock_time_bounds,
     clock_tol,
     match_bounds,
+    span_focus,
     span_to_seconds,
     spans_agree,
 )
 from core.evaluation.scoring.exam_instances import (
     ActionInstance,
     DynamicMatchEvidence,
-    check_simultaneous_coverage,
     discover_action_instances,
     inspect_dynamic_match_evidence,
     project_instance_windows,
+    verify_matched_pair,
 )
 
 WindowMatcher = Callable[[Path, Path, str, tuple[int, int]], Any | None]
@@ -53,6 +55,24 @@ def _candidate_rank(cand: _PairCandidate) -> tuple[float, ...]:
     return (round(dual_score, 12), round(min(f_score, s_score), 12), -round(interval_s[0], 6))
 
 
+def _verify_pair_match(
+    f_res: Any,
+    s_res: Any,
+    front: _ViewTarget,
+    side: _ViewTarget,
+    evidence: DynamicMatchEvidence,
+) -> tuple[bool, tuple[float, float], str]:
+    return verify_matched_pair(
+        f_res,
+        s_res,
+        front.clock,
+        side.clock,
+        evidence,
+        front_bounds=front.bounds,
+        side_bounds=side.bounds,
+    )
+
+
 def _evaluate_candidate_pair(
     anchor_view: str,
     anchor_match: Any,
@@ -60,6 +80,7 @@ def _evaluate_candidate_pair(
     partner: _ViewTarget,
     partner_view: str,
     window_matcher: WindowMatcher,
+    evidence: DynamicMatchEvidence,
 ) -> tuple[_PairCandidate | None, dict[str, Any] | None]:
     a_s_f, a_e_f, a_score = match_bounds(anchor_match)
     interval_s = span_to_seconds(anchor.clock, a_s_f, a_e_f)
@@ -86,10 +107,17 @@ def _evaluate_candidate_pair(
             "interval_seconds": round_span(interval_s),
             "reason": f"对侧机位在 {interval_s[0]:.2f}–{interval_s[1]:.2f} 秒子窗内未返回匹配",
         }
-    dual_score = 0.5 * (a_score + match_bounds(partner_match)[2])
     pair = (
         (anchor_match, partner_match) if anchor_view == "front" else (partner_match, anchor_match)
     )
+    ok, v_span, v_err = _verify_pair_match(pair[0], pair[1], front_t, side_t, evidence)
+    if not ok:
+        return None, {
+            "anchor_view": anchor_view,
+            "interval_seconds": round_span(v_span),
+            "reason": v_err,
+        }
+    dual_score = 0.5 * (a_score + match_bounds(partner_match)[2])
     return (anchor_view, pair[0], pair[1], interval_s, dual_score), None
 
 
@@ -109,6 +137,7 @@ def _evaluate_instance_pair(
     front_match: Any,
     side_match: Any,
     window_matcher: WindowMatcher,
+    evidence: DynamicMatchEvidence,
 ) -> tuple[_PairCandidate | None, dict[str, Any] | None]:
     anchor_span_s: tuple[float, float] | None = None
     if inst.source == "front":
@@ -137,12 +166,37 @@ def _evaluate_instance_pair(
             "interval_seconds": round_span(inst.active_s),
             "reason": f"双机位在 {eval_span[0]:.2f}–{eval_span[1]:.2f} 秒动作实例内未返回匹配",
         }
-    dual_score = 0.5 * (match_bounds(f_res)[2] + match_bounds(s_res)[2])
-    return (inst.source, f_res, s_res, eval_span, dual_score), None
+    ok, v_span, v_err = _verify_pair_match(f_res, s_res, front, side, evidence)
+    if ok:
+        dual_score = 0.5 * (match_bounds(f_res)[2] + match_bounds(s_res)[2])
+        return (inst.source, f_res, s_res, eval_span, dual_score), None
+    sub_f = _ViewTarget(front.tpl, front.video, front.clock, f_win)
+    sub_s = _ViewTarget(side.tpl, side.video, side.clock, s_win)
+    tight_cands: list[_PairCandidate] = []
+    for a_view, a_m, a_tgt, p_tgt, p_view in (
+        ("front", f_res, sub_f, sub_s, "side"),
+        ("side", s_res, sub_s, sub_f, "front"),
+    ):
+        cand, _ = _evaluate_candidate_pair(
+            a_view, a_m, a_tgt, p_tgt, p_view, window_matcher, evidence
+        )
+        if cand is not None:
+            tight_cands.append(cand)
+    if tight_cands:
+        best = max(tight_cands, key=_candidate_rank)
+        return (inst.source, best[1], best[2], best[3], best[4]), None
+    return None, {
+        "anchor_view": inst.source,
+        "interval_seconds": round_span(v_span),
+        "reason": v_err,
+    }
 
 
 def _try_shared_overlap_pair(
-    front: _ViewTarget, side: _ViewTarget, window_matcher: WindowMatcher
+    front: _ViewTarget,
+    side: _ViewTarget,
+    window_matcher: WindowMatcher,
+    evidence: DynamicMatchEvidence,
 ) -> _PairCandidate | None:
     f_tb = clock_time_bounds(front.clock, front.bounds)
     s_tb = clock_time_bounds(side.clock, side.bounds)
@@ -169,12 +223,10 @@ def _try_shared_overlap_pair(
     s_sub_s, s_sub_e, s_sub_sc = match_bounds(s_sub)
     f_sec = span_to_seconds(front.clock, f_sub_s, f_sub_e)
     s_sec = span_to_seconds(side.clock, s_sub_s, s_sub_e)
-    if spans_agree(f_sec, s_sec, tol=clock_tol(front.clock, side.clock)):
+    ok, _v_span, _v_err = _verify_pair_match(f_sub, s_sub, front, side, evidence)
+    if ok:
         ov_s, ov_e = min(f_sec[0], s_sec[0]), max(f_sec[1], s_sec[1])
-        if check_simultaneous_coverage(
-            front.clock, side.clock, ov_s, ov_e, front_bounds=front.bounds, side_bounds=side.bounds
-        ).covered:
-            return ("shared_overlap", f_sub, s_sub, (ov_s, ov_e), 0.5 * (f_sub_sc + s_sub_sc))
+        return ("shared_overlap", f_sub, s_sub, (ov_s, ov_e), 0.5 * (f_sub_sc + s_sub_sc))
     sub_f = _ViewTarget(front.tpl, front.video, front.clock, cov.front_window)
     sub_s = _ViewTarget(side.tpl, side.video, side.clock, cov.side_window)
     inner_cands = []
@@ -182,7 +234,9 @@ def _try_shared_overlap_pair(
         ("front", f_sub, sub_f, sub_s, "side"),
         ("side", s_sub, sub_s, sub_f, "front"),
     ):
-        cand, _ = _evaluate_candidate_pair(a_view, a_m, a_tgt, p_tgt, p_view, window_matcher)
+        cand, _ = _evaluate_candidate_pair(
+            a_view, a_m, a_tgt, p_tgt, p_view, window_matcher, evidence
+        )
         if cand is not None:
             inner_cands.append(cand)
     if not inner_cands:
@@ -211,7 +265,7 @@ def _search_best_pair(
     if instances:
         for inst in instances:
             cand, rej = _evaluate_instance_pair(
-                inst, front, side, front_match, side_match, window_matcher
+                inst, front, side, front_match, side_match, window_matcher, evidence
             )
             if cand is not None:
                 candidates.append(cand)
@@ -223,13 +277,15 @@ def _search_best_pair(
         ("front", front_match, front, side, "side"),
         ("side", side_match, side, front, "front"),
     ):
-        cand, rej = _evaluate_candidate_pair(a_view, a_m, a_tgt, p_tgt, p_view, window_matcher)
+        cand, rej = _evaluate_candidate_pair(
+            a_view, a_m, a_tgt, p_tgt, p_view, window_matcher, evidence
+        )
         if cand is not None:
             candidates.append(cand)
         if rej is not None:
             rejected.append(rej)
     if not candidates:
-        shared = _try_shared_overlap_pair(front, side, window_matcher)
+        shared = _try_shared_overlap_pair(front, side, window_matcher, evidence)
         if shared is not None:
             candidates.append(shared)
     return (max(candidates, key=_candidate_rank) if candidates else None), rejected
@@ -330,9 +386,7 @@ def _check_phase_agreement(
     )
     if not phase_agrees:
         return False, ind_disagreed, None
-    v_s, v_e = max(f_cmp[0], s_cmp[0]), min(f_cmp[1], s_cmp[1])
-    if v_e <= v_s + tol:
-        v_s, v_e = min(f_cmp[0], s_cmp[0]), max(f_cmp[1], s_cmp[1])
+    v_s, v_e = span_focus(f_cmp, s_cmp, tol)
     sim_cov = check_simultaneous_coverage(
         ctx.front_clock,
         ctx.side_clock,
