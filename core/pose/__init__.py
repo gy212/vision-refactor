@@ -82,12 +82,15 @@ from core.pose.models import (
     pose_model_spec,
 )
 from core.pose.normalize import (
+    AXIS_ORIENTATION_KEY,
+    AXIS_ORIENTATION_UPRIGHT,
     mirror_pose_features,
     normalize_pose_body_core_v1,
     normalize_pose_xy,
     normalize_pose_xy_v1,
     normalize_pose_xy_v3,
     normalize_pose_xy_v3_batch,
+    orient_pose_features_upright,
 )
 from core.pose.parallel import InferResult, ParallelPoseEngine, default_pipeline_factory
 from core.pose.raw_series import (
@@ -128,6 +131,8 @@ __all__ = [
     "is_model_installed",
     "pose_model_spec",
     "ACTION_LABELS_ZH",
+    "AXIS_ORIENTATION_KEY",
+    "AXIS_ORIENTATION_UPRIGHT",
     "BODY_CONNECTIONS",
     "BODY_CORE_V1",
     "CLI_HINT_TEXT",
@@ -209,6 +214,7 @@ __all__ = [
     "normalize_pose_xy_v1",
     "normalize_pose_xy_v3",
     "normalize_pose_xy_v3_batch",
+    "orient_pose_features_upright",
     "pose_cache",
     "pose_model_path",
     "pose_view_score",

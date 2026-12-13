@@ -26,6 +26,7 @@ from core.pose.backends import (
     extract_body_core_features,
 )
 from core.pose.layouts import BODY_CORE_V1
+from core.pose.normalize import AXIS_ORIENTATION_KEY, AXIS_ORIENTATION_UPRIGHT
 from core.services.template_quality import validate_frame_bounds
 
 
@@ -59,6 +60,7 @@ def _build_body_core_meta(
         "feature_layout": BODY_CORE_V1.name,
         "capability": str(backend_meta.get("capability") or "body_only"),
         "normalizer_version": "body_core_v1",
+        AXIS_ORIENTATION_KEY: AXIS_ORIENTATION_UPRIGHT,
         "running_mode": "video",
         # S3（#10）已落参数，但结论为仅预览 / 内部标定参考，不授权评分。
         "calibration_status": CALIBRATION_STATUS_UNVALIDATED,
@@ -75,9 +77,7 @@ def _build_body_core_meta(
     else:  # YOLO
         meta["model_name"] = str(backend_meta.get("model_name", "yolo"))
         meta["confidence_kind"] = str(backend_meta.get("confidence_kind", "yolo_conf"))
-        meta["validity_policy"] = str(
-            backend_meta.get("validity_policy", "confidence_thr")
-        )
+        meta["validity_policy"] = str(backend_meta.get("validity_policy", "confidence_thr"))
         meta["valid_conf_thr"] = float(backend_meta.get("valid_conf_thr", 0.5))
         for k in (
             "max_persons",
@@ -90,9 +90,7 @@ def _build_body_core_meta(
             if k in backend_meta:
                 meta[k] = backend_meta[k]
         if "body_core_valid_frame_ratio" in backend_meta:
-            meta["body_core_valid_frame_ratio"] = float(
-                backend_meta["body_core_valid_frame_ratio"]
-            )
+            meta["body_core_valid_frame_ratio"] = float(backend_meta["body_core_valid_frame_ratio"])
     return meta
 
 
@@ -140,9 +138,7 @@ def create_body_core_template(
 
     out_dir = templates_dir()
     out_path = (
-        Path(out_path)
-        if out_path
-        else (out_dir / f"{video_path.stem}_{backend}_body_core_v1.npz")
+        Path(out_path) if out_path else (out_dir / f"{video_path.stem}_{backend}_body_core_v1.npz")
     )
 
     meta = _build_body_core_meta(
