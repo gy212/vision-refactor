@@ -27,14 +27,15 @@ from core.workflows.exam.records import (
     ExamCandidate,
     ExamResultRow,
     RowStatus,
-    apply_row_review_override,
     derive_roster_from_rows,
     exam_config_to_dict,
+    is_scored_completed_row,
     local_timestamp,
     reconcile_student_scoring_rows,
-    select_latest_attempt_row,
+    select_student_scoring_row,
     write_session_snapshot,
 )
+from core.workflows.exam.review_recalc import apply_row_review_override
 from core.workflows.exam.snapshot_cache import ExamSnapshotCache
 
 _logger = logging.getLogger(__name__)
@@ -225,9 +226,7 @@ class ExamScorebook:
             ]
             next_attempt = (max(attempts) if attempts else 0) + 1
             has_completed = any(
-                r.candidate.student_id == candidate.student_id
-                and r.status in {"completed", "superseded"}
-                and r.combined_percent is not None
+                r.candidate.student_id == candidate.student_id and is_scored_completed_row(r)
                 for r in self._rows
             )
             row = ExamResultRow(
@@ -343,8 +342,8 @@ class ExamScorebook:
                 by_sid.setdefault(r.candidate.student_id, []).append(r)
             out: list[ExamResultRow] = []
             for group in by_sid.values():
-                completed = [x for x in group if x.status == "completed"]
-                out.append(select_latest_attempt_row(completed or group))
+                winner, _ = select_student_scoring_row(group)
+                out.append(winner)
             return out
 
     def save_session(

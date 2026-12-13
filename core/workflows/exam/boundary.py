@@ -163,6 +163,20 @@ def safe_seq_checked(
     return [], False
 
 
+def _append_unique_str(items: list[str], value: str) -> None:
+    if value and value not in items:
+        items.append(value)
+
+
+def _existing_corrupted_fields(raw: Any) -> list[str]:
+    out: list[str] = []
+    for item in safe_seq(raw):
+        text = str(item or "").strip()
+        if text:
+            _append_unique_str(out, text)
+    return out
+
+
 def sanitize_exam_scoring_containers(
     exam_scoring: dict[str, Any],
     *,
@@ -170,7 +184,7 @@ def sanitize_exam_scoring_containers(
     warnings: list[str] | None = None,
     clear_invalid_scores: bool = False,
 ) -> None:
-    """校验历史 ``exam_scoring`` 的 ``actions`` / ``checks`` 容器，非法值记精确告警并置空列表。"""
+    """校验历史 ``exam_scoring`` 的 ``actions`` / ``checks`` 容器，记录精确告警并保留损坏标记。"""
     if clear_invalid_scores:
         if (
             "combined_score" in exam_scoring
@@ -182,44 +196,70 @@ def sanitize_exam_scoring_containers(
             and parse_finite_int(exam_scoring["combined_percent"], min_val=0, max_val=100) is None
         ):
             exam_scoring["combined_percent"] = None
-    if "actions" not in exam_scoring or exam_scoring["actions"] is None:
-        return
-    raw_actions, actions_ok = safe_seq_checked(
-        exam_scoring["actions"],
-        field_name=f"{label} exam_scoring.actions",
-        warnings=warnings,
-    )
-    if not actions_ok:
-        exam_scoring["actions"] = []
-        return
-    cleaned_actions: list[Any] = []
-    for idx, act in enumerate(raw_actions):
-        if not isinstance(act, Mapping):
-            if warnings is not None:
-                warnings.append(f"{label} exam_scoring.actions[{idx}] 格式无效，已忽略")
-            continue
-        act_dict = act if isinstance(act, dict) else dict(act)
-        if "checks" in act_dict and act_dict["checks"] is not None:
-            raw_checks, checks_ok = safe_seq_checked(
-                act_dict["checks"],
-                field_name=f"{label} exam_scoring.actions[{idx}].checks",
-                warnings=warnings,
-            )
-            if not checks_ok:
-                act_dict["checks"] = []
-            else:
-                cleaned_checks: list[Any] = []
-                for c_idx, chk in enumerate(raw_checks):
-                    if not isinstance(chk, Mapping):
-                        if warnings is not None:
-                            warnings.append(
-                                f"{label} exam_scoring.actions[{idx}].checks[{c_idx}] 格式无效，已忽略"
-                            )
-                        continue
-                    cleaned_checks.append(chk)
-                act_dict["checks"] = cleaned_checks
-        cleaned_actions.append(act_dict)
-    exam_scoring["actions"] = cleaned_actions
+
+    corrupted_fields = _existing_corrupted_fields(exam_scoring.get("corrupted_detail_fields"))
+    fresh_corrupted: set[str] = set()
+    if "actions" in exam_scoring and exam_scoring["actions"] is not None:
+        raw_actions, actions_ok = safe_seq_checked(
+            exam_scoring["actions"],
+            field_name=f"{label} exam_scoring.actions",
+            warnings=warnings,
+        )
+        if not actions_ok:
+            exam_scoring["actions"] = []
+            _append_unique_str(corrupted_fields, "exam_scoring.actions")
+            fresh_corrupted.add("exam_scoring.actions")
+        else:
+            cleaned_actions: list[Any] = []
+            for idx, act in enumerate(raw_actions):
+                if not isinstance(act, Mapping):
+                    field_path = f"exam_scoring.actions[{idx}]"
+                    if warnings is not None:
+                        warnings.append(f"{label} {field_path} 格式无效，已忽略")
+                    _append_unique_str(corrupted_fields, field_path)
+                    fresh_corrupted.add(field_path)
+                    continue
+                act_dict = act if isinstance(act, dict) else dict(act)
+                act_corrupted = _existing_corrupted_fields(act_dict.get("corrupted_fields"))
+                if act_dict.get("checks_corrupted") and not act_corrupted:
+                    act_corrupted.append(f"exam_scoring.actions[{idx}].checks")
+                if "checks" in act_dict and act_dict["checks"] is not None:
+                    checks_path = f"exam_scoring.actions[{idx}].checks"
+                    raw_checks, checks_ok = safe_seq_checked(
+                        act_dict["checks"],
+                        field_name=f"{label} {checks_path}",
+                        warnings=warnings,
+                    )
+                    if not checks_ok:
+                        act_dict["checks"] = []
+                        _append_unique_str(act_corrupted, checks_path)
+                        fresh_corrupted.add(checks_path)
+                    else:
+                        cleaned_checks: list[Any] = []
+                        for c_idx, chk in enumerate(raw_checks):
+                            if not isinstance(chk, Mapping):
+                                chk_path = f"exam_scoring.actions[{idx}].checks[{c_idx}]"
+                                if warnings is not None:
+                                    warnings.append(f"{label} {chk_path} 格式无效，已忽略")
+                                _append_unique_str(act_corrupted, chk_path)
+                                fresh_corrupted.add(chk_path)
+                                continue
+                            cleaned_checks.append(chk)
+                        act_dict["checks"] = cleaned_checks
+                if act_corrupted:
+                    act_dict["checks_corrupted"] = True
+                    act_dict["corrupted_fields"] = act_corrupted
+                    for fp in act_corrupted:
+                        _append_unique_str(corrupted_fields, fp)
+                cleaned_actions.append(act_dict)
+            exam_scoring["actions"] = cleaned_actions
+
+    if corrupted_fields:
+        exam_scoring["corrupted_detail_fields"] = corrupted_fields
+        if warnings is not None:
+            for fp in corrupted_fields:
+                if fp not in fresh_corrupted:
+                    warnings.append(f"{label} {fp} 明细已损坏，已保留原始有效分值")
 
 
 def require_nonneg_float(value: Any, label: str, *, max_val: float | None = None) -> float:

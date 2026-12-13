@@ -11,7 +11,7 @@ import logging
 from pathlib import Path
 from typing import Any
 
-from core.evaluation import ACTIONS, ExamScoringConfig, recalculate_exam_scores
+from core.evaluation import ACTIONS, ExamScoringConfig
 from core.media.segment_layout import SegmentLayout
 from core.workflows.exam.boundary import (
     extract_action_scores,
@@ -37,6 +37,7 @@ from core.workflows.exam.records import (
     row_from_dict,
     write_session_snapshot,
 )
+from core.workflows.exam.review_recalc import reapply_saved_row_reviews
 from core.workflows.exam.scorebook import ExamScorebook
 from core.workflows.exam.snapshot_cache import build_session_snapshot
 from core.workflows.exam.xlsx_recovery import recover_rows_from_xlsx
@@ -143,29 +144,6 @@ def _locate_result_json(row: ExamResultRow, run_dir: Path) -> Path | None:
     return None
 
 
-def _reapply_saved_reviews(row: ExamResultRow, scoring_dict: dict[str, Any]) -> dict[str, Any]:
-    actions = safe_seq(scoring_dict.get("actions"))
-    if not row.reviews or not actions:
-        return scoring_dict
-    sim_w = parse_finite_float(scoring_dict.get("similarity_weight"), min_val=0.0)
-    rule_w = parse_finite_float(scoring_dict.get("rule_weight"), min_val=0.0)
-    def_ded = parse_finite_float(scoring_dict.get("default_deduction"), min_val=0.0, max_val=100.0)
-    updated = recalculate_exam_scores(
-        actions,
-        scoring_mode=str(scoring_dict.get("scoring_mode") or "hybrid"),  # type: ignore[arg-type]
-        similarity_weight=0.4 if sim_w is None else sim_w,
-        rule_weight=0.6 if rule_w is None else rule_w,
-        default_deduction=5.0 if def_ded is None else def_ded,
-        rule_deductions=scoring_dict.get("rule_deductions"),
-        reviews=row.reviews,
-        stance=str(scoring_dict.get("stance") or "left"),
-    )
-    for key, val in scoring_dict.items():
-        if key not in updated:
-            updated[key] = deepcopy(val)
-    return updated
-
-
 def _apply_completed_result_json(
     row: ExamResultRow,
     result: Mapping[str, Any],
@@ -176,8 +154,16 @@ def _apply_completed_result_json(
     raw_es = result.get("exam_scoring")
     if isinstance(raw_es, Mapping):
         raw_scoring_copy = deepcopy(dict(raw_es))
-        sanitize_exam_scoring_containers(raw_scoring_copy, label=tag, warnings=warnings)
-        scoring_dict = _reapply_saved_reviews(row, raw_scoring_copy)
+        bf_warnings: list[str] = []
+        sanitize_exam_scoring_containers(raw_scoring_copy, label=tag, warnings=bf_warnings)
+        scoring_dict = reapply_saved_row_reviews(
+            row, raw_scoring_copy, label=tag, warnings=bf_warnings
+        )
+        for msg in bf_warnings:
+            if warnings is not None and msg not in warnings:
+                warnings.append(msg)
+            if msg not in row.warnings:
+                row.warnings.append(msg)
         comb, pct = parse_exam_score_pair(
             scoring_dict.get("combined_score"),
             scoring_dict.get("combined_percent"),

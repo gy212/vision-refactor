@@ -11,11 +11,9 @@ from pathlib import Path
 from typing import Any, Literal
 
 from core.evaluation import (
-    ACTIONS,
     ActionTemplateBinding,
     ExamScoringConfig,
     exam_config as eval_exam_config,
-    recalculate_exam_scores,
 )
 from core.foundation.atomic_io import JsonUtf8Chunks, atomic_write_json
 from core.foundation.jsonable import to_jsonable
@@ -449,6 +447,21 @@ def select_latest_attempt_row(rows: Sequence[ExamResultRow]) -> ExamResultRow:
     return max(reversed(rows), key=lambda r: r.attempt_index)
 
 
+def is_scored_completed_row(row: ExamResultRow) -> bool:
+    """判断行是否为带有效综合分的已完成或已被替代成功行。"""
+    return row.status in {"completed", "superseded"} and (
+        row.combined_percent is not None or row.combined_score is not None
+    )
+
+
+def select_student_scoring_row(group: Sequence[ExamResultRow]) -> tuple[ExamResultRow, bool]:
+    """同学号统一选行策略：优先选有有效综合分的最后成功行，否则回退至最后一次尝试。"""
+    completed = [r for r in group if is_scored_completed_row(r)]
+    if completed:
+        return select_latest_attempt_row(completed), True
+    return select_latest_attempt_row(group), False
+
+
 def reconcile_student_scoring_rows(
     rows: Sequence[ExamResultRow], student_id: str
 ) -> list[ExamResultRow]:
@@ -457,28 +470,22 @@ def reconcile_student_scoring_rows(
     if not group:
         return []
     changed: list[ExamResultRow] = []
-    completed = [
-        r
-        for r in group
-        if r.combined_percent is not None and r.status in {"completed", "superseded"}
-    ]
-    if completed:
-        winner = select_latest_attempt_row(completed)
+    winner, has_completed = select_student_scoring_row(group)
+    if has_completed:
         for r in group:
             prev = (r.status, r.is_scoring_row)
             if r is winner:
                 r.status = "completed"
                 r.is_scoring_row = True
             else:
-                if r.combined_percent is not None and r.status in {"completed", "superseded"}:
+                if is_scored_completed_row(r):
                     r.status = "superseded"
                 r.is_scoring_row = False
             if (r.status, r.is_scoring_row) != prev:
                 changed.append(r)
         return changed
-    last = select_latest_attempt_row(group)
     for r in group:
-        is_scoring = r is last
+        is_scoring = r is winner
         if r.is_scoring_row != is_scoring:
             r.is_scoring_row = is_scoring
             changed.append(r)
@@ -495,105 +502,3 @@ def write_session_snapshot(
     data: Any = payload if isinstance(payload, JsonUtf8Chunks) else dict(payload)
     atomic_write_json(session_path, data, trailing_newline=True)
     return session_path
-
-
-def apply_row_review_override(
-    row: ExamResultRow,
-    action: str,
-    check_id: str,
-    verdict: str | None,
-    note: str = "",
-    *,
-    exam_config: Mapping[str, Any] | None = None,
-) -> ExamResultRow:
-    """应用或撤销考官复核改判，调用 ``recalculate_exam_scores``（SSOT）重算并回写行字段。"""
-    old_scoring = row.exam_scoring
-    if not isinstance(old_scoring, Mapping) or not old_scoring.get("actions"):
-        raise ValueError("该考生行尚无考试规则评分明细，无法复核改判")
-    matching_actions = [
-        act for act in old_scoring["actions"] if str(act.get("action") or "") == action
-    ]
-    if not matching_actions:
-        raise ValueError(f"未找到动作：{action!r}")
-    if not any(
-        str(chk.get("check_id") or "") == check_id
-        for act in matching_actions
-        for chk in (act.get("checks") or ())
-    ):
-        raise ValueError(f"动作 {action!r} 中未找到检查项：{check_id!r}")
-
-    reviews_copy = deepcopy(row.reviews)
-    recalc_reviews = deepcopy(row.reviews)
-    if verdict is None:
-        if action in reviews_copy:
-            reviews_copy[action].pop(check_id, None)
-            if not reviews_copy[action]:
-                reviews_copy.pop(action, None)
-        recalc_reviews.setdefault(action, {})[check_id] = None  # type: ignore[assignment]
-    else:
-        entry = {"verdict": str(verdict), "note": str(note or "")}
-        reviews_copy.setdefault(action, {})[check_id] = entry
-        recalc_reviews.setdefault(action, {})[check_id] = dict(entry)
-
-    cfg = exam_config or {}
-
-    def _cfg_num(key: str, default: float) -> float:
-        val = parse_finite_float(old_scoring.get(key))
-        if val is None:
-            val = parse_finite_float(cfg.get(key))
-        return default if val is None else val
-
-    rule_deductions = (
-        old_scoring["rule_deductions"]
-        if "rule_deductions" in old_scoring and old_scoring["rule_deductions"] is not None
-        else cfg.get("rule_deductions")
-    )
-    updated_scoring = recalculate_exam_scores(
-        old_scoring["actions"],
-        scoring_mode=str(old_scoring.get("scoring_mode") or cfg.get("scoring_mode") or "hybrid"),  # type: ignore[arg-type]
-        similarity_weight=_cfg_num("similarity_weight", 0.4),
-        rule_weight=_cfg_num("rule_weight", 0.6),
-        default_deduction=_cfg_num("default_deduction", 5.0),
-        rule_deductions=rule_deductions,
-        reviews=recalc_reviews,
-        stance=str(old_scoring.get("stance") or cfg.get("stance") or "left"),
-    )
-    extra_keys = (
-        "capture",
-        "diagnostics",
-        "alignment",
-        "evidence_catalog",
-        "evidence",
-        "rule_version",
-        "needs_rerecord",
-        "rule_config",
-    )
-    for extra_key in extra_keys:
-        if extra_key in old_scoring and extra_key not in updated_scoring:
-            updated_scoring[extra_key] = deepcopy(old_scoring[extra_key])
-
-    use_id_keys = any(
-        str(act.get("action") or "") in row.action_scores
-        and str(act.get("action_label") or "") not in row.action_scores
-        for act in updated_scoring["actions"]
-    )
-    action_scores: dict[str, float] = {}
-    for act in updated_scoring["actions"]:
-        act_id = str(act.get("action") or "")
-        key = act_id if use_id_keys else str(act.get("action_label") or ACTIONS.get(act_id, act_id))
-        action_scores[key] = float(act["final_score"])
-
-    row.reviews = reviews_copy
-    row.exam_scoring = updated_scoring
-    row.scoring_mode = str(updated_scoring["scoring_mode"])
-    row.similarity_score = updated_scoring["similarity_score"]
-    row.rule_score = updated_scoring["rule_score"]
-    row.combined_score = float(updated_scoring["combined_score"])
-    row.combined_percent = int(updated_scoring["combined_percent"])
-    row.violation_count = int(updated_scoring["violation_count"])
-    row.pass_count = int(updated_scoring["pass_count"])
-    row.unable_count = int(updated_scoring["unable_count"])
-    row.needs_review_count = int(updated_scoring["needs_review_count"])
-    row.total_deduction_points = float(updated_scoring["total_deduction_points"])
-    row.action_scores = action_scores
-    return row
