@@ -42,7 +42,13 @@ from core.evaluation import (  # noqa: E402
 )
 from core.services import create_body_core_template  # noqa: E402
 from core.pose.backends import extract_body_core_features  # noqa: E402
-from core.pose import BODY_CORE_V1, POSE33_V3, get_layout  # noqa: E402
+from core.pose import (  # noqa: E402
+    AXIS_ORIENTATION_KEY,
+    AXIS_ORIENTATION_UPRIGHT,
+    BODY_CORE_V1,
+    POSE33_V3,
+    get_layout,
+)
 from core.pose.layouts import has_layout  # noqa: E402
 from core.pose import mirror_pose_features, normalize_pose_body_core_v1  # noqa: E402
 from core.pose.backends.yolo import BODY_CORE_V1_VALID_INDICES  # noqa: E402
@@ -211,12 +217,18 @@ def _make_body_core_coco17(seed: int) -> tuple[np.ndarray, np.ndarray]:
     xy = rng.uniform(0.3, 0.7, size=(17, 2)).astype(np.float32)
     # 给一个有结构的躯干（肩 5/6 在上、髋 11/12 在下、踝 15/16 最下）。
     layout_rows = {
-        5: (0.45, 0.30), 6: (0.55, 0.30),
-        7: (0.40, 0.45), 8: (0.60, 0.45),
-        9: (0.38, 0.60), 10: (0.62, 0.60),
-        11: (0.46, 0.55), 12: (0.54, 0.55),
-        13: (0.45, 0.75), 14: (0.55, 0.75),
-        15: (0.45, 0.95), 16: (0.55, 0.95),
+        5: (0.45, 0.30),
+        6: (0.55, 0.30),
+        7: (0.40, 0.45),
+        8: (0.60, 0.45),
+        9: (0.38, 0.60),
+        10: (0.62, 0.60),
+        11: (0.46, 0.55),
+        12: (0.54, 0.55),
+        13: (0.45, 0.75),
+        14: (0.55, 0.75),
+        15: (0.45, 0.95),
+        16: (0.55, 0.95),
     }
     for c, (x, y) in layout_rows.items():
         xy[c] = (x, y)
@@ -259,6 +271,7 @@ def test_yolo_body_core_template_and_match_closed_loop(tmp_path):
     assert feats.ndim == 3 and feats.shape[1:] == (12, 2)
     assert meta["raw_layout"] == "pose33_like_coco17"
     assert meta["feature_layout"] == "body_core_v1"
+    assert meta[AXIS_ORIENTATION_KEY] == AXIS_ORIENTATION_UPRIGHT
     assert meta["capability"] == "body_only"
     assert meta["backend"] == "yolo"
     # S3（#10）只落参数，不授权评分；分数仍不得进入对外报告。
@@ -383,6 +396,7 @@ def test_mediapipe_can_generate_body_core_v1_template(tmp_path):
     feats = d["features"]
     assert feats.ndim == 3 and feats.shape[1:] == (12, 2)
     assert meta["feature_layout"] == "body_core_v1"
+    assert meta[AXIS_ORIENTATION_KEY] == AXIS_ORIENTATION_UPRIGHT
     assert meta["backend"] == "mediapipe"
     assert meta["calibration_status"] == CALIBRATION_STATUS_UNVALIDATED
 
@@ -395,7 +409,7 @@ def _multi_person_body_core_frame(seed: int = 0):
     xy, conf = _make_body_core_coco17(seed=seed)
     return FakeYoloResult.multi(
         [
-            (xy, conf, (0.3, 0.5, 0.2, 0.4)),   # 较小框
+            (xy, conf, (0.3, 0.5, 0.2, 0.4)),  # 较小框
             (xy, conf, (0.65, 0.5, 0.5, 0.9)),  # 较大框 → 会被最大框选中
         ]
     )
@@ -417,13 +431,15 @@ def test_match_rejects_multi_person_video_by_default(tmp_path):
 
     n = 30
     frames = [_periodic_yolo_frames(1)[0] for _ in range(n)]
-    frames[10] = _multi_person_body_core_frame()   # 插入一帧多人
+    frames[10] = _multi_person_body_core_frame()  # 插入一帧多人
     frames[20] = _multi_person_body_core_frame()
     adapter = FakeYoloAdapter(frames=frames, valid_conf_thr=0.5)
 
     with patch_cv2_capture(n_frames=n, fps=30.0):
         with pytest.raises(MultiPersonReviewRequiredError) as ei:
-            match_body_core_template(tpl_path, "fake://multi.mp4", backend="yolo", yolo_model=adapter)
+            match_body_core_template(
+                tpl_path, "fake://multi.mp4", backend="yolo", yolo_model=adapter
+            )
     assert ei.value.max_persons == 2
     assert ei.value.multi_person_frames == 2
 
