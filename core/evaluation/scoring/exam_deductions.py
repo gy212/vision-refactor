@@ -458,6 +458,8 @@ def _recalculate_action(
         "side_segment",
         "repetitions",
         "repetition_note",
+        "dual_alignment",
+        "alignment_note",
         "rule_error",
     ):
         if opt_key in act_res:

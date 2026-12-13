@@ -3,7 +3,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterable, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from copy import deepcopy
 from dataclasses import dataclass, replace
 import inspect
@@ -13,11 +13,12 @@ from typing import Any
 
 import numpy as np
 
-from core.evaluation.action_catalog import ACTIONS
+from core.evaluation.action_catalog import ACTIONS, action_definition
 from core.evaluation.rule_checks import ACTION_BY_NAME, judge_views
 from core.evaluation.rules.sanda_v5 import DEFAULT_STANCE, FeedbackConfig, load_feedback_config
 from core.evaluation.scoring.exam_config import ExamScoringConfig, usable_template
 from core.evaluation.scoring.exam_deductions import fuse_exam_view_checks
+from core.evaluation.scoring.exam_dual_alignment import check_unaligned_pair
 from core.evaluation.step_reps import EXPECTED_REPETITIONS
 from core.evaluation.templates import base_action_name
 from core.foundation.jsonable import to_jsonable
@@ -204,6 +205,32 @@ def call_compare(
     return fn(*args, **kwargs)
 
 
+def per_rep_actions(actions: Sequence[str | None]) -> list[str]:
+    """筛选并保序去重属于 ``per_repetition`` 逐次评分策略的动作列表。"""
+    return list(
+        dict.fromkeys(
+            act
+            for act in actions
+            if act is not None and action_definition(act).scoring == "per_repetition"
+        )
+    )
+
+
+def rebuild_rule_targets(
+    details: Sequence[dict],
+    video: Path,
+    view: str,
+    raw_series: Callable[..., Any],
+    target_fn: Callable[..., dict],
+) -> list[dict]:
+    """当双面同次对齐更新了起止区间时，按新区间重建规则检查目标。"""
+    actions = [d.get("action") for d in details]
+    if not any(actions):
+        return []
+    series = raw_series(video, pose_variant=POSE_VARIANT)
+    return [target_fn(series, d, act, view) for d, act in zip(details, actions) if act]
+
+
 def resolve_pool_actions(
     templates: list[Path], action_overrides: Sequence[str | None] | None
 ) -> tuple[list[str], list[str | None]]:
@@ -346,6 +373,36 @@ def _target_for_view(
     )
 
 
+def _resolve_action_similarity(
+    f_detail: dict | None,
+    s_detail: dict | None,
+    front_raw: Any,
+    side_raw: Any,
+) -> tuple[float | None, dict[str, Any] | None, str]:
+    """按同次对应关系汇总单动作相似度，禁止跨轮拼接双面高分。"""
+    if f_detail is not None and s_detail is not None:
+        if "repetitions" in f_detail and "repetitions" in s_detail:
+            return 0.5 * (float(f_detail["score"]) + float(s_detail["score"])), None, ""
+        alignment = f_detail.get("dual_alignment") or s_detail.get("dual_alignment")
+        note = str(f_detail.get("alignment_note") or s_detail.get("alignment_note") or "")
+        if not isinstance(alignment, Mapping):
+            checked = check_unaligned_pair(f_detail, s_detail, front_raw, side_raw)
+            alignment = checked.metadata
+            note = checked.conflict_reason
+        if alignment.get("same_instance") is False:
+            return 0.0, deepcopy(dict(alignment)), note
+        return (
+            0.5 * (float(f_detail["score"]) + float(s_detail["score"])),
+            deepcopy(dict(alignment)),
+            note,
+        )
+    if f_detail is not None:
+        return float(f_detail["score"]), None, ""
+    if s_detail is not None:
+        return float(s_detail["score"]), None, ""
+    return None, None, ""
+
+
 def evaluate_exam_actions(
     exam_config: ExamScoringConfig,
     front_by_action: dict[str, dict],
@@ -363,14 +420,9 @@ def evaluate_exam_actions(
     action_inputs: list[dict[str, Any]] = []
     for act in exam_config.actions:
         f_detail, s_detail = front_by_action.get(act), side_by_action.get(act)
-        if f_detail is not None and s_detail is not None:
-            sim_score: float | None = 0.5 * (float(f_detail["score"]) + float(s_detail["score"]))
-        elif f_detail is not None:
-            sim_score = float(f_detail["score"])
-        elif s_detail is not None:
-            sim_score = float(s_detail["score"])
-        else:
-            sim_score = None
+        sim_score, dual_alignment, alignment_note = _resolve_action_similarity(
+            f_detail, s_detail, front_raw, side_raw
+        )
 
         fused_checks: list[dict[str, Any]] = []
         extra: dict[str, Any] = {}
@@ -430,6 +482,10 @@ def evaluate_exam_actions(
         if s_detail is not None:
             entry["side_score"] = float(s_detail["score"])
             entry["side_segment"] = (int(s_detail["start"]), int(s_detail["end"]))
+        if dual_alignment is not None:
+            entry["dual_alignment"] = dual_alignment
+        if alignment_note:
+            entry["alignment_note"] = alignment_note
         rep_src = next(
             (d for d in (s_detail, f_detail) if d is not None and "repetitions" in d),
             None,
@@ -496,7 +552,14 @@ def build_action_score_rows(
             row["front_score"] = float(front_by_action[act]["score"])
         if act in side_by_action:
             row["side_score"] = float(side_by_action[act]["score"])
-        for opt_key in ("front_segment", "side_segment", "repetitions", "repetition_note"):
+        for opt_key in (
+            "front_segment",
+            "side_segment",
+            "repetitions",
+            "repetition_note",
+            "dual_alignment",
+            "alignment_note",
+        ):
             if opt_key in act_entry:
                 row[opt_key] = deepcopy(act_entry[opt_key])
         rows.append(row)

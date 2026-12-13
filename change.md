@@ -1,3 +1,13 @@
+## 2026-12-13: [fix] 考试双摄整段模板强制同次最佳成对并统一多动作物理时序（Issue #97）
+
+- 问题：同步双摄考试中，正面与侧面走整段模板搜索（含单动作、多动作连打以及逐次定位未切出次数回落整段搜索）时各自独立寻优，`evaluate_exam_actions` 与 `score_exam_pools` 仅按动作名把两路最优分直接求算术平均，导致正面命中第 1 轮、侧面命中第 2 轮（两区间完全不相交）时仍合成 100 分；多动作连打下 `compute_multi_action_subwindows` 两路各自优先采用自身锚点，正侧对前直/后直排序相反时也不判冲突并照常跨半区融合为满分。
+- 修改：
+  1. **L3 同步物理时钟与统一多动作时序原语（`core/evaluation/scoring/exam_clock.py`）**：新建公共时钟模块，按 `pose_cache -> raw -> probe_video -> fps` 解析各机位真实时钟（保留 `t_ms` 裁片起点、帧率及 `decoded`/`detected` 掩码），提供同次区间判定 `spans_agree`、按物理秒投影并核对时间与姿态有效覆盖的 `project_seconds_to_view`，以及多动作统一物理时序分割 `unify_multi_action_partitions` / `project_partition_to_clock` / `build_equal_partition`。
+  2. **L3 双面同次最佳成对对齐与冲突证据（`core/evaluation/scoring/exam_dual_alignment.py`）**：新增 `align_dual_action_match`、`align_dual_pool_details` 与 `check_unaligned_pair`：当正侧独立最优区间已指向同一次实例时零额外开销保留原生 DTW 起止点与分数；区间不相交或顺序冲突时，将每路候选物理区间按秒投影到对侧并核对覆盖，在对侧同物理区间内重评 DTW（不强求帧号或端点一致），必要时回落双机位共同覆盖段，择优取最高同次双面均分，无共同有效覆盖或未启用子窗重匹配时拒绝跨轮平均（`same_instance=False`、相似度记 `0.0`），并保留双面独立最优区间、最终匹配区间及中文冲突说明（`dual_alignment` / `alignment_note`）。
+  3. **多动作连打与双池统一接入（`core/evaluation/scoring/{exam_windows,exam_pool,exam_targets,exam_deductions}.py`）**：`compute_multi_action_subwindows` 与 `prepare_multi_action_pools` 改用统一物理时序分割并在顺序冲突/碰撞时跨候选统一顺序择优重匹配；`score_exam` 与 `score_exam_pools` 共用 `align_exam_view_details` 覆盖单动作、连打与 `per_repetition` 回落整段入口（同时完整保留既有逐次均分与单面模板计分）；`evaluate_exam_actions`、`recalculate_exam_scores` 与 `build_action_score_rows` 补齐未预对齐跨轮平均护栏并透传 `dual_alignment`/`alignment_note`。不改动任何规则检查项、阈值、视角权重、扣分或 `normalize.py`/`dtw.py`。
+  4. **新增端到端回归测试（`tests/test_exam_dual_alignment.py`）**：通过 `pose_cache` 注入姿态保留正式归一化与 DTW，覆盖分轮跨次（`template_only`/`hybrid`/逐次回落/`score_exam_pools`）、同时命中、单面模板、多动作相反顺序（含异帧率）、异帧率（30/60 fps）、裁片起点偏移、缺一轮（截断/未检出/零重叠/中段共同覆盖）以及直调子窗与 `evaluate_exam_actions` 护栏。
+- 验证：在隔离 worktree（分支 `fix/issue-97-dual-same-instance`）实跑 Issue #97 最小反例脚本（改前 `split=True` 输出 `(0, 45) (104, 150) 100`，改后输出 `(104, 104) (104, 150) 98` 精确对位第 2 轮同次均分 `98.2624`，`split=False` 仍为 `(0, 45) (0, 45) 100`）；全量通过 `tests/test_exam_dual_alignment.py` 与受影响考试/双流/缓存套件、黄金与契约/架构门禁、`scripts/check_format.py origin/main`、`ruff check`、`square check .`（0 违规、零新增警告）及 `git -c core.whitespace=cr-at-eol diff --check origin/main HEAD`。
+
 ## 2026-12-06: [docs] 结合仓库最新状况更新 AGENTS.md 过时条目
 
 - 问题：`AGENTS.md` 上次提交停留在 `b38f1e9`（2026-11-30），部分条目落后于 PR `#75`–`#87` 合入后的仓库现状：测试隔离漏记 `feedback_config.py::repo_root()`、打包产物漏记交付目录与干净工作区校验、测试门禁表缺少考试 v2 / 规则阈值 / 分层测量 / 双摄身份 / 无头 Tk 隔离测试且仍引用已归档的旧已知失败基线，代码地图将 `apps/desktop_launcher.py` 错归至 `apps/tk/` 下且缺少新增核心模块；同时工作区已有“按需必读契约”未提交本地改动。

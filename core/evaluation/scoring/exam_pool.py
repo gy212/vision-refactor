@@ -29,6 +29,7 @@ from core.evaluation.scoring.exam_config import (
     validate_exam_scoring_config,
 )
 from core.evaluation.scoring.exam_deductions import recalculate_exam_scores
+from core.evaluation.scoring.exam_dual_alignment import detail_effective_score
 from core.evaluation.scoring.exam_targets import (
     POSE_VARIANT,
     REP_MARGIN_SECONDS,
@@ -40,6 +41,8 @@ from core.evaluation.scoring.exam_targets import (
     collect_exam_template_items,
     evaluate_exam_actions,
     load_rule_cfg_for_exam,
+    per_rep_actions,
+    rebuild_rule_targets,
     rep_windows,
     resolve_pool_actions,
     rule_action_for,
@@ -48,7 +51,9 @@ from core.evaluation.scoring.exam_targets import (
     stepwise_pool_matches,
 )
 from core.evaluation.scoring.exam_windows import (
-    apply_subwindows_to_details,
+    ViewPoolAlignment,
+    align_exam_view_details,
+    can_rematch_windows,
     clamp_detail_to_subwindow,
     memoized_raw,
     prepare_multi_action_pools,
@@ -297,37 +302,73 @@ def _can_warm_dual(
     )
 
 
-def _score_exam_views(
-    front_items: list[tuple[str, Path]],
-    side_items: list[tuple[str, Path]],
+def _score_aligned_pools(
+    front_tpls: list[Path],
+    side_tpls: list[Path],
     front_video: Path,
     side_video: Path,
     *,
-    f_pre: dict[int, Any] | None,
-    s_pre: dict[int, Any] | None,
-    front_wins: dict[str, tuple[int, int]],
-    side_wins: dict[str, tuple[int, int]],
     common: dict[str, Any],
-) -> tuple[list[dict], float | None, list[dict], float | None]:
-    f_details, f_score, _ = score_pool(
-        [p for _, p in front_items],
+    front_actions: Sequence[str | None] | None = None,
+    side_actions: Sequence[str | None] | None = None,
+    f_pre: dict[int, Any] | None = None,
+    s_pre: dict[int, Any] | None = None,
+    front_wins: dict[str, tuple[int, int]] | None = None,
+    side_wins: dict[str, tuple[int, int]] | None = None,
+    front_raw: Any = None,
+    side_raw: Any = None,
+    prealigned: dict[str, Any] | None = None,
+) -> tuple[list[dict], float | None, list[dict], list[dict], float | None, list[dict]]:
+    f_details, f_score, f_targets = score_pool(
+        front_tpls,
         front_video,
         "front",
-        action_overrides=[a for a, _ in front_items],
+        action_overrides=front_actions,
         prematched=f_pre,
         **common,
     )
-    s_details, s_score, _ = score_pool(
-        [p for _, p in side_items],
+    s_details, s_score, s_targets = score_pool(
+        side_tpls,
         side_video,
         "side",
-        action_overrides=[a for a, _ in side_items],
+        action_overrides=side_actions,
         prematched=s_pre,
         **common,
     )
-    apply_subwindows_to_details(f_details, front_wins)
-    apply_subwindows_to_details(s_details, side_wins)
-    return f_details, f_score, s_details, s_score
+    ctx = ViewPoolAlignment(
+        f_details,
+        s_details,
+        f_score,
+        s_score,
+        front_tpls,
+        side_tpls,
+        front_video,
+        side_video,
+        front_raw,
+        side_raw,
+        prealigned,
+        front_wins,
+        side_wins,
+    )
+    f_score, s_score, changed_f, changed_s = align_exam_view_details(
+        ctx,
+        compare=common["compare"],
+        compare_windows=common["compare_windows"],
+        builtin_fns=_builtin_fns(),
+        pose_variant=POSE_VARIANT,
+        target_stance=common.get("target_stance"),
+        stop_evt=common["stop_evt"],
+    )
+    if common.get("rule_cfg") is not None:
+        if changed_f:
+            f_targets = rebuild_rule_targets(
+                f_details, front_video, "front", common["raw_series"], rule_target
+            )
+        if changed_s:
+            s_targets = rebuild_rule_targets(
+                s_details, side_video, "side", common["raw_series"], rule_target
+            )
+    return f_details, f_score, f_targets, s_details, s_score, s_targets
 
 
 def _run_exam_config_pools(
@@ -344,40 +385,34 @@ def _run_exam_config_pools(
     rule_cfg: FeedbackConfig | None,
     exam_config: ExamScoringConfig,
 ) -> tuple[list[dict], float | None, list[dict], float | None, Any, Any]:
-    per_rep = list(
-        dict.fromkeys(
-            act
-            for act, _ in [*front_items, *side_items]
-            if action_definition(act).scoring == "per_repetition"
-        )
-    )
+    per_rep = per_rep_actions([act for act, _ in [*front_items, *side_items]])
     is_multi = len(exam_config.actions) >= 2
     stepwise = compare_windows is not None and bool(per_rep)
-    need_front = bool(front_items) or rule_cfg is not None
-    need_side = bool(side_items) or rule_cfg is not None or stepwise
     warm_dual = (
-        need_front
-        and need_side
+        (bool(front_items) or rule_cfg is not None)
+        and (bool(side_items) or rule_cfg is not None or stepwise)
         and _can_warm_dual(front_video, side_video, compare, raw_series, compare_windows)
     )
     cached_raw = memoized_raw(raw_series, POSE_VARIANT)
-    can_rematch = compare is _default_match_video() and compare_windows is _default_match_windows()
-    use_cache = is_multi or stepwise or warm_dual or raw_series is extract_pose_raw_series
+    builtin_fns = _builtin_fns()
+    use_cache = (
+        is_multi
+        or stepwise
+        or warm_dual
+        or (bool(front_items and side_items) and compare is _default_match_video())
+        or raw_series is extract_pose_raw_series
+    )
     with pose_cache() if use_cache else nullcontext():
         if warm_dual:
             _warm_exam_pair(front_video, side_video, parallel=parallel, stop_evt=stop_evt)
         rep_cfg = rule_cfg
         if stepwise and rep_cfg is None:
             rep_cfg, _ = _load_rule_cfg_for_exam(strict=False)
-        front_raw = (
-            cached_raw(front_video) if (rule_cfg is not None and front_video is not None) else None
-        )
+        front_raw = cached_raw(front_video) if (rule_cfg is not None and front_video) else None
         side_raw = (
-            cached_raw(side_video)
-            if ((rule_cfg is not None or stepwise) and side_video is not None)
-            else None
+            cached_raw(side_video) if ((rule_cfg is not None or stepwise) and side_video) else None
         )
-        f_pre, s_pre, front_wins, side_wins = prepare_multi_action_pools(
+        f_pre, s_pre, front_wins, side_wins, prealigned = prepare_multi_action_pools(
             exam_config.actions,
             front_items,
             side_items,
@@ -387,20 +422,18 @@ def _run_exam_config_pools(
             side_raw,
             compare=compare,
             compare_windows=compare_windows,
-            builtin_fns=_builtin_fns(),
+            builtin_fns=builtin_fns,
             pose_variant=POSE_VARIANT,
             target_stance=exam_config.stance,
             stop_evt=stop_evt,
-            can_rematch=can_rematch,
+            can_rematch=can_rematch_windows(compare, compare_windows, builtin_fns),
         )
-        action_wins = side_wins if is_multi else None
-        reps_by_action = (
-            _reps_for_actions(
+        reps_by_action = None
+        if stepwise and side_raw is not None and rep_cfg is not None:
+            action_wins = side_wins if is_multi else None
+            reps_by_action = _reps_for_actions(
                 per_rep, side_raw, stop_evt, rep_cfg, exam_config.stance, action_windows=action_wins
             )
-            if stepwise and side_raw is not None and rep_cfg is not None
-            else None
-        )
         common = {
             "compare": compare,
             "raw_series": cached_raw,
@@ -411,18 +444,27 @@ def _run_exam_config_pools(
             "target_stance": exam_config.stance,
             "is_multi_action": is_multi,
         }
-        f_details, f_score, s_details, s_score = _score_exam_views(
-            front_items,
-            side_items,
+        f_details, f_score, _, s_details, s_score, _ = _score_aligned_pools(
+            [p for _, p in front_items],
+            [p for _, p in side_items],
             front_video,
             side_video,
+            common=common,
+            front_actions=[a for a, _ in front_items],
+            side_actions=[a for a, _ in side_items],
             f_pre=f_pre,
             s_pre=s_pre,
             front_wins=front_wins,
             side_wins=side_wins,
-            common=common,
+            front_raw=front_raw,
+            side_raw=side_raw,
+            prealigned=prealigned,
         )
     return f_details, f_score, s_details, s_score, front_raw, side_raw
+
+
+def _first_segment(details: list[dict]) -> tuple[int, int] | None:
+    return (details[0]["start"], details[0]["end"]) if details else None
 
 
 def score_exam(
@@ -485,10 +527,8 @@ def score_exam(
         side_score,
         float(exam_scoring["combined_score"]),
         int(exam_scoring["combined_percent"]),
-        front_segment=(front_details[0]["start"], front_details[0]["end"])
-        if front_details
-        else None,
-        side_segment=(side_details[0]["start"], side_details[0]["end"]) if side_details else None,
+        front_segment=_first_segment(front_details),
+        side_segment=_first_segment(side_details),
         action_scores=tuple(build_action_score_rows(exam_scoring, front_by, side_by)),
         rule_checks=tuple(all_reports),
         rule_error=rule_error,
@@ -512,58 +552,46 @@ def score_exam_pools(
     stop_evt = stop_evt or Event()
     compare_fn = _default_match_video() if compare is None else compare
     rule_cfg, rule_error = _load_rule_cfg_for_exam(strict=False)
-    per_rep = list(
-        dict.fromkeys(
-            act
-            for t in [*front_tpls, *side_tpls]
-            if (act := rule_action_for(Path(t).stem)) is not None
-            and action_definition(act).scoring == "per_repetition"
-        )
-    )
+    per_rep = per_rep_actions([rule_action_for(Path(t).stem) for t in [*front_tpls, *side_tpls]])
     stepwise = compare_windows is not None and bool(per_rep)
     warm_dual = bool(front_tpls and side_tpls) and _can_warm_dual(
         front_video, side_video, compare_fn, raw_series, compare_windows
     )
-    with pose_cache() if (stepwise or warm_dual) else nullcontext():
+    dual_cache = bool(front_tpls and side_tpls) and compare_fn is _default_match_video()
+    cached_raw = memoized_raw(raw_series, POSE_VARIANT)
+    with pose_cache() if (stepwise or warm_dual or dual_cache) else nullcontext():
         if warm_dual:
             _warm_exam_pair(front_video, side_video, parallel=parallel, stop_evt=stop_evt)
-        reps = None
         reps_by_action = None
         if stepwise:
-            side_raw = raw_series(side_video, pose_variant=POSE_VARIANT)
+            side_raw = cached_raw(side_video, pose_variant=POSE_VARIANT)
             reps_by_action = _reps_for_actions(
                 per_rep, side_raw, stop_evt, rule_cfg, DEFAULT_STANCE
             )
-            reps = reps_by_action.get("step_straight_combo")
         pool_args = {
             "compare": compare_fn,
-            "raw_series": raw_series,
+            "raw_series": cached_raw,
             "stop_evt": stop_evt,
             "rule_cfg": rule_cfg,
-            "reps": reps,
+            "reps": reps_by_action.get("step_straight_combo") if reps_by_action else None,
             "reps_by_action": reps_by_action,
             "compare_windows": compare_windows,
         }
-        front_details, front_score, front_targets = score_pool(
-            front_tpls, front_video, "front", **pool_args
+        f_details, f_score, f_targets, s_details, s_score, s_targets = _score_aligned_pools(
+            front_tpls, side_tpls, front_video, side_video, common=pool_args
         )
-        side_details, side_score, side_targets = score_pool(
-            side_tpls, side_video, "side", **pool_args
-        )
-    reports = rule_reports(front_targets, side_targets, rule_cfg) if rule_cfg is not None else []
-    action_scores = front_details + side_details
-    all_scores = [d["score"] for d in action_scores]
+    reports = rule_reports(f_targets, s_targets, rule_cfg) if rule_cfg is not None else []
+    action_scores = f_details + s_details
+    all_scores = [detail_effective_score(d) for d in action_scores]
     combined = float(np.mean(all_scores)) if all_scores else 0.0
     pct = int(np.clip(int(round(combined * 100.0)), 0, 100))
     return ExamPoolResult(
-        front_score,
-        side_score,
+        f_score,
+        s_score,
         combined,
         pct,
-        front_segment=(front_details[0]["start"], front_details[0]["end"])
-        if front_details
-        else None,
-        side_segment=(side_details[0]["start"], side_details[0]["end"]) if side_details else None,
+        front_segment=_first_segment(f_details),
+        side_segment=_first_segment(s_details),
         action_scores=tuple(action_scores),
         rule_checks=tuple(reports),
         rule_error=rule_error,
