@@ -139,6 +139,7 @@ def resolve_exam_score_pair(
     *,
     label: str,
     allow_unavailable: bool,
+    derive_percent: bool = True,
     warnings: list[str] | None = None,
 ) -> tuple[float | None, int | None, bool]:
     """解析并补齐综合分对，返回 ``(comb, pct, accepted)``；缺分且非显式不可用时拒收并记告警。"""
@@ -151,7 +152,7 @@ def resolve_exam_score_pair(
         return None, None, False
     if comb is None and pct is not None:
         comb = float(pct) / 100.0
-    elif pct is None and comb is not None:
+    elif derive_percent and pct is None and comb is not None:
         pct = int(round(comb * 100.0))
     return comb, pct, True
 

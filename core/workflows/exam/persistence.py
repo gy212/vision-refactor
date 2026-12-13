@@ -208,11 +208,14 @@ def _apply_completed_result_json(
             result.get("combined_percent"),
             label=tag,
             allow_unavailable=all_unavail,
+            derive_percent=False,
             warnings=warnings,
         )
         if not ok:
             return
-        row.combined_score, row.combined_percent = comb, pct
+        if pct is not None or all_unavail:
+            row.combined_percent = pct
+        row.combined_score = comb
         if not row.action_scores:
             row.action_scores = extract_action_scores(
                 result.get("action_scores"), score_key="score"
