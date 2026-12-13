@@ -8,9 +8,13 @@ import pytest
 from core.evaluation import FeedbackConfig, evaluate_series, judge_views, phase_windows, rule_series
 from core.evaluation.action_timing import shared_timeline
 from core.evaluation.kick_phases import kick_combo_windows
+from core.evaluation.scoring.exam_deductions import fuse_exam_view_checks
 from core.evaluation.stance_windows import settled_stance_windows, zero_event_stance_windows
 from core.evaluation.step_reps import step_combo_windows
+from core.pose.landmarks import L_ELBOW
+from core.reporting import build_exam_report_model, build_report_model
 from tests.test_hook_and_step_rules import stance_pose
+from tests.test_instance_coverage import _combo_signal
 from tests.test_step_straight_combo import _series
 
 
@@ -260,3 +264,92 @@ def test_zero_event_stance_split_protects_static_stance_and_aligns_dynamic_actio
         np.testing.assert_array_equal(
             direct_wins[("stance", "end")], st_d["side"][("stance", "end")]
         )
+
+
+def test_phase_coverage_missing_frame_preserves_other_rep_unmeasured_and_observed_values():
+    """R2 P1-2：第 1 次整轮缺肘且第 2 次录像缺 1 帧时，练考均保留两次时段、各自原因与已有实测。"""
+    cfg = FeedbackConfig()
+    action = "step_straight_combo"
+    cid = "rear_straight:finish:front:guard_elbow"
+
+    lm_s = _combo_signal(("ok", "ok"))
+    lm_f = _combo_signal(("ok", "ok"))
+    lm_f[58:63, L_ELBOW, 3] = 0.0  # 第 1 次后直拳击出正面左肘 0/5 帧可见
+    front_full = rule_series(lm_f, range(len(lm_f)), 30.0, 1.0)
+    keep = [i for i in range(len(lm_f)) if i != 119]  # 仅去掉第 2 次正面第 119 帧，保留原帧号
+    views = {
+        "front": _select(front_full, keep),
+        "side": rule_series(lm_s, range(len(lm_s)), 30.0, 1.0),
+    }
+
+    p_res = evaluate_series(action, "left", deepcopy(views), cfg)
+    p_chk = next(c for c in p_res["checks"] if c["id"] == cid)
+    judged = judge_views(deepcopy(views), action, "left", cfg)
+    e_checks = fuse_exam_view_checks(judged, action, "left", cfg)
+    e_chk = next(c for c in e_checks if c["check_id"] == cid)
+
+    assert p_chk["status"] == "unable"
+    assert "正面录像未完整覆盖第 2 次" in p_chk["reason"]
+    assert e_chk["machine_status"] == "unable" and e_chk["effective_status"] == "unable"
+    assert e_chk["needs_review"] is True and e_chk["applied_deduction"] == 0.0
+
+    for meas in (p_chk["measurements"][0], e_chk["measurements"][0]):
+        assert meas["validFrames"] == 4 and meas["totalFrames"] == 9
+        assert meas["values"][0]["verdictValue"] is None and meas["values"][0]["exceeded"] is None
+        rep1, rep2 = meas["instances"]
+        assert rep1["repetition"] == 1 and rep1["passed"] is None and rep1["measured"] is False
+        assert rep1["validFrames"] == 0 and rep1["totalFrames"] == 5 and rep1["values"] == []
+        assert rep1["reason"] == "左肘 0/5 帧可见" and rep1["missingLandmarks"] == ["左肘"]
+        assert rep1["startTime"] < rep1["endTime"]
+        assert rep2["repetition"] == 2 and rep2["passed"] is None and rep2["measured"] is True
+        assert rep2["validFrames"] == 4 and rep2["totalFrames"] == 4
+        assert rep2["values"][0]["value"] == pytest.approx(0.433, abs=0.02)
+        assert rep2["values"][0]["exceeded"] is None
+        assert "正面录像未完整覆盖该次阶段" in rep2["reason"]
+        assert rep2["startTime"] < rep2["endTime"]
+
+    p_model = build_report_model(
+        {"id": "7" * 32, "action": action, "stance": "left", "result": p_res}
+    )
+    e_model = build_exam_report_model(
+        {
+            "scoring_mode": "rules_only",
+            "stance": "left",
+            "combined_percent": 100,
+            "actions": [
+                {
+                    "action": action,
+                    "action_label": "上步前后手直拳组合",
+                    "stance": "left",
+                    "rule_score": 1.0,
+                    "final_score": 1.0,
+                    "checks": e_checks,
+                }
+            ],
+        }
+    )
+    for mod in (p_model, e_model):
+        chk = next(c for c in mod.all_checks if c.id == cid)
+        assert any(
+            "未测到轮次：第 1 次" in line and "左肘 0/5 帧可见" in line
+            for line in chk.essential_lines
+        )
+        assert any(
+            "第 1 次" in line and "左肘 0/5 帧可见（未测到）" in line for line in chk.detail_lines
+        )
+        assert any(
+            "第 2 次" in line and "0.43 倍上身长" in line and "正面录像未完整覆盖该次阶段" in line
+            for line in chk.detail_lines
+        )
+        assert not any("（达标）" in line for line in chk.detail_lines)
+
+    # 整次缺失录像（第 2 次 0 帧）同样保留第 1 次实测与第 2 次录像缺覆盖归因
+    front_short = _select(front_full, np.flatnonzero(np.asarray(front_full["times"]) < 3.9))
+    short_p = evaluate_series(action, "left", {"front": front_short, "side": views["side"]}, cfg)
+    short_chk = next(c for c in short_p["checks"] if c["id"] == cid)
+    assert short_chk["status"] == "unable"
+    s_rep1, s_rep2 = short_chk["measurements"][0]["instances"]
+    assert s_rep1["repetition"] == 1 and s_rep1["reason"] == "左肘 0/5 帧可见"
+    assert s_rep2["repetition"] == 2 and s_rep2["measured"] is False
+    assert "正面录像未覆盖该次阶段（0 帧）" in s_rep2["reason"]
+    assert s_rep2["startTime"] < s_rep2["endTime"]

@@ -336,9 +336,7 @@ def compute_instance_entries(
     by_metric: dict[str, list[tuple[bool, float, bool]]] = {name: [] for name in details}
     for seq_idx, (rep_id, inside) in enumerate(groups):
         if group_is_measured(inside, valid, agg):
-            rep_mask: np.ndarray | None = (
-                inside & eval_mask if agg.settled_tail is not None else inside & valid
-            )
+            rep_mask: np.ndarray | None = inside & eval_mask
         else:
             rep_mask = None
         if rep_mask is None or not rep_mask.any():

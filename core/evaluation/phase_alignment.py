@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
+from copy import deepcopy
+import math
+from typing import Any
 
 import numpy as np
 
@@ -142,6 +145,136 @@ def missing_phase_coverage(coverage: dict, scope: str, views: Sequence[str]) -> 
         for view in views
         if view not in per_view or not per_view[view]["complete"]
     )
+
+
+def _positive_rep(value: Any) -> int | None:
+    if isinstance(value, int) and not isinstance(value, bool) and value > 0:
+        return int(value)
+    return None
+
+
+def _finite_float(value: Any) -> float | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    num = float(value)
+    return num if math.isfinite(num) else None
+
+
+def _coverage_rep_note(view: str, record: Mapping[str, Any]) -> str:
+    view_label = _VIEW_LABELS.get(view, view)
+    obs = record.get("observedFrames")
+    if isinstance(obs, int) and not isinstance(obs, bool):
+        if obs <= 0:
+            return f"{view_label}录像未覆盖该次阶段（0 帧）"
+        return f"{view_label}录像未完整覆盖该次阶段（仅 {obs} 帧）"
+    return f"{view_label}录像未完整覆盖该次阶段"
+
+
+def _collect_coverage_slots(
+    coverage: Mapping[str, Any], scope: str, views: Sequence[str]
+) -> tuple[dict[int, Mapping[str, Any]], dict[int, list[str]], list[str]]:
+    per_view = coverage.get(scope, {}).get("views", {}) if isinstance(coverage, Mapping) else {}
+    if not isinstance(per_view, Mapping):
+        return {}, {}, []
+    expected_slots: dict[int, Mapping[str, Any]] = {}
+    rep_notes: dict[int, list[str]] = {}
+    phase_notes: list[str] = []
+    for view in views:
+        v_cov = per_view.get(view)
+        if not isinstance(v_cov, Mapping):
+            phase_notes.append(f"缺少{_VIEW_LABELS.get(view, view)}视频")
+            continue
+        if v_cov.get("complete", True):
+            continue
+        v_insts = v_cov.get("instances")
+        if isinstance(v_insts, list) and v_insts:
+            for rec in v_insts:
+                if not isinstance(rec, Mapping):
+                    continue
+                rep = _positive_rep(rec.get("repetition"))
+                if rep is None:
+                    continue
+                if rep not in expected_slots or not rec.get("covered", True):
+                    expected_slots[rep] = rec
+                if not rec.get("covered", True):
+                    rep_notes.setdefault(rep, []).append(_coverage_rep_note(view, rec))
+        elif reason := str(v_cov.get("reason") or "").strip():
+            phase_notes.append(reason)
+    return expected_slots, rep_notes, phase_notes
+
+
+def _append_reason(existing: str, additions: Sequence[str]) -> str:
+    note = "；".join(dict.fromkeys(part for part in additions if part))
+    if not note:
+        return existing
+    if not existing:
+        return note
+    if note in existing:
+        return existing
+    return f"{existing}；{note}"
+
+
+def sanitize_coverage_instances(
+    instances: Sequence[Mapping[str, Any]],
+    coverage: Mapping[str, Any],
+    scope: str,
+    views: Sequence[str],
+) -> tuple[dict[str, Any], ...]:
+    """录像覆盖不足覆写为 unable 时保留逐次时段、实测与缺测原因，清空判定标记并归因录像缺帧。"""
+    expected_slots, rep_notes, phase_notes = _collect_coverage_slots(coverage, scope, views)
+    if not instances and not expected_slots:
+        return ()
+    merged: list[dict[str, Any]] = []
+    seen_reps: set[int] = set()
+    for inst in instances:
+        item = deepcopy(dict(inst))
+        item["passed"] = None
+        for val in item.get("values") or ():
+            if isinstance(val, dict):
+                val["exceeded"] = None
+        rep = _positive_rep(item.get("repetition"))
+        if rep is not None:
+            seen_reps.add(rep)
+            slot = expected_slots.get(rep)
+            if slot is not None and not slot.get("covered", True):
+                s_start = _finite_float(slot.get("start"))
+                s_end = _finite_float(slot.get("end"))
+                if s_start is not None and s_end is not None:
+                    cur_s = _finite_float(item.get("startTime"))
+                    cur_e = _finite_float(item.get("endTime"))
+                    item["startTime"] = min(cur_s, s_start) if cur_s is not None else s_start
+                    item["endTime"] = max(cur_e, s_end) if cur_e is not None else s_end
+            notes = rep_notes.get(rep) or phase_notes
+        else:
+            notes = phase_notes
+        if notes:
+            item["reason"] = _append_reason(str(item.get("reason") or "").strip(), notes)
+        merged.append(item)
+    for rep, slot in sorted(expected_slots.items()):
+        if rep in seen_reps or slot.get("covered", True):
+            continue
+        entry: dict[str, Any] = {
+            "repetition": rep,
+            "passed": None,
+            "measured": False,
+            "validFrames": 0,
+            "totalFrames": 0,
+            "values": [],
+            "reason": _append_reason("", rep_notes.get(rep) or phase_notes),
+        }
+        s_start = _finite_float(slot.get("start"))
+        s_end = _finite_float(slot.get("end"))
+        if s_start is not None and s_end is not None:
+            entry["startTime"] = s_start
+            entry["endTime"] = s_end
+        merged.append(entry)
+    merged.sort(
+        key=lambda it: (
+            _positive_rep(it.get("repetition")) is None,
+            _positive_rep(it.get("repetition")) or 0,
+        )
+    )
+    return tuple(merged)
 
 
 def project_windows(

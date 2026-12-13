@@ -426,7 +426,12 @@ def _format_instance_line(inst: Mapping[str, Any], index: int, *, view_prefix: s
         text = _fmt_val_unit(num, str(item.get("unit") or ""))
         name = str(item.get("name") or "").strip()
         rendered_vals.append(f"{name} {text}" if len(val_items) > 1 and name else text)
-    body = "、".join(rendered_vals) if rendered_vals else str(inst.get("reason") or "有效帧不足")
+    inst_reason = str(inst.get("reason") or "").strip()
+    if rendered_vals:
+        val_text = "、".join(rendered_vals)
+        body = f"{val_text}；{inst_reason}" if passed is None and inst_reason else val_text
+    else:
+        body = inst_reason or "有效帧不足"
     return f"{view_prefix}第 {rep_num} 次{span}：{body}{status_tag}"
 
 
