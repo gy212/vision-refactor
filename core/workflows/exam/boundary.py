@@ -111,6 +111,77 @@ def parse_exam_score_pair(
     return comb, pct
 
 
+def collect_similarity_warnings(
+    scoring_dict: Mapping[str, Any],
+    existing: Iterable[str] = (),
+) -> list[str]:
+    """提取并去重合并 ``exam_scoring`` 中的缺观测说明与单视角备注。"""
+    extras = (
+        str(scoring_dict.get(k) or "").strip()
+        for k in ("similarity_unavailable_reason", "similarity_note")
+    )
+    return merge_unique_warnings(existing, extras)
+
+
+def merge_unique_warnings(existing: Iterable[str], extras: Iterable[str]) -> list[str]:
+    """按出现顺序去重合并非空告警文本。"""
+    out = list(existing)
+    for msg in extras:
+        text = str(msg or "").strip()
+        if text and text not in out:
+            out.append(text)
+    return out
+
+
+def resolve_exam_score_pair(
+    raw_score: Any,
+    raw_percent: Any,
+    *,
+    label: str,
+    allow_unavailable: bool,
+    warnings: list[str] | None = None,
+) -> tuple[float | None, int | None, bool]:
+    """解析并补齐综合分对，返回 ``(comb, pct, accepted)``；缺分且非显式不可用时拒收并记告警。"""
+    comb, pct = parse_exam_score_pair(raw_score, raw_percent, label=label, warnings=warnings)
+    if comb is None and pct is None:
+        if raw_score is None and raw_percent is None and allow_unavailable:
+            return None, None, True
+        if warnings is not None:
+            warnings.append(f"{label} 缺少有效的综合成绩，已拒绝改写为 completed")
+        return None, None, False
+    if comb is None and pct is not None:
+        comb = float(pct) / 100.0
+    elif pct is None and comb is not None:
+        pct = int(round(comb * 100.0))
+    return comb, pct, True
+
+
+def is_explicit_unavailable_actions(raw_actions: Any) -> tuple[bool, list[str]]:
+    """无 ``exam_scoring`` 时校验 ``action_scores`` 是否全部显式标记为模板不可用，并收集原因。"""
+    items = safe_seq(raw_actions)
+    if not items:
+        return False, []
+    reasons: list[str] = []
+    for item in items:
+        if not isinstance(item, Mapping):
+            return False, []
+        if item.get("score") is not None:
+            return False, []
+        reason = str(
+            item.get("unavailable_reason") or item.get("similarity_unavailable_reason") or ""
+        ).strip()
+        explicit = (
+            item.get("available") is False
+            or bool(item.get("similarity_unavailable"))
+            or bool(reason)
+        )
+        if not explicit:
+            return False, []
+        if reason and reason not in reasons:
+            reasons.append(reason)
+    return True, reasons
+
+
 def extract_action_scores(
     raw_actions: Any,
     *,

@@ -18,7 +18,7 @@ from typing import Any
 import numpy as np
 
 from core.evaluation.matching.dtw import QueryMatch as QueryMatch
-from core.evaluation.matching.dtw import match_query
+from core.evaluation.matching.dtw import evaluate_masked_query
 from core.evaluation.scoring.cost import POSE33_BASELINE, score_from_avg_cost
 from core.evaluation.templates import (
     COMPARE,
@@ -46,6 +46,20 @@ def _swapped_normalizer(base_norm: Callable) -> Callable:
 def raise_if_cancelled(stop_evt: Event | None) -> None:
     if stop_evt is not None and stop_evt.is_set():
         raise InterruptedError("动作比对已取消")
+
+
+def match_query(
+    query: np.ndarray,
+    seq: np.ndarray,
+    *,
+    query_mask: np.ndarray | None = None,
+    seq_mask: np.ndarray | None = None,
+    stop_evt: Event | None = None,
+) -> QueryMatch:
+    """查询特征 ``query`` 对视频特征 ``seq`` 做一次子序列 DTW（经 ``dtw.evaluate_masked_query`` 统一校验有效覆盖）。"""
+    return evaluate_masked_query(
+        query, seq, query_mask=query_mask, seq_mask=seq_mask, stop_evt=stop_evt
+    )
 
 
 @dataclass(frozen=True)
@@ -408,26 +422,17 @@ def _extract_stance_features(
     use_patched = template_features is not _DEFAULT_TEMPLATE_FEATURES
 
     def _extract_one(*, progress, swap_lr: bool):
+        kw = {
+            "pose_variant": pose_variant,
+            "workers": pool_workers,
+            "progress_cb": progress,
+            "stop_evt": stop_evt,
+            "swap_lr_before_norm": swap_lr,
+        }
         if use_patched:
-            s, f, _v, p, w = template_features(
-                first,
-                video_path,
-                pose_variant=pose_variant,
-                workers=pool_workers,
-                progress_cb=progress,
-                stop_evt=stop_evt,
-                swap_lr_before_norm=swap_lr,
-            )
+            s, f, _v, p, w = template_features(first, video_path, **kw)
             return s, None, f, p, w
-        s, m, f, _v, p, w = template_features_with_mask(
-            first,
-            video_path,
-            pose_variant=pose_variant,
-            workers=pool_workers,
-            progress_cb=progress,
-            stop_evt=stop_evt,
-            swap_lr_before_norm=swap_lr,
-        )
+        s, m, f, _v, p, w = template_features_with_mask(first, video_path, **kw)
         return s, m, f, p, w
 
     ctx = pose_cache() if (use_side_swap and need_same) else nullcontext()

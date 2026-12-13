@@ -502,7 +502,7 @@ def test_match_video_windows_matches_each_range_with_whole_video_frames(
     def match(window, templates, **_kw):
         seen.append(len(window))
         return [
-            SimpleNamespace(
+            engine.TemplateMatch(
                 template=SimpleNamespace(path=Path(f"t{i}.npz")),
                 start_frame=1,
                 end_frame=5,

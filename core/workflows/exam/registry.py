@@ -10,6 +10,7 @@ from pathlib import Path
 import threading
 from typing import Any
 
+from core.workflows.exam.boundary import collect_similarity_warnings
 from core.workflows.exam.records import ExamResultRow
 from core.workflows.exam.scorebook import ExamScorebook
 
@@ -63,11 +64,7 @@ def apply_segment_update(scorebook: ExamScorebook, update: Any) -> ExamResultRow
                 combined_percent = int(round(combined_score * 100.0))
             else:
                 combined_percent = None
-            extra_warnings = list(row.warnings)
-            for warn_key in ("similarity_unavailable_reason", "similarity_note"):
-                msg = str(scoring_dict.get(warn_key) or "").strip()
-                if msg and msg not in extra_warnings:
-                    extra_warnings.append(msg)
+            extra_warnings = collect_similarity_warnings(scoring_dict, row.warnings)
             scorebook.update_row(
                 row,
                 status="completed",

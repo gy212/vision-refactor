@@ -601,3 +601,132 @@ def test_exam_scoring_single_side_and_both_sides_unavailable_end_to_end(
     assert acts == [] and cmp_payload["combined_percent"] is None
     assert "暂无法评分" in info
     book.close()
+
+
+def test_long_video_isolated_valid_frame_cannot_stretch_to_fake_score() -> None:
+    """前段有效远离模板 + 后段遮挡仅孤立单有效帧（或极短有效岛）不可通过竖直拉长出伪高分；全有效错动作仍正常给低分。"""
+    t = np.linspace(0.0, 1.0, 20, dtype=np.float32)[:, None, None]
+    q = np.zeros((20, 22, 2), dtype=np.float32)
+    q[:, :, 0] = np.linspace(-0.5, 0.5, 22, dtype=np.float32)[None, :] + 0.3 * t[:, :, 0]
+    q[:, :, 1] = np.linspace(-0.5, 0.5, 22, dtype=np.float32)[None, :] - 0.2 * t[:, :, 0]
+    qm = np.ones((20, 22), dtype=bool)
+
+    seq = np.zeros((60, 22, 2), dtype=np.float32)
+    sm = np.zeros((60, 22), dtype=bool)
+    seq[:20] = q[0] + 3.0  # 前 20 帧有效站姿（远离模板，全局有效帧 21 >= 7）
+    sm[:20] = True
+    seq[40] = q[10]  # 遮挡段内仅第 40 帧单帧有效且接近模板
+    sm[40] = True
+    single_island = match_query(q, seq, query_mask=qm, seq_mask=sm)
+    assert not single_island.available
+    assert "连续有效姿态帧不足" in single_island.unavailable_reason
+
+    # 3 帧短有效岛（仍低于 min_distinct=7）同样拒出分
+    seq[39:42] = q[9:12]
+    sm[39:42] = True
+    tiny_island = match_query(q, seq, query_mask=qm, seq_mask=sm)
+    assert not tiny_island.available
+
+    # 对照：整段 60 帧全有效但姿态完全远离模板（真实错动作），应给出低分而非误报“有效姿态不足”
+    mismatch_seq = np.broadcast_to(q[0] + 3.0, (60, 22, 2)).copy()
+    mismatch_mask = np.ones((60, 22), dtype=bool)
+    full_valid_mismatch = match_query(q, mismatch_seq, query_mask=qm, seq_mask=mismatch_mask)
+    assert full_valid_mismatch.available
+    assert score_from_avg_cost(full_valid_mismatch.avg_cost, POSE33_BASELINE) < 0.2
+
+
+def test_backfill_result_json_allows_explicit_unavailable_and_rejects_corrupt(
+    tmp_path: Path,
+) -> None:
+    """template_only 显式不可用 result.json 应回填 completed 并同步告警；缺分/越界损坏件仍拒收。"""
+    import json
+    from core.workflows.exam.persistence import load_exam_session
+    from core.workflows.exam.records import EXAM_SESSION_FILENAME
+
+    run_dir = tmp_path / "exam_unavail_backfill"
+    cases = {
+        "seg_tpl": {
+            "combined_score": None,
+            "combined_percent": None,
+            "exam_scoring": {
+                "scoring_mode": "template_only",
+                "combined_score": None,
+                "combined_percent": None,
+                "similarity_score": None,
+                "rule_score": None,
+                "similarity_unavailable": True,
+                "similarity_unavailable_reason": "双视角均未检出有效姿态帧",
+                "actions": [
+                    {"action": "front_straight", "action_label": "前手直拳", "final_score": None}
+                ],
+            },
+        },
+        "seg_legacy": {
+            "combined_score": None,
+            "combined_percent": None,
+            "action_scores": [
+                {
+                    "name": "前手直拳",
+                    "score": None,
+                    "available": False,
+                    "unavailable_reason": "有效姿态覆盖不足",
+                }
+            ],
+        },
+        "seg_missing": {"exam_scoring": {"scoring_mode": "hybrid"}},
+        "seg_corrupt": {
+            "exam_scoring": {
+                "scoring_mode": "template_only",
+                "combined_score": 5.0,
+                "combined_percent": 999,
+                "similarity_unavailable": True,
+            }
+        },
+    }
+    rows = []
+    for idx, (seg_id, res_body) in enumerate(cases.items(), start=1):
+        seg_dir = run_dir / seg_id
+        seg_dir.mkdir(parents=True)
+        (seg_dir / "result.json").write_text(
+            json.dumps({"status": "completed", "result": res_body}, ensure_ascii=False),
+            encoding="utf-8",
+        )
+        rows.append(
+            {
+                "candidate": {"order": idx, "student_id": f"S{idx}", "name": f"生{idx}"},
+                "status": "processing",
+                "segment_id": seg_id,
+            }
+        )
+    (run_dir / EXAM_SESSION_FILENAME).write_text(
+        json.dumps(
+            {
+                "schemaVersion": 1,
+                "run_id": "unavail_backfill",
+                "phase": "running",
+                "roster": [r["candidate"] for r in rows],
+                "rows": rows,
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+    loaded = load_exam_session(run_dir)
+    r_tpl, r_legacy, r_missing, r_corrupt = loaded.scorebook.rows
+    assert (
+        r_tpl.status == "completed"
+        and r_tpl.combined_score is None
+        and r_tpl.combined_percent is None
+    )
+    assert r_tpl.exam_scoring is not None and r_tpl.exam_scoring["similarity_unavailable"] is True
+    assert "双视角均未检出有效姿态帧" in r_tpl.warnings
+    assert (
+        r_legacy.status == "completed"
+        and r_legacy.combined_score is None
+        and r_legacy.combined_percent is None
+    )
+    assert "有效姿态覆盖不足" in r_legacy.warnings
+    assert r_missing.status == "processing" and r_corrupt.status == "processing"
+    assert any("seg_missing" in w and "拒绝改写为 completed" in w for w in loaded.warnings)
+    assert any("seg_corrupt" in w and "拒绝改写为 completed" in w for w in loaded.warnings)
+    loaded.scorebook.close()

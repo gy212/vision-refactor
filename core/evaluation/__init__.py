@@ -144,6 +144,7 @@ from core.evaluation.segmentation import (
     estimate_action_range_from_features,
     estimate_period_frames,
     select_representative_cycle,
+    select_representative_cycle_range,
     split_front_side,
 )
 from core.evaluation.techeval import (
@@ -336,6 +337,7 @@ __all__ = [
     "score_view",
     "select_practice_checks",
     "select_representative_cycle",
+    "select_representative_cycle_range",
     "side_label",
     "sides_for_stance",
     "split_front_side",

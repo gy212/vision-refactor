@@ -18,7 +18,7 @@ _DtwCancelSignal = Event | Callable[[], bool]
 MIN_VALID_JOINT_RATIO: float = 0.5
 # 整段匹配所需的最低有效帧覆盖率（与 template_quality.MIN_DETECTED_RATIO 一致）。
 MIN_MATCH_VALID_RATIO: float = 0.6
-# 匹配路径至少应覆盖学员侧的不同有效帧比例与下限（防 1 帧竖直拉长整条模板）。
+# 匹配路径或其所在连续有效段至少应覆盖学员侧的不同有效帧比例与下限（防孤立有效帧被竖直拉长整条模板）。
 MIN_SEQ_COVERAGE_RATIO: float = 0.35
 MIN_SEQ_VALID_FRAMES: int = 3
 _COST_ROW_BLOCK: int = 32
@@ -254,7 +254,19 @@ def _unavailable_query(
     )
 
 
-def match_query(
+def _local_valid_span_count(s_frame_valid: np.ndarray, s_indices: set[int]) -> int:
+    """统计对齐路径所落学员侧连续有效观测段内的有效帧总数。"""
+    m = int(s_frame_valid.shape[0])
+    left = min(s_indices)
+    while left > 0 and bool(s_frame_valid[left - 1]):
+        left -= 1
+    right = max(s_indices)
+    while right + 1 < m and bool(s_frame_valid[right + 1]):
+        right += 1
+    return int(np.count_nonzero(s_frame_valid[left : right + 1]))
+
+
+def evaluate_masked_query(
     query: np.ndarray,
     seq: np.ndarray,
     *,
@@ -297,7 +309,8 @@ def match_query(
             valid_frames=q_valid_n,
         )
 
-    s_valid_n = int(np.count_nonzero(np.count_nonzero(sm, axis=1) >= min_j))
+    s_frame_valid = np.count_nonzero(sm, axis=1) >= min_j
+    s_valid_n = int(np.count_nonzero(s_frame_valid))
     min_distinct = min(n, max(MIN_SEQ_VALID_FRAMES, int(math.ceil(n * MIN_SEQ_COVERAGE_RATIO))))
     if s_valid_n == 0:
         return _unavailable_query(
@@ -328,6 +341,17 @@ def match_query(
             valid_ratio=valid_ratio,
             valid_frames=covered_q,
         )
+    s_indices = {j for (_i, j) in comp_pairs}
+    covered_s = len(s_indices)
+    if covered_s < min_distinct:
+        local_valid = _local_valid_span_count(s_frame_valid, s_indices)
+        if local_valid < min_distinct:
+            return _unavailable_query(
+                f"对齐段学员侧连续有效姿态帧不足（路径仅覆盖 {covered_s} 帧、所在有效段 {local_valid} 帧，"
+                f"需至少 {min_distinct} 帧），无法计算可靠相似度",
+                valid_ratio=min(valid_ratio, float(local_valid) / float(n)),
+                valid_frames=local_valid,
+            )
     return QueryMatch(
         float(cost),
         float(avg_cost_of(cost, n)),
