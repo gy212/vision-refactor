@@ -16,6 +16,7 @@ import numpy as np
 from core.evaluation.action_catalog import ACTIONS, action_definition
 from core.evaluation.rule_checks import ACTION_BY_NAME, judge_views
 from core.evaluation.rules.sanda_v5 import DEFAULT_STANCE, FeedbackConfig, load_feedback_config
+from core.evaluation.scoring.exam_clock import valid_fps
 from core.evaluation.scoring.exam_config import ExamScoringConfig, usable_template
 from core.evaluation.scoring.exam_deductions import fuse_exam_view_checks
 from core.evaluation.scoring.exam_dual_alignment import check_unaligned_pair
@@ -88,6 +89,9 @@ def stepwise_detail(name: str, view: str, per_rep: list, *, action: str | None =
     }
     if action is not None:
         detail["action"] = action
+    fps = valid_fps(getattr(per_rep[0], "fps", None)) if per_rep else None
+    if fps is not None:
+        detail["fps"] = fps
     if len(per_rep) != EXPECTED_REPETITIONS:
         detail["repetition_note"] = (
             f"检测到 {len(per_rep)} 次动作（应为 {EXPECTED_REPETITIONS} 次），按检测到的次数取均值"
@@ -110,6 +114,9 @@ def plain_detail(name: str, view: str, res, *, action: str | None = None) -> dic
     }
     if action is not None:
         detail["action"] = action
+    fps = valid_fps(getattr(res, "fps", None))
+    if fps is not None:
+        detail["fps"] = fps
     return detail
 
 

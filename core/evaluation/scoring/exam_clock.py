@@ -66,9 +66,16 @@ def valid_fps(value: Any) -> float | None:
 def _fps_hint(matches: Mapping[str, Any] | Sequence[Any] | None) -> float | None:
     if not matches:
         return None
-    values = matches.values() if isinstance(matches, Mapping) else matches
+    if isinstance(matches, Mapping):
+        direct = valid_fps(matches.get("fps"))
+        if direct is not None:
+            return direct
+        values: Sequence[Any] | Any = matches.values()
+    else:
+        values = matches
     for item in values:
-        fps = valid_fps(getattr(item, "fps", None))
+        raw_fps = item.get("fps") if isinstance(item, Mapping) else getattr(item, "fps", None)
+        fps = valid_fps(raw_fps)
         if fps is not None:
             return fps
     return None

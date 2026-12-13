@@ -498,15 +498,13 @@ def align_dual_pool_details(
     prealigned: Mapping[str, DualAlignmentResult] | None = None,
     front_wins: Mapping[str, tuple[int, int]] | None = None,
     side_wins: Mapping[str, tuple[int, int]] | None = None,
-    front_matches: Sequence[Any] | None = None,
-    side_matches: Sequence[Any] | None = None,
 ) -> tuple[set[int], set[int]]:
     """对双池中非逐次配对动作执行同次对齐，返回区间或分数发生变动的正/侧明细下标集合。"""
     pairs = pair_pool_indices(front_details, side_details)
     if not pairs:
         return set(), set()
-    front_clock = resolve_view_clock(front_raw, front_video, front_matches)
-    side_clock = resolve_view_clock(side_raw, side_video, side_matches)
+    front_clock = resolve_view_clock(front_raw, front_video, front_details)
+    side_clock = resolve_view_clock(side_raw, side_video, side_details)
     changed_front: set[int] = set()
     changed_side: set[int] = set()
     for f_idx, s_idx, key in pairs:
@@ -551,7 +549,7 @@ def check_unaligned_pair(
         side_tpl=None,
         front_video=None,
         side_video=None,
-        front_clock=resolve_view_clock(front_raw, None),
-        side_clock=resolve_view_clock(side_raw, None),
+        front_clock=resolve_view_clock(front_raw, None, [front_detail]),
+        side_clock=resolve_view_clock(side_raw, None, [side_detail]),
         window_matcher=None,
     )

@@ -5,6 +5,7 @@ from __future__ import annotations
 
 from pathlib import Path
 from threading import Event
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
@@ -613,3 +614,132 @@ def test_same_instance_shifted_endpoints_preserve_native_dtw_bounds(tmp_path: Pa
     assert res.exam_scoring is not None
     align = res.exam_scoring["actions"][0]["dual_alignment"]
     assert align["status"] == "agreed" and align["conflict"] is False
+
+
+def test_different_fps_without_cache_or_video_propagates_result_fps_hint(tmp_path: Path) -> None:
+    """无 pose_cache 且无落盘视频时，必须沿 CompareResult/detail.fps 按真实帧率换算秒并精准投影。"""
+    f_tpl = _save_tpl(tmp_path / "f60.npz", _punch_clip("front"), view="front", fps=60.0)[0]
+    s_tpl = _save_tpl(tmp_path / "s30.npz", _punch_clip("side"), view="side", fps=30.0)[0]
+    cfg = ExamScoringConfig(
+        actions=("front_straight",),
+        scoring_mode="template_only",
+        templates={"front_straight": ActionTemplateBinding("front_straight", f_tpl, s_tpl)},
+    )
+
+    # 1. 同次一致：正面 60fps (120, 210) == 2.00–3.50s，侧面 30fps (60, 105) == 2.00–3.50s
+    win_calls_sync: list[tuple[str, list[tuple[int, int]]]] = []
+
+    def cmp_sync(tpls, video, **_kw):
+        if Path(video).name == "missing_f60.mp4":
+            return [
+                SimpleNamespace(score=1.0, start_frame=120, end_frame=210, fps=60.0) for _ in tpls
+            ]
+        return [SimpleNamespace(score=1.0, start_frame=60, end_frame=105, fps=30.0) for _ in tpls]
+
+    def cmp_win_sync(tpls, video, windows, **_kw):
+        win_calls_sync.append((Path(video).name, list(windows)))
+        return [
+            [SimpleNamespace(score=0.5, start_frame=w[0], end_frame=w[1]) for w in windows]
+            for _ in tpls
+        ]
+
+    res_sync = score_exam(
+        Path("missing_f60.mp4"),
+        Path("missing_s30.mp4"),
+        cfg,
+        compare=cmp_sync,
+        compare_windows=cmp_win_sync,
+        raw_series=lambda *_a, **_k: pytest.fail("template_only 不应提取原始序列"),
+        stop_evt=Event(),
+    )
+    assert res_sync.combined_percent == 100
+    assert win_calls_sync == []
+    assert res_sync.exam_scoring is not None
+    align_sync = res_sync.exam_scoring["actions"][0]["dual_alignment"]
+    assert align_sync["status"] == "agreed" and align_sync["conflict"] is False
+    assert align_sync["front"]["seconds"] == [2.0, 3.5]
+    assert align_sync["side"]["seconds"] == [2.0, 3.5]
+
+    # 2. 跨轮冲突：正面 60fps (0, 90) == 0.00–1.50s，侧面 30fps (105, 150) == 3.50–5.00s
+    #    投影窗口必须严格为侧面 (0, 45) 与正面 (210, 300)
+    win_calls_split: list[tuple[str, list[tuple[int, int]]]] = []
+
+    def cmp_split(tpls, video, **_kw):
+        if Path(video).name == "missing_f60.mp4":
+            return [SimpleNamespace(score=1.0, start_frame=0, end_frame=90, fps=60.0) for _ in tpls]
+        return [SimpleNamespace(score=1.0, start_frame=105, end_frame=150, fps=30.0) for _ in tpls]
+
+    def cmp_win_split(tpls, video, windows, **_kw):
+        name = Path(video).name
+        win_calls_split.append((name, list(windows)))
+        sc, fps_v = (0.9, 60.0) if name == "missing_f60.mp4" else (0.7, 30.0)
+        return [
+            [
+                SimpleNamespace(score=sc, start_frame=w[0], end_frame=w[1], fps=fps_v)
+                for w in windows
+            ]
+            for _ in tpls
+        ]
+
+    res_split = score_exam(
+        Path("missing_f60.mp4"),
+        Path("missing_s30.mp4"),
+        cfg,
+        compare=cmp_split,
+        compare_windows=cmp_win_split,
+        raw_series=lambda *_a, **_k: pytest.fail("template_only 不应提取原始序列"),
+        stop_evt=Event(),
+    )
+    assert ("missing_s30.mp4", [(0, 45)]) in win_calls_split
+    assert ("missing_f60.mp4", [(210, 300)]) in win_calls_split
+    assert res_split.combined_score == pytest.approx(0.95)
+    assert res_split.front_segment == (210, 300) and res_split.side_segment == (105, 150)
+
+    # 3. 直调 evaluate_exam_actions（raw=None）同样尊重 detail["fps"]
+    agreed_in, _ = evaluate_exam_actions(
+        cfg,
+        {
+            "front_straight": {
+                "name": "前手直拳",
+                "score": 1.0,
+                "start": 120,
+                "end": 210,
+                "fps": 60.0,
+            }
+        },
+        {
+            "front_straight": {
+                "name": "前手直拳",
+                "score": 1.0,
+                "start": 60,
+                "end": 105,
+                "fps": 30.0,
+            }
+        },
+        None,
+        None,
+        None,
+        target_fn=rule_target,
+    )
+    assert agreed_in[0]["similarity_score"] == pytest.approx(1.0)
+    assert agreed_in[0]["dual_alignment"]["status"] == "agreed"
+
+    disjoint_in, _ = evaluate_exam_actions(
+        cfg,
+        {"front_straight": {"name": "前手直拳", "score": 1.0, "start": 0, "end": 90, "fps": 60.0}},
+        {
+            "front_straight": {
+                "name": "前手直拳",
+                "score": 1.0,
+                "start": 105,
+                "end": 150,
+                "fps": 30.0,
+            }
+        },
+        None,
+        None,
+        None,
+        target_fn=rule_target,
+    )
+    assert disjoint_in[0]["similarity_score"] == 0.0
+    assert disjoint_in[0]["dual_alignment"]["same_instance"] is False
