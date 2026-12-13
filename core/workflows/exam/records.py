@@ -29,6 +29,7 @@ from core.workflows.exam.boundary import (
     require_nonneg_float,
     require_str_seq,
     safe_seq,
+    sanitize_exam_scoring_containers,
 )
 
 EXAM_SESSION_FILENAME = "exam_session.json"
@@ -366,23 +367,22 @@ def row_from_dict(raw: Mapping[str, Any], *, warnings: list[str] | None = None) 
     rule_score = parse_unit_score(raw.get("rule_score", es.get("rule_score")))
     row_warnings = [str(w) for w in safe_seq(raw.get("warnings"))]
     field_warnings: list[str] = []
+    row_label = f"成绩行 {candidate.student_id}"
+    if raw_scoring is not None and not isinstance(raw_scoring, Mapping):
+        field_warnings.append(f"{row_label} exam_scoring 字段格式无效，已忽略")
     combined_score, combined_percent = parse_exam_score_pair(
         raw.get("combined_score", es.get("combined_score")),
         raw.get("combined_percent", es.get("combined_percent")),
-        label=f"成绩行 {candidate.student_id}",
+        label=row_label,
         warnings=field_warnings,
     )
     if exam_scoring is not None:
-        if (
-            "combined_score" in exam_scoring
-            and parse_unit_score(exam_scoring["combined_score"]) is None
-        ):
-            exam_scoring["combined_score"] = None
-        if (
-            "combined_percent" in exam_scoring
-            and parse_finite_int(exam_scoring["combined_percent"], min_val=0, max_val=100) is None
-        ):
-            exam_scoring["combined_percent"] = None
+        sanitize_exam_scoring_containers(
+            exam_scoring,
+            label=row_label,
+            warnings=field_warnings,
+            clear_invalid_scores=True,
+        )
     for msg in field_warnings:
         if warnings is not None:
             warnings.append(msg)
@@ -444,6 +444,11 @@ def derive_roster_from_rows(rows: Sequence[ExamResultRow]) -> list[ExamCandidate
     return roster
 
 
+def select_latest_attempt_row(rows: Sequence[ExamResultRow]) -> ExamResultRow:
+    """按尝试次数最大者择优，并列时稳定取最后一行。"""
+    return max(reversed(rows), key=lambda r: r.attempt_index)
+
+
 def reconcile_student_scoring_rows(
     rows: Sequence[ExamResultRow], student_id: str
 ) -> list[ExamResultRow]:
@@ -458,7 +463,7 @@ def reconcile_student_scoring_rows(
         if r.combined_percent is not None and r.status in {"completed", "superseded"}
     ]
     if completed:
-        winner = max(completed, key=lambda r: r.attempt_index)
+        winner = select_latest_attempt_row(completed)
         for r in group:
             prev = (r.status, r.is_scoring_row)
             if r is winner:
@@ -471,7 +476,7 @@ def reconcile_student_scoring_rows(
             if (r.status, r.is_scoring_row) != prev:
                 changed.append(r)
         return changed
-    last = max(group, key=lambda r: r.attempt_index)
+    last = select_latest_attempt_row(group)
     for r in group:
         is_scoring = r is last
         if r.is_scoring_row != is_scoring:

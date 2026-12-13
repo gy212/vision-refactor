@@ -163,6 +163,65 @@ def safe_seq_checked(
     return [], False
 
 
+def sanitize_exam_scoring_containers(
+    exam_scoring: dict[str, Any],
+    *,
+    label: str,
+    warnings: list[str] | None = None,
+    clear_invalid_scores: bool = False,
+) -> None:
+    """校验历史 ``exam_scoring`` 的 ``actions`` / ``checks`` 容器，非法值记精确告警并置空列表。"""
+    if clear_invalid_scores:
+        if (
+            "combined_score" in exam_scoring
+            and parse_unit_score(exam_scoring["combined_score"]) is None
+        ):
+            exam_scoring["combined_score"] = None
+        if (
+            "combined_percent" in exam_scoring
+            and parse_finite_int(exam_scoring["combined_percent"], min_val=0, max_val=100) is None
+        ):
+            exam_scoring["combined_percent"] = None
+    if "actions" not in exam_scoring or exam_scoring["actions"] is None:
+        return
+    raw_actions, actions_ok = safe_seq_checked(
+        exam_scoring["actions"],
+        field_name=f"{label} exam_scoring.actions",
+        warnings=warnings,
+    )
+    if not actions_ok:
+        exam_scoring["actions"] = []
+        return
+    cleaned_actions: list[Any] = []
+    for idx, act in enumerate(raw_actions):
+        if not isinstance(act, Mapping):
+            if warnings is not None:
+                warnings.append(f"{label} exam_scoring.actions[{idx}] 格式无效，已忽略")
+            continue
+        act_dict = act if isinstance(act, dict) else dict(act)
+        if "checks" in act_dict and act_dict["checks"] is not None:
+            raw_checks, checks_ok = safe_seq_checked(
+                act_dict["checks"],
+                field_name=f"{label} exam_scoring.actions[{idx}].checks",
+                warnings=warnings,
+            )
+            if not checks_ok:
+                act_dict["checks"] = []
+            else:
+                cleaned_checks: list[Any] = []
+                for c_idx, chk in enumerate(raw_checks):
+                    if not isinstance(chk, Mapping):
+                        if warnings is not None:
+                            warnings.append(
+                                f"{label} exam_scoring.actions[{idx}].checks[{c_idx}] 格式无效，已忽略"
+                            )
+                        continue
+                    cleaned_checks.append(chk)
+                act_dict["checks"] = cleaned_checks
+        cleaned_actions.append(act_dict)
+    exam_scoring["actions"] = cleaned_actions
+
+
 def require_nonneg_float(value: Any, label: str, *, max_val: float | None = None) -> float:
     """要求外部数值为有限非负浮点数；非法时抛出 ``ValueError``。"""
     parsed = parse_finite_float(value, min_val=0.0, max_val=max_val)

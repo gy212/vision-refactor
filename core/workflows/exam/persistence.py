@@ -23,6 +23,7 @@ from core.workflows.exam.boundary import (
     relocate_exam_video_path,
     safe_seq,
     safe_seq_checked,
+    sanitize_exam_scoring_containers,
     sanitize_session_config,
 )
 from core.workflows.exam.records import (
@@ -174,7 +175,9 @@ def _apply_completed_result_json(
     tag = f"片段 {row.segment_id or row.row_id} result.json"
     raw_es = result.get("exam_scoring")
     if isinstance(raw_es, Mapping):
-        scoring_dict = _reapply_saved_reviews(row, deepcopy(dict(raw_es)))
+        raw_scoring_copy = deepcopy(dict(raw_es))
+        sanitize_exam_scoring_containers(raw_scoring_copy, label=tag, warnings=warnings)
+        scoring_dict = _reapply_saved_reviews(row, raw_scoring_copy)
         comb, pct = parse_exam_score_pair(
             scoring_dict.get("combined_score"),
             scoring_dict.get("combined_percent"),

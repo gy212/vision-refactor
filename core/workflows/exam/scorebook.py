@@ -32,6 +32,7 @@ from core.workflows.exam.records import (
     exam_config_to_dict,
     local_timestamp,
     reconcile_student_scoring_rows,
+    select_latest_attempt_row,
     write_session_snapshot,
 )
 from core.workflows.exam.snapshot_cache import ExamSnapshotCache
@@ -314,16 +315,14 @@ class ExamScorebook:
                     if self._generation == prev_gen + 1:
                         self._dirty = prev_dirty
                         self._generation = prev_gen
-                    restore_path = self.path
-                    restore_rows = (
-                        self._snapshot_rows_for_write_unlocked() if restore_path else None
-                    )
                     err_text = self._write_error or ""
-                if (
-                    restore_path is not None
-                    and restore_rows is not None
-                    and "scorebook_" not in err_text
-                ):
+                    restore_path = self.path if "scorebook_" not in err_text else None
+                    restore_rows, _, _ = (
+                        self._prepare_xlsx_snapshot_unlocked(restore_path)
+                        if restore_path is not None
+                        else (None, None, "")
+                    )
+                if restore_path is not None and restore_rows is not None:
                     try:
                         self._write_fn(restore_path, restore_rows)
                     except Exception:
@@ -345,10 +344,7 @@ class ExamScorebook:
             out: list[ExamResultRow] = []
             for group in by_sid.values():
                 completed = [x for x in group if x.status == "completed"]
-                if completed:
-                    out.append(max(completed, key=lambda x: x.attempt_index))
-                else:
-                    out.append(max(group, key=lambda x: x.attempt_index))
+                out.append(select_latest_attempt_row(completed or group))
             return out
 
     def save_session(
@@ -455,12 +451,21 @@ class ExamScorebook:
         with self._lock:
             self._snapshot_cache.clear()
 
-    def _snapshot_rows_for_write_unlocked(self) -> list[ExamResultRow] | None:
-        if self.path is None:
-            return None
-        if self._write_fn is write_scorebook_xlsx:
-            return snapshot_rows_for_xlsx(self._rows)
-        return [deepcopy(r) for r in self._rows]
+    def _prepare_xlsx_snapshot_unlocked(
+        self, path: Path | None
+    ) -> tuple[list[ExamResultRow] | None, BaseException | None, str]:
+        if path is None:
+            return None, None, ""
+        try:
+            rows = (
+                snapshot_rows_for_xlsx(self._rows)
+                if self._write_fn is write_scorebook_xlsx
+                else [deepcopy(r) for r in self._rows]
+            )
+            return rows, None, ""
+        except Exception as exc:
+            _logger.warning("准备成绩台账快照异常：%s", path, exc_info=True)
+            return None, exc, f"scorebook_write_failed: {exc}"
 
     def _mark_dirty_unlocked(self, *, force: bool = False) -> None:
         self._dirty = True
@@ -519,15 +524,13 @@ class ExamScorebook:
                     and self._dirty
                 ):
                     return
-                rows_snapshot = self._snapshot_rows_for_write_unlocked()
                 path, run_dir = self.path, self.run_dir
                 gen, closed = self._generation, self._closed
+                rows_snapshot, write_exc, err_msg = self._prepare_xlsx_snapshot_unlocked(path)
             session_exc: BaseException | None = None
-            write_exc: BaseException | None = None
-            err_msg = ""
             if not raise_on_error:
                 session_exc = self._write_session_under_lock(run_dir)
-            if path is not None and rows_snapshot is not None:
+            if path is not None and write_exc is None and rows_snapshot is not None:
                 try:
                     self._write_fn(path, rows_snapshot)
                 except PermissionError as exc:
