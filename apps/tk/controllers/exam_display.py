@@ -7,7 +7,7 @@ from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
-from core.reporting import SCORING_MODE_LABELS
+from core.reporting import SCORING_MODE_LABELS, summarize_template_review_status
 from core.workflows import IDLE_PHASES, ExamResultRow, ExamSession
 
 EXAM_PHASE_LABELS: dict[str, str] = {
@@ -139,7 +139,7 @@ def _format_subscore_text(
     return "—"
 
 
-def _format_row_note(row_like: Any, *, status: str, cand_note: str) -> str:
+def _format_row_note(row_like: Any, *, status: str, cand_note: str, review_note: str = "") -> str:
     attempt = int(_read_field(row_like, "attempt_index", 1) or 1)
     is_scoring = bool(_read_field(row_like, "is_scoring_row", True))
     err_msg = str(_read_field(row_like, "error_message", "") or "").strip()
@@ -151,9 +151,11 @@ def _format_row_note(row_like: Any, *, status: str, cand_note: str) -> str:
         parts.append("已覆盖" if status == "superseded" else "非计分行")
     if err_msg:
         parts.append(err_msg)
-    elif cand_note.strip():
+    if cand_note.strip():
         parts.append(cand_note.strip())
-    elif warnings:
+    if review_note:
+        parts.append(review_note)
+    elif warnings and not err_msg and not cand_note.strip():
         parts.append("；".join(str(w) for w in warnings if w))
     return " · ".join(parts)
 
@@ -175,11 +177,12 @@ def format_score_table_row(row_like: Any) -> tuple[str, ...]:
     total_deduction = _pick_metric(row_like, exam_scoring, "total_deduction_points")
     combined_percent = _pick_metric(row_like, exam_scoring, "combined_percent")
 
-    sim_unavailable = (
-        isinstance(exam_scoring, Mapping) and exam_scoring.get("similarity_unavailable") is True
-    )
-    if sim_score is None and sim_unavailable:
+    tpl_needs_review, missing_actions, review_note = summarize_template_review_status(exam_scoring)
+    if sim_score is None and tpl_needs_review:
         sim_text = "无法判定"
+    elif sim_score is not None and tpl_needs_review:
+        suffix = "(部分暂计)" if missing_actions else "(暂定)"
+        sim_text = f"{float(sim_score) * 100.0:.1f}%{suffix}"
     else:
         sim_text = _format_subscore_text(
             sim_score,
@@ -209,12 +212,16 @@ def format_score_table_row(row_like: Any) -> tuple[str, ...]:
         unable_count=unable_count,
     )
     if combined_percent is not None:
-        combined_text = f"{int(combined_percent)}分"
-    elif sim_unavailable and status in {"completed", "superseded"}:
+        combined_text = (
+            f"{int(combined_percent)}分(暂定)" if tpl_needs_review else f"{int(combined_percent)}分"
+        )
+    elif tpl_needs_review and status in {"completed", "superseded"}:
         combined_text = "暂无法评定"
     else:
         combined_text = "—"
-    note_text = _format_row_note(row_like, status=status, cand_note=cand_note)
+    note_text = _format_row_note(
+        row_like, status=status, cand_note=cand_note, review_note=review_note
+    )
     return (
         order,
         student_id,

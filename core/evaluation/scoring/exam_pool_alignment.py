@@ -4,16 +4,17 @@
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
-import math
 from pathlib import Path
 from typing import Any
 
 from core.evaluation.scoring.exam_alignment_meta import (
     DualAlignmentResult,
+    apply_alignment_to_details,
     build_pair_context,
     check_simultaneous_coverage,
     detail_effective_score,
     pack_alignment_result,
+    pair_pool_indices,
     round_span,
     summarize_pool_combined,
 )
@@ -28,7 +29,6 @@ from core.evaluation.scoring.exam_clock import (
     spans_agree,
 )
 from core.evaluation.scoring.exam_dual_alignment import WindowMatcher, align_dual_action_match
-from core.evaluation.templates import base_action_name
 
 
 def _rej(anchor: str, span: tuple[float, float], reason: str) -> dict[str, Any]:
@@ -338,16 +338,32 @@ def align_both_repetitions(
         side_bounds=side_bounds,
     )
     total_reps = max(len(f_reps), len(s_reps))
-    if len(valid_scores) == len(f_reps) == len(s_reps) and not rejected:
-        return None
     ctx = build_pair_context(front_clock, side_clock, f_det, s_det)
-    rej_txt = "；".join(dict.fromkeys(r["reason"] for r in rejected if r.get("reason")))
-    cause = f"（{rej_txt}）" if rej_txt else ""
     extra_meta: dict[str, Any] = {
         "repetitions_source": "both",
         "covered_repetitions": len(valid_scores),
         "total_repetitions": total_reps,
     }
+    if len(valid_scores) == len(f_reps) == len(s_reps) and not rejected:
+        dual_sc = 0.5 * (float(f_det["score"]) + float(s_det["score"]))
+        interval_s = (min(sp[0] for sp in valid_spans), max(sp[1] for sp in valid_spans))
+        return pack_alignment_result(
+            ctx,
+            f_det,
+            s_det,
+            status="agreed",
+            same_instance=True,
+            conflict=False,
+            conflict_reason="",
+            anchor_view="both_repetitions",
+            interval_s=interval_s,
+            dual_score=dual_sc,
+            extra_meta=extra_meta,
+            preserve_front=True,
+            preserve_side=True,
+        )
+    rej_txt = "；".join(dict.fromkeys(r["reason"] for r in rejected if r.get("reason")))
+    cause = f"（{rej_txt}）" if rej_txt else ""
     if not valid_scores:
         reason = (
             f"双摄逐次动作缺少共同有效覆盖{cause}，已保留已测侧逐次成绩，未跨轮或补帧合成双面模板分"
@@ -403,63 +419,6 @@ __all__ = [
     "pair_pool_indices",
     "summarize_pool_combined",
 ]
-
-
-def apply_alignment_to_details(
-    front_detail: dict[str, Any],
-    side_detail: dict[str, Any],
-    result: DualAlignmentResult,
-) -> tuple[bool, bool]:
-    """将同次对齐结果回写至正侧明细字典，返回 ``(正面是否变更, 侧面是否变更)``。"""
-    f_s, f_e, f_sc = match_bounds(result.front_match)
-    s_s, s_e, s_sc = match_bounds(result.side_match)
-    changed_f = False
-    changed_s = False
-    if result.same_instance:
-        if not result.preserve_front:
-            changed_f = (
-                int(front_detail["start"]) != f_s
-                or int(front_detail["end"]) != f_e
-                or not math.isclose(float(front_detail["score"]), f_sc, rel_tol=0.0, abs_tol=1e-12)
-            )
-            front_detail["start"], front_detail["end"] = f_s, f_e
-            front_detail["score"] = front_detail["dtw_score"] = f_sc
-        if not result.preserve_side:
-            changed_s = (
-                int(side_detail["start"]) != s_s
-                or int(side_detail["end"]) != s_e
-                or not math.isclose(float(side_detail["score"]), s_sc, rel_tol=0.0, abs_tol=1e-12)
-            )
-            side_detail["start"], side_detail["end"] = s_s, s_e
-            side_detail["score"] = side_detail["dtw_score"] = s_sc
-    front_detail["dual_alignment"] = result.metadata
-    side_detail["dual_alignment"] = result.metadata
-    if result.conflict and result.conflict_reason:
-        front_detail["alignment_note"] = result.conflict_reason
-        side_detail["alignment_note"] = result.conflict_reason
-    return changed_f, changed_s
-
-
-def pair_pool_indices(
-    front_details: Sequence[Mapping[str, Any]],
-    side_details: Sequence[Mapping[str, Any]],
-) -> list[tuple[int, int, str]]:
-    """按动作标识（优先 ``action``，其次去正/侧后缀的模板基名）一对一配对双池明细。"""
-    pairs: list[tuple[int, int, str]] = []
-    used_side: set[int] = set()
-    for f_idx, f_det in enumerate(front_details):
-        f_key = str(f_det.get("action") or base_action_name(str(f_det.get("name") or "")))
-        if not f_key:
-            continue
-        for s_idx, s_det in enumerate(side_details):
-            if s_idx in used_side:
-                continue
-            s_key = str(s_det.get("action") or base_action_name(str(s_det.get("name") or "")))
-            if s_key == f_key:
-                used_side.add(s_idx)
-                pairs.append((f_idx, s_idx, f_key))
-                break
-    return pairs
 
 
 def align_dual_pool_details(

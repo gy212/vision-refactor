@@ -14,7 +14,7 @@ import numpy as np
 from core.evaluation.phase_alignment import TIME_BOUNDARY_TOLERANCE_SECONDS
 from core.media import DEFAULT_FPS, VideoOpenError, probe_video
 from core.pose.extract import current_pose_cache, file_cache_key
-from core.pose.validity import DEFAULT_VALID_CONF_THR
+from core.pose.validity import DEFAULT_VALID_CONF_THR, derive_valid_mask
 
 MIN_OVERLAP_TO_SHORTER = 0.5
 MIN_OVERLAP_IOU = 0.25
@@ -141,19 +141,31 @@ def cached_pose_sequence(video: Path | None) -> Any | None:
     return None
 
 
-def _detected_from_raw(raw: Any, meta: Mapping[str, Any], n_frames: int) -> np.ndarray | None:
+def raw_valid_mask(raw: Any) -> np.ndarray | None:
+    """复用已有 ``meta["valid_mask"]``，缺失时统一经 ``derive_valid_mask`` 推导，绝不私自比较第 4 通道。"""
+    if raw is None or not hasattr(raw, "landmarks") or len(raw.landmarks) == 0:
+        return None
+    lm = np.asarray(raw.landmarks)
+    if lm.ndim != 3 or lm.shape[0] == 0:
+        return None
+    meta = getattr(raw, "meta", {}) or {}
     vm = meta.get("valid_mask")
     if vm is not None:
         arr = np.asarray(vm, dtype=bool)
-        if arr.ndim >= 2 and arr.shape[0] == n_frames:
-            return arr.any(axis=tuple(range(1, arr.ndim)))
-    lm = np.asarray(raw.landmarks)
-    if lm.ndim == 3 and lm.shape[0] == n_frames and lm.shape[-1] >= 4:
-        vis = lm[:, :, 3].astype(np.float64, copy=False)
-        if bool((np.isfinite(vis) & (vis > 0.0)).any()):
-            thr = float(meta.get("valid_conf_thr") or DEFAULT_VALID_CONF_THR)
-            return (np.isfinite(vis) & (vis >= thr)).any(axis=1)
+        if arr.ndim >= 2 and arr.shape[0] == lm.shape[0]:
+            return arr
+    if lm.shape[-1] >= 4:
+        raw_thr = meta.get("valid_conf_thr")
+        thr = DEFAULT_VALID_CONF_THR if raw_thr is None else float(raw_thr)
+        return derive_valid_mask(lm, thr)
     return None
+
+
+def _detected_from_raw(raw: Any, _meta: Mapping[str, Any], n_frames: int) -> np.ndarray | None:
+    vm = raw_valid_mask(raw)
+    if vm is None or vm.shape[0] != n_frames:
+        return None
+    return vm.any(axis=tuple(range(1, vm.ndim)))
 
 
 def resolve_view_clock(

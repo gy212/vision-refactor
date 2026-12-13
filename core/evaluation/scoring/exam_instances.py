@@ -14,8 +14,10 @@ from core.evaluation.action_catalog import ACTION_DEFINITIONS, is_static_action
 from core.evaluation.matching.dtw import subsequence_dtw_with_path
 from core.evaluation.rule_checks import ACTION_BY_NAME
 from core.evaluation.scoring.exam_alignment_meta import (
+    ActionInstance,
     SimultaneousCoverage,
     check_simultaneous_coverage,
+    project_instance_windows,
 )
 from core.evaluation.scoring.exam_clock import (
     ViewClock,
@@ -23,7 +25,7 @@ from core.evaluation.scoring.exam_clock import (
     clock_time_bounds,
     clock_tol,
     match_bounds,
-    project_seconds_to_view,
+    raw_valid_mask,
     span_focus,
     span_to_seconds,
     spans_agree,
@@ -43,15 +45,6 @@ from core.pose.normalize import mirror_pose_features
 _MIN_DYNAMIC_DISP = 0.08
 _MIN_DYNAMIC_VEL = 0.02
 _DEFAULT_MERGE_GAP_SECONDS = 0.25
-
-
-@dataclass(frozen=True)
-class ActionInstance:
-    """双机位统一物理时间轴上的单个候选动作实例（整轮窗口 + 核心动作段）。"""
-
-    window_s: tuple[float, float]
-    active_s: tuple[float, float]
-    source: str
 
 
 @dataclass(frozen=True)
@@ -111,26 +104,97 @@ def is_known_static_action(action: str | None) -> bool:
     return bool(mapped is not None and is_static_action(mapped))
 
 
-def template_active_core(features: np.ndarray) -> tuple[int, int, int] | None:
-    """识别模板中偏离起始护位的动态动作核心帧区间 ``(lo, hi, max_internal_gap_frames)``；静态模板返回 None。"""
+def _motion_profile(
+    sub: np.ndarray, *, valid_step: np.ndarray | None = None
+) -> tuple[np.ndarray, np.ndarray]:
+    """以低速静息帧中位姿为基准计算相对护位位移 ``d_rest`` 与局部帧速 ``vel``（避免受起手调整首帧偏移污染）。"""
+    vel = np.zeros(len(sub), dtype=np.float64)
+    step = np.linalg.norm(np.diff(sub, axis=0), axis=(1, 2))
+    if valid_step is not None:
+        step = np.where(valid_step, step, 0.0)
+    vel[:-1] = np.maximum(vel[:-1], step)
+    vel[1:] = np.maximum(vel[1:], step)
+    quiet_n = max(1, len(sub) // 4)
+    rest_pose = np.median(sub[np.argsort(vel)[:quiet_n]], axis=0)
+    d_rest = np.linalg.norm(sub - rest_pose, axis=(1, 2))
+    return d_rest, vel
+
+
+def _is_edge_settle_run(s: int, e: int, n: int, d_rest: np.ndarray) -> bool:
+    seg_max = float(d_rest[s : e + 1].max())
+    if seg_max <= 0.0:
+        return False
+    if s == 0 and e < n - 1:
+        return float(d_rest[s]) >= 0.7 * seg_max and float(d_rest[e]) < 0.5 * float(d_rest[s])
+    if e == n - 1 and s > 0:
+        return float(d_rest[e]) >= 0.7 * seg_max and float(d_rest[s]) < 0.5 * float(d_rest[e])
+    return False
+
+
+def _select_primary_runs(
+    runs: list[tuple[int, int]],
+    n: int,
+    d_rest: np.ndarray,
+    vel: np.ndarray,
+    fps: float,
+) -> list[tuple[int, int]]:
+    if len(runs) <= 1:
+        return runs
+    non_edge = [r for r in runs if not _is_edge_settle_run(r[0], r[1], n, d_rest)]
+    if non_edge:
+        runs = non_edge
+    if len(runs) <= 1:
+        return runs
+    energies = [float(d_rest[s : e + 1].sum() + 2.0 * vel[s : e + 1].sum()) for s, e in runs]
+    best_i = int(np.argmax(energies))
+    max_en = energies[best_i]
+    max_combo_gap = int(round(0.60 * fps))
+    kept = {best_i}
+    changed = True
+    while changed:
+        changed = False
+        k_lo = min(runs[i][0] for i in kept)
+        k_hi = max(runs[i][1] for i in kept)
+        for i, (s, e) in enumerate(runs):
+            if i in kept or energies[i] < 0.35 * max_en:
+                continue
+            if (s >= k_hi and s - k_hi <= max_combo_gap) or (
+                e <= k_lo and k_lo - e <= max_combo_gap
+            ):
+                kept.add(i)
+                changed = True
+    return [runs[i] for i in sorted(kept)]
+
+
+def template_active_core(features: np.ndarray, *, fps: float = 30.0) -> tuple[int, int, int] | None:
+    """识别模板中主要出拳与回收动态核心区间 ``(lo, hi, max_internal_gap_frames)``，排除起手调整护位阶段。"""
     arr = np.asarray(features, dtype=np.float32)
     if arr.ndim != 3 or len(arr) < 4:
         return None
-    d0 = np.linalg.norm(arr - arr[0], axis=(1, 2))
-    vel = np.zeros(len(arr), dtype=np.float64)
-    step = np.linalg.norm(np.diff(arr, axis=0), axis=(1, 2))
-    vel[:-1] = np.maximum(vel[:-1], step)
-    vel[1:] = np.maximum(vel[1:], step)
-    d_max, v_max = float(d0.max()), float(vel.max())
+    d_rest, vel = _motion_profile(arr)
+    d_max, v_max = float(d_rest.max()), float(vel.max())
     if d_max < _MIN_DYNAMIC_DISP and v_max < _MIN_DYNAMIC_VEL:
         return None
     thr_d = max(0.05, 0.20 * d_max)
     thr_v = max(0.01, 0.15 * v_max)
-    idx = np.flatnonzero((d0 >= thr_d) | (vel >= thr_v))
-    if len(idx) == 0:
+    active = np.flatnonzero((d_rest >= thr_d) | (vel >= thr_v))
+    if len(active) == 0:
         return None
-    lo, hi = int(idx[0]), int(idx[-1])
-    gaps = np.diff(idx) - 1
+    gap_f = max(3, int(round(0.25 * max(fps, 1.0))))
+    runs: list[tuple[int, int]] = []
+    rs = prev = int(active[0])
+    for cur in active[1:]:
+        ci = int(cur)
+        if ci - prev <= gap_f:
+            prev = ci
+        else:
+            runs.append((rs, prev))
+            rs = prev = ci
+    runs.append((rs, prev))
+    runs = _select_primary_runs(runs, len(arr), d_rest, vel, max(fps, 1.0))
+    lo, hi = runs[0][0], runs[-1][1]
+    in_core = active[(active >= lo) & (active <= hi)]
+    gaps = np.diff(in_core) - 1
     max_gap = int(gaps.max()) if len(gaps) > 0 else 0
     return lo, hi, max_gap
 
@@ -179,8 +243,8 @@ def _features_from_cached_or_raw(
         lm_arr = np.asarray(raw.landmarks)
         if lm_arr.ndim != 3 or lm_arr.shape[1] < 33:
             return None
-        vis = lm_arr[:, :, 3] if lm_arr.shape[-1] >= 4 else None
-        if vis is not None and not bool((np.isfinite(vis) & (vis > 0.0)).any()):
+        vm = raw_valid_mask(raw)
+        if vm is not None and not bool(vm.any()):
             return None
         out = np.zeros((len(lm_arr), *zero_shape), dtype=np.float32)
         last: np.ndarray | None = None
@@ -244,8 +308,10 @@ def inspect_dynamic_match_evidence(
     s_tpl = _load_template_safe(side_tpl)
     if f_tpl is None or s_tpl is None:
         return DynamicMatchEvidence(is_dynamic=False)
-    f_core = template_active_core(f_tpl.features)
-    s_core = template_active_core(s_tpl.features)
+    f_tpl_fps = float(f_tpl.meta.get("fps") or front_clock.fps or 30.0)
+    s_tpl_fps = float(s_tpl.meta.get("fps") or side_clock.fps or 30.0)
+    f_core = template_active_core(f_tpl.features, fps=f_tpl_fps)
+    s_core = template_active_core(s_tpl.features, fps=s_tpl_fps)
     if f_core is None and s_core is None:
         return DynamicMatchEvidence(is_dynamic=False)
     f_feats = _features_from_cached_or_raw(
@@ -272,8 +338,6 @@ def inspect_dynamic_match_evidence(
         if s_act_f is not None:
             s_active_sec = span_to_seconds(side_clock, s_act_f[0], s_act_f[1])
 
-    f_tpl_fps = float(f_tpl.meta.get("fps") or front_clock.fps or 30.0)
-    s_tpl_fps = float(s_tpl.meta.get("fps") or side_clock.fps or 30.0)
     internal_gaps = [
         (f_core[2] / f_tpl_fps if f_core is not None else 0.0),
         (s_core[2] / s_tpl_fps if s_core is not None else 0.0),
@@ -316,18 +380,8 @@ def detect_view_motion_bursts(
 
     sub = np.asarray(seq_feats[idx], dtype=np.float32)
     times = clock.times[idx]
-    vel = np.zeros(len(idx), dtype=np.float64)
     dt_lim = 2.5 / clock.fps + clock_tol(clock, clock)
-    step = np.linalg.norm(np.diff(sub, axis=0), axis=(1, 2))
-    valid_step = np.diff(times) <= dt_lim
-    step = np.where(valid_step, step, 0.0)
-    vel[:-1] = np.maximum(vel[:-1], step)
-    vel[1:] = np.maximum(vel[1:], step)
-
-    quiet_n = max(1, len(idx) // 4)
-    quiet_idx = np.argsort(vel)[:quiet_n]
-    rest_pose = np.median(sub[quiet_idx], axis=0)
-    d_rest = np.linalg.norm(sub - rest_pose, axis=(1, 2))
+    d_rest, vel = _motion_profile(sub, valid_step=(np.diff(times) <= dt_lim))
     d_max, v_max = float(d_rest.max()), float(vel.max())
     if d_max < _MIN_DYNAMIC_DISP and v_max < _MIN_DYNAMIC_VEL:
         return []
@@ -383,57 +437,6 @@ def _merge_dual_bursts(
         else:
             merged.append((s_t, e_t))
     return merged
-
-
-def project_instance_windows(
-    inst: ActionInstance,
-    front_clock: ViewClock,
-    side_clock: ViewClock,
-    *,
-    front_bounds: tuple[int, int] | None,
-    side_bounds: tuple[int, int] | None,
-    anchor_span_s: tuple[float, float] | None = None,
-) -> tuple[tuple[int, int] | None, tuple[int, int] | None, tuple[float, float], str]:
-    """核对动作实例核心段的同时有效覆盖并把单轮边界投影至正/侧帧窗口。"""
-    active_cov = check_simultaneous_coverage(
-        front_clock,
-        side_clock,
-        inst.active_s[0],
-        inst.active_s[1],
-        front_bounds=front_bounds,
-        side_bounds=side_bounds,
-    )
-    if not active_cov.covered:
-        return None, None, inst.active_s, active_cov.reason
-    f_tb = clock_time_bounds(front_clock, front_bounds)
-    s_tb = clock_time_bounds(side_clock, side_bounds)
-    tol = clock_tol(front_clock, side_clock)
-    eval_s, eval_e = inst.window_s
-    if (
-        anchor_span_s is not None
-        and anchor_span_s[0] >= inst.window_s[0] - tol
-        and anchor_span_s[1] <= inst.window_s[1] + tol
-        and anchor_span_s[0] <= inst.active_s[0] + tol
-        and anchor_span_s[1] >= inst.active_s[1] - tol
-    ):
-        eval_s, eval_e = anchor_span_s
-    if f_tb is not None and s_tb is not None:
-        eval_s = max(eval_s, f_tb[0], s_tb[0])
-        eval_e = min(eval_e, f_tb[1], s_tb[1])
-    if eval_e < eval_s:
-        eval_s, eval_e = inst.active_s
-    f_proj = project_seconds_to_view(
-        eval_s, eval_e, front_clock, src_from_ms=side_clock.from_ms, bounds_frames=front_bounds
-    )
-    s_proj = project_seconds_to_view(
-        eval_s, eval_e, side_clock, src_from_ms=front_clock.from_ms, bounds_frames=side_bounds
-    )
-    f_win = f_proj.frame_window or active_cov.front_window
-    s_win = s_proj.frame_window or active_cov.side_window
-    if f_win is None or s_win is None:
-        err = f"双机位在 {inst.active_s[0]:.2f}–{inst.active_s[1]:.2f} 秒动作实例窗口内帧数不足"
-        return None, None, inst.active_s, err
-    return f_win, s_win, (eval_s, eval_e), ""
 
 
 def discover_action_instances(
@@ -530,12 +533,13 @@ def _matched_active_or_span(
     raw_sec = span_to_seconds(clock, s_f, e_f)
     if seq_feats is None:
         return raw_sec, False
-    is_dyn = slice_has_dynamic_motion(seq_feats, s_f, e_f)
-    if is_dyn and tpl_feats is not None and core is not None:
+    if tpl_feats is not None and core is not None:
         act_f = matched_active_span(tpl_feats, seq_feats, s_f, e_f, core)
         if act_f is not None:
-            return span_to_seconds(clock, act_f[0], act_f[1]), True
-    return raw_sec, is_dyn
+            if slice_has_dynamic_motion(seq_feats, act_f[0], act_f[1]):
+                return span_to_seconds(clock, act_f[0], act_f[1]), True
+            return raw_sec, False
+    return raw_sec, slice_has_dynamic_motion(seq_feats, s_f, e_f)
 
 
 def _pair_mismatch(label: str, f_sp: tuple[float, float], s_sp: tuple[float, float]) -> str:

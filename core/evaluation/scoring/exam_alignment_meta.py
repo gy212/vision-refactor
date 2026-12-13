@@ -5,6 +5,8 @@ from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+import math
+from pathlib import Path
 from typing import Any
 
 import numpy as np
@@ -13,13 +15,26 @@ from core.evaluation.action_catalog import ACTIONS
 from core.evaluation.phase_alignment import TIME_BOUNDARY_TOLERANCE_SECONDS
 from core.evaluation.scoring.exam_clock import (
     MIN_DETECTED_RATIO,
+    MS_QUANTIZATION_SECONDS,
     ViewClock,
+    clock_time_bounds,
     clock_tol,
     match_bounds,
     project_seconds_to_view,
+    resolve_view_clock,
     span_to_seconds,
     spans_agree,
 )
+from core.evaluation.templates import base_action_name
+
+
+@dataclass(frozen=True)
+class ActionInstance:
+    """双机位统一物理时间轴上的单个候选动作实例（整轮窗口 + 核心动作段）。"""
+
+    window_s: tuple[float, float]
+    active_s: tuple[float, float]
+    source: str
 
 
 @dataclass(frozen=True)
@@ -362,3 +377,153 @@ def summarize_pool_combined(
     if action_scores:
         return None, None
     return 0.0, 0
+
+
+def project_instance_windows(
+    inst: ActionInstance,
+    front_clock: ViewClock,
+    side_clock: ViewClock,
+    *,
+    front_bounds: tuple[int, int] | None,
+    side_bounds: tuple[int, int] | None,
+    anchor_span_s: tuple[float, float] | None = None,
+) -> tuple[tuple[int, int] | None, tuple[int, int] | None, tuple[float, float], str]:
+    """核对动作实例核心段的同时有效覆盖并把单轮边界投影至正/侧帧窗口。"""
+    active_cov = check_simultaneous_coverage(
+        front_clock,
+        side_clock,
+        inst.active_s[0],
+        inst.active_s[1],
+        front_bounds=front_bounds,
+        side_bounds=side_bounds,
+    )
+    if not active_cov.covered:
+        return None, None, inst.active_s, active_cov.reason
+    f_tb = clock_time_bounds(front_clock, front_bounds)
+    s_tb = clock_time_bounds(side_clock, side_bounds)
+    tol = clock_tol(front_clock, side_clock)
+    eval_s, eval_e = inst.window_s
+    if (
+        anchor_span_s is not None
+        and anchor_span_s[0] >= inst.window_s[0] - tol
+        and anchor_span_s[1] <= inst.window_s[1] + tol
+        and anchor_span_s[0] <= inst.active_s[0] + tol
+        and anchor_span_s[1] >= inst.active_s[1] - tol
+    ):
+        eval_s, eval_e = anchor_span_s
+    if f_tb is not None and s_tb is not None:
+        eval_s = max(eval_s, f_tb[0], s_tb[0])
+        eval_e = min(eval_e, f_tb[1], s_tb[1])
+    if eval_e < eval_s:
+        eval_s, eval_e = inst.active_s
+    f_proj = project_seconds_to_view(
+        eval_s, eval_e, front_clock, src_from_ms=side_clock.from_ms, bounds_frames=front_bounds
+    )
+    s_proj = project_seconds_to_view(
+        eval_s, eval_e, side_clock, src_from_ms=front_clock.from_ms, bounds_frames=side_bounds
+    )
+    f_win = f_proj.frame_window or active_cov.front_window
+    s_win = s_proj.frame_window or active_cov.side_window
+    if f_win is None or s_win is None:
+        err = f"双机位在 {inst.active_s[0]:.2f}–{inst.active_s[1]:.2f} 秒动作实例窗口内帧数不足"
+        return None, None, inst.active_s, err
+    return f_win, s_win, (eval_s, eval_e), ""
+
+
+def apply_alignment_to_details(
+    front_detail: dict[str, Any],
+    side_detail: dict[str, Any],
+    result: DualAlignmentResult,
+) -> tuple[bool, bool]:
+    """将同次对齐结果回写至正侧明细字典，返回 ``(正面是否变更, 侧面是否变更)``。"""
+    f_s, f_e, f_sc = match_bounds(result.front_match)
+    s_s, s_e, s_sc = match_bounds(result.side_match)
+    changed_f = False
+    changed_s = False
+    if result.same_instance:
+        if not result.preserve_front:
+            changed_f = (
+                int(front_detail["start"]) != f_s
+                or int(front_detail["end"]) != f_e
+                or not math.isclose(float(front_detail["score"]), f_sc, rel_tol=0.0, abs_tol=1e-12)
+            )
+            front_detail["start"], front_detail["end"] = f_s, f_e
+            front_detail["score"] = front_detail["dtw_score"] = f_sc
+        if not result.preserve_side:
+            changed_s = (
+                int(side_detail["start"]) != s_s
+                or int(side_detail["end"]) != s_e
+                or not math.isclose(float(side_detail["score"]), s_sc, rel_tol=0.0, abs_tol=1e-12)
+            )
+            side_detail["start"], side_detail["end"] = s_s, s_e
+            side_detail["score"] = side_detail["dtw_score"] = s_sc
+    front_detail["dual_alignment"] = result.metadata
+    side_detail["dual_alignment"] = result.metadata
+    if result.conflict and result.conflict_reason:
+        front_detail["alignment_note"] = result.conflict_reason
+        side_detail["alignment_note"] = result.conflict_reason
+    return changed_f, changed_s
+
+
+def pair_pool_indices(
+    front_details: Sequence[Mapping[str, Any]],
+    side_details: Sequence[Mapping[str, Any]],
+) -> list[tuple[int, int, str]]:
+    """按动作标识（优先 ``action``，其次去正/侧后缀的模板基名）一对一配对双池明细。"""
+    pairs: list[tuple[int, int, str]] = []
+    used_side: set[int] = set()
+    for f_idx, f_det in enumerate(front_details):
+        f_key = str(f_det.get("action") or base_action_name(str(f_det.get("name") or "")))
+        if not f_key:
+            continue
+        for s_idx, s_det in enumerate(side_details):
+            if s_idx in used_side:
+                continue
+            s_key = str(s_det.get("action") or base_action_name(str(s_det.get("name") or "")))
+            if s_key == f_key:
+                used_side.add(s_idx)
+                pairs.append((f_idx, s_idx, f_key))
+                break
+    return pairs
+
+
+def shift_reps_to_clock(
+    reps: list[tuple[float, float]], raw: Any, video: Path | None
+) -> list[tuple[float, float]]:
+    """把局部逐次时间区间平移到机位真实原始时钟（含非零 ``t_ms`` 起点），供跨视角投影复用。"""
+    if not reps:
+        return []
+    clock = resolve_view_clock(raw, video)
+    if not clock.from_ms or clock.times is None or len(clock.times) == 0:
+        return list(reps)
+    offset = float(clock.times[0])
+    return [(s + offset, e + offset) for s, e in reps]
+
+
+def rep_windows_for_clock(
+    reps: Sequence[tuple[float, float]],
+    clock: ViewClock,
+    *,
+    margin_s: float,
+) -> list[tuple[int, int]] | None:
+    """按机位真实时钟 ``t_ms`` 把物理秒逐次窗投影为本地帧区间；无原始时间戳时返回 None 由调用方走帧率换算。"""
+    if not reps or not clock.from_ms or clock.times is None or len(clock.times) == 0:
+        return None
+    tol = MS_QUANTIZATION_SECONDS + TIME_BOUNDARY_TOLERANCE_SECONDS
+    t_first, t_last = float(clock.times[0]), float(clock.times[-1])
+    pad_s = [(s - margin_s, e + margin_s) for s, e in reps]
+    half_step = 0.5 / clock.fps
+    for i in range(1, len(pad_s)):
+        mid_s = 0.5 * (reps[i - 1][1] + reps[i][0])
+        pad_s[i - 1] = (pad_s[i - 1][0], min(pad_s[i - 1][1], mid_s - half_step))
+        pad_s[i] = (max(pad_s[i][0], mid_s), pad_s[i][1])
+    n_last = len(clock.times) - 1
+    out: list[tuple[int, int]] = []
+    for (rs, re), (ws, we) in zip(reps, pad_s):
+        if re < t_first - tol or rs > t_last + tol:
+            continue
+        lo = max(0, min(n_last, int(np.searchsorted(clock.times, ws - tol, side="left"))))
+        hi = max(0, min(n_last, int(np.searchsorted(clock.times, we + tol, side="right")) - 1))
+        if hi > lo:
+            out.append((lo, hi))
+    return out

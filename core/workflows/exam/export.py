@@ -18,6 +18,7 @@ from core.reporting import (
     NormalizedReportModel,
     build_exam_report_model,
     export_exam_html,
+    summarize_template_review_status,
 )
 from core.workflows.exam.boundary import relocate_exam_video_path
 from core.workflows.exam.records import ExamResultRow
@@ -90,10 +91,20 @@ def _format_front_side_export(score: float | None) -> str | float:
 
 
 def collect_action_names(rows: Iterable[ExamResultRow]) -> list[str]:
-    """按各行首次出现顺序收集所有动作名（去重保序）→ 宽表动作列顺序。"""
+    """按各行首次出现顺序收集所有动作名（含模板不可用缺分动作，去重保序）→ 宽表动作列顺序。"""
     names: list[str] = []
     seen: set[str] = set()
     for row in rows:
+        es = row.exam_scoring
+        if isinstance(es, Mapping):
+            for act in es.get("actions") or ():
+                if not isinstance(act, Mapping):
+                    continue
+                act_id = str(act.get("action") or "")
+                label = str(act.get("action_label") or ACTIONS.get(act_id, act_id)).strip()
+                if label and label not in seen:
+                    seen.add(label)
+                    names.append(label)
         for name in row.action_scores:
             if name not in seen:
                 seen.add(name)
@@ -131,9 +142,13 @@ def _rule_summary_values(row: ExamResultRow) -> list[Any]:
         if es is None
         else int(es.get("needs_review_count", row.needs_review_count) or 0)
     )
+    needs_review, _, _ = summarize_template_review_status(es)
+    sim_cell = (
+        "无法判定" if sim_score is None and needs_review else _format_front_side_export(sim_score)
+    )
     return [
         SCORING_MODE_LABELS.get(mode, mode),
-        _format_front_side_export(sim_score),
+        sim_cell,
         _format_front_side_export(rule_score),
         round(float(ded_points), 1),
         int(viol_n),
@@ -155,6 +170,15 @@ def row_to_export_values(
         if row.error_code and row.error_message
         else str(row.error_code or row.error_message or "")
     )
+    _, missing_actions, review_note = summarize_template_review_status(row.exam_scoring)
+    missing_set = set(missing_actions)
+    raw_note = row.candidate.note
+    if not review_note:
+        export_note = raw_note
+    elif str(raw_note or "").strip():
+        export_note = f"{raw_note} · {review_note}"
+    else:
+        export_note = review_note
     values: list[Any] = [
         row.candidate.order,
         row.candidate.student_id,
@@ -170,13 +194,18 @@ def row_to_export_values(
         row.called_at or "",
         row.record_started_at or "",
         row.record_ended_at or "",
-        row.candidate.note,
+        export_note,
         row.attempt_index,
         "是" if row.is_scoring_row else "否",
     ]
-    # 动作分列追加表尾：×100 一位小数，缺失动作留空
+    # 动作分列追加表尾：×100 一位小数，模板无法判定动作标“无法判定”，未测动作留空
     for name in action_names or []:
-        values.append(_format_front_side_export(row.action_scores.get(name)))
+        if name in row.action_scores:
+            values.append(_format_front_side_export(row.action_scores.get(name)))
+        elif name in missing_set:
+            values.append("无法判定")
+        else:
+            values.append("")
     if include_rule_summary:
         values.extend(_rule_summary_values(row))
     return values
@@ -198,6 +227,47 @@ def _write_xlsx_row(ws: Any, row_idx: int, values: Iterable[Any], illegal_re: An
             cell.quotePrefix = True
 
 
+def _template_unavailable_detail_row(
+    row: ExamResultRow,
+    es: Mapping[str, Any],
+    act: Mapping[str, Any],
+    *,
+    action_label: str,
+    scoring_mark: str,
+) -> list[Any] | None:
+    dual_align = act.get("dual_alignment")
+    align_unres = isinstance(dual_align, Mapping) and dual_align.get("same_instance") is False
+    if act.get("similarity_unavailable") is not True and not (
+        act.get("similarity_score") is None and align_unres
+    ):
+        return None
+    tpl_reason = (
+        str(
+            act.get("similarity_unavailable_reason")
+            or act.get("alignment_note")
+            or es.get("similarity_unavailable_reason")
+            or ""
+        ).strip()
+        or "双摄无法对齐至同一次动作，无法计算模板相似度"
+    )
+    return [
+        row.candidate.order,
+        row.candidate.student_id,
+        row.candidate.name,
+        row.attempt_index,
+        scoring_mark,
+        action_label,
+        "整段模板",
+        "模板相似度",
+        STATUS_LABELS["unable"],
+        STATUS_LABELS["unable"],
+        0.0,
+        "待复核",
+        "",
+        tpl_reason,
+    ]
+
+
 def _collect_deduction_detail_rows(rows: Iterable[ExamResultRow]) -> list[list[Any]]:
     detail_rows: list[list[Any]] = []
     for row in rows:
@@ -210,6 +280,11 @@ def _collect_deduction_detail_rows(rows: Iterable[ExamResultRow]) -> list[list[A
                 continue
             action_id = str(act.get("action") or "")
             action_label = str(act.get("action_label") or ACTIONS.get(action_id, action_id))
+            tpl_row = _template_unavailable_detail_row(
+                row, es, act, action_label=action_label, scoring_mark=scoring_mark
+            )
+            if tpl_row is not None:
+                detail_rows.append(tpl_row)
             for chk in act.get("checks") or ():
                 if not isinstance(chk, Mapping):
                     continue

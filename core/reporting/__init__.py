@@ -9,6 +9,7 @@ from core.reporting.evidence import (
     resolve_record_video_path,
 )
 from core.reporting.evidence_selection import EvidenceSelection, evidence_caption, select_evidence
+from core.reporting.exam_checks import summarize_template_review_status
 from core.reporting.exam_model import build_exam_report_model
 from core.reporting.html import (
     desensitize_paths,
@@ -95,4 +96,5 @@ __all__ = [
     "resolve_explicit_video_path",
     "resolve_record_video_path",
     "select_evidence",
+    "summarize_template_review_status",
 ]

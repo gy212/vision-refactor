@@ -16,7 +16,8 @@ import numpy as np
 from core.evaluation.action_catalog import ACTIONS, action_definition
 from core.evaluation.rule_checks import ACTION_BY_NAME, judge_views
 from core.evaluation.rules.sanda_v5 import DEFAULT_STANCE, FeedbackConfig, load_feedback_config
-from core.evaluation.scoring.exam_clock import valid_fps
+from core.evaluation.scoring.exam_alignment_meta import rep_windows_for_clock
+from core.evaluation.scoring.exam_clock import resolve_view_clock, valid_fps
 from core.evaluation.scoring.exam_config import ExamScoringConfig, usable_template
 from core.evaluation.scoring.exam_deductions import fuse_exam_view_checks
 from core.evaluation.scoring.exam_pool_alignment import check_unaligned_pair
@@ -310,13 +311,19 @@ def stepwise_pool_matches(
     if stop_evt.is_set():
         raise InterruptedError("后台比对已取消")
     fps = float(series.meta.get("fps") or 30.0)
+    view_clock = resolve_view_clock(series, video, fallback_fps=fps)
     stepped: dict[int, list] = {}
     for indices, act_reps in grouped.values():
+        wins = rep_windows_for_clock(act_reps, view_clock, margin_s=REP_MARGIN_SECONDS)
+        if wins is None:
+            wins = rep_windows(act_reps, fps)
+        if not wins:
+            continue
         per_template = call_compare(
             compare_windows,
             [templates[i] for i in indices],
             video,
-            rep_windows(act_reps, fps),
+            wins,
             target_stance=target_stance,
             view=view,
             builtin_fns=builtin_fns,
