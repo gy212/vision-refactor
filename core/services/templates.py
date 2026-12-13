@@ -19,7 +19,11 @@ from core.pose.engine import EngineSpec
 from core.pose.extract import FORMAL, extract_pose_sequence, formal_engine
 from core.pose.features import ProgressCb, extract_features
 from core.pose.layouts import POSE33_V3
-from core.pose.normalize import normalize_pose_xy_v3
+from core.pose.normalize import (
+    AXIS_ORIENTATION_KEY,
+    AXIS_ORIENTATION_UPRIGHT,
+    normalize_pose_xy_v3,
+)
 from core.pose.validity import DEFAULT_VALID_CONF_THR, MEDIAPIPE_VALIDITY_POLICY
 from core.services.preview import export_match_preview
 from core.services.template_quality import (
@@ -149,6 +153,7 @@ def _build_template_meta(
         "backend": "mediapipe",
         "model_name": f"pose_landmarker_{pose_variant}",
         "normalizer_version": "v3",
+        AXIS_ORIENTATION_KEY: AXIS_ORIENTATION_UPRIGHT,
         "confidence_kind": "visibility",
         "validity_policy": MEDIAPIPE_VALIDITY_POLICY,
         "valid_conf_thr": float(DEFAULT_VALID_CONF_THR),

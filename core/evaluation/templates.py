@@ -18,11 +18,14 @@ from typing import Any
 
 import numpy as np
 
-from core.pose.layouts import POSE33_V3
+from core.pose.layouts import BODY_CORE_V1, POSE33_V3
 from core.pose.normalize import (
+    AXIS_ORIENTATION_KEY,
+    AXIS_ORIENTATION_UPRIGHT,
     normalize_pose_xy,
     normalize_pose_xy_v1,
     normalize_pose_xy_v3,
+    orient_pose_features_upright,
 )
 from core.pose.validity import DEFAULT_VALID_CONF_THR, MEDIAPIPE_VALIDITY_POLICY
 
@@ -103,9 +106,7 @@ def runtime_feature_layout(raw_meta: dict, normalized_meta: dict) -> str:
     if "feature_layout" in raw_meta:
         return str(raw_meta["feature_layout"])
     if "feature_layout_name" in raw_meta:
-        return str(
-            normalized_meta.get("feature_layout", raw_meta["feature_layout_name"])
-        )
+        return str(normalized_meta.get("feature_layout", raw_meta["feature_layout_name"]))
     return LEGACY_DEFAULT_FEATURE_LAYOUT
 
 
@@ -156,9 +157,7 @@ class Template:
     def running_mode(self) -> str:
         meta = self.meta
         return str(
-            meta.get("running_mode")
-            or (meta.get("cfg") or {}).get("running_mode")
-            or "video"
+            meta.get("running_mode") or (meta.get("cfg") or {}).get("running_mode") or "video"
         ).lower()
 
 
@@ -173,42 +172,28 @@ class TemplateContract:
     layouts: frozenset[str] | None
     normalizers: frozenset[str] | None
     variants: frozenset[str] | None
-    allow_missing_layout_meta: (
-        bool  # 旧模板无 feature_layout 字段时放行（按形状/默认推断）
-    )
+    allow_missing_layout_meta: bool  # 旧模板无 feature_layout 字段时放行（按形状/默认推断）
     label: str = "模板"
     dtype: Any = None  # 特征转换的 dtype；None 保留文件里的 dtype
-    require_file: bool = (
-        False  # 读之前先要求文件存在且非空，读取失败包装成 template_invalid
-    )
+    require_file: bool = False  # 读之前先要求文件存在且非空，读取失败包装成 template_invalid
     optional_meta: bool = False  # 文件缺 meta 键时按空 meta 处理
     checks: tuple[Check, ...] = field(default=())
 
 
-def _exam_shape(
-    c: TemplateContract, path: Path, features: np.ndarray, meta: dict
-) -> None:
-    if (
-        features.ndim != 3
-        or features.shape[0] <= 0
-        or features.shape[1:] != POSE33_V3.shape
-    ):
+def _exam_shape(c: TemplateContract, path: Path, features: np.ndarray, meta: dict) -> None:
+    if features.ndim != 3 or features.shape[0] <= 0 or features.shape[1:] != POSE33_V3.shape:
         raise TemplateError(
             "template_invalid",
             f"{c.label}特征形状无效：{path} -> {tuple(features.shape)}",
         )
 
 
-def _exam_finite(
-    c: TemplateContract, path: Path, features: np.ndarray, meta: dict
-) -> None:
+def _exam_finite(c: TemplateContract, path: Path, features: np.ndarray, meta: dict) -> None:
     if not np.isfinite(features).all():
         raise TemplateError("template_invalid", f"{c.label}包含非有限特征：{path}")
 
 
-def _exam_variant(
-    c: TemplateContract, path: Path, features: np.ndarray, meta: dict
-) -> None:
+def _exam_variant(c: TemplateContract, path: Path, features: np.ndarray, meta: dict) -> None:
     if str(meta.get("pose_variant") or "") not in c.variants:
         raise TemplateError(
             "template_invalid",
@@ -216,9 +201,7 @@ def _exam_variant(
         )
 
 
-def _exam_layout(
-    c: TemplateContract, path: Path, features: np.ndarray, meta: dict
-) -> None:
+def _exam_layout(c: TemplateContract, path: Path, features: np.ndarray, meta: dict) -> None:
     layout = str(meta.get("feature_layout") or "")
     if (layout or not c.allow_missing_layout_meta) and layout not in c.layouts:
         raise TemplateError(
@@ -227,9 +210,7 @@ def _exam_layout(
         )
 
 
-def _online_layout(
-    c: TemplateContract, path: Path, features: np.ndarray, meta: dict
-) -> None:
+def _online_layout(c: TemplateContract, path: Path, features: np.ndarray, meta: dict) -> None:
     layout = str(meta.get("feature_layout", "")) or "?"
     normalizer = str(meta.get("normalizer_version", "")) or "?"
     if layout not in c.layouts or normalizer not in c.normalizers:
@@ -240,9 +221,7 @@ def _online_layout(
         )
 
 
-def _online_shape(
-    c: TemplateContract, path: Path, features: np.ndarray, meta: dict
-) -> None:
+def _online_shape(c: TemplateContract, path: Path, features: np.ndarray, meta: dict) -> None:
     if features.ndim != 3 or features.shape[1:] != POSE33_V3.shape:
         raise TemplateError(
             "template_invalid",
@@ -279,15 +258,34 @@ def _read(path: Path, contract: TemplateContract) -> tuple[np.ndarray, Any, dict
         if contract.require_file and ("features" not in data or "meta" not in data):
             raise ValueError("缺少 features/meta")
         raw = data["features"]
-        features = (
-            raw if contract.dtype is None else np.asarray(raw, dtype=contract.dtype)
-        )
-        declared = (
-            data["meta"].item()
-            if (not contract.optional_meta or "meta" in data)
-            else None
-        )
+        features = raw if contract.dtype is None else np.asarray(raw, dtype=contract.dtype)
+        declared = data["meta"].item() if (not contract.optional_meta or "meta" in data) else None
     return features, declared, dict(declared or {})
+
+
+def _canonicalize_legacy_template_features(
+    features: np.ndarray,
+    *,
+    raw_meta: dict,
+    meta: dict,
+    layout: str,
+    normalizer_version: str,
+) -> np.ndarray:
+    """将无统一躯干正立标记的历史 v3 / body_core_v1 模板按肩髋向量旋正至 ``-Y`` 朝上。"""
+    if raw_meta.get(AXIS_ORIENTATION_KEY) == AXIS_ORIENTATION_UPRIGHT:
+        return features
+    canonical_layout = canonical_feature_layout(layout)
+    if normalizer_version == "v3" and features.ndim == 3 and features.shape[1:] == POSE33_V3.shape:
+        meta[AXIS_ORIENTATION_KEY] = AXIS_ORIENTATION_UPRIGHT
+        return orient_pose_features_upright(features, layout=POSE33_V3)
+    if (
+        canonical_layout == BODY_CORE_V1.name
+        and features.ndim == 3
+        and features.shape[1:] == BODY_CORE_V1.shape
+    ):
+        meta[AXIS_ORIENTATION_KEY] = AXIS_ORIENTATION_UPRIGHT
+        return orient_pose_features_upright(features, layout=BODY_CORE_V1)
+    return features
 
 
 def load_template(path: str | Path, contract: TemplateContract = COMPARE) -> Template:
@@ -308,6 +306,14 @@ def load_template(path: str | Path, contract: TemplateContract = COMPARE) -> Tem
         check(contract, path, features, raw_meta)
     meta = normalize_template_meta(dict(raw_meta))
     layout = runtime_feature_layout(raw_meta, meta)
+    normalizer_version = normalizer_version_from_layout(layout)
+    features = _canonicalize_legacy_template_features(
+        features,
+        raw_meta=raw_meta,
+        meta=meta,
+        layout=layout,
+        normalizer_version=normalizer_version,
+    )
     return Template(
         path,
         features,
@@ -315,7 +321,7 @@ def load_template(path: str | Path, contract: TemplateContract = COMPARE) -> Tem
         raw_meta,
         meta,
         layout,
-        normalizer_version_from_layout(layout),
+        normalizer_version,
     )
 
 

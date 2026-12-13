@@ -300,13 +300,13 @@ def _reference_normalize_v3_frame(row: np.ndarray) -> np.ndarray | None:
         scale = torso_len if (np.isfinite(torso_len) and torso_len >= 0.02) else max(sh_w, hip_w)
         if (not np.isfinite(scale)) or scale < 0.02:
             return None
-        width_ratio = float(sh_w / (torso_len + 1e-6)) if np.isfinite(torso_len) else 0.0
-        v, target = (rs - ls, 0.0) if width_ratio >= 0.35 else (sh_c - hip_c, -float(np.pi) / 2.0)
-        v_norm = float(np.linalg.norm(v))
-        if (not np.isfinite(v_norm)) or v_norm < 1e-6:
+        torso_v = sh_c - hip_c
+        if (not np.isfinite(torso_len)) or torso_len < 1e-6:
             ca, sa = 1.0, 0.0
         else:
-            rot = float(target - float(np.arctan2(float(v[1]), float(v[0]))))
+            rot = float(
+                (-float(np.pi) / 2.0) - float(np.arctan2(float(torso_v[1]), float(torso_v[0])))
+            )
             ca, sa = float(np.cos(rot)), float(np.sin(rot))
         rot_m = np.array([[ca, -sa], [sa, ca]], dtype=np.float32)
         out = np.clip(((pts[11:33] - center) / float(scale)) @ rot_m.T, -5.0, 5.0).astype(
@@ -383,16 +383,19 @@ def test_normalize_pose_xy_v3_batch_empty_and_validation():
 
 
 def test_normalize_pose_xy_v3_batch_extreme_fallbacks_zero_ulp():
-    """显式覆盖 lh+rh 溢出回退 sh_c、v_norm<1e-6 不旋转、NaN/Inf 隔离、0.02 临界与只读数组。"""
-    base = np.zeros((7, 33, 4), dtype=np.float64)
-    for t in range(7):
+    """显式覆盖正反肩序、lh+rh 溢出回退 sh_c、v_norm<1e-6 不旋转、NaN/Inf 隔离、0.02 临界与只读数组。"""
+    base = np.zeros((8, 33, 4), dtype=np.float64)
+    for t in range(8):
         base[t, :, 0] = np.linspace(0.3, 0.7, 33)
         base[t, :, 1] = np.linspace(0.2, 0.8, 33)
         base[t, 11, :2] = (0.4, 0.3)
         base[t, 12, :2] = (0.6, 0.32)
         base[t, 23, :2] = (0.43, 0.6)
         base[t, 24, :2] = (0.57, 0.62)
-    # 0: 正常正面；1: lh+rh 溢出 float32 -> center 回退 sh_c，scale 回退 shoulder_w=2.0，no_rot 且输出有效
+    # 0: 正常正面（ls.x < rs.x）；7: 面向镜头正面（rs.x < ls.x）
+    base[7, 11, :2] = (0.6, 0.3)
+    base[7, 12, :2] = (0.4, 0.32)
+    # 1: lh+rh 溢出 float32 -> center 回退 sh_c，scale 回退 shoulder_w=2.0，no_rot 且输出有效
     base[1, 11, :2] = (0.0, 0.0)
     base[1, 12, :2] = (2.0, 0.0)
     base[1, 23, :2] = (2.0e38, 2.0e38)
@@ -411,15 +414,15 @@ def test_normalize_pose_xy_v3_batch_extreme_fallbacks_zero_ulp():
     base[5, 24, :2] = (float(np.float32(0.02)), 0.0)
     # 6: 未检出帧带 NaN 污染，必须被 cand 隔离
     base[6, :, :2] = np.nan
-    detected = np.array([True, True, True, True, True, True, False], dtype=bool)
+    detected = np.array([True, True, True, True, True, True, False, True], dtype=bool)
     base.setflags(write=False)
     detected.setflags(write=False)
 
     b_out, b_ok = normalize_pose_xy_v3_batch(base, detected)
-    assert b_ok[0] and b_ok[1] and b_ok[2]
+    assert b_ok[0] and b_ok[1] and b_ok[2] and b_ok[7]
     assert not b_ok[3] and not b_ok[4] and not b_ok[5] and not b_ok[6]
     assert normalize_pose_xy_v3(None) is None
-    for t in range(7):
+    for t in range(8):
         ref = _reference_normalize_v3_frame(base[t]) if detected[t] else None
         single_arr = normalize_pose_xy_v3(base[t]) if detected[t] else None
         objs = [SimpleNamespace(x=float(base[t, j, 0]), y=float(base[t, j, 1])) for j in range(33)]
