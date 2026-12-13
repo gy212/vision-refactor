@@ -288,19 +288,34 @@ def test_mixed_legacy_and_new_layout_aliases_match(tmp_path):
 
 
 # --------------------------------------------------------------------------- #
-# 3) Issue #99：旧版倒置 pose33_v3 / body_core_v1 模板读取自动旋正兼容
+# 3) Issue #99：旧版倒置/斜肩旋转 pose33_v3 / body_core_v1 模板读取自动旋正兼容
 # --------------------------------------------------------------------------- #
+def _legacy_pre99_features(raw: np.ndarray, *, source_indices: tuple[int, ...]) -> np.ndarray:
+    """按修复前（origin/main）的旧 0.35 切轴与 rs-ls 规则生成真实历史模板特征（含倒置与斜肩旋转差）。"""
+    pts = np.asarray(raw, dtype=np.float32)[:, :33, :2]
+    ls, rs, lh, rh = pts[:, 11], pts[:, 12], pts[:, 23], pts[:, 24]
+    sh_c, hip_c = 0.5 * (ls + rs), 0.5 * (lh + rh)
+    sh_w = np.linalg.norm(ls - rs, axis=1).astype(np.float64)
+    hip_w = np.linalg.norm(lh - rh, axis=1).astype(np.float64)
+    torso = np.linalg.norm(sh_c - hip_c, axis=1).astype(np.float64)
+    scale = np.where(torso >= 0.02, torso, np.maximum(sh_w, hip_w)).astype(np.float32)
+    use_sh = (sh_w / (torso + 1e-6)) >= 0.35
+    v = np.where(use_sh[:, None], rs - ls, sh_c - hip_c)
+    target = np.where(use_sh, 0.0, -float(np.pi) / 2.0)
+    ang = np.arctan2(v[:, 1].astype(np.float64), v[:, 0].astype(np.float64))
+    rot = target - ang
+    ca, sa = np.cos(rot).astype(np.float32), np.sin(rot).astype(np.float32)
+    rot_t = np.empty((pts.shape[0], 2, 2), dtype=np.float32)
+    rot_t[:, 0, 0] = ca
+    rot_t[:, 0, 1] = sa
+    rot_t[:, 1, 0] = -sa
+    rot_t[:, 1, 1] = ca
+    shifted = (pts[:, list(source_indices), :] - hip_c[:, None, :]) / scale[:, None, None]
+    return np.clip(np.matmul(shifted, rot_t), -5.0, 5.0).astype(np.float32)
+
+
 def _legacy_flipped_v3(raw: np.ndarray) -> np.ndarray:
-    """按修复前的旧 v3 规则构造历史模板特征（width_ratio>=0.35 且 (rs-ls)×torso>0 帧倒置）。"""
-    new_feats, ok = normalize_pose_xy_v3_batch(raw)
-    assert ok.all()
-    ls, rs = raw[:, 11, :2], raw[:, 12, :2]
-    sh_c, hip_c = 0.5 * (ls + rs), 0.5 * (raw[:, 23, :2] + raw[:, 24, :2])
-    wr = np.linalg.norm(ls - rs, axis=1) / (np.linalg.norm(sh_c - hip_c, axis=1) + 1e-6)
-    old_cross = (rs - ls)[:, 0] * (sh_c - hip_c)[:, 1] - (rs - ls)[:, 1] * (sh_c - hip_c)[:, 0]
-    old_feats = new_feats.copy()
-    old_feats[(wr >= 0.35) & (old_cross > 0.0)] *= -1.0
-    return old_feats
+    return _legacy_pre99_features(raw, source_indices=tuple(range(11, 33)))
 
 
 @pytest.mark.parametrize(
@@ -327,7 +342,7 @@ def _legacy_flipped_v3(raw: np.ndarray) -> np.ndarray:
     ],
 )
 def test_load_template_canonicalizes_legacy_v3_flipped_frames(tmp_path, contract, extra_meta):
-    """缺 axis_orientation 标记的旧版 v3 模板（含混合倒置帧与零补帧）读取后自动旋正且与新归一化逐位一致。"""
+    """缺 axis_orientation 标记的旧版 v3 模板（含混合倒置、斜肩旋转与零补帧）读取后精确旋正至新坐标系。"""
     side_raw = _load_raw("side_src_raw.npz")[15:47]
     expected_new, ok = normalize_pose_xy_v3_batch(side_raw)
     assert ok.all()
@@ -350,25 +365,26 @@ def test_load_template_canonicalizes_legacy_v3_flipped_frames(tmp_path, contract
     loaded = load_template(tpl_path, contract)
     assert AXIS_ORIENTATION_KEY not in loaded.raw_meta
     assert loaded.meta[AXIS_ORIENTATION_KEY] == AXIS_ORIENTATION_UPRIGHT
-    np.testing.assert_array_equal(loaded.features, expected_full)
+    np.testing.assert_allclose(loaded.features, expected_full, atol=1e-5)
+    np.testing.assert_array_equal(loaded.features[0], 0.0)
 
 
 def test_load_template_canonicalizes_legacy_body_core_v1(tmp_path):
-    """缺 axis_orientation 标记的旧版 body_core_v1 模板读取时同样自动旋正。"""
+    """缺 axis_orientation 标记的旧版 body_core_v1 模板（含斜肩旋转与倒置）读取时精确还原。"""
     front_raw = _load_raw("front_src_raw.npz")[:12]
     expected = np.stack([normalize_pose_body_core_v1(row) for row in front_raw], axis=0)
-    legacy_flipped = -expected
+    legacy_feats = _legacy_pre99_features(front_raw, source_indices=BODY_CORE_V1.source_indices)
     tpl_path = tmp_path / "legacy_bc.npz"
     meta = {
         "feature_layout": BODY_CORE_V1.name,
         "normalizer_version": "body_core_v1",
         "backend": "mediapipe",
     }
-    np.savez_compressed(tpl_path, features=legacy_flipped, meta=np.array(meta, dtype=object))
+    np.savez_compressed(tpl_path, features=legacy_feats, meta=np.array(meta, dtype=object))
 
     loaded = load_template(tpl_path, COMPARE)
     assert loaded.meta[AXIS_ORIENTATION_KEY] == AXIS_ORIENTATION_UPRIGHT
-    np.testing.assert_array_equal(loaded.features, expected)
+    np.testing.assert_allclose(loaded.features, expected, atol=1e-5)
 
 
 def test_load_template_respects_upright_marker_and_leaves_v1_v2_untouched(tmp_path):

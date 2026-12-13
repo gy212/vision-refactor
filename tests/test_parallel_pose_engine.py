@@ -300,18 +300,13 @@ def _reference_normalize_v3_frame(row: np.ndarray) -> np.ndarray | None:
         scale = torso_len if (np.isfinite(torso_len) and torso_len >= 0.02) else max(sh_w, hip_w)
         if (not np.isfinite(scale)) or scale < 0.02:
             return None
-        width_ratio = float(sh_w / (torso_len + 1e-6)) if np.isfinite(torso_len) else 0.0
-        sh_v = ls - rs
         torso_v = sh_c - hip_c
-        cross = float(sh_v[0]) * float(torso_v[1]) - float(sh_v[1]) * float(torso_v[0])
-        flip_sh = (cross > 0.0) if (np.isfinite(cross) and cross != 0.0) else (float(sh_v[0]) < 0.0)
-        sh_aligned = (rs - ls) if flip_sh else sh_v
-        v, target = (sh_aligned, 0.0) if width_ratio >= 0.35 else (torso_v, -float(np.pi) / 2.0)
-        v_norm = float(np.linalg.norm(v))
-        if (not np.isfinite(v_norm)) or v_norm < 1e-6:
+        if (not np.isfinite(torso_len)) or torso_len < 1e-6:
             ca, sa = 1.0, 0.0
         else:
-            rot = float(target - float(np.arctan2(float(v[1]), float(v[0]))))
+            rot = float(
+                (-float(np.pi) / 2.0) - float(np.arctan2(float(torso_v[1]), float(torso_v[0])))
+            )
             ca, sa = float(np.cos(rot)), float(np.sin(rot))
         rot_m = np.array([[ca, -sa], [sa, ca]], dtype=np.float32)
         out = np.clip(((pts[11:33] - center) / float(scale)) @ rot_m.T, -5.0, 5.0).astype(
