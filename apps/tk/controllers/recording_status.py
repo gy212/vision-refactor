@@ -58,9 +58,9 @@ def compare_display(update: SegmentUpdate) -> tuple[str, str | None, str]:
     """片段后处理更新 → ``(状态标签, 分数行或 None, 错误明细)``。"""
     label = f"自动比对：{STATUS_LABELS.get(update.status, update.status)}"
     if update.status == "completed":
+        comb = "-" if update.combined_percent is None else f"{int(update.combined_percent)}%"
         scores = (
-            f"正面：{percent(update.front_score)}　侧面：{percent(update.side_score)}　"
-            f"综合：{int(update.combined_percent or 0)}%"
+            f"正面：{percent(update.front_score)}　侧面：{percent(update.side_score)}　综合：{comb}"
         )
         return label, scores, ""
     if update.status in TERMINAL_STATUSES:

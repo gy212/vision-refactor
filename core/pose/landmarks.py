@@ -73,3 +73,34 @@ def as_landmark_objects(landmarks) -> list | None:
     if rows is None:
         return landmarks
     return [RowLandmark(rows[i]) for i in range(rows.shape[0])]
+
+
+RAW_BLAZE33_LR_PAIRS: tuple[tuple[int, int], ...] = (
+    (1, 4),
+    (2, 5),
+    (3, 6),
+    (7, 8),
+    (9, 10),
+    *((i, i + 1) for i in range(11, 33, 2)),
+)
+
+
+def swap_raw_landmarks_lr(pose_landmarks):
+    """在归一化前仅互换原始 BlazePose33 关键点左右索引，不翻转 x 坐标（固定侧摄跨左右式）。"""
+    if pose_landmarks is None:
+        return None
+    if isinstance(pose_landmarks, np.ndarray):
+        arr = np.asarray(pose_landmarks)
+        if arr.ndim < 2 or arr.shape[-2] < LANDMARK_COUNT:
+            raise ValueError(f"期望至少 33 个关键点以互换左右索引，实际 shape={arr.shape}")
+        out = arr.copy()
+        for a, b in RAW_BLAZE33_LR_PAIRS:
+            out[..., a, :] = arr[..., b, :]
+            out[..., b, :] = arr[..., a, :]
+        return out
+    swapped = list(pose_landmarks)
+    if len(swapped) < LANDMARK_COUNT:
+        raise ValueError(f"期望至少 33 个关键点以互换左右索引，实际长度={len(swapped)}")
+    for a, b in RAW_BLAZE33_LR_PAIRS:
+        swapped[a], swapped[b] = swapped[b], swapped[a]
+    return swapped

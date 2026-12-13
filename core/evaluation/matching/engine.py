@@ -17,12 +17,9 @@ from typing import Any
 
 import numpy as np
 
-from core.evaluation.matching.dtw import subsequence_dtw
-from core.evaluation.scoring.cost import (
-    POSE33_BASELINE,
-    avg_cost_of,
-    score_from_avg_cost,
-)
+from core.evaluation.matching.dtw import QueryMatch as QueryMatch
+from core.evaluation.matching.dtw import match_query
+from core.evaluation.scoring.cost import POSE33_BASELINE, score_from_avg_cost
 from core.evaluation.templates import (
     COMPARE,
     Template,
@@ -31,38 +28,11 @@ from core.evaluation.templates import (
     normalizer_for,
 )
 from core.pose.extract import pose_cache
-from core.pose.features import ProgressCb, extract_features
-from core.pose.normalize import mirror_pose_features
+from core.pose.features import ProgressCb, extract_features, extract_features_with_mask
+from core.pose.landmarks import swap_raw_landmarks_lr
+from core.pose.normalize import mirror_joint_valid_mask, mirror_pose_features
 
-_RAW_BLAZE33_LR_PAIRS: tuple[tuple[int, int], ...] = (
-    (1, 4),
-    (2, 5),
-    (3, 6),
-    (7, 8),
-    (9, 10),
-    *((i, i + 1) for i in range(11, 33, 2)),
-)
-
-
-def swap_raw_landmarks_lr(pose_landmarks: Any) -> Any:
-    """在归一化前仅互换原始 BlazePose33 关键点左右索引，不翻转 x 坐标（固定侧摄跨左右式）。"""
-    if pose_landmarks is None:
-        return None
-    if isinstance(pose_landmarks, np.ndarray):
-        arr = np.asarray(pose_landmarks)
-        if arr.ndim < 2 or arr.shape[-2] < 33:
-            raise ValueError(f"期望至少 33 个关键点以互换左右索引，实际 shape={arr.shape}")
-        out = arr.copy()
-        for a, b in _RAW_BLAZE33_LR_PAIRS:
-            out[..., a, :] = arr[..., b, :]
-            out[..., b, :] = arr[..., a, :]
-        return out
-    swapped = list(pose_landmarks)
-    if len(swapped) < 33:
-        raise ValueError(f"期望至少 33 个关键点以互换左右索引，实际长度={len(swapped)}")
-    for a, b in _RAW_BLAZE33_LR_PAIRS:
-        swapped[a], swapped[b] = swapped[b], swapped[a]
-    return swapped
+_DEFAULT_EXTRACT_FEATURES = extract_features
 
 
 @lru_cache(maxsize=8)
@@ -86,11 +56,14 @@ class CompareResult:
     fps: float
     start_frame: int
     end_frame: int
-    cost: float
-    avg_cost: float
-    score: float
+    cost: float | None
+    avg_cost: float | None
+    score: float | None
     preview_path: Path | None = None
     workers_used: int | None = None
+    available: bool = True
+    valid_frame_ratio: float = 1.0
+    unavailable_reason: str = ""
 
 
 def _frame_shape(features: np.ndarray) -> tuple[int, ...]:
@@ -140,6 +113,46 @@ def effective_workers(workers: int, *modes: str) -> int:
     return max(1, 1 if (video_mode and int(workers) > 1) else int(workers))
 
 
+def template_features_with_mask(
+    template: Template,
+    video_path: Path,
+    *,
+    pose_variant: str | None,
+    workers: int,
+    compute_view: bool = False,
+    progress_cb: ProgressCb | None = None,
+    stop_evt: Event | None = None,
+    swap_lr_before_norm: bool = False,
+) -> tuple[np.ndarray, np.ndarray | None, float, np.ndarray | None, str, int]:
+    """按模板提取视频特征与逐关节有效掩码，返回 ``(特征, 掩码或None, fps, 视角分数, 模型规格, 线程数)``。"""
+    pv = pose_variant or template.meta.get("pose_variant", "full")
+    workers_eff = effective_workers(workers, template.running_mode)
+    norm = normalizer_for(template.normalizer_version)
+    if extract_features is not _DEFAULT_EXTRACT_FEATURES:
+        eff_norm = _swapped_normalizer(norm) if swap_lr_before_norm else norm
+        seq, fps, views = extract_features(
+            video_path,
+            pose_variant=pv,
+            workers=workers_eff,
+            normalizer=eff_norm,
+            compute_view=compute_view,
+            progress_cb=progress_cb,
+            stop_evt=stop_evt,
+        )
+        return seq, None, fps, views, pv, workers_eff
+    seq, valid_mask, fps, views = extract_features_with_mask(
+        video_path,
+        pose_variant=pv,
+        workers=workers_eff,
+        normalizer=norm,
+        compute_view=compute_view,
+        swap_lr=swap_lr_before_norm,
+        progress_cb=progress_cb,
+        stop_evt=stop_evt,
+    )
+    return seq, valid_mask, fps, views, pv, workers_eff
+
+
 def template_features(
     template: Template,
     video_path: Path,
@@ -152,47 +165,33 @@ def template_features(
     swap_lr_before_norm: bool = False,
 ) -> tuple[np.ndarray, float, np.ndarray | None, str, int]:
     """按模板的归一化版本与运行模式提取视频特征，返回 ``(特征, fps, 视角分数, 模型规格, 实际线程数)``。"""
-    pv = pose_variant or template.meta.get("pose_variant", "full")
-    workers_eff = effective_workers(workers, template.running_mode)
-    norm = normalizer_for(template.normalizer_version)
-    if swap_lr_before_norm:
-        norm = _swapped_normalizer(norm)
-    seq, fps, views = extract_features(
+    seq, _valid_mask, fps, views, pv, workers_eff = template_features_with_mask(
+        template,
         video_path,
-        pose_variant=pv,
-        workers=workers_eff,
-        normalizer=norm,
+        pose_variant=pose_variant,
+        workers=workers,
         compute_view=compute_view,
         progress_cb=progress_cb,
         stop_evt=stop_evt,
+        swap_lr_before_norm=swap_lr_before_norm,
     )
     return seq, fps, views, pv, workers_eff
+
+
+_DEFAULT_TEMPLATE_FEATURES = template_features
 
 
 @dataclass(frozen=True)
 class TemplateMatch:
     template: Template
-    cost: float
-    avg_cost: float
-    score: float
+    cost: float | None
+    avg_cost: float | None
+    score: float | None
     start_frame: int
     end_frame: int
-
-
-@dataclass(frozen=True)
-class QueryMatch:
-    """一段查询特征的子序列 DTW 结果：总代价、按查询帧数平均的代价与匹配区间（含端点）。"""
-
-    cost: float
-    avg_cost: float
-    start_frame: int
-    end_frame: int
-
-
-def match_query(query: np.ndarray, seq: np.ndarray, *, stop_evt: Event | None = None) -> QueryMatch:
-    """查询特征 ``query`` 对视频特征 ``seq`` 做一次子序列 DTW（不校验布局；模板比对用 ``match_templates``）。"""
-    cost, start, end = subsequence_dtw(query, seq, stop_evt=stop_evt)
-    return QueryMatch(float(cost), float(avg_cost_of(cost, query.shape[0])), int(start), int(end))
+    available: bool = True
+    valid_frame_ratio: float = 1.0
+    unavailable_reason: str = ""
 
 
 def _assert_pool_template_compatible(
@@ -304,6 +303,8 @@ def match_templates(
     target_stance: str | None = None,
     view: str | None = None,
     cross_stance_seq: np.ndarray | None = None,
+    seq_mask: np.ndarray | None = None,
+    cross_stance_mask: np.ndarray | None = None,
 ) -> list[TemplateMatch]:
     """视频特征 ``seq`` 对每个模板做一次子序列 DTW，按 ``templates`` 顺序返回。
 
@@ -316,6 +317,7 @@ def match_templates(
         return out
     first = templates[0]
     mirrored_seq: np.ndarray | None = None
+    mirrored_mask: np.ndarray | None = None
     canonical = canonical_feature_layout(layout)
     stance_req = _normalize_target_stance(target_stance)
     resolved_view = _resolve_match_view(view, templates)
@@ -332,6 +334,7 @@ def match_templates(
         )
         _assert_pool_template_compatible(first, template, video_layout=layout)
         seq_for_match = seq
+        mask_for_match = seq_mask
         if stance_req is not None and _template_stance(template) != stance_req:
             if cross_stance_seq is not None:
                 assert_feature_layout_match(
@@ -343,25 +346,39 @@ def match_templates(
                     right_layout=layout,
                 )
                 seq_for_match = cross_stance_seq
+                mask_for_match = cross_stance_mask
             elif resolved_view == "front":
                 if mirrored_seq is None:
                     mirrored_seq = mirror_pose_features(seq, layout=canonical)
+                if seq_mask is not None and mirrored_mask is None:
+                    mirrored_mask = mirror_joint_valid_mask(seq_mask, layout=canonical)
                 seq_for_match = mirrored_seq
+                mask_for_match = mirrored_mask
             else:
                 raise ValueError(
                     "固定侧面跨左右式比对需要在归一化前互换原始关键点左右索引；"
                     "请调用 match_video(..., view='side') / match_video_windows(..., view='side')"
                     " 或显式传入 cross_stance_seq。"
                 )
-        m = match_query(template.features, seq_for_match, stop_evt=stop_evt)
+        tpl_mask = getattr(template, "valid_mask", None)
+        m = match_query(
+            template.features,
+            seq_for_match,
+            query_mask=tpl_mask,
+            seq_mask=mask_for_match,
+            stop_evt=stop_evt,
+        )
         out.append(
             TemplateMatch(
                 template,
-                m.cost,
-                m.avg_cost,
-                score_from_avg_cost(m.avg_cost, baseline),
+                m.cost if m.available else None,
+                m.avg_cost if m.available else None,
+                score_from_avg_cost(m.avg_cost, baseline) if m.available else None,
                 m.start_frame,
                 m.end_frame,
+                available=m.available,
+                valid_frame_ratio=m.valid_frame_ratio,
+                unavailable_reason=m.unavailable_reason,
             )
         )
     return out
@@ -377,7 +394,9 @@ def _extract_stance_features(
     stop_evt: Event | None,
     target_stance: str | None,
     view: str | None,
-) -> tuple[np.ndarray, np.ndarray | None, float, str, int, str]:
+) -> tuple[
+    np.ndarray, np.ndarray | None, np.ndarray | None, np.ndarray | None, float, str, int, str
+]:
     first = templates[0]
     pool_workers = _pool_workers(workers, templates)
     resolved_view = _resolve_match_view(view, templates)
@@ -386,40 +405,45 @@ def _extract_stance_features(
     use_side_swap = resolved_view == "side" and any(need_cross)
     need_same = not use_side_swap or not all(need_cross)
 
+    use_patched = template_features is not _DEFAULT_TEMPLATE_FEATURES
+
+    def _extract_one(*, progress, swap_lr: bool):
+        if use_patched:
+            s, f, _v, p, w = template_features(
+                first,
+                video_path,
+                pose_variant=pose_variant,
+                workers=pool_workers,
+                progress_cb=progress,
+                stop_evt=stop_evt,
+                swap_lr_before_norm=swap_lr,
+            )
+            return s, None, f, p, w
+        s, m, f, _v, p, w = template_features_with_mask(
+            first,
+            video_path,
+            pose_variant=pose_variant,
+            workers=pool_workers,
+            progress_cb=progress,
+            stop_evt=stop_evt,
+            swap_lr_before_norm=swap_lr,
+        )
+        return s, m, f, p, w
+
     ctx = pose_cache() if (use_side_swap and need_same) else nullcontext()
     with ctx:
         if need_same:
-            seq, fps, _views, pv, workers_eff = template_features(
-                first,
-                video_path,
-                pose_variant=pose_variant,
-                workers=pool_workers,
-                progress_cb=progress_cb,
-                stop_evt=stop_evt,
-            )
+            seq, seq_mask, fps, pv, workers_eff = _extract_one(progress=progress_cb, swap_lr=False)
             if use_side_swap:
-                cross_seq, *_ = template_features(
-                    first,
-                    video_path,
-                    pose_variant=pose_variant,
-                    workers=pool_workers,
-                    stop_evt=stop_evt,
-                    swap_lr_before_norm=True,
-                )
+                cross_seq, cross_mask, *_ = _extract_one(progress=None, swap_lr=True)
             else:
-                cross_seq = None
+                cross_seq, cross_mask = None, None
         else:
-            cross_seq, fps, _views, pv, workers_eff = template_features(
-                first,
-                video_path,
-                pose_variant=pose_variant,
-                workers=pool_workers,
-                progress_cb=progress_cb,
-                stop_evt=stop_evt,
-                swap_lr_before_norm=True,
+            cross_seq, cross_mask, fps, pv, workers_eff = _extract_one(
+                progress=progress_cb, swap_lr=True
             )
-            seq = cross_seq
-    return seq, cross_seq, fps, pv, workers_eff, resolved_view
+            seq, seq_mask = cross_seq, cross_mask
+    return seq, seq_mask, cross_seq, cross_mask, fps, pv, workers_eff, resolved_view
 
 
 def match_video(
@@ -445,15 +469,17 @@ def match_video(
         return []
     _assert_pool_compatible(templates)
     first = templates[0]
-    seq, cross_seq, fps, pv, workers_eff, resolved_view = _extract_stance_features(
-        templates,
-        Path(video_path),
-        pose_variant=pose_variant,
-        workers=workers,
-        progress_cb=progress_cb,
-        stop_evt=stop_evt,
-        target_stance=target_stance,
-        view=view,
+    seq, seq_mask, cross_seq, cross_mask, fps, pv, workers_eff, resolved_view = (
+        _extract_stance_features(
+            templates,
+            Path(video_path),
+            pose_variant=pose_variant,
+            workers=workers,
+            progress_cb=progress_cb,
+            stop_evt=stop_evt,
+            target_stance=target_stance,
+            view=view,
+        )
     )
     matches = match_templates(
         seq,
@@ -465,6 +491,8 @@ def match_video(
         target_stance=target_stance,
         view=resolved_view,
         cross_stance_seq=cross_seq,
+        seq_mask=seq_mask,
+        cross_stance_mask=cross_mask,
     )
     return [_compare_result(m, Path(video_path), pv, fps, workers_eff) for m in matches]
 
@@ -493,22 +521,26 @@ def match_video_windows(
         return []
     _assert_pool_compatible(templates)
     first = templates[0]
-    seq, cross_seq, fps, pv, workers_eff, resolved_view = _extract_stance_features(
-        templates,
-        Path(video_path),
-        pose_variant=pose_variant,
-        workers=workers,
-        progress_cb=None,
-        stop_evt=stop_evt,
-        target_stance=target_stance,
-        view=view,
+    seq, seq_mask, cross_seq, cross_mask, fps, pv, workers_eff, resolved_view = (
+        _extract_stance_features(
+            templates,
+            Path(video_path),
+            pose_variant=pose_variant,
+            workers=workers,
+            progress_cb=None,
+            stop_evt=stop_evt,
+            target_stance=target_stance,
+            view=view,
+        )
     )
     per_window = []
     for start, end in windows:
         start, end = max(0, int(start)), min(len(seq) - 1, int(end))
         if end <= start:
             continue
+        seq_mask_win = None if seq_mask is None else seq_mask[start : end + 1]
         cross_win = None if cross_seq is None else cross_seq[start : end + 1]
+        cross_mask_win = None if cross_mask is None else cross_mask[start : end + 1]
         matches = match_templates(
             seq[start : end + 1],
             templates,
@@ -519,6 +551,8 @@ def match_video_windows(
             target_stance=target_stance,
             view=resolved_view,
             cross_stance_seq=cross_win,
+            seq_mask=seq_mask_win,
+            cross_stance_mask=cross_mask_win,
         )
         per_window.append(
             [
@@ -542,11 +576,14 @@ def _compare_result(
         video_path=video_path,
         pose_variant=pv,
         fps=float(fps),
-        start_frame=m.start_frame + offset,
-        end_frame=m.end_frame + offset,
+        start_frame=(m.start_frame + offset) if m.available else 0,
+        end_frame=(m.end_frame + offset) if m.available else 0,
         cost=m.cost,
         avg_cost=m.avg_cost,
         score=m.score,
         preview_path=None,
         workers_used=workers,
+        available=m.available,
+        valid_frame_ratio=m.valid_frame_ratio,
+        unavailable_reason=m.unavailable_reason,
     )

@@ -1,4 +1,5 @@
 """``match_template`` CLI：把待测视频与模板做子序列 DTW 比对并输出分数（含 body_core 调试路径）。"""
+
 from __future__ import annotations
 
 import argparse
@@ -30,22 +31,27 @@ _GATE_SOURCE_LABELS = {
 }
 
 
-def _extract_features(video_path: Path, *, pose_variant: str, normalizer) -> tuple[np.ndarray, float]:
-    """``FORMAL`` 顺序提取；未检出帧沿用上一帧特征，首帧前补零。"""
+def _extract_features(
+    video_path: Path, *, pose_variant: str, normalizer
+) -> tuple[np.ndarray, np.ndarray, float]:
+    """``FORMAL`` 顺序提取特征与逐关节有效掩码；未检出帧沿用上一帧特征但掩码恒为无效。"""
     try:
         seq = extract_pose_sequence(video_path, formal_engine(pose_variant), FORMAL)
     except VideoOpenError:
         raise RuntimeError(f"Cannot open video: {video_path}") from None
     if len(seq) == 0:
         raise RuntimeError("No frames read")
-    return seq.features(normalizer, tuple(POSE33_V3.shape)), seq.meta.fps
+    feats, valid_mask = seq.features_with_mask(normalizer, tuple(POSE33_V3.shape))
+    return feats, valid_mask, seq.meta.fps
 
 
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--template", required=True, help="Template .npz produced by make_template.py")
     ap.add_argument("--video", required=True, help="Target video to search")
-    ap.add_argument("--pose", default=None, choices=["lite", "full", "heavy"], help="Override pose variant")
+    ap.add_argument(
+        "--pose", default=None, choices=["lite", "full", "heavy"], help="Override pose variant"
+    )
     ap.add_argument("--preview", action="store_true", help="Export best-match preview video")
     # YOLO 迁移 Issue #8 / S2：body_core_v1 离线闭环匹配（显式 opt-in）。
     ap.add_argument(
@@ -145,15 +151,30 @@ def _match_pose33_v3(args, template: Template) -> None:
     normalizer = normalizer_for(normalizer_version_from_layout(layout))
 
     video_path = Path(args.video)
-    seq, fps = _extract_features(video_path, pose_variant=pose_variant, normalizer=normalizer)
+    seq, seq_mask, fps = _extract_features(
+        video_path, pose_variant=pose_variant, normalizer=normalizer
+    )
     # baseline 来自布局注册表（pose33_v3：avg_cost=0 → 1.0 分，avg_cost=baseline → 0.5 分）。
-    (m,) = match_templates(seq, [template], layout=template.layout, baseline=POSE33_BASELINE,
-                           video_label=f"video {video_path}")
+    (m,) = match_templates(
+        seq,
+        [template],
+        layout=template.layout,
+        baseline=POSE33_BASELINE,
+        video_label=f"video {video_path}",
+        seq_mask=seq_mask,
+    )
     start, end = m.start_frame, m.end_frame
 
     print(f"Template: {args.template}")
     print(f"Video:    {video_path}")
-    print(f"Match:    frames {start}..{end}  (t={start/fps:.2f}s..{end/fps:.2f}s)")
+    if not m.available or m.score is None:
+        print(f"Match:    unavailable ({m.unavailable_reason or '有效姿态覆盖不足'})")
+        print("Cost:     total=N/A  avg/frame=N/A  score=N/A")
+        if args.preview:
+            print("Skip preview: effective pose coverage is insufficient for template matching.")
+        return
+
+    print(f"Match:    frames {start}..{end}  (t={start / fps:.2f}s..{end / fps:.2f}s)")
     print(f"Cost:     total={m.cost:.2f}  avg/frame={m.avg_cost:.3f}  score={m.score:.3f}")
 
     if args.preview:
@@ -161,6 +182,10 @@ def _match_pose33_v3(args, template: Template) -> None:
         out_path = out_dir / f"{video_path.stem}.match_{Path(args.template).stem}.mp4"
 
         actual_path, codec = write_pose_preview(
-            video_path, out_path=out_path, start_frame=start, end_frame=end, pose_variant=pose_variant,
+            video_path,
+            out_path=out_path,
+            start_frame=start,
+            end_frame=end,
+            pose_variant=pose_variant,
         )
         print(f"Saved match preview: {actual_path} (codec={codec})")

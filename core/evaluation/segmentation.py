@@ -137,23 +137,20 @@ def estimate_period_frames(energy: np.ndarray, fps: float) -> int | None:
     return int(best_lag)
 
 
-def select_representative_cycle(features: np.ndarray, fps: float) -> np.ndarray:
-    """重复的标准动作取中间一个周期作 DTW 查询；估不出稳定周期时原样返回。
-
-    只要求 ``features.shape[1:]`` 是合法的 ``(J, 2)`` 布局（Issue #4：不再写死 22 点）。
-    """
+def select_representative_cycle_range(features: np.ndarray, fps: float) -> tuple[int, int]:
+    """返回重复标准动作代表周期的半开区间 ``[start, end)``；估不出稳定周期时返回整段 ``(0, T)``。"""
+    t = int(features.shape[0]) if features.ndim >= 1 else 0
     if features.ndim != 3 or not is_valid_feature_shape(features.shape[1:]):
-        return features
-    if features.shape[0] < 30:
-        return features
+        return 0, t
+    if t < 30:
+        return 0, t
 
-    seq = features.reshape(features.shape[0], -1)
+    seq = features.reshape(t, -1)
     energy = motion_energy(seq)
     period = estimate_period_frames(energy, fps=float(fps))
     if period is None or period < 8:
-        return features
+        return 0, t
 
-    t = int(features.shape[0])
     mid = t // 2
     start = max(0, mid - (period // 2))
 
@@ -185,6 +182,15 @@ def select_representative_cycle(features: np.ndarray, fps: float) -> np.ndarray:
     if end - start < max(12, period // 2):
         end = min(t, start + period)
 
+    return int(start), int(end)
+
+
+def select_representative_cycle(features: np.ndarray, fps: float) -> np.ndarray:
+    """重复的标准动作取中间一个周期作 DTW 查询；估不出稳定周期时原样返回。
+
+    只要求 ``features.shape[1:]`` 是合法的 ``(J, 2)`` 布局（Issue #4：不再写死 22 点）。
+    """
+    start, end = select_representative_cycle_range(features, fps)
     return features[start:end]
 
 

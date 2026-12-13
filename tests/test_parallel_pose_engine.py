@@ -40,6 +40,7 @@ from core.pose import (  # noqa: E402
 )
 from core.pose import extract as extract_mod  # noqa: E402
 from core.pose.sequence import SegmentWarmup  # noqa: E402
+from core.pose.validity import DEFAULT_VALID_CONF_THR, derive_valid_mask  # noqa: E402
 from tests import golden_harness as H  # noqa: E402
 
 
@@ -282,6 +283,13 @@ def _make_pose_sequence(
 def _reference_normalize_v3_frame(row: np.ndarray) -> np.ndarray | None:
     """独立逐帧 v3 数学参考实现（不调用生产归一化函数，防止自调用同谋测试）。"""
     with np.errstate(all="ignore"):
+        lm_valid = (
+            derive_valid_mask(row[:33, :4], DEFAULT_VALID_CONF_THR)
+            if row.shape[1] >= 4
+            else np.ones((33,), dtype=bool)
+        )
+        if not bool(lm_valid[[11, 12, 23, 24]].all()):
+            return None
         pts = np.asarray(row[:33, :2], dtype=np.float32)
         ls, rs, lh, rh = pts[11], pts[12], pts[23], pts[24]
         if not (
@@ -314,9 +322,9 @@ def _reference_normalize_v3_frame(row: np.ndarray) -> np.ndarray | None:
             rot = float(target - float(np.arctan2(float(v[1]), float(v[0]))))
             ca, sa = float(np.cos(rot)), float(np.sin(rot))
         rot_m = np.array([[ca, -sa], [sa, ca]], dtype=np.float32)
-        out = np.clip(((pts[11:33] - center) / float(scale)) @ rot_m.T, -5.0, 5.0).astype(
-            np.float32, copy=False
-        )
+        raw_out = ((pts[11:33] - center) / float(scale)) @ rot_m.T
+        masked_raw = np.where(lm_valid[11:33, None], raw_out, np.float32(0.0))
+        out = np.clip(masked_raw, -5.0, 5.0).astype(np.float32, copy=False)
         if (not np.isfinite(out).all()) or float(np.max(np.abs(out))) > 5.0:
             return None
         return out
@@ -388,11 +396,12 @@ def test_normalize_pose_xy_v3_batch_empty_and_validation():
 
 
 def test_normalize_pose_xy_v3_batch_extreme_fallbacks_zero_ulp():
-    """显式覆盖正反肩序、lh+rh 溢出回退 sh_c、v_norm<1e-6 不旋转、NaN/Inf 隔离、0.02 临界与只读数组。"""
-    base = np.zeros((8, 33, 4), dtype=np.float64)
-    for t in range(8):
+    """显式覆盖正反肩序、锚点/局部无效隔离、lh+rh 溢出回退 sh_c、v_norm<1e-6 不旋转、NaN/Inf 与只读数组。"""
+    base = np.zeros((10, 33, 4), dtype=np.float64)
+    for t in range(10):
         base[t, :, 0] = np.linspace(0.3, 0.7, 33)
         base[t, :, 1] = np.linspace(0.2, 0.8, 33)
+        base[t, :, 3] = 1.0
         base[t, 11, :2] = (0.4, 0.3)
         base[t, 12, :2] = (0.6, 0.32)
         base[t, 23, :2] = (0.43, 0.6)
@@ -419,18 +428,30 @@ def test_normalize_pose_xy_v3_batch_extreme_fallbacks_zero_ulp():
     base[5, 24, :2] = (float(np.float32(0.02)), 0.0)
     # 6: 未检出帧带 NaN 污染，必须被 cand 隔离
     base[6, :, :2] = np.nan
-    detected = np.array([True, True, True, True, True, True, False, True], dtype=bool)
+    # 8: 锚点左肩低可见性（<0.5）-> 拒绝构造坐标系；9: 左腕低可见性且占位 NaN -> 帧有效但腕部置零
+    base[8, 11, 3] = 0.0
+    base[9, 15, :2] = (np.nan, 99.0)
+    base[9, 15, 3] = 0.0
+    detected = np.array([True, True, True, True, True, True, False, True, True, True], dtype=bool)
     base.setflags(write=False)
     detected.setflags(write=False)
 
     b_out, b_ok = normalize_pose_xy_v3_batch(base, detected)
-    assert b_ok[0] and b_ok[1] and b_ok[2] and b_ok[7]
-    assert not b_ok[3] and not b_ok[4] and not b_ok[5] and not b_ok[6]
+    assert b_ok[0] and b_ok[1] and b_ok[2] and b_ok[7] and b_ok[9]
+    assert not b_ok[3] and not b_ok[4] and not b_ok[5] and not b_ok[6] and not b_ok[8]
+    assert np.all(b_out[9, 4] == 0.0)
     assert normalize_pose_xy_v3(None) is None
-    for t in range(8):
+    for t in range(10):
         ref = _reference_normalize_v3_frame(base[t]) if detected[t] else None
         single_arr = normalize_pose_xy_v3(base[t]) if detected[t] else None
-        objs = [SimpleNamespace(x=float(base[t, j, 0]), y=float(base[t, j, 1])) for j in range(33)]
+        objs = [
+            SimpleNamespace(
+                x=float(base[t, j, 0]),
+                y=float(base[t, j, 1]),
+                visibility=float(base[t, j, 3]),
+            )
+            for j in range(33)
+        ]
         single_obj = normalize_pose_xy_v3(objs) if detected[t] else None
         if ref is None:
             assert not b_ok[t] and np.all(b_out[t] == 0.0)
@@ -486,6 +507,7 @@ def test_normalize_pose_xy_v3_batch_hypothesis_zero_ulp(t, dtype, data):
         lm = lm.copy()
         idx = data.draw(st.integers(min_value=0, max_value=t - 1))
         lm[idx, :, :2] = 0.5
+        lm[idx, :, 3] = 1.0
         lm[idx, 11, :2] = (0.4, 0.3)
         lm[idx, 12, :2] = (0.6, 0.31)
         lm[idx, 23, :2] = (0.42, 0.62)

@@ -147,6 +147,7 @@ class Template:
     meta: dict
     layout: str
     normalizer_version: str
+    valid_mask: np.ndarray | None = None
 
     @property
     def name(self) -> str:
@@ -253,14 +254,22 @@ ONLINE = TemplateContract(
 )
 
 
-def _read(path: Path, contract: TemplateContract) -> tuple[np.ndarray, Any, dict]:
+def _read(
+    path: Path, contract: TemplateContract
+) -> tuple[np.ndarray, Any, dict, np.ndarray | None]:
     with np.load(path, allow_pickle=True) as data:
         if contract.require_file and ("features" not in data or "meta" not in data):
             raise ValueError("缺少 features/meta")
         raw = data["features"]
         features = raw if contract.dtype is None else np.asarray(raw, dtype=contract.dtype)
         declared = data["meta"].item() if (not contract.optional_meta or "meta" in data) else None
-    return features, declared, dict(declared or {})
+        valid_mask: np.ndarray | None = None
+        if "valid_mask" in data:
+            raw_mask = np.asarray(data["valid_mask"], dtype=bool)
+            if features.ndim == 3 and raw_mask.shape != features.shape[:2]:
+                raise ValueError(f"valid_mask 形状 {raw_mask.shape} 与特征 {features.shape} 不一致")
+            valid_mask = raw_mask
+    return features, declared, dict(declared or {}), valid_mask
 
 
 def _canonicalize_legacy_template_features(
@@ -295,13 +304,13 @@ def load_template(path: str | Path, contract: TemplateContract = COMPARE) -> Tem
         if not path.is_file() or path.stat().st_size <= 0:
             raise TemplateError("template_missing", f"{contract.label}不存在：{path}")
         try:
-            features, declared, raw_meta = _read(path, contract)
+            features, declared, raw_meta, valid_mask = _read(path, contract)
         except Exception as exc:
             raise TemplateError(
                 "template_invalid", f"无法读取{contract.label} {path}：{exc}"
             ) from exc
     else:
-        features, declared, raw_meta = _read(path, contract)
+        features, declared, raw_meta, valid_mask = _read(path, contract)
     for check in contract.checks:
         check(contract, path, features, raw_meta)
     meta = normalize_template_meta(dict(raw_meta))
@@ -322,6 +331,7 @@ def load_template(path: str | Path, contract: TemplateContract = COMPARE) -> Tem
         meta,
         layout,
         normalizer_version,
+        valid_mask,
     )
 
 

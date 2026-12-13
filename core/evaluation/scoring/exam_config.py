@@ -3,7 +3,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import asdict, dataclass, field, replace
 import math
 from pathlib import Path
@@ -12,12 +12,19 @@ from typing import Any, Literal
 import numpy as np
 
 from core.evaluation.action_catalog import ACTIONS, STANCES
+from core.evaluation.rule_checks import ACTION_BY_NAME
 from core.evaluation.rules.sanda_v5 import (
     FeedbackConfig,
     load_feedback_config,
     select_practice_checks,
 )
-from core.evaluation.templates import EXAM_POOL, TemplateError, TemplateStore, load_template
+from core.evaluation.templates import (
+    EXAM_POOL,
+    TemplateError,
+    TemplateStore,
+    base_action_name,
+    load_template,
+)
 from core.foundation.jsonable import to_jsonable
 from core.foundation.prefs import (
     EXAM_ACTIONS,
@@ -379,6 +386,57 @@ def validate_exam_scoring_config(cfg: ExamScoringConfig) -> list[str]:
         except ValueError as exc:
             errors.append(str(exc))
     return errors
+
+
+def rule_action_for(name: str) -> str | None:
+    """模板名（可带 ``_正面``/``_侧面`` 后缀）对应的规则目录动作；目录外的动作为 None。"""
+    return ACTION_BY_NAME.get(base_action_name(name))
+
+
+def resolve_pool_actions(
+    templates: list[Path], action_overrides: Sequence[str | None] | None
+) -> tuple[list[str], list[str | None]]:
+    """把模板池映射为展示名列表与规则目录动作 ID 列表。"""
+    if action_overrides is None:
+        names = [Path(t).stem for t in templates]
+        return names, [rule_action_for(n) for n in names]
+    actions = list(action_overrides)
+    names = [
+        ACTIONS[act] if act is not None and act in ACTIONS else Path(t).stem
+        for t, act in zip(templates, actions)
+    ]
+    return names, actions
+
+
+def load_rule_cfg_for_exam(
+    *, strict: bool, loader: Callable[[], FeedbackConfig] = load_feedback_config
+) -> tuple[FeedbackConfig | None, str]:
+    """读取规则配置；``strict=True`` 时配置异常直接抛错，否则降级返回错误信息。"""
+    try:
+        return loader(), ""
+    except ValueError as exc:
+        if strict:
+            raise ValueError(str(exc)) from None
+        return None, str(exc)
+
+
+def collect_exam_template_items(
+    exam_config: ExamScoringConfig,
+) -> tuple[list[tuple[str, Any]], list[tuple[str, Any]]]:
+    """按 ``exam_config.actions`` 与 ``exam_config.templates`` 提取正/侧可用模板列表。"""
+    front_items: list[tuple[str, Any]] = []
+    side_items: list[tuple[str, Any]] = []
+    for act in exam_config.actions:
+        binding = exam_config.templates.get(act)
+        if binding is None:
+            continue
+        front_tpl = usable_template(binding.front_template)
+        side_tpl = usable_template(binding.side_template)
+        if front_tpl is not None:
+            front_items.append((act, front_tpl))
+        if side_tpl is not None:
+            side_items.append((act, side_tpl))
+    return front_items, side_items
 
 
 def exam_scoring_config_from_prefs(store: PreferenceStore | None = None) -> ExamScoringConfig:

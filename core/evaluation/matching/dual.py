@@ -41,7 +41,7 @@ from core.evaluation.templates import COMPARE, Template, load_template, normaliz
 from core.foundation.tasks import Cancelled, from_stopped
 from core.pose.extract import FORMAL, formal_engine, pose_cache
 from core.pose.pair_extract import extract_pose_pair
-from core.pose.features import ProgressCb, extract_features
+from core.pose.features import ProgressCb, extract_features, extract_features_with_mask
 from core.pose.raw_series import extract_pose_raw_series, slice_pose_raw_series
 
 _DEFAULT_EXTRACT_FEATURES = extract_features
@@ -54,10 +54,10 @@ class DualCompareResult:
     video_path: Path
     pose_variant: str
     fps: float
-    front_score: float
-    side_score: float
-    combined_score: float
-    combined_percent: int
+    front_score: float | None
+    side_score: float | None
+    combined_score: float | None
+    combined_percent: int | None
     front_matches: tuple[RepetitionMatch, ...]
     side_matches: tuple[RepetitionMatch, ...]
     front_segment: tuple[int, int] | None = None  # 原视频中的 (start, end)
@@ -69,6 +69,8 @@ class DualCompareResult:
     side_joint_errors: tuple[JointErrorStat, ...] | None = None
     # 同步双流共用一份；单视频先后两段分别识别，按正面、侧面顺序保存。
     shared_action_records: tuple[dict, ...] = ()
+    front_unavailable_reason: str = ""
+    side_unavailable_reason: str = ""
 
 
 @dataclass(frozen=True)
@@ -172,10 +174,21 @@ def _rule_target(
 
 
 def _combine(
-    w_front: float, w_side: float, front_score: float, side_score: float
-) -> tuple[float, int]:
-    combined = float((w_front * float(front_score)) + (w_side * float(side_score)))
-    combined = float(np.clip(combined, 0.0, 1.0))
+    w_front: float,
+    w_side: float,
+    front_score: float | None,
+    side_score: float | None,
+) -> tuple[float | None, int | None]:
+    if front_score is None and side_score is None:
+        return None, None
+    if front_score is None:
+        combined = float(np.clip(float(side_score), 0.0, 1.0))
+    elif side_score is None:
+        combined = float(np.clip(float(front_score), 0.0, 1.0))
+    else:
+        combined = float(
+            np.clip((w_front * float(front_score)) + (w_side * float(side_score)), 0.0, 1.0)
+        )
     return combined, int(np.clip(int(round(combined * 100.0)), 0, 100))
 
 
@@ -198,10 +211,10 @@ def _result(
         video_path=video,
         pose_variant=pair.pose_variant,
         fps=float(fps),
-        front_score=float(f_score),
-        side_score=float(s_score),
-        combined_score=float(combined),
-        combined_percent=int(pct),
+        front_score=None if f_score is None else float(f_score),
+        side_score=None if s_score is None else float(s_score),
+        combined_score=None if combined is None else float(combined),
+        combined_percent=None if pct is None else int(pct),
         front_matches=tuple(f_matches),
         side_matches=tuple(s_matches),
         front_segment=segments[0],
@@ -211,6 +224,42 @@ def _result(
         front_joint_errors=None if f_joints is None else tuple(f_joints),
         side_joint_errors=None if s_joints is None else tuple(s_joints),
         shared_action_records=records,
+        front_unavailable_reason=(
+            "" if f_score is not None else "正面有效姿态覆盖不足，无法计算模板相似度"
+        ),
+        side_unavailable_reason=(
+            "" if s_score is not None else "侧面有效姿态覆盖不足，无法计算模板相似度"
+        ),
+    )
+
+
+def _extract_dual_features(
+    video_path: Path,
+    pair: _Pair,
+    *,
+    compute_view: bool,
+    progress_cb: ProgressCb | None,
+    stop_evt: Event | None,
+) -> tuple[np.ndarray, np.ndarray | None, float, np.ndarray | None]:
+    if extract_features is not _DEFAULT_EXTRACT_FEATURES:
+        seq, fps, view_scores = extract_features(
+            video_path,
+            pose_variant=pair.pose_variant,
+            workers=pair.workers,
+            normalizer=pair.normalizer,
+            compute_view=compute_view,
+            progress_cb=progress_cb,
+            stop_evt=stop_evt,
+        )
+        return seq, None, fps, view_scores
+    return extract_features_with_mask(
+        video_path,
+        pose_variant=pair.pose_variant,
+        workers=pair.workers,
+        normalizer=pair.normalizer,
+        compute_view=compute_view,
+        progress_cb=progress_cb,
+        stop_evt=stop_evt,
     )
 
 
@@ -255,11 +304,9 @@ def compare_dual_templates(
     video_path = Path(video_path)
     rule_action, rule_stance = _rule_target(enable_rules, rule_action, rule_stance, cfg=rule_cfg)
     pair = _load_pair(Path(front_template_path), Path(side_template_path), pose_variant, workers)
-    seq, fps, view_scores = extract_features(
+    seq, seq_mask, fps, view_scores = _extract_dual_features(
         video_path,
-        pose_variant=pair.pose_variant,
-        workers=pair.workers,
-        normalizer=pair.normalizer,
+        pair,
         compute_view=True,
         progress_cb=progress_cb,
         stop_evt=stop_evt,
@@ -304,6 +351,8 @@ def compare_dual_templates(
             baseline=baseline,
             enable_error_analysis=enable_error_analysis,
             is_static=is_static,
+            seq_mask=seq_mask,
+            tpl_valid_mask=template.valid_mask,
         )
 
     front = view(pair.front, front_seg)
@@ -344,6 +393,27 @@ def _warm_dual_streams(
         raise InterruptedError("姿态特征提取已取消") from None
 
 
+def _extract_stream_view(
+    pair: _Pair,
+    template: Template,
+    video: Path,
+    label: str,
+    *,
+    progress_cb: ProgressCb | None,
+    stop_evt: Event,
+) -> tuple[np.ndarray, np.ndarray | None, float]:
+    seq, seq_mask, fps, _views = _extract_dual_features(
+        video,
+        pair,
+        compute_view=False,
+        progress_cb=progress_cb,
+        stop_evt=stop_evt,
+    )
+    raise_if_cancelled(stop_evt)
+    _check_video(template, seq, tpl_label=f"{label} template", video_label=f"{label} video {video}")
+    return seq, seq_mask, fps
+
+
 @pose_cache()
 def compare_dual_streams(
     front_template_path: str | Path,
@@ -380,32 +450,17 @@ def compare_dual_streams(
         progress_cb=progress_cb,
         stop_evt=stop_evt,
     )
-
-    def features(template: Template, video: Path, label: str):
-        seq, fps, _views = extract_features(
-            video,
-            pose_variant=pair.pose_variant,
-            workers=pair.workers,
-            normalizer=pair.normalizer,
-            compute_view=False,
-            progress_cb=progress_cb,
-            stop_evt=stop_evt,
-        )
-        raise_if_cancelled(stop_evt)
-        _check_video(
-            template, seq, tpl_label=f"{label} template", video_label=f"{label} video {video}"
-        )
-        return seq, fps
-
-    seq_f, fps_f = features(pair.front, front_video, "front")
-    seq_s, fps_s = features(pair.side, side_video, "side")
-    raw_f, raw_s = (
-        _lazy_raw(front_video, pair.pose_variant),
-        _lazy_raw(side_video, pair.pose_variant),
+    seq_f, mask_f, fps_f = _extract_stream_view(
+        pair, pair.front, front_video, "front", progress_cb=progress_cb, stop_evt=stop_evt
     )
+    seq_s, mask_s, fps_s = _extract_stream_view(
+        pair, pair.side, side_video, "side", progress_cb=progress_cb, stop_evt=stop_evt
+    )
+    raw_f = _lazy_raw(front_video, pair.pose_variant)
+    raw_s = _lazy_raw(side_video, pair.pose_variant)
 
     raise_if_cancelled(stop_evt)
-    rules = (None, None, ())
+    rules: tuple = (None, None, ())
     if enable_rules:
         rules = _synchronized_rules(
             raw_f,
@@ -416,7 +471,6 @@ def compare_dual_streams(
             stop_evt=stop_evt,
             rule_cfg=rule_cfg,
         )
-
     raise_if_cancelled(stop_evt)
     view_opts = dict(
         baseline=baseline,
@@ -425,11 +479,27 @@ def compare_dual_streams(
         stop_evt=stop_evt,
     )
     front = score_view(
-        seq_f, raw_f, pair.front.features, pair.front.meta, None, fps=fps_f, **view_opts
+        seq_f,
+        raw_f,
+        pair.front.features,
+        pair.front.meta,
+        None,
+        fps=fps_f,
+        seq_mask=mask_f,
+        tpl_valid_mask=pair.front.valid_mask,
+        **view_opts,
     )
     raise_if_cancelled(stop_evt)
     side = score_view(
-        seq_s, raw_s, pair.side.features, pair.side.meta, None, fps=fps_s, **view_opts
+        seq_s,
+        raw_s,
+        pair.side.features,
+        pair.side.meta,
+        None,
+        fps=fps_s,
+        seq_mask=mask_s,
+        tpl_valid_mask=pair.side.valid_mask,
+        **view_opts,
     )
     raise_if_cancelled(stop_evt)
     segments = ((0, int(seq_f.shape[0] - 1)), (0, int(seq_s.shape[0] - 1)))

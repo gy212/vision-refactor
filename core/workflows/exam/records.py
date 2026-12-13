@@ -485,6 +485,39 @@ def write_session_snapshot(run_dir: Path | str, payload: Mapping[str, Any]) -> P
     return session_path
 
 
+def _sync_row_scoring_fields(
+    row: ExamResultRow, updated_scoring: dict[str, Any], reviews_copy: dict[str, Any]
+) -> ExamResultRow:
+    use_id_keys = any(
+        str(act.get("action") or "") in row.action_scores
+        and str(act.get("action_label") or "") not in row.action_scores
+        for act in updated_scoring["actions"]
+    )
+    action_scores: dict[str, float] = {}
+    for act in updated_scoring["actions"]:
+        act_id = str(act.get("action") or "")
+        key = act_id if use_id_keys else str(act.get("action_label") or ACTIONS.get(act_id, act_id))
+        if act.get("final_score") is not None:
+            action_scores[key] = float(act["final_score"])
+
+    raw_c = updated_scoring["combined_score"]
+    raw_p = updated_scoring["combined_percent"]
+    row.reviews = reviews_copy
+    row.exam_scoring = updated_scoring
+    row.scoring_mode = str(updated_scoring["scoring_mode"])
+    row.similarity_score = updated_scoring["similarity_score"]
+    row.rule_score = updated_scoring["rule_score"]
+    row.combined_score = None if raw_c is None else float(raw_c)
+    row.combined_percent = None if raw_p is None else int(raw_p)
+    row.violation_count = int(updated_scoring["violation_count"])
+    row.pass_count = int(updated_scoring["pass_count"])
+    row.unable_count = int(updated_scoring["unable_count"])
+    row.needs_review_count = int(updated_scoring["needs_review_count"])
+    row.total_deduction_points = float(updated_scoring["total_deduction_points"])
+    row.action_scores = action_scores
+    return row
+
+
 def apply_row_review_override(
     row: ExamResultRow,
     action: str,
@@ -558,29 +591,4 @@ def apply_row_review_override(
     ):
         if extra_key in old_scoring and extra_key not in updated_scoring:
             updated_scoring[extra_key] = deepcopy(old_scoring[extra_key])
-
-    use_id_keys = any(
-        str(act.get("action") or "") in row.action_scores
-        and str(act.get("action_label") or "") not in row.action_scores
-        for act in updated_scoring["actions"]
-    )
-    action_scores: dict[str, float] = {}
-    for act in updated_scoring["actions"]:
-        act_id = str(act.get("action") or "")
-        key = act_id if use_id_keys else str(act.get("action_label") or ACTIONS.get(act_id, act_id))
-        action_scores[key] = float(act["final_score"])
-
-    row.reviews = reviews_copy
-    row.exam_scoring = updated_scoring
-    row.scoring_mode = str(updated_scoring["scoring_mode"])
-    row.similarity_score = updated_scoring["similarity_score"]
-    row.rule_score = updated_scoring["rule_score"]
-    row.combined_score = float(updated_scoring["combined_score"])
-    row.combined_percent = int(updated_scoring["combined_percent"])
-    row.violation_count = int(updated_scoring["violation_count"])
-    row.pass_count = int(updated_scoring["pass_count"])
-    row.unable_count = int(updated_scoring["unable_count"])
-    row.needs_review_count = int(updated_scoring["needs_review_count"])
-    row.total_deduction_points = float(updated_scoring["total_deduction_points"])
-    row.action_scores = action_scores
-    return row
+    return _sync_row_scoring_fields(row, updated_scoring, reviews_copy)

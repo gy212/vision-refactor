@@ -166,25 +166,31 @@ def compute_multi_action_subwindows(
         n_frames, own_fps = own_shape
         partner_fps = partner_shape[1] if partner_shape is not None else None
         anchors: list[tuple[int, int] | None] = []
+
+        def _anchor_usable(match: Any) -> bool:
+            if match is None or not getattr(match, "available", True):
+                return False
+            return (not hasattr(match, "score")) or (match.score is not None)
+
         for act in actions:
-            if act in primary:
-                m = primary[act]
+            p_m = primary.get(act)
+            q_m = partner.get(act)
+            if _anchor_usable(p_m):
                 anchors.append(
                     _project_span(
-                        int(m.start_frame),
-                        int(m.end_frame),
+                        int(p_m.start_frame),
+                        int(p_m.end_frame),
                         src_fps=None,
                         dst_fps=own_fps,
                         max_frame=n_frames - 1,
                     )
                 )
-            elif act in partner:
-                m = partner[act]
-                src_fps = float(getattr(m, "fps", None) or partner_fps or own_fps)
+            elif _anchor_usable(q_m):
+                src_fps = float(getattr(q_m, "fps", None) or partner_fps or own_fps)
                 anchors.append(
                     _project_span(
-                        int(m.start_frame),
-                        int(m.end_frame),
+                        int(q_m.start_frame),
+                        int(q_m.end_frame),
                         src_fps=src_fps,
                         dst_fps=own_fps,
                         max_frame=n_frames - 1,

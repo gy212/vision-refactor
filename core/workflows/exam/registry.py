@@ -21,9 +21,9 @@ def _action_scores_from_update(
     update: Any, scoring_dict: Mapping[str, Any] | None
 ) -> dict[str, float]:
     action_scores = {
-        str(d.get("name")): float(d.get("score") or 0.0)
+        str(d.get("name")): float(d["score"])
         for d in getattr(update, "action_scores", ()) or ()
-        if d.get("name")
+        if d.get("name") and d.get("score") is not None
     }
     if not action_scores and scoring_dict is not None:
         for act in scoring_dict.get("actions") or ():
@@ -54,11 +54,20 @@ def apply_segment_update(scorebook: ExamScorebook, update: Any) -> ExamResultRow
         raw_scoring = getattr(update, "exam_scoring", None)
         if isinstance(raw_scoring, Mapping):
             scoring_dict = deepcopy(dict(raw_scoring))
-            combined_score = float(scoring_dict.get("combined_score") or 0.0)
+            raw_c_score = scoring_dict.get("combined_score")
+            combined_score = None if raw_c_score is None else float(raw_c_score)
             raw_pct = scoring_dict.get("combined_percent")
-            combined_percent = (
-                int(raw_pct) if raw_pct is not None else int(round(combined_score * 100.0))
-            )
+            if raw_pct is not None:
+                combined_percent: int | None = int(raw_pct)
+            elif combined_score is not None:
+                combined_percent = int(round(combined_score * 100.0))
+            else:
+                combined_percent = None
+            extra_warnings = list(row.warnings)
+            for warn_key in ("similarity_unavailable_reason", "similarity_note"):
+                msg = str(scoring_dict.get(warn_key) or "").strip()
+                if msg and msg not in extra_warnings:
+                    extra_warnings.append(msg)
             scorebook.update_row(
                 row,
                 status="completed",
@@ -84,20 +93,22 @@ def apply_segment_update(scorebook: ExamScorebook, update: Any) -> ExamResultRow
                 needs_review_count=int(scoring_dict.get("needs_review_count") or 0),
                 total_deduction_points=float(scoring_dict.get("total_deduction_points") or 0.0),
                 exam_scoring=scoring_dict,
+                warnings=extra_warnings,
                 front_video_path=front_vp,
                 side_video_path=side_vp,
                 error_code=None,
                 error_message=None,
             )
         else:
-            combined_pct = int(update.combined_percent or 0)
+            raw_pct = getattr(update, "combined_percent", None)
+            combined_pct = None if raw_pct is None else int(raw_pct)
             scorebook.update_row(
                 row,
                 status="completed",
                 front_score=front_score,
                 side_score=side_score,
                 combined_percent=combined_pct,
-                combined_score=float(combined_pct) / 100.0,
+                combined_score=None if combined_pct is None else float(combined_pct) / 100.0,
                 action_scores=_action_scores_from_update(update, None),
                 front_video_path=front_vp,
                 side_video_path=side_vp,

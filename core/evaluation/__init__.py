@@ -18,7 +18,13 @@ from core.evaluation.matching.body_core import (
     MultiPersonReviewRequiredError,
     match_body_core_template,
 )
-from core.evaluation.matching.dtw import subsequence_dtw, subsequence_dtw_with_path
+from core.evaluation.matching.dtw import (
+    MIN_MATCH_VALID_RATIO,
+    MIN_VALID_JOINT_RATIO,
+    subsequence_dtw,
+    subsequence_dtw_masked,
+    subsequence_dtw_with_path,
+)
 from core.evaluation.matching.dual import (
     DualCompareResult,
     compare_dual_streams,
@@ -34,6 +40,7 @@ from core.evaluation.matching.engine import (
     match_video,
     match_video_windows,
     template_features,
+    template_features_with_mask,
 )
 from core.evaluation.matching.online import (
     ActionTemplate,
@@ -213,6 +220,8 @@ __all__ = [
     "IndicatorResult",
     "JointErrorStat",
     "LEGACY_DEFAULT_FEATURE_LAYOUT",
+    "MIN_MATCH_VALID_RATIO",
+    "MIN_VALID_JOINT_RATIO",
     "MatchResult",
     "MatcherConfig",
     "MultiPersonReviewRequiredError",
@@ -333,8 +342,10 @@ __all__ = [
     "split_front_side_segments",
     "split_view_suffix",
     "subsequence_dtw",
+    "subsequence_dtw_masked",
     "subsequence_dtw_with_path",
     "template_features",
+    "template_features_with_mask",
     "threshold_groups",
     "threshold_spec",
     "usable_template",

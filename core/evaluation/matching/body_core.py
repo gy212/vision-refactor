@@ -5,6 +5,7 @@
 - baseline 取自布局注册表（``BODY_CORE_V1.default_baseline``，1.2826，S3 #10 标定），但跨视频判据未通过：
   结果标 ``calibration_status=unvalidated``，只供预览 / 内部标定参考，不得进入用户报告或正式评分。
 """
+
 from __future__ import annotations
 
 from dataclasses import dataclass
@@ -120,8 +121,9 @@ def _check_template(template_path: Path, meta: dict, reject_multi_person: bool) 
     return tpl_layout
 
 
-def _video_features(video_path: Path, eff_backend: str, pv: str, yolo_model, valid_conf_thr,
-                    precomputed_features) -> tuple[np.ndarray, float, dict]:
+def _video_features(
+    video_path: Path, eff_backend: str, pv: str, yolo_model, valid_conf_thr, precomputed_features
+) -> tuple[np.ndarray, float, dict]:
     if precomputed_features is None:
         return extract_body_core_features(
             video_path,
@@ -141,7 +143,9 @@ def _video_features(video_path: Path, eff_backend: str, pv: str, yolo_model, val
     return seq, fps, backend_meta
 
 
-def _person_gate(meta: dict, backend_meta: dict, video_path: Path, reject_multi_person: bool) -> _PersonGate:
+def _person_gate(
+    meta: dict, backend_meta: dict, video_path: Path, reject_multi_person: bool
+) -> _PersonGate:
     """多人闸门（Issue #9）：YOLO 模板 meta 与目标视频 meta 都参与判定；MediaPipe 路径无该字段，默认单人。"""
     template_review = bool(meta.get("review_required", False))
     video_review = bool(backend_meta.get("review_required", False))
@@ -149,11 +153,15 @@ def _person_gate(meta: dict, backend_meta: dict, video_path: Path, reject_multi_
     video_frames = int(backend_meta.get("multi_person_frames", 0))
     gate = _PersonGate(
         review_required=bool(template_review or video_review),
-        multi_person_detected=bool(bool(meta.get("multi_person_detected", False))
-                                   or bool(backend_meta.get("multi_person_detected", False))),
+        multi_person_detected=bool(
+            bool(meta.get("multi_person_detected", False))
+            or bool(backend_meta.get("multi_person_detected", False))
+        ),
         max_persons=max(int(meta.get("max_persons", 0)), video_max_persons),
         multi_person_frames=int(int(meta.get("multi_person_frames", 0)) + video_frames),
-        gate_source="+".join(s for s, on in (("template", template_review), ("video", video_review)) if on),
+        gate_source="+".join(
+            s for s, on in (("template", template_review), ("video", video_review)) if on
+        ),
     )
     if gate.review_required and reject_multi_person:
         raise MultiPersonReviewRequiredError(
@@ -190,18 +198,29 @@ def match_body_core_template(
     tpl_layout = _check_template(template_path, meta, reject_multi_person)
     eff_backend = str(backend or meta.get("backend") or BACKEND_MEDIAPIPE).lower()
     pv = pose_variant or meta.get("pose_variant", "full")
-    seq, fps, backend_meta = _video_features(video_path, eff_backend, pv, yolo_model, valid_conf_thr,
-                                             precomputed_features)
+    seq, fps, backend_meta = _video_features(
+        video_path, eff_backend, pv, yolo_model, valid_conf_thr, precomputed_features
+    )
     gate = _person_gate(meta, backend_meta, video_path, reject_multi_person)
     # 不同 layout / shape 不允许静默比对。
-    assert_feature_layout_match(template.features, seq, left_label=f"template {template_path}",
-                                right_label=f"video {video_path}", left_layout=tpl_layout,
-                                right_layout=BODY_CORE_V1.name)
+    assert_feature_layout_match(
+        template.features,
+        seq,
+        left_label=f"template {template_path}",
+        right_label=f"video {video_path}",
+        left_layout=tpl_layout,
+        right_layout=BODY_CORE_V1.name,
+    )
     if seq.shape[0] == 0:
         raise RuntimeError(f"视频未产出任何 body_core_v1 帧：{video_path}")
     baseline = float(meta.get("baseline", BODY_CORE_V1_CALIBRATED_BASELINE))
-    (m,) = match_templates(seq, [template], layout=BODY_CORE_V1.name, baseline=baseline,
-                           video_label=f"video {video_path}")
+    (m,) = match_templates(
+        seq,
+        [template],
+        layout=BODY_CORE_V1.name,
+        baseline=baseline,
+        video_label=f"video {video_path}",
+    )
     return BodyCoreMatchResult(
         template_path=template_path,
         video_path=video_path,
@@ -210,10 +229,10 @@ def match_body_core_template(
         fps=float(fps),
         start_frame=int(m.start_frame),
         end_frame=int(m.end_frame),
-        cost=float(m.cost),
-        avg_cost=float(m.avg_cost),
+        cost=float("inf") if m.cost is None else float(m.cost),
+        avg_cost=float("inf") if m.avg_cost is None else float(m.avg_cost),
         # 降级模式（reject_multi_person=False）：多人时仍算 cost/avg_cost 供调试，但不产出分数。
-        score=None if gate.review_required else m.score,
+        score=None if (gate.review_required or not m.available) else m.score,
         baseline=float(baseline),
         # S3（#10）已落参数，但结论为仅预览 / 内部标定参考，不授权评分。
         calibration_status=CALIBRATION_STATUS_UNVALIDATED,

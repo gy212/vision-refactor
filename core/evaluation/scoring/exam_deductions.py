@@ -378,6 +378,35 @@ def _lookup_review(
     return existing
 
 
+def _resolve_action_final_score(
+    action: str,
+    *,
+    scoring_mode: ExamScoringMode,
+    sim_score: float | None,
+    rule_score: float | None,
+    norm_sim_w: float,
+    norm_rule_w: float,
+    sim_unavailable: bool,
+) -> float | None:
+    if scoring_mode == "rules_only":
+        assert rule_score is not None
+        return float(rule_score)
+    if scoring_mode == "template_only":
+        if sim_score is None:
+            if not sim_unavailable:
+                raise ValueError(f"动作 {action} 在 template_only 模式下缺少 similarity_score")
+            return None
+        return float(sim_score)
+    if norm_sim_w > 0.0 and sim_score is None:
+        if not sim_unavailable:
+            raise ValueError(f"动作 {action} 在 hybrid 模式下缺少 similarity_score")
+        # 模板相似度不可用时不抛错、不给伪相似度分，暂按规则分给出暂定成绩并标注待复核。
+        return None if rule_score is None else float(rule_score)
+    sim_val = 0.0 if sim_score is None else float(sim_score)
+    rule_val = 0.0 if rule_score is None else float(rule_score)
+    return float(norm_sim_w * sim_val + norm_rule_w * rule_val)
+
+
 def _recalculate_action(
     act_res: Mapping[str, Any],
     *,
@@ -416,25 +445,21 @@ def _recalculate_action(
     needs_review_count = sum(1 for c in recalc_checks if c["needs_review"])
     deduction_total = float(sum(float(c["applied_deduction"]) for c in recalc_checks))
 
-    if recalc_checks or scoring_mode != "template_only":
-        rule_score: float | None = max(0.0, 100.0 - deduction_total) / 100.0
-    else:
-        rule_score = None
-
-    if scoring_mode == "rules_only":
-        assert rule_score is not None
-        final_score = float(rule_score)
-    elif scoring_mode == "template_only":
-        if sim_score is None:
-            raise ValueError(f"动作 {action} 在 template_only 模式下缺少 similarity_score")
-        final_score = float(sim_score)
-    else:
-        if norm_sim_w > 0.0 and sim_score is None:
-            raise ValueError(f"动作 {action} 在 hybrid 模式下缺少 similarity_score")
-        sim_val = 0.0 if sim_score is None else float(sim_score)
-        rule_val = 0.0 if rule_score is None else float(rule_score)
-        final_score = float(norm_sim_w * sim_val + norm_rule_w * rule_val)
-
+    rule_score: float | None = (
+        max(0.0, 100.0 - deduction_total) / 100.0
+        if (recalc_checks or scoring_mode != "template_only")
+        else None
+    )
+    sim_unavailable = bool(act_res.get("similarity_unavailable"))
+    final_score = _resolve_action_final_score(
+        action,
+        scoring_mode=scoring_mode,
+        sim_score=sim_score,
+        rule_score=rule_score,
+        norm_sim_w=norm_sim_w,
+        norm_rule_w=norm_rule_w,
+        sim_unavailable=sim_unavailable,
+    )
     out: dict[str, Any] = {
         "action": action,
         "action_label": action_label,
@@ -449,6 +474,13 @@ def _recalculate_action(
         "needs_review_count": needs_review_count,
         "checks": recalc_checks,
     }
+    if sim_unavailable and sim_score is None:
+        out["similarity_unavailable"] = True
+        out["similarity_unavailable_reason"] = (
+            str(act_res.get("similarity_unavailable_reason") or "").strip()
+            or "有效姿态覆盖不足，无法计算模板相似度"
+        )
+        out["template_needs_review"] = True
     for opt_key in (
         "timing_diagnostics",
         "shared_action_record",
@@ -458,6 +490,7 @@ def _recalculate_action(
         "side_segment",
         "repetitions",
         "repetition_note",
+        "similarity_note",
         "rule_error",
     ):
         if opt_key in act_res:
@@ -504,13 +537,29 @@ def recalculate_exam_scores(
         for act_res in action_results
     ]
     if recalc_actions:
-        combined_score = float(sum(a["final_score"] for a in recalc_actions) / len(recalc_actions))
+        final_vals = [
+            float(a["final_score"]) for a in recalc_actions if a["final_score"] is not None
+        ]
+        if final_vals:
+            combined_score: float | None = float(sum(final_vals) / len(final_vals))
+            combined_percent: int | None = max(0, min(100, int(round(combined_score * 100.0))))
+        else:
+            combined_score = None
+            combined_percent = None
     else:
         combined_score = 0.0
-    combined_percent = max(0, min(100, int(round(combined_score * 100.0))))
+        combined_percent = 0
     sim_vals = [a["similarity_score"] for a in recalc_actions if a["similarity_score"] is not None]
     rule_vals = [a["rule_score"] for a in recalc_actions if a["rule_score"] is not None]
-    return {
+    sim_unavail_actions = [a for a in recalc_actions if a.get("similarity_unavailable")]
+    sim_notes = list(
+        dict.fromkeys(
+            str(a.get("similarity_note") or "").strip()
+            for a in recalc_actions
+            if str(a.get("similarity_note") or "").strip()
+        )
+    )
+    payload: dict[str, Any] = {
         "scoring_mode": scoring_mode,
         "stance": resolved_stance,
         "similarity_weight": float(similarity_weight),
@@ -530,3 +579,19 @@ def recalculate_exam_scores(
         "total_deduction_points": float(sum(a["total_deduction_points"] for a in recalc_actions)),
         "actions": recalc_actions,
     }
+    if sim_unavail_actions:
+        reasons = list(
+            dict.fromkeys(
+                str(a.get("similarity_unavailable_reason") or "").strip()
+                for a in sim_unavail_actions
+                if str(a.get("similarity_unavailable_reason") or "").strip()
+            )
+        )
+        payload["similarity_unavailable"] = True
+        payload["similarity_unavailable_reason"] = (
+            "；".join(reasons) if reasons else "有效姿态覆盖不足，无法计算模板相似度"
+        )
+        payload["template_needs_review"] = True
+    if sim_notes:
+        payload["similarity_note"] = "；".join(sim_notes)
+    return payload

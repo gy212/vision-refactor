@@ -102,28 +102,44 @@ def _mk_headline(title: str, subtitle: str, tone: str, level: str, reason: str) 
 
 def _exam_headline(summary: ExamScoreSummary, total_checks: int) -> HeadlineSummary:
     score = summary.combined_percent
+    score_txt = "暂无法评定" if score is None else f"{score} 分"
     mode_lbl = summary.scoring_mode_label
     ded_text = _points_text(summary.total_deduction_points)
+    unavail_suffix = (
+        f" 模板相似度不可用（{summary.similarity_unavailable_reason or '有效姿态覆盖不足'}），"
+        "当前综合分为规则暂定分，请考官复核。"
+        if summary.similarity_unavailable and summary.scoring_mode == "hybrid"
+        else ""
+    )
+    if summary.similarity_unavailable and summary.scoring_mode == "template_only" and score is None:
+        return _mk_headline(
+            "有效姿态不足，暂无法计算模板相似度（请复核或重录）",
+            summary.similarity_unavailable_reason
+            or "双视角均缺少足够的有效姿态观测，未产出模板相似度分。",
+            "unable",
+            "warning",
+            "模板相似度有效姿态覆盖不足",
+        )
     if total_checks == 0:
         if summary.scoring_mode == "template_only":
             return _mk_headline(
-                f"纯模板相似度评定完成（综合得分 {score} 分）",
+                f"纯模板相似度评定完成（综合得分 {score_txt}）",
                 "本次采用纯模板相似度计分模式，未启用规则扣分检查。",
                 "info",
                 "info",
                 "纯模板计分模式无规则检查项",
             )
         return _mk_headline(
-            f"考试评定完成（综合得分 {score} 分）",
-            "本次未记录可展示的规则检查项，请结合模板相似度或原始录像核对。",
+            f"考试评定完成（综合得分 {score_txt}）",
+            f"本次未记录可展示的规则检查项，请结合模板相似度或原始录像核对。{unavail_suffix}",
             "info",
             "info",
             "考试结果中无规则检查项",
         )
     if summary.violation_count == 0 and summary.pass_count == 0 and summary.unable_count > 0:
         return _mk_headline(
-            f"全部规则项暂无法自动判定，请考官复核（综合得分 {score} 分）",
-            f"共 {summary.unable_count} 项检查因关键点或阶段不足暂无法判定（当前规则扣 0 分），请依据下方现场证据帧人工复核。",
+            f"全部规则项暂无法自动判定，请考官复核（综合得分 {score_txt}）",
+            f"共 {summary.unable_count} 项检查因关键点或阶段不足暂无法判定（当前规则扣 0 分），请依据下方现场证据帧人工复核。{unavail_suffix}",
             "unable",
             "warning",
             "所有规则检查项均为暂无法判断",
@@ -131,7 +147,7 @@ def _exam_headline(summary: ExamScoreSummary, total_checks: int) -> HeadlineSumm
     if summary.violation_count > 0 and summary.needs_review_count > 0:
         return _mk_headline(
             f"发现 {summary.violation_count} 项违规扣分，另有 {summary.needs_review_count} 项待考官复核",
-            f"综合得分 {score} 分（{mode_lbl}），规则共扣 {ded_text} 分，通过 {summary.pass_count} 项。",
+            f"综合得分 {score_txt}（{mode_lbl}），规则共扣 {ded_text} 分，通过 {summary.pass_count} 项。{unavail_suffix}",
             "warning",
             "warning",
             f"违规 {summary.violation_count} 项、待复核 {summary.needs_review_count} 项",
@@ -139,7 +155,7 @@ def _exam_headline(summary: ExamScoreSummary, total_checks: int) -> HeadlineSumm
     if summary.violation_count > 0:
         return _mk_headline(
             f"发现 {summary.violation_count} 项违规扣分（共扣 {ded_text} 分）",
-            f"综合得分 {score} 分（{mode_lbl}），通过 {summary.pass_count} 项；请结合正侧证据帧核对扣分依据。",
+            f"综合得分 {score_txt}（{mode_lbl}），通过 {summary.pass_count} 项；请结合正侧证据帧核对扣分依据。{unavail_suffix}",
             "warning",
             "warning",
             f"违规 {summary.violation_count} 项",
@@ -147,13 +163,21 @@ def _exam_headline(summary: ExamScoreSummary, total_checks: int) -> HeadlineSumm
     if summary.needs_review_count > 0:
         return _mk_headline(
             f"已判项目全部通过，另有 {summary.needs_review_count} 项待考官复核",
-            f"综合得分 {score} 分（{mode_lbl}），通过 {summary.pass_count} 项，规则扣分 0 分。",
+            f"综合得分 {score_txt}（{mode_lbl}），通过 {summary.pass_count} 项，规则扣分 0 分。{unavail_suffix}",
             "notice",
             "warning",
             f"无违规但有 {summary.needs_review_count} 项待复核",
         )
+    if summary.similarity_unavailable:
+        return _mk_headline(
+            f"规则检查全部通过，但模板相似度不可用（暂定得分 {score_txt}）",
+            f"通过 {summary.pass_count} 项，规则扣分 0 分。{unavail_suffix.strip()}",
+            "notice",
+            "warning",
+            "模板相似度不可用，暂按规则分评定",
+        )
     return _mk_headline(
-        f"规则检查全部通过（综合得分 {score} 分）",
+        f"规则检查全部通过（综合得分 {score_txt}）",
         f"按{mode_lbl}评定，通过 {summary.pass_count} 项，规则扣分 0 分。",
         "success",
         "success",
@@ -272,7 +296,8 @@ def _build_action_section(
     sim_pct = _percent_from_unit(item.get("similarity_score"))
     rule_pct = _percent_from_unit(item.get("rule_score"))
     final_pct = _percent_from_unit(item.get("final_score"))
-    if final_pct is None:
+    sim_unavail = bool(item.get("similarity_unavailable"))
+    if final_pct is None and not sim_unavail:
         final_pct = rule_pct if rule_pct is not None else (sim_pct or 0.0)
 
     section = ActionReportSection(
@@ -297,6 +322,9 @@ def _build_action_section(
         checks=tuple(checks),
         timing_diagnostics=_resolve_timing_lines(item, shared_record),
         shared_action_record=shared_record,
+        similarity_unavailable=sim_unavail,
+        similarity_unavailable_reason=str(item.get("similarity_unavailable_reason") or "").strip(),
+        similarity_note=str(item.get("similarity_note") or "").strip(),
     )
     timeline = build_phase_timeline(
         action or "stance",
@@ -337,12 +365,16 @@ def _build_exam_summary(
     scoring_mode = str(exam_scoring.get("scoring_mode") or "hybrid")
     scoring_mode_label = SCORING_MODE_LABELS.get(scoring_mode, scoring_mode)
 
+    sim_unavail = bool(exam_scoring.get("similarity_unavailable"))
     combined_raw = finite_float(exam_scoring.get("combined_percent"), allow_str=True)
     if combined_raw is not None:
-        combined_percent = int(round(combined_raw))
+        combined_percent: int | None = int(round(combined_raw))
     else:
         combined_score = finite_float(exam_scoring.get("combined_score"), allow_str=True)
-        combined_percent = int(round(combined_score * 100.0)) if combined_score is not None else 0
+        if combined_score is not None:
+            combined_percent = int(round(combined_score * 100.0))
+        else:
+            combined_percent = None if sim_unavail else 0
     sim_weight, rule_weight = _resolve_exam_weights(exam_scoring, scoring_mode)
 
     return ExamScoreSummary(
@@ -370,6 +402,11 @@ def _build_exam_summary(
         ),
         similarity_weight=sim_weight,
         rule_weight=rule_weight,
+        similarity_unavailable=sim_unavail,
+        similarity_unavailable_reason=str(
+            exam_scoring.get("similarity_unavailable_reason") or ""
+        ).strip(),
+        similarity_note=str(exam_scoring.get("similarity_note") or "").strip(),
     )
 
 

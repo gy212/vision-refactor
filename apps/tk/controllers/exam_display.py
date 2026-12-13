@@ -175,14 +175,20 @@ def format_score_table_row(row_like: Any) -> tuple[str, ...]:
     total_deduction = _pick_metric(row_like, exam_scoring, "total_deduction_points")
     combined_percent = _pick_metric(row_like, exam_scoring, "combined_percent")
 
-    sim_text = _format_subscore_text(
-        sim_score,
-        unit_suffix="%",
-        exempt_mode="rules_only",
-        exempt_label="免模板",
-        scoring_mode=scoring_mode,
-        status=status,
+    sim_unavailable = bool(
+        isinstance(exam_scoring, Mapping) and exam_scoring.get("similarity_unavailable")
     )
+    if sim_score is None and sim_unavailable:
+        sim_text = "不可用"
+    else:
+        sim_text = _format_subscore_text(
+            sim_score,
+            unit_suffix="%",
+            exempt_mode="rules_only",
+            exempt_label="免模板",
+            scoring_mode=scoring_mode,
+            status=status,
+        )
     rule_text = _format_subscore_text(
         rule_score,
         unit_suffix="分",

@@ -22,8 +22,12 @@ from core.evaluation.scoring.exam_config import (
     ExamScoringConfig,
     check_pair,
     check_template,
+    collect_exam_template_items,
     exam_rule_snapshot_payload,
+    load_rule_cfg_for_exam,
     resolve_exam_rule_config,
+    resolve_pool_actions,
+    rule_action_for,
     usable_pools,
     usable_template,
     validate_exam_scoring_config,
@@ -37,15 +41,12 @@ from core.evaluation.scoring.exam_targets import (
     build_action_score_rows,
     build_pool_details,
     call_compare,
-    collect_exam_template_items,
     evaluate_exam_actions,
-    load_rule_cfg_for_exam,
     rep_windows,
-    resolve_pool_actions,
-    rule_action_for,
     rule_reports,
     stepwise_detail,
     stepwise_pool_matches,
+    whole_clip_detail,
 )
 from core.evaluation.scoring.exam_windows import (
     apply_subwindows_to_details,
@@ -228,9 +229,16 @@ def score_pool(
         set(timed),
         compare_windows,
     )
-    pool_mean = float(np.mean([d["score"] for d in details])) if details else None
+    valid_scores = [float(d["score"]) for d in details if d.get("score") is not None]
+    pool_mean = float(np.mean(valid_scores)) if valid_scores else None
     targets = [
-        rule_target(series, d, action, view, is_multi_action=is_multi_action)
+        rule_target(
+            series,
+            d if d.get("score") is not None else whole_clip_detail(series, action),
+            action,
+            view,
+            is_multi_action=is_multi_action and d.get("score") is not None,
+        )
         for d, action in zip(details, rule_actions)
         if action
     ]
@@ -425,6 +433,12 @@ def _run_exam_config_pools(
     return f_details, f_score, s_details, s_score, front_raw, side_raw
 
 
+def _first_valid_segment(details: list[dict]) -> tuple[int, int] | None:
+    if details and details[0].get("score") is not None:
+        return int(details[0]["start"]), int(details[0]["end"])
+    return None
+
+
 def score_exam(
     front_video: Path,
     side_video: Path,
@@ -480,15 +494,15 @@ def score_exam(
     rule_snapshot = exam_rule_snapshot_payload(exam_config, rule_cfg)
     if rule_snapshot is not None:
         exam_scoring["rule_config"] = rule_snapshot
+    combined_raw = exam_scoring["combined_score"]
+    combined_pct_raw = exam_scoring["combined_percent"]
     return ExamPoolResult(
         front_score,
         side_score,
-        float(exam_scoring["combined_score"]),
-        int(exam_scoring["combined_percent"]),
-        front_segment=(front_details[0]["start"], front_details[0]["end"])
-        if front_details
-        else None,
-        side_segment=(side_details[0]["start"], side_details[0]["end"]) if side_details else None,
+        None if combined_raw is None else float(combined_raw),
+        None if combined_pct_raw is None else int(combined_pct_raw),
+        front_segment=_first_valid_segment(front_details),
+        side_segment=_first_valid_segment(side_details),
         action_scores=tuple(build_action_score_rows(exam_scoring, front_by, side_by)),
         rule_checks=tuple(all_reports),
         rule_error=rule_error,
@@ -552,18 +566,23 @@ def score_exam_pools(
         )
     reports = rule_reports(front_targets, side_targets, rule_cfg) if rule_cfg is not None else []
     action_scores = front_details + side_details
-    all_scores = [d["score"] for d in action_scores]
-    combined = float(np.mean(all_scores)) if all_scores else 0.0
-    pct = int(np.clip(int(round(combined * 100.0)), 0, 100))
+    all_scores = [float(d["score"]) for d in action_scores if d.get("score") is not None]
+    if all_scores:
+        combined: float | None = float(np.mean(all_scores))
+        pct: int | None = int(np.clip(int(round(combined * 100.0)), 0, 100))
+    elif action_scores:
+        combined = None
+        pct = None
+    else:
+        combined = 0.0
+        pct = 0
     return ExamPoolResult(
         front_score,
         side_score,
         combined,
         pct,
-        front_segment=(front_details[0]["start"], front_details[0]["end"])
-        if front_details
-        else None,
-        side_segment=(side_details[0]["start"], side_details[0]["end"]) if side_details else None,
+        front_segment=_first_valid_segment(front_details),
+        side_segment=_first_valid_segment(side_details),
         action_scores=tuple(action_scores),
         rule_checks=tuple(reports),
         rule_error=rule_error,

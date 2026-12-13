@@ -32,6 +32,7 @@ from core.pose.pair_extract import (
     can_parallel_pose_pair,
     extract_pose_pair,
 )
+from core.pose.features import extract_features, extract_features_with_mask
 from core.pose.landmarks import (
     L_ANKLE,
     L_EAR,
@@ -60,6 +61,7 @@ from core.pose.landmarks import (
     R_WRIST,
     as_landmark_objects,
     landmarks_to_array,
+    swap_raw_landmarks_lr,
 )
 from core.pose.layouts import (
     BODY_CORE_V1,
@@ -84,12 +86,15 @@ from core.pose.models import (
 from core.pose.normalize import (
     AXIS_ORIENTATION_KEY,
     AXIS_ORIENTATION_UPRIGHT,
+    mirror_joint_valid_mask,
     mirror_pose_features,
     normalize_pose_body_core_v1,
     normalize_pose_xy,
     normalize_pose_xy_v1,
     normalize_pose_xy_v3,
     normalize_pose_xy_v3_batch,
+    normalize_pose_xy_v3_batch_with_mask,
+    normalize_pose_xy_v3_with_mask,
     orient_pose_features_upright,
 )
 from core.pose.parallel import InferResult, ParallelPoseEngine, default_pipeline_factory
@@ -197,6 +202,8 @@ __all__ = [
     "draw_status_lines",
     "draw_text",
     "draw_tk_hud",
+    "extract_features",
+    "extract_features_with_mask",
     "extract_pose_pair",
     "extract_pose_raw",
     "extract_pose_raw_series",
@@ -206,6 +213,7 @@ __all__ = [
     "formal_sequence",
     "get_layout",
     "landmarks_to_array",
+    "mirror_joint_valid_mask",
     "mirror_pose_features",
     "missing_model_message",
     "model_available",
@@ -214,6 +222,8 @@ __all__ = [
     "normalize_pose_xy_v1",
     "normalize_pose_xy_v3",
     "normalize_pose_xy_v3_batch",
+    "normalize_pose_xy_v3_batch_with_mask",
+    "normalize_pose_xy_v3_with_mask",
     "orient_pose_features_upright",
     "pose_cache",
     "pose_model_path",
@@ -223,4 +233,5 @@ __all__ = [
     "render_pose",
     "resolve_layout_by_shape",
     "slice_pose_raw_series",
+    "swap_raw_landmarks_lr",
 ]

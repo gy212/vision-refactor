@@ -9,13 +9,13 @@ from threading import Event
 
 import numpy as np
 
-from core.evaluation.matching.dtw import subsequence_dtw, subsequence_dtw_with_path
-from core.evaluation.matching.engine import raise_if_cancelled
-from core.evaluation.scoring.cost import POSE33_BASELINE, avg_cost_of, score_from_avg_cost
-from core.evaluation.segmentation import active_window, select_representative_cycle
+from core.evaluation.matching.dtw import subsequence_dtw_with_path
+from core.evaluation.matching.engine import match_query, raise_if_cancelled
+from core.evaluation.scoring.cost import POSE33_BASELINE, score_from_avg_cost
+from core.evaluation.segmentation import active_window, select_representative_cycle_range
 from core.foundation.signal import trimmed_mean
 from core.pose.layouts import POSE33_V3, FeatureLayoutSpec
-from core.pose.normalize import mirror_pose_features
+from core.pose.normalize import mirror_joint_valid_mask, mirror_pose_features
 from core.pose.validity import DEFAULT_VALID_CONF_THR, derive_valid_mask
 
 RawSlice = Callable[[int | None, int | None], tuple[np.ndarray, dict]]
@@ -48,15 +48,26 @@ def valid_mask_from_raw(landmarks: np.ndarray, meta: dict) -> np.ndarray:
 
 
 def _best_of_mirror(
-    q: np.ndarray, q_m: np.ndarray, sub: np.ndarray, q_len: int, stop_evt: Event | None
-) -> tuple[float, int, int]:
-    cost1, s1, e1 = subsequence_dtw(q, sub, stop_evt=stop_evt)
-    cost2, s2, e2 = subsequence_dtw(q_m, sub, stop_evt=stop_evt)
-    avg1 = float(avg_cost_of(cost1, q_len))
-    avg2 = float(avg_cost_of(cost2, q_len))
-    if avg2 < avg1:
-        return avg2, int(s2), int(e2)
-    return avg1, int(s1), int(e1)
+    q: np.ndarray,
+    q_m: np.ndarray,
+    sub: np.ndarray,
+    stop_evt: Event | None,
+    *,
+    q_mask: np.ndarray | None = None,
+    q_m_mask: np.ndarray | None = None,
+    sub_mask: np.ndarray | None = None,
+) -> tuple[float, int, int] | None:
+    m1 = match_query(q, sub, query_mask=q_mask, seq_mask=sub_mask, stop_evt=stop_evt)
+    m2 = match_query(q_m, sub, query_mask=q_m_mask, seq_mask=sub_mask, stop_evt=stop_evt)
+    if m1.available and m2.available:
+        if m2.avg_cost < m1.avg_cost:
+            return float(m2.avg_cost), int(m2.start_frame), int(m2.end_frame)
+        return float(m1.avg_cost), int(m1.start_frame), int(m1.end_frame)
+    if m1.available:
+        return float(m1.avg_cost), int(m1.start_frame), int(m1.end_frame)
+    if m2.available:
+        return float(m2.avg_cost), int(m2.start_frame), int(m2.end_frame)
+    return None
 
 
 def _exclude(remaining: list[tuple[int, int]], exc_s: int, exc_e: int) -> list[tuple[int, int]]:
@@ -80,6 +91,8 @@ def multi_subsequence_matches(
     max_matches: int = 30,
     exclusion: int = 5,
     offset: int = 0,
+    query_mask: np.ndarray | None = None,
+    seq_mask: np.ndarray | None = None,
     stop_evt: Event | None = None,
 ) -> list[RepetitionMatch]:
     """贪心多次匹配：反复取剩余区间里最好的子序列（原查询与镜像取优），排除其邻域后再找；不按时间排序。"""
@@ -87,6 +100,7 @@ def multi_subsequence_matches(
     if query.size == 0 or seq.size == 0:
         return []
     q_m = mirror_pose_features(query)
+    q_m_mask = None if query_mask is None else mirror_joint_valid_mask(query_mask)
     q_len = int(query.shape[0])
     if q_len <= 0:
         return []
@@ -101,7 +115,19 @@ def multi_subsequence_matches(
             raise_if_cancelled(stop_evt)
             if seg_e - seg_s + 1 < max(8, q_len // 2):
                 continue
-            avg, s, e = _best_of_mirror(query, q_m, seq[seg_s : seg_e + 1], q_len, stop_evt)
+            sub_mask = None if seq_mask is None else seq_mask[seg_s : seg_e + 1]
+            cand = _best_of_mirror(
+                query,
+                q_m,
+                seq[seg_s : seg_e + 1],
+                stop_evt,
+                q_mask=query_mask,
+                q_m_mask=q_m_mask,
+                sub_mask=sub_mask,
+            )
+            if cand is None:
+                continue
+            avg, s, e = cand
             if best is None or avg < best[0]:
                 best = (avg, s + int(seg_s), e + int(seg_s))
         if best is None:
@@ -128,9 +154,16 @@ def multi_subsequence_matches(
 
 
 def repeated_matches(
-    query: np.ndarray, window: np.ndarray, offset: int, *, baseline: float, stop_evt: Event | None
+    query: np.ndarray,
+    window: np.ndarray,
+    offset: int,
+    *,
+    baseline: float,
+    query_mask: np.ndarray | None = None,
+    window_mask: np.ndarray | None = None,
+    stop_evt: Event | None,
 ) -> list[RepetitionMatch]:
-    """窗口内的多次匹配；一次也没匹配上时用整窗单次 DTW 兜底，保证有分数。"""
+    """窗口内的多次匹配；一次也没匹配上时用整窗单次 DTW 兜底（有效覆盖不足时返回空列表）。"""
     exclusion = max(3, int(round(0.2 * float(query.shape[0]))))
     max_matches = int(
         min(30, max(1, round(float(window.shape[0]) / max(1.0, float(query.shape[0])))))
@@ -142,20 +175,28 @@ def repeated_matches(
         max_matches=max_matches,
         exclusion=exclusion,
         offset=offset,
+        query_mask=query_mask,
+        seq_mask=window_mask,
         stop_evt=stop_evt,
     )
     raise_if_cancelled(stop_evt)
     if not matches and window.size > 0:
-        cost, s, e = subsequence_dtw(query, window, stop_evt=stop_evt)
-        avg = float(avg_cost_of(cost, query.shape[0]))
-        matches = [
-            RepetitionMatch(
-                int(offset + s),
-                int(offset + e),
-                float(avg),
-                float(score_from_avg_cost(float(avg), float(baseline))),
-            )
-        ]
+        m = match_query(
+            query,
+            window,
+            query_mask=query_mask,
+            seq_mask=window_mask,
+            stop_evt=stop_evt,
+        )
+        if m.available:
+            matches = [
+                RepetitionMatch(
+                    int(offset + m.start_frame),
+                    int(offset + m.end_frame),
+                    float(m.avg_cost),
+                    float(score_from_avg_cost(float(m.avg_cost), float(baseline))),
+                )
+            ]
     return matches
 
 
@@ -188,15 +229,24 @@ def joint_error_stats(
     raw_slice: RawSlice,
     *,
     layout: FeatureLayoutSpec = POSE33_V3,
+    query_mask: np.ndarray | None = None,
+    window_mask: np.ndarray | None = None,
     stop_evt: Event | None = None,
 ) -> list[JointErrorStat] | None:
-    """最佳对齐路径（原查询与镜像取优）上逐关节的距离统计，只计原始点有效的帧；路径为空时为 None。"""
-    q_m = mirror_pose_features(query)
-    cost1, s1, e1, path1 = subsequence_dtw_with_path(query, window, stop_evt=stop_evt)
-    cost2, s2, e2, path2 = subsequence_dtw_with_path(q_m, window, stop_evt=stop_evt)
+    """最佳对齐路径（原查询与镜像取优）上逐关节的距离统计，只计双方有效点；路径为空或不可观测时为 None。"""
+    q_m = mirror_pose_features(query, layout=layout)
+    q_m_mask = None if query_mask is None else mirror_joint_valid_mask(query_mask, layout=layout)
+    cost1, s1, e1, path1 = subsequence_dtw_with_path(
+        query, window, query_mask=query_mask, seq_mask=window_mask, stop_evt=stop_evt
+    )
+    cost2, s2, e2, path2 = subsequence_dtw_with_path(
+        q_m, window, query_mask=q_m_mask, seq_mask=window_mask, stop_evt=stop_evt
+    )
     mirrored = float(cost2) < float(cost1)
-    q_eff, start_i, end_i, path = (
-        (q_m, int(s2), int(e2), path2) if mirrored else (query, int(s1), int(e1), path1)
+    q_eff, q_mask_eff, start_i, end_i, path = (
+        (q_m, q_m_mask, int(s2), int(e2), path2)
+        if mirrored
+        else (query, query_mask, int(s1), int(e1), path1)
     )
     if not (start_i <= end_i and path):
         return None
@@ -220,6 +270,10 @@ def joint_error_stats(
     s_path = window[path_arr[:, 1]].astype(np.float32, copy=False)
     distances = np.linalg.norm(q_path - s_path, axis=2).astype(np.float32, copy=False)
     visible = np.asarray(raw_mask[path_arr[:, 1]][:, list(layout.source_indices)], dtype=bool)
+    if window_mask is not None:
+        visible = visible & np.asarray(window_mask[path_arr[:, 1]], dtype=bool)
+    if q_mask_eff is not None:
+        visible = visible & np.asarray(q_mask_eff[path_arr[:, 0]], dtype=bool)
     finite = np.isfinite(distances)
     stats = []
     for k in range(layout.num_joints):
@@ -240,22 +294,46 @@ def score_view(
     enable_error_analysis: bool,
     layout: FeatureLayoutSpec = POSE33_V3,
     is_static: bool = False,
+    seq_mask: np.ndarray | None = None,
+    tpl_valid_mask: np.ndarray | None = None,
     stop_evt: Event | None = None,
-) -> tuple[float, list[RepetitionMatch], list[JointErrorStat] | None]:
-    """单视角得分：模板取代表周期作查询，学员取分段内的活跃窗口（静态动作保整段），多次匹配后取截尾均值；可选关节误差。"""
+) -> tuple[float | None, list[RepetitionMatch], list[JointErrorStat] | None]:
+    """单视角得分：模板取代表周期作查询，学员取分段内的活跃窗口（静态动作保整段），多次匹配后取截尾均值；有效姿态不足时返回 ``None``。"""
     raise_if_cancelled(stop_evt)
-    query = select_representative_cycle(tpl_features, fps=float(tpl_meta.get("fps") or fps))
+    c_start, c_end = select_representative_cycle_range(
+        tpl_features, fps=float(tpl_meta.get("fps") or fps)
+    )
+    query = tpl_features[c_start:c_end]
+    query_mask = None if tpl_valid_mask is None else tpl_valid_mask[c_start:c_end]
     raise_if_cancelled(stop_evt)
-    if query.size == 0:
-        return 0.0, [], None
+    if query.size == 0 or seq.size == 0:
+        return None, [], None
 
     window, offset = active_window(seq, seg, is_static=is_static)
-    matches = repeated_matches(query, window, offset, baseline=baseline, stop_evt=stop_evt)
+    window_mask = None if seq_mask is None else seq_mask[offset : offset + int(window.shape[0])]
+    matches = repeated_matches(
+        query,
+        window,
+        offset,
+        baseline=baseline,
+        query_mask=query_mask,
+        window_mask=window_mask,
+        stop_evt=stop_evt,
+    )
+    if not matches:
+        return None, [], None
     joint_stats: list[JointErrorStat] | None = None
     if enable_error_analysis and window.size > 0 and query.size > 0:
         raise_if_cancelled(stop_evt)
         joint_stats = joint_error_stats(
-            query, window, offset, raw_slice, layout=layout, stop_evt=stop_evt
+            query,
+            window,
+            offset,
+            raw_slice,
+            layout=layout,
+            query_mask=query_mask,
+            window_mask=window_mask,
+            stop_evt=stop_evt,
         )
     raise_if_cancelled(stop_evt)
     return trimmed_mean([m.score for m in matches]), matches, joint_stats
