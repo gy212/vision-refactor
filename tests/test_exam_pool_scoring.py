@@ -623,3 +623,119 @@ def test_multi_action_template_only_partial_unavailable_headline_and_scores(tmp_
     assert "暂无法计算模板相似度" in m_none.headline.title
     assert m_none.headline.status_tone == "unable"
     assert m_none.headline.level == "warning"
+
+
+def test_hybrid_exam_report_distinguishes_partial_missing_from_all_missing_and_full(tmp_path: Path):
+    """混合考试对照模板全可用、部分缺分（综合分≠规则分）与全缺三种情形的逐项成绩和报告说明。"""
+    from core.evaluation import recalculate_exam_scores
+    from core.reporting import build_exam_report_model
+    from core.services.templates import create_template_from_video
+
+    act1 = _upright_pose_clip(24)
+    act1[:, 15, 0] += 0.15 * np.sin(np.linspace(0.0, np.pi, 24, dtype=np.float32))
+    act2 = _upright_pose_clip(96)
+    act2[:, 16, 0] -= 0.15 * np.sin(np.linspace(0.0, np.pi, 96, dtype=np.float32))
+    combo_ok = np.concatenate([act1, act2], axis=0)
+    combo_ok[:24, 15, 0] += 0.12
+    combo_partial = combo_ok.copy()
+    combo_partial[24:, :, 3] = 0.0
+    combo_none = combo_ok.copy()
+    combo_none[:, :, 3] = 0.0
+
+    H.clear_registry()
+    H.register_video("p13://act1.mp4", act1, fps=30.0)
+    H.register_video("p13://act2.mp4", act2, fps=30.0)
+    H.register_video("p13://ok.mp4", combo_ok, fps=30.0)
+    H.register_video("p13://partial.mp4", combo_partial, fps=30.0)
+    H.register_video("p13://none.mp4", combo_none, fps=30.0)
+    ta1, ta2 = tmp_path / "h1.npz", tmp_path / "h2.npz"
+    try:
+        with H.replay_context():
+            create_template_from_video(
+                "p13://act1.mp4", pose_variant="heavy", out_path=ta1, auto_crop=False
+            )
+            create_template_from_video(
+                "p13://act2.mp4", pose_variant="heavy", out_path=ta2, auto_crop=False
+            )
+            cfg = ExamScoringConfig(
+                actions=("front_straight", "rear_straight"),
+                stance="left",
+                scoring_mode="hybrid",
+                similarity_weight=0.4,
+                rule_weight=0.6,
+                templates={
+                    "front_straight": ActionTemplateBinding("front_straight", str(ta1), str(ta1)),
+                    "rear_straight": ActionTemplateBinding("rear_straight", str(ta2), str(ta2)),
+                },
+            )
+            r_ok = score_exam(Path("p13://ok.mp4"), Path("p13://ok.mp4"), cfg, parallel=False)
+            r_part = score_exam(
+                Path("p13://partial.mp4"), Path("p13://partial.mp4"), cfg, parallel=False
+            )
+            r_none = score_exam(Path("p13://none.mp4"), Path("p13://none.mp4"), cfg, parallel=False)
+    finally:
+        H.clear_registry()
+
+    # 1) 全可用：两项均有模板分与融合分，副标题无不可用提示
+    es_ok = r_ok.exam_scoring
+    assert all(a["similarity_score"] is not None for a in es_ok["actions"])
+    assert not es_ok.get("template_needs_review")
+    m_ok = build_exam_report_model(es_ok)
+    assert "模板相似度不可用" not in m_ok.headline.subtitle
+
+    # 2) 部分缺分：前手含模板融合分，后手暂按规则分，综合分≠规则分，报告不得称全场为规则暂定分
+    es_part = r_part.exam_scoring
+    front_a, rear_a = es_part["actions"]
+    assert front_a["similarity_score"] is not None and front_a["similarity_score"] > 0.8
+    assert front_a["final_score"] == pytest.approx(
+        0.4 * front_a["similarity_score"] + 0.6 * front_a["rule_score"], abs=1e-5
+    )
+    assert rear_a["similarity_score"] is None and rear_a["similarity_unavailable"] is True
+    assert rear_a["final_score"] == pytest.approx(rear_a["rule_score"], abs=1e-5)
+    assert es_part["combined_percent"] != int(round(es_part["rule_score"] * 100.0))
+    assert es_part["template_needs_review"] is True
+    m_part = build_exam_report_model(es_part)
+    assert f"综合得分 {es_part['combined_percent']} 分" in m_part.headline.subtitle
+    assert "当前综合分为规则暂定分" not in m_part.headline.subtitle
+    assert "仅后手直拳暂按规则计分" in m_part.headline.subtitle
+    assert "前手直拳的模板成绩" in m_part.headline.subtitle
+    assert "请考官复核" in m_part.headline.subtitle
+
+    # 3) 全缺：双项均无模板分，综合分等于规则分，报告明确说明当前综合分为规则暂定分
+    es_none = r_none.exam_scoring
+    assert all(
+        a["similarity_score"] is None and a["similarity_unavailable"] for a in es_none["actions"]
+    )
+    assert es_none["combined_percent"] == int(round(es_none["rule_score"] * 100.0))
+    m_none = build_exam_report_model(es_none)
+    assert "当前综合分为规则暂定分" in m_none.headline.subtitle
+    assert "前手直拳" in m_none.headline.subtitle and "后手直拳" in m_none.headline.subtitle
+
+    # 4) 全部规则通过分支同样区分部分缺分与全缺
+    es_pass_part = recalculate_exam_scores(
+        [
+            {
+                "action": "front_straight",
+                "action_label": "前手直拳",
+                "similarity_score": 0.90,
+                "checks": [{"check_id": "c1", "label": "检查1", "machine_status": "pass"}],
+            },
+            {
+                "action": "rear_straight",
+                "action_label": "后手直拳",
+                "similarity_score": None,
+                "similarity_unavailable": True,
+                "similarity_unavailable_reason": "未检出有效姿态帧",
+                "checks": [{"check_id": "c2", "label": "检查2", "machine_status": "pass"}],
+            },
+        ],
+        scoring_mode="hybrid",
+        similarity_weight=0.4,
+        rule_weight=0.6,
+    )
+    m_pp = build_exam_report_model(es_pass_part)
+    assert es_pass_part["combined_percent"] == 98
+    assert "部分动作模板相似度不可用（暂定得分 98 分）" in m_pp.headline.title
+    assert "仅后手直拳暂按规则计分" in m_pp.headline.subtitle
+    assert "前手直拳的模板成绩" in m_pp.headline.subtitle
+    assert "当前综合分为规则暂定分" not in m_pp.headline.subtitle

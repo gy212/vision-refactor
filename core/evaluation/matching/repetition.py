@@ -9,11 +9,12 @@ from threading import Event
 
 import numpy as np
 
+from core.evaluation.matching.dtw import QueryMatch, normalize_feature_mask
 from core.evaluation.matching.engine import match_query, raise_if_cancelled
 from core.evaluation.scoring.cost import POSE33_BASELINE, score_from_avg_cost
 from core.evaluation.segmentation import active_window, select_representative_cycle_range
 from core.foundation.signal import trimmed_mean
-from core.pose.layouts import POSE33_V3, FeatureLayoutSpec
+from core.pose.layouts import FeatureLayoutSpec, resolve_layout_spec
 from core.pose.normalize import mirror_joint_valid_mask, mirror_pose_features
 from core.pose.validity import DEFAULT_VALID_CONF_THR, derive_valid_mask
 
@@ -55,6 +56,41 @@ def valid_mask_from_raw(landmarks: np.ndarray, meta: dict) -> np.ndarray:
     return derive_valid_mask(landmarks, thr)
 
 
+def _mirror_query(
+    query: np.ndarray,
+    query_mask: np.ndarray | None,
+    layout: FeatureLayoutSpec | str | None,
+) -> tuple[FeatureLayoutSpec, np.ndarray, np.ndarray | None]:
+    if query.ndim != 3:
+        raise ValueError(f"Unsupported features shape: {query.shape}")
+    spec = resolve_layout_spec(query.shape[1:], layout)
+    q_m = mirror_pose_features(query, layout=spec)
+    if query_mask is None:
+        return spec, q_m, None
+    norm_mask = normalize_feature_mask(query_mask, query, label="query")
+    assert norm_mask is not None
+    return spec, q_m, mirror_joint_valid_mask(norm_mask, layout=spec)
+
+
+def _choose_mirror_match(
+    q: np.ndarray,
+    q_m: np.ndarray,
+    sub: np.ndarray,
+    stop_evt: Event | None,
+    *,
+    q_mask: np.ndarray | None = None,
+    q_m_mask: np.ndarray | None = None,
+    sub_mask: np.ndarray | None = None,
+) -> tuple[QueryMatch, bool]:
+    m1 = match_query(q, sub, query_mask=q_mask, seq_mask=sub_mask, stop_evt=stop_evt)
+    m2 = match_query(q_m, sub, query_mask=q_m_mask, seq_mask=sub_mask, stop_evt=stop_evt)
+    if m1.available and m2.available:
+        return (m2, True) if m2.avg_cost < m1.avg_cost else (m1, False)
+    if m1.available:
+        return m1, False
+    return m2, True
+
+
 def _best_of_mirror(
     q: np.ndarray,
     q_m: np.ndarray,
@@ -65,15 +101,10 @@ def _best_of_mirror(
     q_m_mask: np.ndarray | None = None,
     sub_mask: np.ndarray | None = None,
 ) -> _AlignedMatch | None:
-    m1 = match_query(q, sub, query_mask=q_mask, seq_mask=sub_mask, stop_evt=stop_evt)
-    m2 = match_query(q_m, sub, query_mask=q_m_mask, seq_mask=sub_mask, stop_evt=stop_evt)
-    if m1.available and m2.available:
-        chosen, mirrored = (m2, True) if m2.avg_cost < m1.avg_cost else (m1, False)
-    elif m1.available:
-        chosen, mirrored = m1, False
-    elif m2.available:
-        chosen, mirrored = m2, True
-    else:
+    chosen, mirrored = _choose_mirror_match(
+        q, q_m, sub, stop_evt, q_mask=q_mask, q_m_mask=q_m_mask, sub_mask=sub_mask
+    )
+    if not chosen.available:
         return None
     return _AlignedMatch(
         avg_cost=float(chosen.avg_cost),
@@ -82,6 +113,25 @@ def _best_of_mirror(
         mirrored=mirrored,
         path=chosen.path,
     )
+
+
+def match_query_with_mirror(
+    query: np.ndarray,
+    seq: np.ndarray,
+    *,
+    layout: FeatureLayoutSpec | str | None = None,
+    query_mask: np.ndarray | None = None,
+    seq_mask: np.ndarray | None = None,
+    stop_evt: Event | None = None,
+) -> QueryMatch:
+    """单次整窗子序列 DTW（原向与镜像共同选优），供短窗兜底与离线剖析共用。"""
+    if query.size == 0 or seq.size == 0:
+        return match_query(query, seq, query_mask=query_mask, seq_mask=seq_mask, stop_evt=stop_evt)
+    _spec, q_m, q_m_mask = _mirror_query(query, query_mask, layout)
+    chosen, _mirrored = _choose_mirror_match(
+        query, q_m, seq, stop_evt, q_mask=query_mask, q_m_mask=q_m_mask, sub_mask=seq_mask
+    )
+    return chosen
 
 
 def _exclude(remaining: list[tuple[int, int]], exc_s: int, exc_e: int) -> list[tuple[int, int]]:
@@ -105,7 +155,7 @@ def _multi_subsequence_matches_with_best(
     max_matches: int = 30,
     exclusion: int = 5,
     offset: int = 0,
-    layout: FeatureLayoutSpec = POSE33_V3,
+    layout: FeatureLayoutSpec | str | None = None,
     query_mask: np.ndarray | None = None,
     seq_mask: np.ndarray | None = None,
     stop_evt: Event | None = None,
@@ -114,8 +164,7 @@ def _multi_subsequence_matches_with_best(
     raise_if_cancelled(stop_evt)
     if query.size == 0 or seq.size == 0:
         return [], None
-    q_m = mirror_pose_features(query, layout=layout)
-    q_m_mask = None if query_mask is None else mirror_joint_valid_mask(query_mask, layout=layout)
+    _spec, q_m, q_m_mask = _mirror_query(query, query_mask, layout)
     q_len = int(query.shape[0])
     if q_len <= 0:
         return [], None
@@ -188,7 +237,7 @@ def multi_subsequence_matches(
     max_matches: int = 30,
     exclusion: int = 5,
     offset: int = 0,
-    layout: FeatureLayoutSpec = POSE33_V3,
+    layout: FeatureLayoutSpec | str | None = None,
     query_mask: np.ndarray | None = None,
     seq_mask: np.ndarray | None = None,
     stop_evt: Event | None = None,
@@ -215,12 +264,12 @@ def _repeated_matches_with_best(
     offset: int,
     *,
     baseline: float,
-    layout: FeatureLayoutSpec = POSE33_V3,
+    layout: FeatureLayoutSpec | str | None = None,
     query_mask: np.ndarray | None = None,
     window_mask: np.ndarray | None = None,
     stop_evt: Event | None,
 ) -> tuple[list[RepetitionMatch], _AlignedMatch | None]:
-    """窗口内多次匹配及最佳合格对齐；一次也没匹配上时用整窗合格单次 DTW 兜底。"""
+    """窗口内多次匹配及最佳合格对齐；短窗被多次匹配跳过时用整窗原向/镜像共同选优兜底。"""
     exclusion = max(3, int(round(0.2 * float(query.shape[0]))))
     max_matches = int(
         min(30, max(1, round(float(window.shape[0]) / max(1.0, float(query.shape[0])))))
@@ -238,30 +287,32 @@ def _repeated_matches_with_best(
         stop_evt=stop_evt,
     )
     raise_if_cancelled(stop_evt)
-    if not matches and window.size > 0:
-        m = match_query(
+    if (
+        not matches
+        and window.size > 0
+        and query.size > 0
+        and int(window.shape[0]) < max(8, int(query.shape[0]) // 2)
+    ):
+        _spec, q_m, q_m_mask = _mirror_query(query, query_mask, layout)
+        cand = _best_of_mirror(
             query,
+            q_m,
             window,
-            query_mask=query_mask,
-            seq_mask=window_mask,
-            stop_evt=stop_evt,
+            stop_evt,
+            q_mask=query_mask,
+            q_m_mask=q_m_mask,
+            sub_mask=window_mask,
         )
-        if m.available:
+        if cand is not None:
             matches = [
                 RepetitionMatch(
-                    int(offset + m.start_frame),
-                    int(offset + m.end_frame),
-                    float(m.avg_cost),
-                    float(score_from_avg_cost(float(m.avg_cost), float(baseline))),
+                    int(offset + cand.start_frame),
+                    int(offset + cand.end_frame),
+                    float(cand.avg_cost),
+                    float(score_from_avg_cost(float(cand.avg_cost), float(baseline))),
                 )
             ]
-            best_alignment = _AlignedMatch(
-                avg_cost=float(m.avg_cost),
-                start_frame=int(m.start_frame),
-                end_frame=int(m.end_frame),
-                mirrored=False,
-                path=m.path,
-            )
+            best_alignment = cand
     return matches, best_alignment
 
 
@@ -271,7 +322,7 @@ def repeated_matches(
     offset: int,
     *,
     baseline: float,
-    layout: FeatureLayoutSpec = POSE33_V3,
+    layout: FeatureLayoutSpec | str | None = None,
     query_mask: np.ndarray | None = None,
     window_mask: np.ndarray | None = None,
     stop_evt: Event | None,
@@ -318,21 +369,19 @@ def joint_error_stats(
     offset: int,
     raw_slice: RawSlice,
     *,
-    layout: FeatureLayoutSpec = POSE33_V3,
+    layout: FeatureLayoutSpec | str | None = None,
     query_mask: np.ndarray | None = None,
     window_mask: np.ndarray | None = None,
     alignment: _AlignedMatch | None = None,
     stop_evt: Event | None = None,
 ) -> list[JointErrorStat] | None:
     """最佳合格对齐路径（原查询与镜像取优）上逐关节的距离统计，只计双方有效点；路径为空或不可观测时为 None。"""
+    spec = resolve_layout_spec(query.shape[1:], layout)
     resolved = alignment
     q_m: np.ndarray | None = None
     q_m_mask: np.ndarray | None = None
     if resolved is None:
-        q_m = mirror_pose_features(query, layout=layout)
-        q_m_mask = (
-            None if query_mask is None else mirror_joint_valid_mask(query_mask, layout=layout)
-        )
+        spec, q_m, q_m_mask = _mirror_query(query, query_mask, spec)
         resolved = _best_of_mirror(
             query,
             q_m,
@@ -346,12 +395,9 @@ def joint_error_stats(
         return None
     mirrored = resolved.mirrored
     if mirrored:
-        q_eff = q_m if q_m is not None else mirror_pose_features(query, layout=layout)
-        q_mask_eff = (
-            q_m_mask
-            if q_m_mask is not None or query_mask is None
-            else mirror_joint_valid_mask(query_mask, layout=layout)
-        )
+        if q_m is None:
+            spec, q_m, q_m_mask = _mirror_query(query, query_mask, spec)
+        q_eff, q_mask_eff = q_m, q_m_mask
     else:
         q_eff, q_mask_eff = query, query_mask
     path = resolved.path
@@ -367,21 +413,21 @@ def joint_error_stats(
             & (path_arr[:, 1] < int(window.shape[0]))
         )
         path_arr = path_arr[keep]
-    names = list(layout.joint_names)
+    names = list(spec.joint_names)
     names = names if not mirrored else [_swap_lr(n) for n in names]
     if not path_arr.size:
         return [_joint_stat(name, np.zeros(0)) for name in names]
     q_path = q_eff[path_arr[:, 0]].astype(np.float32, copy=False)
     s_path = window[path_arr[:, 1]].astype(np.float32, copy=False)
     distances = np.linalg.norm(q_path - s_path, axis=2).astype(np.float32, copy=False)
-    visible = np.asarray(raw_mask[path_arr[:, 1]][:, list(layout.source_indices)], dtype=bool)
+    visible = np.asarray(raw_mask[path_arr[:, 1]][:, list(spec.source_indices)], dtype=bool)
     if window_mask is not None:
         visible = visible & np.asarray(window_mask[path_arr[:, 1]], dtype=bool)
     if q_mask_eff is not None:
         visible = visible & np.asarray(q_mask_eff[path_arr[:, 0]], dtype=bool)
     finite = np.isfinite(distances)
     stats = []
-    for k in range(layout.num_joints):
+    for k in range(spec.num_joints):
         raise_if_cancelled(stop_evt)
         stats.append(_joint_stat(names[k], distances[visible[:, k] & finite[:, k], k]))
     return stats
@@ -397,7 +443,7 @@ def score_view(
     fps: float,
     baseline: float,
     enable_error_analysis: bool,
-    layout: FeatureLayoutSpec = POSE33_V3,
+    layout: FeatureLayoutSpec | str | None = None,
     is_static: bool = False,
     seq_mask: np.ndarray | None = None,
     tpl_valid_mask: np.ndarray | None = None,

@@ -8,9 +8,21 @@ from pathlib import Path
 import numpy as np
 import pytest
 
-from core.evaluation import active_window, compare_dual_streams, select_representative_cycle_range
+from core.evaluation import (
+    active_window,
+    compare_dual_streams,
+    match_query_with_mirror,
+    multi_subsequence_matches,
+    select_representative_cycle_range,
+)
+from core.evaluation.matching.repetition import repeated_matches
 from core.evaluation.templates import load_template
-from core.pose.normalize import normalize_pose_xy_v3_batch_with_mask
+from core.pose import (
+    BODY_CORE_V1,
+    POSE33_V3,
+    normalize_pose_body_core_v1,
+    normalize_pose_xy_v3_batch_with_mask,
+)
 from core.services.template_quality import assess_template_quality
 from core.services.templates import create_template_from_video
 from tests import golden_harness as H
@@ -243,3 +255,135 @@ def test_joint_error_stats_ignores_excluded_isolated_head_and_tail_frames(tmp_pa
     assert mir_j["L_WRIST"].valid_frames == 16
     assert mir_j["R_WRIST"].mean_dist == pytest.approx(0.0, abs=1e-4)
     assert mir_j["R_WRIST"].valid_frames == 16
+
+
+def _mirror_raw_pose(lm: np.ndarray) -> np.ndarray:
+    mir = lm.copy()
+    mir[:, :, 0] = 1.0 - mir[:, :, 0]
+    for left_i, right_i in (
+        (11, 12),
+        (13, 14),
+        (15, 16),
+        (17, 18),
+        (19, 20),
+        (21, 22),
+        (23, 24),
+        (25, 26),
+        (27, 28),
+        (29, 30),
+        (31, 32),
+    ):
+        tmp_l = mir[:, left_i].copy()
+        mir[:, left_i] = mir[:, right_i]
+        mir[:, right_i] = tmp_l
+    return mir
+
+
+def test_short_window_reuses_mirror_selection_for_score_errors_and_single_match(tmp_path: Path):
+    """30 帧模板配 10/11/14/15 帧短窗：10 帧拒评，11/14/15 帧镜像与原向均得满分且误差为零。"""
+    tpl30 = _base_pose(30)
+    tpl30[:, 15, 0] += 0.20
+    tpl30[:, 13, 0] += 0.10
+    mir30 = _mirror_raw_pose(tpl30)
+
+    H.clear_registry()
+    H.register_video("short://tpl30.mp4", tpl30, fps=30.0)
+    for n in (10, 11, 14, 15):
+        H.register_video(f"short://mir{n}.mp4", mir30[:n], fps=30.0)
+        H.register_video(f"short://orig{n}.mp4", tpl30[:n], fps=30.0)
+    tpl_path = tmp_path / "tpl30.npz"
+    try:
+        with H.replay_context():
+            create_template_from_video(
+                "short://tpl30.mp4", pose_variant="full", out_path=tpl_path, auto_crop=False
+            )
+            for n in (10, 11, 14, 15):
+                res_m = compare_dual_streams(
+                    tpl_path,
+                    tpl_path,
+                    f"short://mir{n}.mp4",
+                    f"short://mir{n}.mp4",
+                    pose_variant="full",
+                    enable_rules=False,
+                    enable_error_analysis=True,
+                    is_static=True,
+                )
+                res_o = compare_dual_streams(
+                    tpl_path,
+                    tpl_path,
+                    f"short://orig{n}.mp4",
+                    f"short://orig{n}.mp4",
+                    pose_variant="full",
+                    enable_rules=False,
+                    enable_error_analysis=True,
+                    is_static=True,
+                )
+                if n == 10:
+                    assert res_m.front_score is None and res_m.front_joint_errors is None
+                    assert res_o.front_score is None and res_o.front_joint_errors is None
+                    continue
+                assert res_m.front_score == pytest.approx(1.0, abs=1e-5)
+                assert res_m.front_joint_errors is not None
+                assert res_m.front_joint_errors[0].joint == "R_SHOULDER"
+                jm = {s.joint: s for s in res_m.front_joint_errors}
+                assert jm["L_WRIST"].mean_dist == pytest.approx(0.0, abs=1e-5)
+                assert jm["R_WRIST"].mean_dist == pytest.approx(0.0, abs=1e-5)
+
+                assert res_o.front_score == pytest.approx(1.0, abs=1e-5)
+                assert res_o.front_joint_errors is not None
+                assert res_o.front_joint_errors[0].joint == "L_SHOULDER"
+                jo = {s.joint: s for s in res_o.front_joint_errors}
+                assert jo["L_WRIST"].mean_dist == pytest.approx(0.0, abs=1e-5)
+                assert jo["R_WRIST"].mean_dist == pytest.approx(0.0, abs=1e-5)
+    finally:
+        H.clear_registry()
+
+    # 离线剖析复用的公开单次选优入口在 10/11/14 帧短窗保持一致语义
+    f_tpl, _ok, m_tpl = normalize_pose_xy_v3_batch_with_mask(tpl30)
+    f_mir, _ok2, m_mir = normalize_pose_xy_v3_batch_with_mask(mir30)
+    assert not match_query_with_mirror(
+        f_tpl, f_mir[:10], query_mask=m_tpl, seq_mask=m_mir[:10]
+    ).available
+    for n in (11, 14):
+        m = match_query_with_mirror(f_tpl, f_mir[:n], query_mask=m_tpl, seq_mask=m_mir[:n])
+        assert m.available and m.avg_cost == pytest.approx(0.0, abs=1e-5)
+
+
+def test_public_multi_subsequence_and_repeated_matches_infer_12pt_and_22pt_layouts():
+    """公开匹配入口省略 layout 时自动识别 12 点与 22 点布局，显式冲突仍抛 ValueError。"""
+    raw = _base_pose(30)
+    raw[:, 15, 0] += 0.15
+    mir_raw = _mirror_raw_pose(raw)
+
+    x12 = np.stack([normalize_pose_body_core_v1(raw[t]) for t in range(30)], axis=0)
+    x12_mir = np.stack([normalize_pose_body_core_v1(mir_raw[t]) for t in range(30)], axis=0)
+    m12 = np.ones((30, 12), dtype=bool)
+    x22, _ok, m22 = normalize_pose_xy_v3_batch_with_mask(raw)
+    x22_mir, _ok2, _m22_mir = normalize_pose_xy_v3_batch_with_mask(mir_raw)
+
+    for feats, mir_feats, mask, ok_layout, bad_layout in (
+        (x12, x12_mir, m12, BODY_CORE_V1, POSE33_V3),
+        (x22, x22_mir, m22, POSE33_V3, BODY_CORE_V1),
+    ):
+        for use_mask in (False, True):
+            kw = {"query_mask": mask, "seq_mask": mask} if use_mask else {}
+            m_def = multi_subsequence_matches(feats, feats, **kw)
+            m_exp = multi_subsequence_matches(feats, feats, layout=ok_layout, **kw)
+            m_str = multi_subsequence_matches(feats, feats, layout=ok_layout.name, **kw)
+            assert m_def and m_def[0].avg_cost == pytest.approx(0.0, abs=1e-5)
+            assert m_exp and m_exp[0].avg_cost == pytest.approx(0.0, abs=1e-5)
+            assert m_str and m_str[0].avg_cost == pytest.approx(0.0, abs=1e-5)
+            # 短窗纯镜像也自动推断布局并零代价命中
+            short_kw = {"query_mask": mask, "window_mask": mask[:14]} if use_mask else {}
+            short_m = repeated_matches(
+                feats, mir_feats[:14], 0, baseline=2.5, stop_evt=None, **short_kw
+            )
+            assert short_m and short_m[0].avg_cost == pytest.approx(0.0, abs=1e-5)
+
+            with pytest.raises(ValueError, match="不一致"):
+                multi_subsequence_matches(feats, feats, layout=bad_layout, **kw)
+
+    with pytest.raises(ValueError, match="bool"):
+        multi_subsequence_matches(x12, x12, query_mask=np.ones((30, 12), dtype=np.float32))
+    with pytest.raises(ValueError, match="不一致"):
+        multi_subsequence_matches(x12, x12, query_mask=np.ones((30, 22), dtype=bool))

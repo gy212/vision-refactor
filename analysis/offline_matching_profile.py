@@ -33,6 +33,7 @@ from core.evaluation import (
     load_template,
     match_body_core_template,
     match_query,
+    match_query_with_mirror,
     multi_subsequence_matches,
     score_from_avg_cost,
     select_representative_cycle_range,
@@ -226,9 +227,9 @@ def _profile_single_view(
             seq_mask=seg_mask,
         )
     meta = {"query_frames": int(query.shape[0]), "segment_frames": int(seg_seq.shape[0])}
-    if not matches and seg_seq.size > 0:
+    if not matches and seg_seq.size > 0 and seg_seq.shape[0] < max(8, int(query.shape[0]) // 2):
         with stages.time(f"{name}_fallback_subsequence_dtw"):
-            m = match_query(query, seg_seq, query_mask=q_mask, seq_mask=seg_mask)
+            m = match_query_with_mirror(query, seg_seq, query_mask=q_mask, seq_mask=seg_mask)
         if not m.available:
             return None, [], {**meta, "matches": 0, "fallback": True}
         return (

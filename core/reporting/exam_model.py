@@ -38,8 +38,8 @@ from core.reporting.practice_types import (
 )
 from core.reporting.timing_diagnostics import (
     build_phase_timeline,
-    format_timing_diagnostics,
     phase_windows_from_shared_record,
+    resolve_exam_timing_lines,
     timing_payload_from_shared_record,
 )
 
@@ -63,36 +63,6 @@ def _int_or(value: Any, default: int = 0) -> int:
 
 def _points_text(points: float) -> str:
     return f"{points:.1f}".rstrip("0").rstrip(".")
-
-
-def _resolve_timing_lines(
-    action_item: Mapping[str, Any], shared_record: dict[str, Any] | None
-) -> tuple[str, ...]:
-    raw_td = action_item.get("timing_diagnostics")
-    if isinstance(raw_td, Sequence) and not isinstance(raw_td, (str, bytes)):
-        lines = tuple(str(line) for line in raw_td if line is not None and str(line).strip())
-        if lines:
-            return lines
-    if shared_record:
-        diag_p, align_p = timing_payload_from_shared_record(shared_record)
-        return tuple(format_timing_diagnostics(diag_p, align_p))
-    if isinstance(raw_td, Mapping):
-        if "diagnostics" in raw_td or "alignment" in raw_td:
-            diag = raw_td.get("diagnostics")
-            align = raw_td.get("alignment")
-            return tuple(
-                format_timing_diagnostics(
-                    dict(diag) if isinstance(diag, Mapping) else {},
-                    dict(align) if isinstance(align, Mapping) else {},
-                )
-            )
-        if "views" in raw_td or (
-            "timingSource" in raw_td and "front" not in raw_td and "side" not in raw_td
-        ):
-            diag_p, align_p = timing_payload_from_shared_record(raw_td)
-            return tuple(format_timing_diagnostics(diag_p, align_p))
-        return tuple(format_timing_diagnostics(dict(raw_td), {}))
-    return ()
 
 
 def _mk_headline(title: str, subtitle: str, tone: str, level: str, reason: str) -> HeadlineSummary:
@@ -142,33 +112,53 @@ def _template_only_headline(
     )
 
 
+def _hybrid_unavail_note(
+    summary: ExamScoreSummary,
+    missing_actions: tuple[str, ...],
+    scored_sim_actions: tuple[str, ...],
+) -> tuple[str, bool]:
+    """区分混合模式部分动作缺分与全缺，返回 ``(副标题补充说明, 是否部分缺分)``。"""
+    if summary.scoring_mode != "hybrid" or not (summary.similarity_unavailable or missing_actions):
+        return "", False
+    reason = summary.similarity_unavailable_reason or "有效姿态覆盖不足"
+    is_partial = bool(scored_sim_actions) or (
+        not missing_actions and summary.similarity_percent is not None
+    )
+    if is_partial:
+        miss_txt = "、".join(missing_actions) if missing_actions else "部分动作"
+        scored_txt = "、".join(scored_sim_actions) if scored_sim_actions else "其余动作"
+        return (
+            f" 部分动作模板相似度不可用（{reason}），仅{miss_txt}暂按规则计分，"
+            f"当前综合分仍包含{scored_txt}的模板成绩，请考官复核。",
+            True,
+        )
+    return f" 模板相似度不可用（{reason}），当前综合分为规则暂定分，请考官复核。", False
+
+
 def _exam_headline(
     summary: ExamScoreSummary,
     total_checks: int,
     missing_actions: tuple[str, ...] = (),
+    scored_sim_actions: tuple[str, ...] = (),
 ) -> HeadlineSummary:
     score = summary.combined_percent
     score_txt = "暂无法评定" if score is None else f"{score} 分"
     mode_lbl = summary.scoring_mode_label
     ded_text = _points_text(summary.total_deduction_points)
-    unavail_reason = summary.similarity_unavailable_reason or "有效姿态覆盖不足"
-    unavail_suffix = (
-        f" 模板相似度不可用（{unavail_reason}），当前综合分为规则暂定分，请考官复核。"
-        if summary.similarity_unavailable and summary.scoring_mode == "hybrid"
-        else ""
+    unavail_suffix, hybrid_partial = _hybrid_unavail_note(
+        summary, missing_actions, scored_sim_actions
     )
-    if summary.scoring_mode == "template_only" and (
-        total_checks == 0 or summary.similarity_unavailable or missing_actions
-    ):
+    has_unavail = summary.similarity_unavailable or bool(missing_actions)
+    if summary.scoring_mode == "template_only" and (total_checks == 0 or has_unavail):
         return _template_only_headline(summary, score_txt, missing_actions)
     if total_checks == 0:
-        if summary.similarity_unavailable:
+        if has_unavail:
             return _mk_headline(
-                f"模板相似度不可用，请考官复核（暂定得分 {score_txt}）",
+                f"{'部分动作' if hybrid_partial else ''}模板相似度不可用，请考官复核（暂定得分 {score_txt}）",
                 f"本次未记录可展示的规则检查项。{unavail_suffix.strip()}",
                 "notice",
                 "warning",
-                "模板相似度不可用",
+                "部分动作模板相似度不可用" if hybrid_partial else "模板相似度不可用",
             )
         return _mk_headline(
             f"考试评定完成（综合得分 {score_txt}）",
@@ -209,13 +199,21 @@ def _exam_headline(
             "warning",
             f"无违规但有 {summary.needs_review_count} 项待复核",
         )
-    if summary.similarity_unavailable:
+    if has_unavail:
         return _mk_headline(
-            f"规则检查全部通过，但模板相似度不可用（暂定得分 {score_txt}）",
+            (
+                f"规则检查全部通过，部分动作模板相似度不可用（暂定得分 {score_txt}）"
+                if hybrid_partial
+                else f"规则检查全部通过，但模板相似度不可用（暂定得分 {score_txt}）"
+            ),
             f"通过 {summary.pass_count} 项，规则扣分 0 分。{unavail_suffix.strip()}",
             "notice",
             "warning",
-            "模板相似度不可用，暂按规则分评定",
+            (
+                "部分动作模板相似度不可用，仅缺分动作暂按规则计分"
+                if hybrid_partial
+                else "模板相似度不可用，暂按规则分评定"
+            ),
         )
     return _mk_headline(
         f"规则检查全部通过（综合得分 {score_txt}）",
@@ -326,7 +324,7 @@ def _build_action_section(
         final_percent=final_pct,
         **_check_agg_fields(item, checks),
         checks=tuple(checks),
-        timing_diagnostics=_resolve_timing_lines(item, shared_record),
+        timing_diagnostics=resolve_exam_timing_lines(item, shared_record),
         shared_action_record=shared_record,
         similarity_unavailable=sim_unavail,
         similarity_unavailable_reason=str(item.get("similarity_unavailable_reason") or "").strip(),
@@ -557,9 +555,14 @@ def build_exam_report_model(
         diagnostics, alignment = timing_payload_from_shared_record(sections[0].shared_action_record)
 
     missing_actions = tuple(s.action_label for s in sections if s.similarity_unavailable)
+    scored_sim_actions = tuple(
+        s.action_label
+        for s in sections
+        if s.similarity_percent is not None and not s.similarity_unavailable
+    )
     return NormalizedReportModel(
         header=header,
-        headline=_exam_headline(summary, len(all_checks), missing_actions),
+        headline=_exam_headline(summary, len(all_checks), missing_actions, scored_sim_actions),
         counts=counts,
         phases=phases,
         candidate_groups=group_checks_by_reason(violations),

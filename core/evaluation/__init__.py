@@ -54,6 +54,7 @@ from core.evaluation.matching.online import (
 from core.evaluation.matching.repetition import (
     JointErrorStat,
     RepetitionMatch,
+    match_query_with_mirror,
     multi_subsequence_matches,
     score_view,
     valid_mask_from_raw,
@@ -316,6 +317,7 @@ __all__ = [
     "load_template_library",
     "match_body_core_template",
     "match_query",
+    "match_query_with_mirror",
     "match_templates",
     "match_video",
     "match_video_windows",

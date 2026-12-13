@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections import Counter
-from collections.abc import Collection, Mapping
+from collections.abc import Collection, Mapping, Sequence
 from typing import Any
 
 from core.evaluation.action_catalog import ACTION_SEGMENTS, DERIVED_SEGMENTS, PHASES, SEGMENT_LABELS
@@ -329,3 +329,34 @@ def build_phase_timeline(
             )
         )
     return items
+
+
+def resolve_exam_timing_lines(
+    action_item: Mapping[str, Any], shared_record: dict[str, Any] | None
+) -> tuple[str, ...]:
+    """从单动作记录或共享动作记录提取可读时序诊断行。"""
+    raw_td = action_item.get("timing_diagnostics")
+    if isinstance(raw_td, Sequence) and not isinstance(raw_td, (str, bytes)):
+        lines = tuple(str(line) for line in raw_td if line is not None and str(line).strip())
+        if lines:
+            return lines
+    if shared_record:
+        diag_p, align_p = timing_payload_from_shared_record(shared_record)
+        return tuple(format_timing_diagnostics(diag_p, align_p))
+    if isinstance(raw_td, Mapping):
+        if "diagnostics" in raw_td or "alignment" in raw_td:
+            diag = raw_td.get("diagnostics")
+            align = raw_td.get("alignment")
+            return tuple(
+                format_timing_diagnostics(
+                    dict(diag) if isinstance(diag, Mapping) else {},
+                    dict(align) if isinstance(align, Mapping) else {},
+                )
+            )
+        if "views" in raw_td or (
+            "timingSource" in raw_td and "front" not in raw_td and "side" not in raw_td
+        ):
+            diag_p, align_p = timing_payload_from_shared_record(raw_td)
+            return tuple(format_timing_diagnostics(diag_p, align_p))
+        return tuple(format_timing_diagnostics(dict(raw_td), {}))
+    return ()

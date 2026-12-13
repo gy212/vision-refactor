@@ -9,8 +9,7 @@ from core.pose.layouts import (
     BODY_CORE_V1,
     POSE33_V3,
     FeatureLayoutSpec,
-    get_layout,
-    resolve_layout_by_shape,
+    resolve_layout_spec,
 )
 from core.pose.validity import DEFAULT_VALID_CONF_THR, derive_valid_mask
 
@@ -18,31 +17,6 @@ from core.pose.validity import DEFAULT_VALID_CONF_THR, derive_valid_mask
 AXIS_ORIENTATION_KEY: str = "axis_orientation"
 AXIS_ORIENTATION_UPRIGHT: str = "torso_upright_v1"
 _ANCHOR_INDICES: tuple[int, int, int, int] = (11, 12, 23, 24)
-
-
-def _resolve_layout_spec(
-    frame_shape: tuple[int, ...],
-    layout: FeatureLayoutSpec | str | None,
-) -> FeatureLayoutSpec:
-    spec: FeatureLayoutSpec | None
-    if isinstance(layout, FeatureLayoutSpec):
-        spec = layout
-    elif isinstance(layout, str):
-        spec = get_layout(layout)
-    else:
-        spec = resolve_layout_by_shape(tuple(int(x) for x in frame_shape))
-
-    if spec is None:
-        raise ValueError(
-            f"无法为单帧 shape {tuple(int(x) for x in frame_shape)} 解析 feature layout；"
-            "请显式传入 layout 名或注册对应布局。"
-        )
-    if tuple(int(x) for x in frame_shape) != tuple(int(x) for x in spec.shape):
-        raise ValueError(
-            f"features 单帧 shape {tuple(int(x) for x in frame_shape)} 与 layout "
-            f"{spec.name!r} 的 shape {tuple(spec.shape)} 不一致"
-        )
-    return spec
 
 
 def _anchor_joint_indices(spec: FeatureLayoutSpec) -> tuple[int, int, int, int]:
@@ -76,7 +50,7 @@ def orient_pose_features_upright(
         raise ValueError(f"Unsupported features shape: {arr.shape}")
     is_single = arr.ndim == 2
     frame_shape = arr.shape if is_single else arr.shape[1:]
-    spec = _resolve_layout_spec(frame_shape, layout)
+    spec = resolve_layout_spec(frame_shape, layout)
     l_sh, r_sh, l_hip, r_hip = _anchor_joint_indices(spec)
 
     seq = arr[None, :, :].copy() if is_single else arr.copy()
@@ -123,7 +97,7 @@ def mirror_pose_features(
         raise ValueError(f"Unsupported features shape: {features.shape}")
 
     frame_shape = features.shape if features.ndim == 2 else features.shape[1:]
-    spec = _resolve_layout_spec(frame_shape, layout)
+    spec = resolve_layout_spec(frame_shape, layout)
 
     if features.ndim == 2:
         x = features.copy()
@@ -153,7 +127,7 @@ def mirror_joint_valid_mask(
     if arr.ndim not in (1, 2):
         raise ValueError(f"Unsupported valid_mask shape: {arr.shape}")
     n_joints = int(arr.shape[0] if arr.ndim == 1 else arr.shape[1])
-    spec = _resolve_layout_spec((n_joints, 2), layout)
+    spec = resolve_layout_spec((n_joints, 2), layout)
     out = arr.copy()
     if arr.ndim == 1:
         for a, b in spec.mirror_pairs:
