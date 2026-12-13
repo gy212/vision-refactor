@@ -2,6 +2,7 @@
 
 from core.foundation import diag, prefs
 from core.foundation.atomic_io import (
+    JsonUtf8Chunks,
     atomic_commit_staged,
     atomic_replace_many,
     atomic_target,
@@ -110,6 +111,7 @@ __all__ = [
     "EXAM_STANCE",
     "Epoch",
     "FRONT_TEMPLATES",
+    "JsonUtf8Chunks",
     "PRACTICE_DISABLED_CHECKS",
     "PrefKey",
     "PreferenceStore",

@@ -19,6 +19,7 @@ from core.workflows.exam.export import (
     RULE_SUMMARY_HEADERS,
     collect_action_names,
     row_to_export_values,
+    snapshot_rows_for_xlsx,
     write_scorebook_xlsx,
 )
 from core.workflows.exam.records import (
@@ -27,11 +28,13 @@ from core.workflows.exam.records import (
     ExamResultRow,
     RowStatus,
     apply_row_review_override,
-    build_session_snapshot,
+    derive_roster_from_rows,
     exam_config_to_dict,
     local_timestamp,
+    reconcile_student_scoring_rows,
     write_session_snapshot,
 )
+from core.workflows.exam.snapshot_cache import ExamSnapshotCache
 
 _logger = logging.getLogger(__name__)
 # 各台账的后台落盘线程
@@ -98,6 +101,7 @@ class ExamScorebook:
         self._write_lock = threading.RLock()
         self._rows: list[ExamResultRow] = []
         self._by_segment: dict[str, ExamResultRow] = {}
+        self._snapshot_cache = ExamSnapshotCache()
         self._dirty = False
         self._generation = 0
         self._written_generation = 0
@@ -137,6 +141,7 @@ class ExamScorebook:
                 ExamResultRow(candidate=c, attempt_index=1, is_scoring_row=True) for c in candidates
             ]
             self._by_segment.clear()
+            self._snapshot_cache.clear()
             self.degraded_snapshot = False
             self._mark_dirty_unlocked()
 
@@ -156,16 +161,11 @@ class ExamScorebook:
         with self._lock:
             self._rows = list(rows)
             self._by_segment = {r.segment_id: r for r in self._rows if r.segment_id}
+            self._snapshot_cache.clear()
             if roster is not None:
                 self.roster = list(roster)
             elif not self.roster and self._rows:
-                seen: set[str] = set()
-                restored_roster: list[ExamCandidate] = []
-                for r in self._rows:
-                    if r.candidate.student_id not in seen:
-                        seen.add(r.candidate.student_id)
-                        restored_roster.append(r.candidate)
-                self.roster = restored_roster
+                self.roster = derive_roster_from_rows(self._rows)
             if exam_config is not None:
                 self.exam_config = exam_config_to_dict(exam_config)
             if run_id:
@@ -200,6 +200,7 @@ class ExamScorebook:
             row.segment_dir = None
             row.error_code = None
             row.error_message = None
+            self._snapshot_cache.invalidate(row)
             self._apply_scoring_policy_unlocked(row.candidate.student_id)
 
     def pending_candidates(self) -> list[ExamCandidate]:
@@ -234,6 +235,7 @@ class ExamScorebook:
                 is_scoring_row=not has_completed,
             )
             self._rows.append(row)
+            self._snapshot_cache.invalidate(row)
             self._apply_scoring_policy_unlocked(candidate.student_id)
             self._mark_dirty_unlocked()
             return row
@@ -249,6 +251,7 @@ class ExamScorebook:
             row.segment_id = segment_id
             row.segment_dir = segment_dir
             self._by_segment[segment_id] = row
+            self._snapshot_cache.invalidate(row)
             self._mark_dirty_unlocked()
 
     def update_row(self, row: ExamResultRow, **fields: Any) -> None:
@@ -266,6 +269,7 @@ class ExamScorebook:
                 if not hasattr(row, key):
                     raise AttributeError(key)
                 setattr(row, key, value)
+            self._snapshot_cache.invalidate(row)
             if row.status in _POLICY_STATUSES:
                 self._apply_scoring_policy_unlocked(row.candidate.student_id)
             self._mark_dirty_unlocked(
@@ -297,6 +301,7 @@ class ExamScorebook:
                     note,
                     exam_config=self.exam_config,
                 )
+                self._snapshot_cache.invalidate(target)
                 self._mark_dirty_unlocked(force=True)
             try:
                 self.flush(raise_on_error=True)
@@ -304,12 +309,15 @@ class ExamScorebook:
                 with self._lock:
                     for field_name, field_val in backup.__dict__.items():
                         setattr(target, field_name, field_val)
+                    self._snapshot_cache.invalidate(target)
                     self._apply_scoring_policy_unlocked(target.candidate.student_id)
                     if self._generation == prev_gen + 1:
                         self._dirty = prev_dirty
                         self._generation = prev_gen
                     restore_path = self.path
-                    restore_rows = [deepcopy(r) for r in self._rows] if restore_path else None
+                    restore_rows = (
+                        self._snapshot_rows_for_write_unlocked() if restore_path else None
+                    )
                     err_text = self._write_error or ""
                 if (
                     restore_path is not None
@@ -325,32 +333,8 @@ class ExamScorebook:
 
     def _apply_scoring_policy_unlocked(self, student_id: str) -> None:
         """同学号计分行策略：最后成功为唯一计分行，无成功时仅最后一次尝试计分。"""
-        rows = [r for r in self._rows if r.candidate.student_id == student_id]
-        if not rows:
-            return
-        completed = [
-            r
-            for r in rows
-            if r.combined_percent is not None and r.status in {"completed", "superseded"}
-        ]
-        if completed:
-            completed.sort(key=lambda r: r.attempt_index)
-            winner = completed[-1]
-            for r in rows:
-                if r is winner:
-                    r.status = "completed"
-                    r.is_scoring_row = True
-                else:
-                    if r.combined_percent is not None and r.status in {
-                        "completed",
-                        "superseded",
-                    }:
-                        r.status = "superseded"
-                    r.is_scoring_row = False
-            return
-        last = max(rows, key=lambda r: r.attempt_index)
-        for r in rows:
-            r.is_scoring_row = r is last
+        for changed_row in reconcile_student_scoring_rows(self._rows, student_id):
+            self._snapshot_cache.invalidate(changed_row)
 
     def scoring_rows(self) -> list[ExamResultRow]:
         """导出用：每学号优先最后成功，否则最后一次尝试。"""
@@ -359,12 +343,7 @@ class ExamScorebook:
             for r in self._rows:
                 by_sid.setdefault(r.candidate.student_id, []).append(r)
             out: list[ExamResultRow] = []
-            seen: list[str] = []
-            for r in self._rows:
-                if r.candidate.student_id not in seen:
-                    seen.append(r.candidate.student_id)
-            for sid in seen:
-                group = by_sid[sid]
+            for group in by_sid.values():
                 completed = [x for x in group if x.status == "completed"]
                 if completed:
                     out.append(max(completed, key=lambda x: x.attempt_index))
@@ -401,16 +380,17 @@ class ExamScorebook:
                         self.run_id = str(run_id)
                     if phase:
                         self.session_phase = str(phase)
-                    payload = build_session_snapshot(
+                    payload = self._snapshot_cache.build_chunks(
                         target_dir,
-                        [deepcopy(r) for r in self._rows],
-                        roster=list(self.roster),
+                        self._rows,
+                        roster=self.roster,
                         exam_config=self.exam_config,
                         phase=phase or self.session_phase,
-                        pending_queue=list(pending_queue),
+                        pending_queue=pending_queue,
                         run_id=self.run_id,
                         created_at=self.created_at,
                         session_config=self.session_config,
+                        cache_results=not self._closed,
                     )
                 written = write_session_snapshot(target_dir, payload)
                 with self._lock:
@@ -472,6 +452,15 @@ class ExamScorebook:
         worker = self._worker
         if worker is not None:
             worker.join(timeout=3.0)
+        with self._lock:
+            self._snapshot_cache.clear()
+
+    def _snapshot_rows_for_write_unlocked(self) -> list[ExamResultRow] | None:
+        if self.path is None:
+            return None
+        if self._write_fn is write_scorebook_xlsx:
+            return snapshot_rows_for_xlsx(self._rows)
+        return [deepcopy(r) for r in self._rows]
 
     def _mark_dirty_unlocked(self, *, force: bool = False) -> None:
         self._dirty = True
@@ -516,7 +505,7 @@ class ExamScorebook:
             self._last_write = time.monotonic()
 
     def _persist_latest(self, *, force: bool = False, raise_on_error: bool = False) -> None:
-        """在写锁内取深拷贝快照写盘；Excel 与场次快照失败均记录 ``write_error``。"""
+        """在写锁内取一致性行快照写盘（Excel 轻量快照 + 复用场次缓存）；失败均记录 ``write_error``。"""
         with self._write_lock:
             with self._lock:
                 if self.path is None and self.run_dir is None:
@@ -530,7 +519,7 @@ class ExamScorebook:
                     and self._dirty
                 ):
                     return
-                rows_snapshot = [deepcopy(r) for r in self._rows]
+                rows_snapshot = self._snapshot_rows_for_write_unlocked()
                 path, run_dir = self.path, self.run_dir
                 gen, closed = self._generation, self._closed
             session_exc: BaseException | None = None
@@ -538,7 +527,7 @@ class ExamScorebook:
             err_msg = ""
             if not raise_on_error:
                 session_exc = self._write_session_under_lock(run_dir)
-            if path is not None:
+            if path is not None and rows_snapshot is not None:
                 try:
                     self._write_fn(path, rows_snapshot)
                 except PermissionError as exc:

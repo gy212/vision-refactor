@@ -3,7 +3,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterable, Mapping
+from collections.abc import Mapping, Sequence
 from copy import deepcopy
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -17,7 +17,7 @@ from core.evaluation import (
     exam_config as eval_exam_config,
     recalculate_exam_scores,
 )
-from core.foundation.atomic_io import atomic_write_json
+from core.foundation.atomic_io import JsonUtf8Chunks, atomic_write_json
 from core.foundation.jsonable import to_jsonable
 from core.workflows.exam.boundary import (
     extract_action_scores,
@@ -45,7 +45,7 @@ RowStatus = Literal[
     "cancelled",
 ]
 VALID_ROW_STATUSES: frozenset[str] = frozenset(
-    {
+    (
         "pending",
         "recording",
         "processing",
@@ -54,7 +54,7 @@ VALID_ROW_STATUSES: frozenset[str] = frozenset(
         "skipped",
         "superseded",
         "cancelled",
-    }
+    )
 )
 
 
@@ -299,12 +299,20 @@ def _normalize_reviews(raw: Any) -> dict[str, dict[str, dict[str, Any]]]:
     return out
 
 
-def row_to_dict(row: ExamResultRow, *, run_dir: Path | str | None = None) -> dict[str, Any]:
-    """将 ``ExamResultRow`` 完整序列化为 JSON 字典；提供 ``run_dir`` 时优先输出相对路径。"""
+def portable_row_paths(
+    row: ExamResultRow, *, run_dir: Path | str | None = None
+) -> tuple[str | None, str, str]:
+    """返回单行相对 ``run_dir`` 规范化后的 ``(segment_dir, front_video_path, side_video_path)``。"""
     base_dir = Path(run_dir) if run_dir is not None else None
     seg_dir = portable_exam_path(row.segment_dir, run_dir=base_dir)
     front_vp = portable_exam_path(str(row.front_video_path or ""), run_dir=base_dir) or ""
     side_vp = portable_exam_path(str(row.side_video_path or ""), run_dir=base_dir) or ""
+    return seg_dir, front_vp, side_vp
+
+
+def row_to_dict(row: ExamResultRow, *, run_dir: Path | str | None = None) -> dict[str, Any]:
+    """将 ``ExamResultRow`` 完整序列化为 JSON 字典；提供 ``run_dir`` 时优先输出相对路径。"""
+    seg_dir, front_vp, side_vp = portable_row_paths(row, run_dir=run_dir)
     return {
         "row_id": row.row_id,
         "candidate": candidate_to_dict(row.candidate),
@@ -424,64 +432,63 @@ def row_from_dict(raw: Mapping[str, Any], *, warnings: list[str] | None = None) 
     )
 
 
-def build_session_snapshot(
-    run_dir: Path | str,
-    rows: Iterable[ExamResultRow],
-    *,
-    roster: Iterable[ExamCandidate] = (),
-    exam_config: ExamScoringConfig | Mapping[str, Any] | None = None,
-    phase: str = "",
-    pending_queue: Iterable[ExamCandidate] = (),
-    run_id: str = "",
-    created_at: str = "",
-    session_config: Mapping[str, Any] | None = None,
-) -> dict[str, Any]:
-    """组装 ``exam_session.json``（``schemaVersion=1``）的完整持久化载荷。"""
-    target_dir = Path(run_dir)
-    row_list = list(rows)
-    roster_list = list(roster)
-    if not roster_list and row_list:
-        seen_ids: set[str] = set()
-        for r in row_list:
-            if r.candidate.student_id not in seen_ids:
-                seen_ids.add(r.candidate.student_id)
-                roster_list.append(r.candidate)
-    pending_list = list(pending_queue)
-    if not pending_list:
-        pending_list = [
-            r.candidate for r in row_list if r.status in {"pending", "recording", "processing"}
-        ]
-    now_ts = local_timestamp()
-    resolved_run_id = str(run_id or target_dir.name.removeprefix("exam_"))
-    resolved_phase = str(phase or "").strip()
-    if not resolved_phase:
-        if pending_list:
-            resolved_phase = "ready"
-        elif row_list:
-            resolved_phase = "completed"
-        else:
-            resolved_phase = "idle"
-    return {
-        "schemaVersion": EXAM_SESSION_SCHEMA_VERSION,
-        "run_id": resolved_run_id,
-        "run_dir": str(target_dir),
-        "phase": resolved_phase,
-        "created_at": created_at or now_ts,
-        "updated_at": now_ts,
-        "exam_config": exam_config_to_dict(exam_config),
-        "session_config": dict(session_config) if isinstance(session_config, Mapping) else {},
-        "roster": [candidate_to_dict(c) for c in roster_list],
-        "pending_queue": [candidate_to_dict(c) for c in pending_list],
-        "rows": [row_to_dict(r, run_dir=target_dir) for r in row_list],
-    }
+def derive_roster_from_rows(rows: Sequence[ExamResultRow]) -> list[ExamCandidate]:
+    """按首次出现顺序从台账行推导去重考生名单。"""
+    seen: set[str] = set()
+    roster: list[ExamCandidate] = []
+    for row in rows:
+        sid = row.candidate.student_id
+        if sid not in seen:
+            seen.add(sid)
+            roster.append(row.candidate)
+    return roster
 
 
-def write_session_snapshot(run_dir: Path | str, payload: Mapping[str, Any]) -> Path:
+def reconcile_student_scoring_rows(
+    rows: Sequence[ExamResultRow], student_id: str
+) -> list[ExamResultRow]:
+    """按同学号计分行策略更新状态与计分标记，返回实际发生字段变化的行列表。"""
+    group = [r for r in rows if r.candidate.student_id == student_id]
+    if not group:
+        return []
+    changed: list[ExamResultRow] = []
+    completed = [
+        r
+        for r in group
+        if r.combined_percent is not None and r.status in {"completed", "superseded"}
+    ]
+    if completed:
+        winner = max(completed, key=lambda r: r.attempt_index)
+        for r in group:
+            prev = (r.status, r.is_scoring_row)
+            if r is winner:
+                r.status = "completed"
+                r.is_scoring_row = True
+            else:
+                if r.combined_percent is not None and r.status in {"completed", "superseded"}:
+                    r.status = "superseded"
+                r.is_scoring_row = False
+            if (r.status, r.is_scoring_row) != prev:
+                changed.append(r)
+        return changed
+    last = max(group, key=lambda r: r.attempt_index)
+    for r in group:
+        is_scoring = r is last
+        if r.is_scoring_row != is_scoring:
+            r.is_scoring_row = is_scoring
+            changed.append(r)
+    return changed
+
+
+def write_session_snapshot(
+    run_dir: Path | str, payload: Mapping[str, Any] | JsonUtf8Chunks
+) -> Path:
     """原子写入 ``<run_dir>/exam_session.json``。"""
     target_dir = Path(run_dir)
     target_dir.mkdir(parents=True, exist_ok=True)
     session_path = target_dir / EXAM_SESSION_FILENAME
-    atomic_write_json(session_path, dict(payload), trailing_newline=True)
+    data: Any = payload if isinstance(payload, JsonUtf8Chunks) else dict(payload)
+    atomic_write_json(session_path, data, trailing_newline=True)
     return session_path
 
 
@@ -546,7 +553,7 @@ def apply_row_review_override(
         reviews=recalc_reviews,
         stance=str(old_scoring.get("stance") or cfg.get("stance") or "left"),
     )
-    for extra_key in (
+    extra_keys = (
         "capture",
         "diagnostics",
         "alignment",
@@ -555,7 +562,8 @@ def apply_row_review_override(
         "rule_version",
         "needs_rerecord",
         "rule_config",
-    ):
+    )
+    for extra_key in extra_keys:
         if extra_key in old_scoring and extra_key not in updated_scoring:
             updated_scoring[extra_key] = deepcopy(old_scoring[extra_key])
 

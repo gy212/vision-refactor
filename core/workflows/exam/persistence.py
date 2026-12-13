@@ -29,14 +29,15 @@ from core.workflows.exam.records import (
     EXAM_SESSION_FILENAME,
     ExamCandidate,
     ExamResultRow,
-    build_session_snapshot,
     candidate_from_dict,
+    derive_roster_from_rows,
     exam_config_from_dict,
     exam_config_to_dict,
     row_from_dict,
     write_session_snapshot,
 )
 from core.workflows.exam.scorebook import ExamScorebook
+from core.workflows.exam.snapshot_cache import build_session_snapshot
 from core.workflows.exam.xlsx_recovery import recover_rows_from_xlsx
 
 _logger = logging.getLogger(__name__)
@@ -410,11 +411,7 @@ def load_exam_session(run_dir_or_file: Path | str) -> LoadedExamSession:
         for row in rows:
             _backfill_row_from_result(row, run_dir, warnings)
     if not roster and rows:
-        seen_ids: set[str] = set()
-        for row in rows:
-            if row.candidate.student_id not in seen_ids:
-                seen_ids.add(row.candidate.student_id)
-                roster.append(row.candidate)
+        roster = derive_roster_from_rows(rows)
 
     degraded_snapshot = session_file.is_file() and (data is None or rows_degraded)
     has_dir = run_dir.is_dir()
