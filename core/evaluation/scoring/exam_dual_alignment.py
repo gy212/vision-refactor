@@ -373,39 +373,58 @@ def _check_phase_agreement(
     side_bounds: tuple[int, int] | None,
 ) -> tuple[bool, bool, dict[str, Any] | None]:
     tol = clock_tol(ctx.front_clock, ctx.side_clock)
-    use_active = (
-        evidence.is_dynamic
-        and evidence.front_active_sec is not None
-        and evidence.side_active_sec is not None
+    shared_segs = (
+        [k for k in evidence.front_seg_active_sec if k in evidence.side_seg_active_sec]
+        if evidence.is_dynamic
+        else []
     )
-    f_cmp = evidence.front_active_sec if use_active and evidence.front_active_sec else f_sec
-    s_cmp = evidence.side_active_sec if use_active and evidence.side_active_sec else s_sec
-    phase_agrees = spans_agree(f_cmp, s_cmp, tol=tol)
-    ind_disagreed = (not spans_agree(ctx.ind_f_sec, ctx.ind_s_sec, tol=tol)) or (
-        use_active and not phase_agrees
-    )
-    if not phase_agrees:
-        return False, ind_disagreed, None
-    v_s, v_e = span_focus(f_cmp, s_cmp, tol)
-    sim_cov = check_simultaneous_coverage(
-        ctx.front_clock,
-        ctx.side_clock,
-        v_s,
-        v_e,
-        front_bounds=front_bounds,
-        side_bounds=side_bounds,
-    )
-    if sim_cov.covered:
-        return True, ind_disagreed, None
-    return (
-        False,
-        ind_disagreed,
-        {
-            "anchor_view": "agreed",
-            "interval_seconds": round_span((v_s, v_e)),
-            "reason": sim_cov.reason,
-        },
-    )
+    if shared_segs:
+        pairs = [
+            (evidence.front_seg_active_sec[k], evidence.side_seg_active_sec[k]) for k in shared_segs
+        ]
+        phase_agrees = all(spans_agree(f_sp, s_sp, tol=tol) for f_sp, s_sp in pairs)
+        ind_disagreed = (not spans_agree(ctx.ind_f_sec, ctx.ind_s_sec, tol=tol)) or (
+            not phase_agrees
+        )
+        if not phase_agrees:
+            return False, ind_disagreed, None
+        focus_spans = [span_focus(f_sp, s_sp, tol) for f_sp, s_sp in pairs]
+    else:
+        use_active = (
+            evidence.is_dynamic
+            and evidence.front_active_sec is not None
+            and evidence.side_active_sec is not None
+        )
+        f_cmp = evidence.front_active_sec if use_active and evidence.front_active_sec else f_sec
+        s_cmp = evidence.side_active_sec if use_active and evidence.side_active_sec else s_sec
+        phase_agrees = spans_agree(f_cmp, s_cmp, tol=tol)
+        ind_disagreed = (not spans_agree(ctx.ind_f_sec, ctx.ind_s_sec, tol=tol)) or (
+            use_active and not phase_agrees
+        )
+        if not phase_agrees:
+            return False, ind_disagreed, None
+        focus_spans = [span_focus(f_cmp, s_cmp, tol)]
+
+    for v_s, v_e in focus_spans:
+        sim_cov = check_simultaneous_coverage(
+            ctx.front_clock,
+            ctx.side_clock,
+            v_s,
+            v_e,
+            front_bounds=front_bounds,
+            side_bounds=side_bounds,
+        )
+        if not sim_cov.covered:
+            return (
+                False,
+                ind_disagreed,
+                {
+                    "anchor_view": "agreed",
+                    "interval_seconds": round_span((v_s, v_e)),
+                    "reason": sim_cov.reason,
+                },
+            )
+    return True, ind_disagreed, None
 
 
 def _finalize_searched_pair(

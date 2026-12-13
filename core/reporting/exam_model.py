@@ -17,6 +17,7 @@ from core.reporting.saved_results import custom_threshold_summary
 from core.reporting.exam_checks import (
     collect_evidence_catalog,
     extract_action_similarity_meta,
+    format_hybrid_similarity_unavail,
     merge_note_texts,
     normalize_exam_check,
     resolve_action_timing_lines,
@@ -75,16 +76,16 @@ def _mk_headline(title: str, subtitle: str, tone: str, level: str, reason: str) 
     )
 
 
-def _exam_headline(summary: ExamScoreSummary, total_checks: int) -> HeadlineSummary:
+def _exam_headline(
+    summary: ExamScoreSummary,
+    total_checks: int,
+    sections: Sequence[ActionReportSection] = (),
+) -> HeadlineSummary:
     score = summary.combined_percent
     score_txt = "暂无法评定" if score is None else f"{score} 分"
     mode_lbl, ded_text = summary.scoring_mode_label, _points_text(summary.total_deduction_points)
     unavail_reason = summary.similarity_unavailable_reason or "双摄未对齐或有效姿态不足"
-    unavail_suffix = (
-        f" 模板相似度不可用（{unavail_reason}），当前综合分为规则暂定分，请考官复核。"
-        if summary.similarity_unavailable and summary.scoring_mode == "hybrid"
-        else ""
-    )
+    title_prefix, hl_reason, unavail_suffix = format_hybrid_similarity_unavail(summary, sections)
     if summary.similarity_unavailable and summary.scoring_mode == "template_only":
         if score is None:
             return _mk_headline(
@@ -153,11 +154,11 @@ def _exam_headline(summary: ExamScoreSummary, total_checks: int) -> HeadlineSumm
         )
     if summary.similarity_unavailable:
         return _mk_headline(
-            f"规则检查全部通过，但模板相似度不可用（暂定得分 {score_txt}）",
+            f"规则检查全部通过，但{title_prefix}（暂定得分 {score_txt}）",
             f"通过 {summary.pass_count} 项，规则扣分 0 分。{unavail_suffix.strip()}",
             "notice",
             "warning",
-            "模板相似度不可用，暂按规则分评定",
+            hl_reason,
         )
     return _mk_headline(
         f"规则检查全部通过（综合得分 {score_txt}）",
@@ -574,7 +575,7 @@ def build_exam_report_model(
 
     return NormalizedReportModel(
         header=header,
-        headline=_exam_headline(summary, len(all_checks)),
+        headline=_exam_headline(summary, len(all_checks), sections),
         counts=counts,
         phases=phases,
         candidate_groups=group_checks_by_reason(violations),

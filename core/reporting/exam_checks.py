@@ -16,6 +16,8 @@ from core.reporting.measurement_display import (
 from core.reporting.practice_types import (
     REVIEW_LABELS,
     STATUS_LABELS,
+    ActionReportSection,
+    ExamScoreSummary,
     NormalizedCheck,
     finite_float,
 )
@@ -328,6 +330,36 @@ def summarize_template_review_status(
         )
     note = f"{prefix}：{reason}" if reason else prefix
     return True, tuple(missing), note
+
+
+def format_hybrid_similarity_unavail(
+    summary: ExamScoreSummary, sections: Sequence[ActionReportSection]
+) -> tuple[str, str, str]:
+    """区分混合模式部分缺分与全缺分的结论提示，返回 ``(标题短语, 结论原因, 副标题后缀)``。"""
+    if not (summary.similarity_unavailable and summary.scoring_mode == "hybrid"):
+        return "模板相似度不可用", "模板相似度不可用，暂按规则分评定", ""
+    reason = summary.similarity_unavailable_reason or "双摄未对齐或有效姿态不足"
+    has_avail = (
+        any(not s.similarity_unavailable and s.similarity_percent is not None for s in sections)
+        or summary.similarity_percent is not None
+    )
+    if has_avail:
+        missing = tuple(
+            dict.fromkeys(
+                s.action_label for s in sections if s.similarity_unavailable and s.action_label
+            )
+        )
+        miss_txt = "、".join(missing) if missing else "部分动作"
+        return (
+            "部分动作模板相似度不可用",
+            "部分动作模板相似度不可用，缺分动作暂按规则计分",
+            f" {miss_txt}模板相似度不可用（{reason}），缺分动作暂按规则计分，当前综合分仍包含其余动作的模板成绩，请考官复核。",
+        )
+    return (
+        "模板相似度不可用",
+        "模板相似度不可用，暂按规则分评定",
+        f" 模板相似度不可用（{reason}），当前综合分为规则暂定分，请考官复核。",
+    )
 
 
 def resolve_action_timing_lines(
