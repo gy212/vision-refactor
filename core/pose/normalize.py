@@ -1,10 +1,88 @@
 # -*- coding: utf-8 -*-
 """姿态归一化：v1/v2/v3 与 body_core_v1 归一化、左右镜像。输入为 landmark 对象序列或 ``(33, 4)`` 数组行。"""
+
 from __future__ import annotations
 
 import numpy as np
 
 from core.pose.layouts import FeatureLayoutSpec, get_layout, resolve_layout_by_shape
+
+# 统一正立坐标系约定标记（Issue #99）：肩轴与躯干轴均保持 -Y 朝上（肩在髋上）。
+AXIS_ORIENTATION_KEY: str = "axis_orientation"
+AXIS_ORIENTATION_UPRIGHT: str = "upright_v1"
+
+
+def _resolve_layout_spec(
+    frame_shape: tuple[int, ...],
+    layout: FeatureLayoutSpec | str | None,
+) -> FeatureLayoutSpec:
+    spec: FeatureLayoutSpec | None
+    if isinstance(layout, FeatureLayoutSpec):
+        spec = layout
+    elif isinstance(layout, str):
+        spec = get_layout(layout)
+    else:
+        spec = resolve_layout_by_shape(tuple(int(x) for x in frame_shape))
+
+    if spec is None:
+        raise ValueError(
+            f"无法为单帧 shape {tuple(int(x) for x in frame_shape)} 解析 feature layout；"
+            "请显式传入 layout 名或注册对应布局。"
+        )
+    if tuple(int(x) for x in frame_shape) != tuple(int(x) for x in spec.shape):
+        raise ValueError(
+            f"features 单帧 shape {tuple(int(x) for x in frame_shape)} 与 layout "
+            f"{spec.name!r} 的 shape {tuple(spec.shape)} 不一致"
+        )
+    return spec
+
+
+def _anchor_joint_indices(spec: FeatureLayoutSpec) -> tuple[int, int, int, int]:
+    """从布局关节名定位左/右肩与左/右髋下标，供正立朝向统一复用。"""
+    index_by_name = {name: idx for idx, name in enumerate(spec.joint_names)}
+    required = ("L_SHOULDER", "R_SHOULDER", "L_HIP", "R_HIP")
+    missing = [name for name in required if name not in index_by_name]
+    if missing:
+        raise ValueError(f"layout {spec.name!r} 缺少肩/髋锚点关节 {missing}，无法判定上下朝向")
+    return (
+        index_by_name["L_SHOULDER"],
+        index_by_name["R_SHOULDER"],
+        index_by_name["L_HIP"],
+        index_by_name["R_HIP"],
+    )
+
+
+def orient_pose_features_upright(
+    features: np.ndarray,
+    *,
+    layout: FeatureLayoutSpec | str | None = None,
+) -> np.ndarray:
+    """将归一化特征中倒置（肩中点 y > 髋中点 y）的帧绕原点旋转 180°（取反）统一为正立（-Y 朝上）。
+
+    输入 ``(T, J, 2)`` 或 ``(J, 2)``；已正立帧、肩髋 y 相等（如全零补帧）及锚点非有限帧保持不变。
+    """
+    arr = np.asarray(features)
+    if arr.ndim not in (2, 3):
+        raise ValueError(f"Unsupported features shape: {arr.shape}")
+    frame_shape = arr.shape if arr.ndim == 2 else arr.shape[1:]
+    spec = _resolve_layout_spec(frame_shape, layout)
+    l_sh, r_sh, l_hip, r_hip = _anchor_joint_indices(spec)
+
+    out = arr.copy()
+    if arr.ndim == 2:
+        sh_y = 0.5 * (float(out[l_sh, 1]) + float(out[r_sh, 1]))
+        hip_y = 0.5 * (float(out[l_hip, 1]) + float(out[r_hip, 1]))
+        if np.isfinite(sh_y) and np.isfinite(hip_y) and sh_y > hip_y:
+            out = -out
+        return out
+
+    sh_y_arr = 0.5 * (out[:, l_sh, 1].astype(np.float64) + out[:, r_sh, 1].astype(np.float64))
+    hip_y_arr = 0.5 * (out[:, l_hip, 1].astype(np.float64) + out[:, r_hip, 1].astype(np.float64))
+    flipped = np.isfinite(sh_y_arr) & np.isfinite(hip_y_arr) & (sh_y_arr > hip_y_arr)
+    if flipped.any():
+        out[flipped] = -out[flipped]
+    return out
+
 
 def mirror_pose_features(
     features: np.ndarray,
@@ -27,25 +105,7 @@ def mirror_pose_features(
         raise ValueError(f"Unsupported features shape: {features.shape}")
 
     frame_shape = features.shape if features.ndim == 2 else features.shape[1:]
-
-    spec: FeatureLayoutSpec | None
-    if isinstance(layout, FeatureLayoutSpec):
-        spec = layout
-    elif isinstance(layout, str):
-        spec = get_layout(layout)
-    else:
-        spec = resolve_layout_by_shape(tuple(int(x) for x in frame_shape))
-
-    if spec is None:
-        raise ValueError(
-            f"无法为单帧 shape {tuple(int(x) for x in frame_shape)} 解析 feature layout；"
-            "请显式传入 layout 名或注册对应布局。"
-        )
-    if tuple(int(x) for x in frame_shape) != tuple(int(x) for x in spec.shape):
-        raise ValueError(
-            f"features 单帧 shape {tuple(int(x) for x in frame_shape)} 与 layout "
-            f"{spec.name!r} 的 shape {tuple(spec.shape)} 不一致"
-        )
+    spec = _resolve_layout_spec(frame_shape, layout)
 
     if features.ndim == 2:
         x = features.copy()
@@ -179,10 +239,28 @@ def _v3_rotation_transpose(
     torso_f64: np.ndarray,
     torso_fin: np.ndarray,
 ) -> np.ndarray:
-    """按 v3 前/侧自适应策略计算每帧转置旋转矩阵 ``(M, 2, 2) float32``（与单帧 ``R.T`` 逐位一致）。"""
+    """按 v3 前/侧自适应策略计算每帧转置旋转矩阵 ``(M, 2, 2) float32``（与单帧 ``R.T`` 逐位一致）。
+
+    两种参考轴统一保持正立（``-Y`` 朝上，肩在髋上）：
+    - 侧视（``width_ratio < 0.35``）：将躯干向量 ``sh_c - hip_c`` 旋至 ``-Y``（``-pi/2``）；
+    - 正/斜视（``width_ratio >= 0.35``）：将无向肩线 ``±(ls - rs)`` 旋至 ``+X``（``0``），
+      选取满足 ``u × (sh_c - hip_c) < 0`` 的有向肩向量，使旋转后躯干落入 ``-Y`` 上半平面；
+      当叉积为 0 或非有限（躯干退化/共线）时取 ``u_x >= 0`` 分支以最小旋转保持正立。
+    """
     width_ratio = np.where(torso_fin, sh_w_f64 / (torso_f64 + 1e-6), 0.0)
     use_shoulders = width_ratio >= 0.35
-    v = np.where(use_shoulders[:, None], rs - ls, sh_c - hip_c)
+
+    sh_v = ls - rs
+    torso_v = sh_c - hip_c
+    sh_x = sh_v[:, 0].astype(np.float64)
+    sh_y = sh_v[:, 1].astype(np.float64)
+    torso_x = torso_v[:, 0].astype(np.float64)
+    torso_y = torso_v[:, 1].astype(np.float64)
+    cross = sh_x * torso_y - sh_y * torso_x
+    flip_sh = np.where(np.isfinite(cross) & (cross != 0.0), cross > 0.0, sh_x < 0.0)
+    sh_aligned = np.where(flip_sh[:, None], rs - ls, sh_v)
+
+    v = np.where(use_shoulders[:, None], sh_aligned, torso_v)
     target = np.where(use_shoulders, 0.0, -float(np.pi) / 2.0)
 
     v_norm_f64 = np.linalg.norm(v, axis=1).astype(np.float64)
@@ -258,8 +336,13 @@ def normalize_pose_xy_v3_batch(
 
         cand, pts = cand[s_keep], pts[s_keep]
         rot_t = _v3_rotation_transpose(
-            ls[s_keep], rs[s_keep], sh_c[s_keep], hip_c[s_keep],
-            sh_w_f64[s_keep], torso_f64[s_keep], torso_fin[s_keep],
+            ls[s_keep],
+            rs[s_keep],
+            sh_c[s_keep],
+            hip_c[s_keep],
+            sh_w_f64[s_keep],
+            torso_f64[s_keep],
+            torso_fin[s_keep],
         )
         scale = scale_f64[s_keep].astype(np.float32)
         shifted = (pts[:, 11:33, :] - center[s_keep][:, None, :]) / scale[:, None, None]
@@ -375,47 +458,40 @@ def normalize_pose_body_core_v1(pose_landmarks) -> np.ndarray | None:
     ):
         return None
 
-    sh_c = 0.5 * (ls + rs)
-    hip_c = 0.5 * (lh + rh)
-    center = hip_c if np.isfinite(hip_c).all() else sh_c
-    if not np.isfinite(center).all():
-        return None
+    with np.errstate(all="ignore"):
+        sh_c = 0.5 * (ls + rs)
+        hip_c = 0.5 * (lh + rh)
+        center = hip_c if np.isfinite(hip_c).all() else sh_c
+        if not np.isfinite(center).all():
+            return None
 
-    shoulder_w = float(np.linalg.norm(ls - rs))
-    hip_w = float(np.linalg.norm(lh - rh))
-    torso_len = float(np.linalg.norm(sh_c - hip_c))
+        shoulder_w = float(np.linalg.norm(ls - rs))
+        hip_w = float(np.linalg.norm(lh - rh))
+        torso_len = float(np.linalg.norm(sh_c - hip_c))
 
-    # 与 v3 同构：优先用躯干长度作为尺度（对 yaw 更稳），回退到肩宽/髋宽。
-    min_scale = 0.02
-    scale = (
-        torso_len
-        if (np.isfinite(torso_len) and torso_len >= min_scale)
-        else max(shoulder_w, hip_w)
-    )
-    if (not np.isfinite(scale)) or (scale < min_scale):
-        return None
+        # 与 v3 同构：优先用躯干长度作为尺度（对 yaw 更稳），回退到肩宽/髋宽。
+        min_scale = 0.02
+        scale = (
+            torso_len
+            if (np.isfinite(torso_len) and torso_len >= min_scale)
+            else max(shoulder_w, hip_w)
+        )
+        if (not np.isfinite(scale)) or (scale < min_scale):
+            return None
 
-    # 与 v3 同构：按“正面程度”决定旋转对齐轴。
-    width_ratio = float(shoulder_w / (torso_len + 1e-6)) if np.isfinite(torso_len) else 0.0
-    use_shoulders = bool(width_ratio >= 0.35)
-    if use_shoulders:
-        v = rs - ls
-        target = 0.0  # 对齐到 +X 轴
-    else:
-        v = sh_c - hip_c
-        target = -float(np.pi) / 2.0  # 对齐到上方（-Y）
+        # 与 v3 共用同一正立前/侧自适应旋转实现，避免分叉。
+        rot_t = _v3_rotation_transpose(
+            ls[None, :],
+            rs[None, :],
+            sh_c[None, :],
+            hip_c[None, :],
+            np.array([shoulder_w], dtype=np.float64),
+            np.array([torso_len], dtype=np.float64),
+            np.array([np.isfinite(torso_len)], dtype=bool),
+        )[0]
 
-    v_norm = float(np.linalg.norm(v))
-    if (not np.isfinite(v_norm)) or v_norm < 1e-6:
-        ca, sa = 1.0, 0.0
-    else:
-        ang = float(np.arctan2(float(v[1]), float(v[0])))
-        rot = float(target - ang)
-        ca, sa = float(np.cos(rot)), float(np.sin(rot))
-    R = np.array([[ca, -sa], [sa, ca]], dtype=np.float32)
-
-    pts = np.stack([get_xy(int(src)) for src in BODY_CORE_V1.source_indices], axis=0)
-    out = _transform_xy_points(pts, center=center, scale=float(scale), rot=R, clip=5.0)
-    if (not np.isfinite(out).all()) or float(np.max(np.abs(out))) > 5.0:
-        return None
-    return out
+        pts = np.stack([get_xy(int(src)) for src in BODY_CORE_V1.source_indices], axis=0)
+        out = _transform_xy_points(pts, center=center, scale=float(scale), rot=rot_t.T, clip=5.0)
+        if (not np.isfinite(out).all()) or float(np.max(np.abs(out))) > 5.0:
+            return None
+        return out
