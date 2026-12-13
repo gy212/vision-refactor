@@ -162,7 +162,7 @@ def _evaluate_phase(
     )
     if unable:
         diag_evidence = _diagnostic_evidence(indices, ctx, spec)
-        measurements, _ = build_verdict_metadata(
+        measurements, inst_meta = build_verdict_metadata(
             spec,
             ctx,
             indices,
@@ -186,6 +186,7 @@ def _evaluate_phase(
             measurements,
             diag_evidence,
             ctx,
+            instances=inst_meta,
         )
     evidence = _phase_evidence(indices, valid, out_bad, issue, instances, details=details, agg=agg)
     measurements, inst_meta = build_verdict_metadata(
@@ -230,8 +231,10 @@ def _insufficient_outcome(
     measurements: tuple[dict, ...],
     evidence: tuple[RuleEvidence, ...],
     ctx: RuleContext,
+    *,
+    instances: tuple[dict, ...] = (),
 ) -> RuleOutcome:
-    """构造有效帧或实例不足的 unable 结论，保留原始选帧与已测数据。"""
+    """构造有效帧或实例不足的 unable 结论，保留原始选帧、已测数据与逐次观测覆盖。"""
     violation = float((bad & valid).sum() / count) if count else 0.0
     return RuleOutcome(
         spec,
@@ -246,6 +249,7 @@ def _insufficient_outcome(
         evidence_instances=evidence,
         verdict_mode=verdict_mode_name(spec.aggregation, spec.strategy),
         trigger_ratio=float(spec.aggregation.trigger_ratio),
+        instances=instances,
     )
 
 

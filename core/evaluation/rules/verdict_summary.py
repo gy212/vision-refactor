@@ -167,7 +167,7 @@ def build_verdict_metadata(
     ungrouped_contiguous_peak = spec.strategy == "elbow_extension_at_peak" and not has_explicit_reps
     rep_entries: list[dict[str, Any]] = []
     rep_by_metric: dict[str, list[tuple[bool, float, bool]]] = {name: [] for name in details}
-    if not unable and not ungrouped_contiguous_peak:
+    if not ungrouped_contiguous_peak and (not unable or has_explicit_reps):
         rep_entries, rep_by_metric = compute_instance_entries(
             spec,
             ctx,
@@ -182,6 +182,7 @@ def build_verdict_metadata(
             groups=groups,
             phase_mask=phase_mask,
             has_explicit_reps=has_explicit_reps,
+            unable=unable,
         )
     has_unmeasured = any(is_unmeasured_instance(entry) for entry in rep_entries)
     summaries, active_idx, raw_masks = _build_metric_summaries(
@@ -199,8 +200,8 @@ def build_verdict_metadata(
         _apply_exceeded_fallback(env, summaries, active_idx, raw_masks)
 
     emit_instances = (
-        not unable
-        and has_explicit_reps
+        has_explicit_reps
+        and bool(rep_entries)
         and (agg.per_instance or env.is_peak_reach or len(groups) > 1 or has_unmeasured)
     )
     return tuple(summaries), tuple(rep_entries) if emit_instances else ()

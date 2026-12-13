@@ -289,23 +289,36 @@ def test_all_visible_all_invisible_and_local_violation_boundaries(monkeypatch):
     assert ok_p["reason"] == "各次均达标（出拳手肘夹角各次最高至少 180.0°）（要求 ≥ 168°）"
     assert ok_e["reason"] == ok_p["reason"]
     assert not has_unmeasured_instances(ok_p["measurements"])
+    ok_p_only = {**ok_practice, "checks": [ok_p]}
     ok_html = render_html_report(
-        {"id": "b" * 32, "action": ACTION, "stance": "left", "result": ok_practice}
+        {"id": "b" * 32, "action": ACTION, "stance": "left", "result": ok_p_only}
     )
     assert "未测到轮次" not in ok_html
-    assert "未测到轮次" not in render_model_html(build_exam_report_model(ok_scoring))
+    ok_exam_only = {
+        **ok_scoring,
+        "actions": [{**ok_scoring["actions"][0], "checks": [ok_e]}],
+    }
+    assert "未测到轮次" not in render_model_html(build_exam_report_model(ok_exam_only))
 
-    # 2) 全不可见（单轮与三轮）：保持 unable + needs_review + 全轮诊断图 + 具体缺肘说明
+    # 2) 全不可见（单轮与三轮）：保持 unable + needs_review + 全轮诊断图 + 逐次缺测归因与时段
     for lost_modes, expected_reps, frac in (
         (("lost",), {1}, "0/5帧"),
         (("lost", "lost", "lost"), {1, 2, 3}, "0/15帧"),
     ):
-        lost_practice, lost_exam, _ = _eval_combo(lost_modes)
+        lost_practice, lost_exam, lost_scoring = _eval_combo(lost_modes)
         lp = next(c for c in lost_practice["checks"] if c["id"] == FRONT_EXT_ID)
         le = next(c for c in lost_exam if c["check_id"] == FRONT_EXT_ID)
         assert lp["status"] == "unable" and le["machine_status"] == "unable"
-        assert le["needs_review"] is True
-        assert lp["measurements"][0]["instances"] == []
+        assert le["effective_status"] == "unable" and le["needs_review"] is True
+        assert le["applied_deduction"] == 0.0
+        for check_insts in (lp["measurements"][0]["instances"], le["measurements"][0]["instances"]):
+            assert [it["repetition"] for it in check_insts] == sorted(expected_reps)
+            for it in check_insts:
+                assert is_unmeasured_instance(it) and it["passed"] is None
+                assert it["validFrames"] == 0 and it["totalFrames"] == 5
+                assert it["values"] == [] and it["reason"] == "左肘 0/5 帧可见"
+                assert it["missingLandmarks"] == ["左肘"]
+                assert it["startTime"] < it["endTime"]
         assert f"左肘{frac}" in lp["reason"] and "各次均达标" not in lp["reason"]
         lm_model = build_report_model(
             {"id": "c" * 32, "action": ACTION, "stance": "left", "result": lost_practice}
@@ -314,6 +327,53 @@ def test_all_visible_all_invisible_and_local_violation_boundaries(monkeypatch):
         l_picks = select_evidence(l_chk, lm_model.evidence_catalog)
         assert {p.repetition for p in l_picks} == expected_reps
         assert all(p.purpose == "diagnostic" for p in l_picks)
+        assert any("未测到轮次：" in line for line in l_chk.essential_lines)
+        e_lost_chk = next(
+            c for c in build_exam_report_model(lost_scoring).all_checks if c.id == FRONT_EXT_ID
+        )
+        assert len(e_lost_chk.measurements[0]["instances"]) == len(expected_reps)
+
+    # 2b) 整体 unable 下交换缺测次序 ('lost','ok') vs ('ok','lost')：练考均保留逐次归属、数值与时段且不补判通过
+    for swap_modes, miss_rep, ok_rep in ((("lost", "ok"), 1, 2), (("ok", "lost"), 2, 1)):
+        sp, se, s_scoring = _eval_combo(swap_modes)
+        pc = next(c for c in sp["checks"] if c["id"] == FRONT_EXT_ID)
+        ec = next(c for c in se if c["check_id"] == FRONT_EXT_ID)
+        assert pc["status"] == "unable" and ec["machine_status"] == "unable"
+        assert ec["effective_status"] == "unable" and ec["needs_review"] is True
+        assert ec["applied_deduction"] == 0.0 and s_scoring["combined_percent"] == 100
+        assert "有效帧不足（5/10帧）" in pc["reason"] and "左肘5/10帧" in pc["reason"]
+        assert "各次均达标" not in pc["reason"]
+        for meas in (pc["measurements"][0], ec["measurements"][0]):
+            top_v = meas["values"][0]
+            assert top_v["verdictValue"] is None and top_v["verdictLabel"] == ""
+            assert top_v["exceeded"] is None and top_v["median"] == pytest.approx(180.0, abs=0.5)
+            by_rep = {it["repetition"]: it for it in meas["instances"]}
+            assert set(by_rep) == {1, 2}
+            m_it, o_it = by_rep[miss_rep], by_rep[ok_rep]
+            assert m_it["passed"] is None and m_it["measured"] is False
+            assert m_it["validFrames"] == 0 and m_it["totalFrames"] == 5 and m_it["values"] == []
+            assert m_it["reason"] == "左肘 0/5 帧可见" and m_it["missingLandmarks"] == ["左肘"]
+            assert o_it["passed"] is None and o_it["measured"] is True
+            assert o_it["validFrames"] == 5 and o_it["totalFrames"] == 5
+            assert o_it["values"][0]["value"] == pytest.approx(180.0, abs=0.5)
+            assert o_it["values"][0]["exceeded"] is None
+            assert m_it["startTime"] < m_it["endTime"] and o_it["startTime"] < o_it["endTime"]
+        pm = build_report_model({"id": "c" * 32, "action": ACTION, "stance": "left", "result": sp})
+        em = build_exam_report_model(s_scoring)
+        for mod in (pm, em):
+            chk = next(c for c in mod.all_checks if c.id == FRONT_EXT_ID)
+            picks = select_evidence(chk, mod.evidence_catalog)
+            assert {p.repetition for p in picks} == {1, 2}
+            assert all(p.purpose == "diagnostic" for p in picks)
+            assert any(f"未测到轮次：第 {miss_rep} 次" in line for line in chk.essential_lines)
+            assert any(
+                f"第 {miss_rep} 次" in line and "（未测到）" in line for line in chk.detail_lines
+            )
+            assert any(
+                f"第 {ok_rep} 次" in line and "180.0°（暂无法判断）" in line
+                for line in chk.detail_lines
+            )
+            assert not any("（达标）" in line for line in chk.detail_lines)
 
     # 3) 局部确有测量且未达标、整体未触发：保留原语义，不误写为未测到
     mix_practice, mix_exam, _ = _eval_combo(("bad", "ok", "ok", "ok"))
@@ -518,9 +578,9 @@ def test_sibling_shared_rules_and_non_landmark_unmeasured_cause():
     assert "侧面" in dual_reason
 
 
-def test_unmeasured_edge_cases_dual_view_grouping_and_html_sanitization():
-    """边界覆盖：双摄缺测不跨次借图、2次仅测1次用单数达标、多缺测原因分组与 HTML 脱敏转义。"""
-    # 1) 双摄场景：第 1 次侧面缺左肘，正面保留第 1 次同刻伴随观测，绝不从第 2 次借图
+def test_unmeasured_edge_cases_dual_view_grouping_and_html_sanitization(monkeypatch):
+    """边界覆盖：双摄首轮缺测时练考 Tk 首图对齐实测轮次并保留诊断回退、多缺测分组与 HTML 脱敏。"""
+    # 1) 双摄场景：第 1 次侧面缺左肘，第 1 次正面留伴随观测，练考 Tk 首图须选中第 2 次实测双机位配对
     cfg = FeedbackConfig()
     lm_side = _combo_signal(("lost", "ok", "ok"))
     lm_front = _combo_signal(("ok", "ok", "ok"))
@@ -528,25 +588,79 @@ def test_unmeasured_edge_cases_dual_view_grouping_and_html_sanitization():
         "front": rule_series(lm_front, range(len(lm_front)), 30.0, 1.0),
         "side": rule_series(lm_side, range(len(lm_side)), 30.0, 1.0),
     }
-    dual_res = evaluate_series(ACTION, "left", views, cfg)
+    dual_res = evaluate_series(ACTION, "left", deepcopy(views), cfg)
     dual_model = build_report_model(
         {"id": "1" * 32, "action": ACTION, "stance": "left", "result": dual_res}
     )
-    dual_chk = next(c for c in dual_model.all_checks if c.id == FRONT_EXT_ID)
-    picks = select_evidence(dual_chk, dual_model.evidence_catalog)
-    rep1_picks = [p for p in picks if p.repetition == 1]
-    assert {p.view for p in rep1_picks} == {"front", "side"}
-    rep1_side = next(p for p in rep1_picks if p.view == "side")
-    rep1_front = next(p for p in rep1_picks if p.view == "front")
-    assert rep1_side.purpose == "diagnostic" and rep1_front.purpose == "observation"
-    assert rep1_front.reference_for == rep1_side.ref
-    assert (
-        abs(
-            dual_model.evidence_catalog[rep1_front.ref]["timeSeconds"]
-            - dual_model.evidence_catalog[rep1_side.ref]["timeSeconds"]
-        )
-        <= 0.04
+    dual_judged = judge_views(deepcopy(views), ACTION, "left", cfg)
+    dual_fused = fuse_exam_view_checks(dual_judged, ACTION, "left", cfg)
+    dual_exam_model = build_exam_report_model(
+        {
+            "scoring_mode": "rules_only",
+            "stance": "left",
+            "combined_percent": 100,
+            "actions": [
+                {
+                    "action": ACTION,
+                    "action_label": "上步前后手直拳组合",
+                    "stance": "left",
+                    "rule_score": 1.0,
+                    "final_score": 1.0,
+                    "checks": dual_fused,
+                }
+            ],
+        }
     )
+    lost_all_views = {
+        "front": rule_series(_combo_signal(("ok", "ok", "ok")), range(len(lm_front)), 30.0, 1.0),
+        "side": rule_series(
+            _combo_signal(("lost", "lost", "lost")), range(len(lm_side)), 30.0, 1.0
+        ),
+    }
+    lost_all_model = build_report_model(
+        {
+            "id": "3" * 32,
+            "action": ACTION,
+            "stance": "left",
+            "result": evaluate_series(ACTION, "left", lost_all_views, cfg),
+        }
+    )
+    with headless_tk_modules(monkeypatch, "apps.tk.views.practice_result.evidence_formatting") as (
+        (ev_mod,),
+        _,
+    ):
+        for mod in (dual_model, dual_exam_model):
+            chk = next(c for c in mod.all_checks if c.id == FRONT_EXT_ID)
+            picks = select_evidence(chk, mod.evidence_catalog)
+            rep1_picks = [p for p in picks if p.repetition == 1]
+            assert {p.view for p in rep1_picks} == {"front", "side"}
+            rep1_side = next(p for p in rep1_picks if p.view == "side")
+            rep1_front = next(p for p in rep1_picks if p.view == "front")
+            assert rep1_side.purpose == "diagnostic" and rep1_front.purpose == "observation"
+            assert rep1_front.reference_for == rep1_side.ref
+            picked, counts = ev_mod.pair_view_selections(picks, mod.evidence_catalog)
+            assert set(picked) == {"front", "side"} and counts == {"front": 3, "side": 3}
+            assert picked["side"].repetition == 2 and picked["front"].repetition == 2
+            assert picked["side"].purpose == "observation" and not picked["side"].reference_for
+            assert picked["front"].reference_for == picked["side"].ref
+            assert (
+                abs(
+                    mod.evidence_catalog[picked["front"].ref]["timeSeconds"]
+                    - mod.evidence_catalog[picked["side"].ref]["timeSeconds"]
+                )
+                <= 0.04
+            )
+            assert any("截图帧 180.0°" in line for line in chk.essential_lines)
+        # 全缺测双摄时保留第 1 次诊断回退且两机位同次同刻
+        la_chk = next(c for c in lost_all_model.all_checks if c.id == FRONT_EXT_ID)
+        la_picked, _ = ev_mod.pair_view_selections(
+            select_evidence(la_chk, lost_all_model.evidence_catalog),
+            lost_all_model.evidence_catalog,
+        )
+        assert set(la_picked) == {"front", "side"}
+        assert la_picked["side"].repetition == 1 and la_picked["front"].repetition == 1
+        assert la_picked["side"].purpose == "diagnostic"
+        assert la_picked["front"].reference_for == la_picked["side"].ref
 
     # 2) 共 2 次仅第 2 次实测达标（单数「实测达标」而非「实测均达标」）与多缺测原因分组
     single_measured = summarize_check_verdict(

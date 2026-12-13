@@ -252,6 +252,68 @@ def _rep_metric_values(
     return items
 
 
+def _rep_unable_metric_values(
+    params: FeedbackConfig,
+    is_peak_reach: bool,
+    details: Mapping[str, tuple[np.ndarray, str]],
+    rep_mask: np.ndarray,
+) -> list[dict[str, Any]]:
+    items: list[dict[str, Any]] = []
+    off_entry = details.get("腕相对肘前向偏移")
+    wrist_off: float | None = None
+    if off_entry is not None:
+        off_arr = np.asarray(off_entry[0], dtype=float)
+        off_fin = rep_mask & np.isfinite(off_arr)
+        if off_fin.any():
+            wrist_off = float(np.median(off_arr[off_fin]))
+    for name, (raw_vals, unit) in details.items():
+        arr = np.asarray(raw_vals, dtype=float)
+        fin = rep_mask & np.isfinite(arr)
+        if not fin.any():
+            continue
+        kind = rt.metric_bound_kind(name)
+        if is_peak_reach and kind != "hook_offset":
+            val = float((np.min if kind == "max" else np.max)(arr[fin]))
+        else:
+            val = float(np.median(arr[fin]))
+        target = rt.metric_target_text(
+            name, params, wrist_offset=wrist_off if kind == "hook_bend" else None
+        )
+        items.append(
+            {
+                "name": name,
+                "unit": unit,
+                "value": val,
+                "targetText": target,
+                "exceeded": None,
+            }
+        )
+    return items
+
+
+def _measured_instance_record(
+    seq_idx: int,
+    rep_id: int | None,
+    inside: np.ndarray,
+    valid: np.ndarray,
+    win_times: np.ndarray,
+    rep_values: list[dict[str, Any]],
+    *,
+    passed: bool | None,
+) -> dict[str, Any]:
+    pos = np.flatnonzero(inside)
+    return {
+        "repetition": seq_idx + 1 if rep_id is None else int(rep_id),
+        "passed": passed,
+        "measured": True,
+        "validFrames": int((inside & valid).sum()),
+        "totalFrames": int(pos.size),
+        "startTime": float(win_times[int(pos[0])]),
+        "endTime": float(win_times[int(pos[-1])]),
+        "values": rep_values,
+    }
+
+
 def compute_instance_entries(
     spec: RuleSpec,
     ctx: RuleContext,
@@ -267,6 +329,7 @@ def compute_instance_entries(
     groups: Sequence[tuple[int | None, np.ndarray]],
     phase_mask: np.ndarray | None,
     has_explicit_reps: bool,
+    unable: bool = False,
 ) -> tuple[list[dict[str, Any]], dict[str, list[tuple[bool, float, bool]]]]:
     """逐次生成实测与缺测轮次记录，并同步返回各指标的实测轮次元组供聚合摘要使用。"""
     entries: list[dict[str, Any]] = []
@@ -279,12 +342,28 @@ def compute_instance_entries(
         else:
             rep_mask = None
         if rep_mask is None or not rep_mask.any():
-            if details and has_explicit_reps and rep_id is not None:
+            if has_explicit_reps and rep_id is not None:
                 entries.append(
                     build_unmeasured_instance(
                         spec, ctx, win_times, int(rep_id), inside, valid, phase_mask
                     )
                 )
+            continue
+        if unable:
+            rep_values = _rep_unable_metric_values(params, is_peak_reach, details, rep_mask)
+            if not rep_values:
+                if details and has_explicit_reps and rep_id is not None:
+                    entries.append(
+                        build_unmeasured_instance(
+                            spec, ctx, win_times, int(rep_id), inside, valid, phase_mask
+                        )
+                    )
+                continue
+            entries.append(
+                _measured_instance_record(
+                    seq_idx, rep_id, inside, valid, win_times, rep_values, passed=None
+                )
+            )
             continue
         rep_passed = (
             not bool(bad[rep_mask].all())
@@ -306,18 +385,10 @@ def compute_instance_entries(
             by_metric[item["name"]].append(
                 (rep_passed, float(item["value"]), bool(item["exceeded"]))
             )
-        pos = np.flatnonzero(inside)
         entries.append(
-            {
-                "repetition": seq_idx + 1 if rep_id is None else int(rep_id),
-                "passed": bool(rep_passed),
-                "measured": True,
-                "validFrames": int((inside & valid).sum()),
-                "totalFrames": int(pos.size),
-                "startTime": float(win_times[int(pos[0])]),
-                "endTime": float(win_times[int(pos[-1])]),
-                "values": rep_values,
-            }
+            _measured_instance_record(
+                seq_idx, rep_id, inside, valid, win_times, rep_values, passed=bool(rep_passed)
+            )
         )
     return entries, by_metric
 

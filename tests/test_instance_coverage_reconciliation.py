@@ -14,10 +14,13 @@ from core.evaluation.rules.instance_coverage import (
 from core.reporting import (
     build_exam_report_model,
     build_report_model,
+    format_local_datetime,
     format_report,
+    render_html_report,
     render_model_html,
     render_report_text,
 )
+from tests.tk_headless_doubles import headless_tk_modules
 
 ACTION = "step_straight_combo"
 FRONT_EXT_ID = "front_straight:finish:front:punch_extension"
@@ -351,3 +354,84 @@ def test_exam_reconciliation_uses_machine_status_under_examiner_review():
     assert u_chk.machine_status == "unable"
     assert u_chk.reason == "侧面：该项测量有效帧不足（0/5帧）；关键点可用情况：左肘0/5帧"
     assert [it["repetition"] for it in u_chk.measurements[0]["instances"]] == [2]
+
+
+def test_practice_history_check_detail_matches_reconciled_report_and_legacy_no_fabrication(
+    monkeypatch,
+):
+    """Tk 练习历史点击单项详情须与文本/HTML 报告一致、保留复核日志与原始存档，且旧记录不臆造次数。"""
+    shared_phases = [
+        {"segment": "front_straight", "phase": "finish", "repetition": r, "start": s, "end": e}
+        for r, s, e in ((1, 1.43, 1.57), (2, 3.43, 3.57), (3, 5.43, 5.57))
+    ]
+    stale_check = {
+        **_base_stale_check(
+            instances=[
+                _inst(2, 180.0, start=3.43, end=3.57),
+                _inst(3, 180.0, start=5.43, end=5.57),
+            ]
+        ),
+        "source": "散打教学规范",
+    }
+    record = {
+        "id": "d" * 32,
+        "studentId": "2026001",
+        "studentName": "张同学",
+        "action": ACTION,
+        "stance": "left",
+        "createdAt": "2026-12-13T08:00:00Z",
+        "result": {
+            "schemaVersion": 1,
+            "sharedActionRecord": {"phaseInstances": shared_phases},
+            "checks": [deepcopy(stale_check)],
+            "reviewHistory": [
+                {
+                    "checkId": FRONT_EXT_ID,
+                    "after": "confirmed",
+                    "teacher": "李教练",
+                    "reason": "现场已核对第一拳遮挡",
+                    "at": "2026-12-13T08:05:00Z",
+                }
+            ],
+        },
+    }
+    snapshot = deepcopy(record)
+
+    with headless_tk_modules(monkeypatch, "apps.tk.views.practice_history") as ((hist_mod,), _):
+        detail = hist_mod.check_detail_text(record, record["result"]["checks"][0])
+        assert record == snapshot
+        assert "各次均达标" not in detail
+        expected_reason = (
+            "共 3 次，第 1 次未保存该次有效观测（未测到），第 2、3 次实测均达标"
+            "（出拳手肘夹角实测最高至少 180.0°）（要求 ≥ 168°）"
+        )
+        assert f"依据：{expected_reason}" in detail
+        assert "未测到轮次：第 1 次（1.43s–1.57s）未保存该次有效观测" in detail
+        assert "第 1 次（1.43s–1.57s）：未保存该次有效观测（未测到）" in detail
+        assert "第 2 次（3.43s–3.57s）：180.0°（达标）" in detail
+        assert "第 3 次（5.43s–5.57s）：180.0°（达标）" in detail
+        assert format_local_datetime("2026-12-13T08:05:00Z") in detail
+        assert "由 李教练 复核为「已确认」；原因：现场已核对第一拳遮挡" in detail
+
+        txt = format_report(record)
+        html = render_html_report(record)
+        assert expected_reason in txt and "各次均达标" not in txt
+        assert expected_reason in html and "各次均达标" not in html
+        assert record == snapshot
+
+        # 无逐次信息旧记录传给历史详情：保持原依据，不臆造轮次
+        legacy_check = deepcopy(stale_check)
+        legacy_check["measurements"][0].pop("instances")
+        legacy_check["reason"] = "出拳手肘夹角实测中位 180.0°，符合要求（要求 ≥ 168°）"
+        legacy_rec = {
+            "id": "e" * 32,
+            "action": ACTION,
+            "stance": "left",
+            "result": {"schemaVersion": 1, "checks": [legacy_check]},
+        }
+        legacy_snap = deepcopy(legacy_rec)
+        legacy_detail = hist_mod.check_detail_text(legacy_rec, legacy_check)
+        assert legacy_rec == legacy_snap
+        assert f"依据：{legacy_check['reason']}" in legacy_detail
+        assert "未测到轮次" not in legacy_detail
+        assert "第 1 次" not in legacy_detail
