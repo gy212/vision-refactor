@@ -19,7 +19,7 @@ from core.evaluation.rules.sanda_v5 import DEFAULT_STANCE, FeedbackConfig, load_
 from core.evaluation.scoring.exam_clock import valid_fps
 from core.evaluation.scoring.exam_config import ExamScoringConfig, usable_template
 from core.evaluation.scoring.exam_deductions import fuse_exam_view_checks
-from core.evaluation.scoring.exam_dual_alignment import check_unaligned_pair
+from core.evaluation.scoring.exam_pool_alignment import check_unaligned_pair
 from core.evaluation.step_reps import EXPECTED_REPETITIONS
 from core.evaluation.templates import base_action_name
 from core.foundation.jsonable import to_jsonable
@@ -35,8 +35,8 @@ class ExamPoolResult:
 
     front_score: float | None
     side_score: float | None
-    combined_score: float
-    combined_percent: int
+    combined_score: float | None
+    combined_percent: int | None
     front_matches: tuple = ()
     side_matches: tuple = ()
     front_segment: tuple[int, int] | None = None
@@ -381,33 +381,38 @@ def _target_for_view(
 
 
 def _resolve_action_similarity(
+    action: str,
     f_detail: dict | None,
     s_detail: dict | None,
     front_raw: Any,
     side_raw: Any,
-) -> tuple[float | None, dict[str, Any] | None, str]:
-    """按同次对应关系汇总单动作相似度，禁止跨轮拼接双面高分。"""
+) -> tuple[float | None, dict[str, Any] | None, str, bool, str]:
+    """按同次对应关系汇总单动作相似度，未对齐时显式标不可用而非伪造 0 分或跨轮合成高分。"""
     if f_detail is not None and s_detail is not None:
         if "repetitions" in f_detail and "repetitions" in s_detail:
-            return 0.5 * (float(f_detail["score"]) + float(s_detail["score"])), None, ""
+            return 0.5 * (float(f_detail["score"]) + float(s_detail["score"])), None, "", False, ""
         alignment = f_detail.get("dual_alignment") or s_detail.get("dual_alignment")
         note = str(f_detail.get("alignment_note") or s_detail.get("alignment_note") or "")
         if not isinstance(alignment, Mapping):
-            checked = check_unaligned_pair(f_detail, s_detail, front_raw, side_raw)
+            checked = check_unaligned_pair(f_detail, s_detail, front_raw, side_raw, action=action)
             alignment = checked.metadata
             note = checked.conflict_reason
+        align_copy = deepcopy(dict(alignment))
         if alignment.get("same_instance") is False:
-            return 0.0, deepcopy(dict(alignment)), note
-        return (
-            0.5 * (float(f_detail["score"]) + float(s_detail["score"])),
-            deepcopy(dict(alignment)),
-            note,
+            reason = note or "双摄无法对齐至同一次动作，无法计算模板相似度"
+            return None, align_copy, note, True, reason
+        paired_raw = alignment.get("paired_dual_score")
+        dual_val = (
+            float(paired_raw)
+            if paired_raw is not None
+            else 0.5 * (float(f_detail["score"]) + float(s_detail["score"]))
         )
+        return dual_val, align_copy, note, False, ""
     if f_detail is not None:
-        return float(f_detail["score"]), None, ""
+        return float(f_detail["score"]), None, "", False, ""
     if s_detail is not None:
-        return float(s_detail["score"]), None, ""
-    return None, None, ""
+        return float(s_detail["score"]), None, "", False, ""
+    return None, None, "", False, ""
 
 
 def evaluate_exam_actions(
@@ -427,8 +432,8 @@ def evaluate_exam_actions(
     action_inputs: list[dict[str, Any]] = []
     for act in exam_config.actions:
         f_detail, s_detail = front_by_action.get(act), side_by_action.get(act)
-        sim_score, dual_alignment, alignment_note = _resolve_action_similarity(
-            f_detail, s_detail, front_raw, side_raw
+        sim_score, dual_alignment, alignment_note, sim_unavail, sim_unavail_reason = (
+            _resolve_action_similarity(act, f_detail, s_detail, front_raw, side_raw)
         )
 
         fused_checks: list[dict[str, Any]] = []
@@ -493,6 +498,9 @@ def evaluate_exam_actions(
             entry["dual_alignment"] = dual_alignment
         if alignment_note:
             entry["alignment_note"] = alignment_note
+        if sim_unavail:
+            entry["similarity_unavailable"] = True
+            entry["similarity_unavailable_reason"] = sim_unavail_reason
         rep_src = next(
             (d for d in (s_detail, f_detail) if d is not None and "repetitions" in d),
             None,
@@ -547,11 +555,12 @@ def build_action_score_rows(
     rows: list[dict[str, Any]] = []
     for act_entry in exam_scoring["actions"]:
         act = act_entry["action"]
+        final_raw = act_entry["final_score"]
         row: dict[str, Any] = {
             "action": act,
             "name": act_entry["action_label"],
             "view": _action_view_label(act, front_by_action, side_by_action),
-            "score": float(act_entry["final_score"]),
+            "score": None if final_raw is None else float(final_raw),
             "similarity_score": act_entry["similarity_score"],
             "rule_score": act_entry["rule_score"],
         }
@@ -566,6 +575,9 @@ def build_action_score_rows(
             "repetition_note",
             "dual_alignment",
             "alignment_note",
+            "similarity_unavailable",
+            "similarity_unavailable_reason",
+            "similarity_note",
         ):
             if opt_key in act_entry:
                 row[opt_key] = deepcopy(act_entry[opt_key])

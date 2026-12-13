@@ -3,7 +3,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import replace
 from typing import Any
 
@@ -18,6 +18,10 @@ from core.reporting.practice_types import (
     STATUS_LABELS,
     NormalizedCheck,
     finite_float,
+)
+from core.reporting.timing_diagnostics import (
+    format_timing_diagnostics,
+    timing_payload_from_shared_record,
 )
 
 _EXAM_STATUSES = frozenset({"violation", "pass", "unable"})
@@ -204,3 +208,89 @@ def normalize_exam_check(
         audit_lines=mview.audit_lines,
         measurements_summary=format_check_detail_text(normalized),
     )
+
+
+def merge_note_texts(*items: str) -> str:
+    """按出现顺序去重拼接非空说明文本。"""
+    seen: list[str] = []
+    for raw in items:
+        text = str(raw or "").strip()
+        if text and text not in seen:
+            seen.append(text)
+    return "；".join(seen)
+
+
+def format_dual_alignment_spans(dual_align: Any) -> str:
+    """将 ``dual_alignment`` 中正侧实际物理时段格式化为可读文本。"""
+    if not isinstance(dual_align, Mapping):
+        return ""
+    parts: list[str] = []
+    for key in ("front", "side"):
+        label = VIEW_LABELS[key]
+        view_m = dual_align.get(key)
+        if not isinstance(view_m, Mapping):
+            continue
+        sec = view_m.get("independent_seconds") or view_m.get("seconds")
+        if isinstance(sec, Sequence) and not isinstance(sec, (str, bytes)) and len(sec) >= 2:
+            lo = finite_float(sec[0], allow_str=True)
+            hi = finite_float(sec[1], allow_str=True)
+            if lo is not None and hi is not None:
+                parts.append(f"{label} {lo:.2f}–{hi:.2f} 秒")
+    return "，".join(parts)
+
+
+def extract_action_similarity_meta(
+    item: Mapping[str, Any], sim_pct: float | None
+) -> tuple[bool, str, str]:
+    """提取单动作的模板相似度不可用标记、不可用原因与对齐备注（含双侧时段）。"""
+    dual_align = item.get("dual_alignment")
+    align_unres = isinstance(dual_align, Mapping) and dual_align.get("same_instance") is False
+    sim_unavail = bool(item.get("similarity_unavailable")) or (sim_pct is None and align_unres)
+    span_txt = format_dual_alignment_spans(dual_align)
+    unavail_reason = str(
+        item.get("similarity_unavailable_reason")
+        or (item.get("alignment_note") if sim_unavail else "")
+        or ""
+    ).strip()
+    if sim_unavail and span_txt and span_txt not in unavail_reason:
+        unavail_reason = (
+            f"{unavail_reason}（{span_txt}）" if unavail_reason else f"双摄无法对齐（{span_txt}）"
+        )
+    sim_note = merge_note_texts(
+        str(item.get("similarity_note") or ""),
+        "" if sim_unavail else str(item.get("alignment_note") or ""),
+    )
+    if sim_note and span_txt and span_txt not in sim_note:
+        sim_note = f"{sim_note}（{span_txt}）"
+    return sim_unavail, unavail_reason, sim_note
+
+
+def resolve_action_timing_lines(
+    action_item: Mapping[str, Any], shared_record: dict[str, Any] | None
+) -> tuple[str, ...]:
+    """提取单动作的时序诊断文本行，兼容直接列表、``shared_action_record`` 与旧字典格式。"""
+    raw_td = action_item.get("timing_diagnostics")
+    if isinstance(raw_td, Sequence) and not isinstance(raw_td, (str, bytes)):
+        lines = tuple(str(line) for line in raw_td if line is not None and str(line).strip())
+        if lines:
+            return lines
+    if shared_record:
+        diag_p, align_p = timing_payload_from_shared_record(shared_record)
+        return tuple(format_timing_diagnostics(diag_p, align_p))
+    if isinstance(raw_td, Mapping):
+        if "diagnostics" in raw_td or "alignment" in raw_td:
+            diag = raw_td.get("diagnostics")
+            align = raw_td.get("alignment")
+            return tuple(
+                format_timing_diagnostics(
+                    dict(diag) if isinstance(diag, Mapping) else {},
+                    dict(align) if isinstance(align, Mapping) else {},
+                )
+            )
+        if "views" in raw_td or (
+            "timingSource" in raw_td and "front" not in raw_td and "side" not in raw_td
+        ):
+            diag_p, align_p = timing_payload_from_shared_record(raw_td)
+            return tuple(format_timing_diagnostics(diag_p, align_p))
+        return tuple(format_timing_diagnostics(dict(raw_td), {}))
+    return ()

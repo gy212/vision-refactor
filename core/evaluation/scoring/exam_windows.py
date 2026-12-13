@@ -22,8 +22,8 @@ from core.evaluation.scoring.exam_dual_alignment import (
     DualAlignmentResult,
     WindowMatcher,
     align_dual_action_match,
-    align_dual_pool_details,
 )
+from core.evaluation.scoring.exam_pool_alignment import align_dual_pool_details
 from core.evaluation.scoring.exam_targets import call_compare
 from core.pose.raw_series import Pose33RawSeries, slice_pose_raw_series
 import numpy as np
@@ -229,6 +229,10 @@ def _evaluate_partition_candidate(
     side_clock: ViewClock,
     window_matcher: WindowMatcher | None,
     order_meta: Mapping[str, Any],
+    *,
+    front_raw: Any = None,
+    side_raw: Any = None,
+    target_stance: str | None = None,
 ) -> tuple[
     tuple[float, ...],
     dict[int, Any],
@@ -269,13 +273,18 @@ def _evaluate_partition_candidate(
                 independent_front=f_init.get(fi),
                 independent_side=s_init.get(si),
                 order_meta=cand_meta,
+                action=act,
+                front_raw=front_raw,
+                side_raw=side_raw,
+                target_stance=target_stance,
             )
             alignments[act] = aligned
             if aligned.same_instance:
                 f_cand[fi] = aligned.front_match
                 s_cand[si] = aligned.side_match
                 resolved_dual += 1
-            scores.append(aligned.dual_score)
+            if aligned.dual_score is not None:
+                scores.append(aligned.dual_score)
         elif fi is not None and fi in f_cand:
             scores.append(match_bounds(f_cand[fi])[2])
         elif si is not None and si in s_cand:
@@ -382,6 +391,7 @@ def align_exam_view_details(
         prealigned=ctx.prealigned or None,
         front_wins=ctx.front_wins or None,
         side_wins=ctx.side_wins or None,
+        target_stance=target_stance,
     )
     front_score = ctx.front_score
     side_score = ctx.side_score
@@ -474,6 +484,9 @@ def prepare_multi_action_pools(
             side_clock,
             active_matcher,
             order_meta,
+            front_raw=front_raw,
+            side_raw=side_raw,
+            target_stance=target_stance,
         )
         for part in eval_parts
     ]

@@ -351,6 +351,24 @@ def _validate_mode_weights_and_deductions(cfg: ExamScoringConfig, errors: list[s
             errors.append(f"检查项 {check_id} 的扣分值必须在 0～100 分之间")
 
 
+def normalized_exam_weights(
+    scoring_mode: ExamScoringMode, similarity_weight: float, rule_weight: float
+) -> tuple[float, float]:
+    """按计分模式归一化相似度与规则权重，供计分与重算 SSOT 共用。"""
+    if scoring_mode not in VALID_EXAM_SCORING_MODES:
+        raise ValueError(f"不支持的计分模式：{scoring_mode!r}")
+    sim_w = validate_finite_number(similarity_weight, "similarity_weight", min_value=0.0)
+    rul_w = validate_finite_number(rule_weight, "rule_weight", min_value=0.0)
+    if scoring_mode == "rules_only":
+        return 0.0, 1.0
+    if scoring_mode == "template_only":
+        return 1.0, 0.0
+    total = sim_w + rul_w
+    if total <= 0.0:
+        raise ValueError("hybrid 模式下 similarity_weight 与 rule_weight 不能同时为 0")
+    return sim_w / total, rul_w / total
+
+
 def validate_exam_scoring_config(cfg: ExamScoringConfig) -> list[str]:
     """校验考试评分配置；返回错误描述列表，空列表表示合法。"""
     errors: list[str] = []

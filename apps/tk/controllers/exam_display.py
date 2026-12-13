@@ -175,14 +175,20 @@ def format_score_table_row(row_like: Any) -> tuple[str, ...]:
     total_deduction = _pick_metric(row_like, exam_scoring, "total_deduction_points")
     combined_percent = _pick_metric(row_like, exam_scoring, "combined_percent")
 
-    sim_text = _format_subscore_text(
-        sim_score,
-        unit_suffix="%",
-        exempt_mode="rules_only",
-        exempt_label="免模板",
-        scoring_mode=scoring_mode,
-        status=status,
+    sim_unavailable = bool(
+        isinstance(exam_scoring, Mapping) and exam_scoring.get("similarity_unavailable")
     )
+    if sim_score is None and sim_unavailable:
+        sim_text = "无法判定"
+    else:
+        sim_text = _format_subscore_text(
+            sim_score,
+            unit_suffix="%",
+            exempt_mode="rules_only",
+            exempt_label="免模板",
+            scoring_mode=scoring_mode,
+            status=status,
+        )
     rule_text = _format_subscore_text(
         rule_score,
         unit_suffix="分",
@@ -202,7 +208,12 @@ def format_score_table_row(row_like: Any) -> tuple[str, ...]:
         pass_count=pass_count,
         unable_count=unable_count,
     )
-    combined_text = f"{int(combined_percent)}分" if combined_percent is not None else "—"
+    if combined_percent is not None:
+        combined_text = f"{int(combined_percent)}分"
+    elif sim_unavailable and status in {"completed", "superseded"}:
+        combined_text = "暂无法评定"
+    else:
+        combined_text = "—"
     note_text = _format_row_note(row_like, status=status, cand_note=cand_note)
     return (
         order,

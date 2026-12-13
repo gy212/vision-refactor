@@ -460,15 +460,19 @@ def test_missing_round_occluded_round_and_zero_overlap_coverage_guards(tmp_path:
         assert res_occ.combined_score == pytest.approx(r1_expected, abs=1e-4)
         assert res_occ.front_segment is not None and res_occ.front_segment[1] <= 59
 
-    # 3. 两路物理时间完全零重叠（正面 0..2s，侧面 4..6s）-> 拒绝跨轮平均，输出 unresolved / 0 分
+    # 3. 两路物理时间完全零重叠（正面 0..2s，侧面 4..6s）-> 拒绝跨轮平均且不给假 0 分，标无法判定
     with pose_cache():
         _inject_pose_cache(f_vid, f_good, start_ms=0)
         _inject_pose_cache(s_vid, s_good, start_ms=4000)
         res_zero = score_exam(f_vid, s_vid, cfg, parallel=False, stop_evt=Event())
-        assert res_zero.combined_percent == 0
+        assert res_zero.combined_percent is None
+        assert res_zero.combined_score is None
         assert res_zero.exam_scoring is not None
+        assert res_zero.exam_scoring["similarity_unavailable"] is True
+        assert res_zero.exam_scoring["template_needs_review"] is True
         act_zero = res_zero.exam_scoring["actions"][0]
-        assert act_zero["similarity_score"] == 0.0
+        assert act_zero["similarity_score"] is None
+        assert act_zero["similarity_unavailable"] is True
         assert act_zero["dual_alignment"]["status"] == "unresolved"
         assert act_zero["dual_alignment"]["same_instance"] is False
         assert "覆盖" in act_zero["alignment_note"]
@@ -509,13 +513,16 @@ def test_direct_subwindow_and_evaluate_actions_refuse_opposite_or_disjoint_fusio
         None,
         target_fn=rule_target,
     )
-    assert inputs[0]["similarity_score"] == 0.0
+    assert inputs[0]["similarity_score"] is None
+    assert inputs[0]["similarity_unavailable"] is True
     assert inputs[0]["dual_alignment"]["same_instance"] is False
     assert inputs[0]["dual_alignment"]["conflict"] is True
 
-    # recalculate_exam_scores 往返保留 dual_alignment 与 alignment_note
+    # recalculate_exam_scores 往返保留 dual_alignment、alignment_note 与不可用状态
     recalc = recalculate_exam_scores(inputs, scoring_mode="template_only")
-    assert recalc["combined_percent"] == 0
+    assert recalc["combined_percent"] is None
+    assert recalc["combined_score"] is None
+    assert recalc["similarity_unavailable"] is True
     assert recalc["actions"][0]["dual_alignment"] == inputs[0]["dual_alignment"]
     assert recalc["actions"][0]["alignment_note"] == inputs[0]["alignment_note"]
 
@@ -741,5 +748,6 @@ def test_different_fps_without_cache_or_video_propagates_result_fps_hint(tmp_pat
         None,
         target_fn=rule_target,
     )
-    assert disjoint_in[0]["similarity_score"] == 0.0
+    assert disjoint_in[0]["similarity_score"] is None
+    assert disjoint_in[0]["similarity_unavailable"] is True
     assert disjoint_in[0]["dual_alignment"]["same_instance"] is False

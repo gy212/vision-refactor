@@ -14,6 +14,7 @@ import numpy as np
 from core.evaluation.phase_alignment import TIME_BOUNDARY_TOLERANCE_SECONDS
 from core.media import DEFAULT_FPS, VideoOpenError, probe_video
 from core.pose.extract import current_pose_cache, file_cache_key
+from core.pose.validity import DEFAULT_VALID_CONF_THR
 
 MIN_OVERLAP_TO_SHORTER = 0.5
 MIN_OVERLAP_IOU = 0.25
@@ -119,7 +120,8 @@ def _clock_from_pose_sequence(seq: Any, fps_hint: float | None, fallback_fps: fl
     )
 
 
-def _cached_pose_sequence(video: Path | None) -> Any | None:
+def cached_pose_sequence(video: Path | None) -> Any | None:
+    """从当前 ``pose_cache`` 命中指定视频的完整 ``PoseSequence``（不触发新推理）。"""
     if video is None:
         return None
     store = current_pose_cache()
@@ -139,6 +141,21 @@ def _cached_pose_sequence(video: Path | None) -> Any | None:
     return None
 
 
+def _detected_from_raw(raw: Any, meta: Mapping[str, Any], n_frames: int) -> np.ndarray | None:
+    vm = meta.get("valid_mask")
+    if vm is not None:
+        arr = np.asarray(vm, dtype=bool)
+        if arr.ndim >= 2 and arr.shape[0] == n_frames:
+            return arr.any(axis=tuple(range(1, arr.ndim)))
+    lm = np.asarray(raw.landmarks)
+    if lm.ndim == 3 and lm.shape[0] == n_frames and lm.shape[-1] >= 4:
+        vis = lm[:, :, 3].astype(np.float64, copy=False)
+        if bool((np.isfinite(vis) & (vis > 0.0)).any()):
+            thr = float(meta.get("valid_conf_thr") or DEFAULT_VALID_CONF_THR)
+            return (np.isfinite(vis) & (vis >= thr)).any(axis=1)
+    return None
+
+
 def resolve_view_clock(
     raw: Any,
     video: Path | None,
@@ -148,7 +165,7 @@ def resolve_view_clock(
 ) -> ViewClock:
     """按 ``pose_cache -> raw -> probe_video -> fps_hint`` 优先级解析机位真实物理时钟。"""
     hint = _fps_hint(matches)
-    cached_seq = _cached_pose_sequence(video)
+    cached_seq = cached_pose_sequence(video)
     if cached_seq is not None:
         return _clock_from_pose_sequence(cached_seq, hint, fallback_fps)
     if raw is not None and hasattr(raw, "landmarks") and len(raw.landmarks) > 0:
@@ -157,7 +174,8 @@ def resolve_view_clock(
         fps = valid_fps(meta.get("fps")) or hint or fallback_fps
         start_frame = int(meta.get("start_frame") or 0)
         times = (start_frame + np.arange(n_frames, dtype=np.float64)) / fps
-        return ViewClock(fps=fps, n_frames=n_frames, times=times)
+        detected = _detected_from_raw(raw, meta, n_frames)
+        return ViewClock(fps=fps, n_frames=n_frames, times=times, detected=detected)
     if video is not None:
         try:
             meta = probe_video(video)
@@ -275,6 +293,7 @@ def project_seconds_to_view(
     *,
     src_from_ms: bool = False,
     bounds_frames: tuple[int, int] | None = None,
+    view_label: str = "对侧",
 ) -> ProjectedWindow:
     """按物理秒将 ``[start_s, end_s]`` 投影到目标机位并核对时间覆盖率与姿态有效覆盖。"""
     tol = (
@@ -289,7 +308,7 @@ def project_seconds_to_view(
             win_s = max(bounds_frames[0], min(bounds_frames[1], win_s))
             win_e = max(win_s, min(bounds_frames[1], win_e))
         if win_e <= win_s:
-            return ProjectedWindow(None, False, 0.0, 0.0, "对侧投影帧范围不足 2 帧")
+            return ProjectedWindow(None, False, 0.0, 0.0, f"{view_label}投影帧范围不足 2 帧")
         return ProjectedWindow((win_s, win_e), True, 1.0, 1.0)
 
     times = dst_clock.times
@@ -300,7 +319,11 @@ def project_seconds_to_view(
         in_range = in_range[dst_clock.decoded[in_range]]
     if len(in_range) == 0:
         return ProjectedWindow(
-            None, False, 0.0, 0.0, f"对侧机位在 {start_s:.2f}–{end_s:.2f} 秒区间内无有效帧覆盖"
+            None,
+            False,
+            0.0,
+            0.0,
+            f"{view_label}机位在 {start_s:.2f}–{end_s:.2f} 秒区间内无有效帧覆盖",
         )
 
     samples = times[in_range]
@@ -332,7 +355,7 @@ def project_seconds_to_view(
             False,
             time_cov,
             det_ratio,
-            f"对侧机位在 {start_s:.2f}–{end_s:.2f} 秒时间覆盖仅 {time_cov * 100:.0f}%",
+            f"{view_label}机位在 {start_s:.2f}–{end_s:.2f} 秒时间覆盖仅 {time_cov * 100:.0f}%",
         )
     if det_ratio < MIN_DETECTED_RATIO - TIME_BOUNDARY_TOLERANCE_SECONDS:
         return ProjectedWindow(
@@ -340,11 +363,15 @@ def project_seconds_to_view(
             False,
             time_cov,
             det_ratio,
-            f"对侧机位在 {start_s:.2f}–{end_s:.2f} 秒姿态检出率仅 {det_ratio * 100:.0f}%",
+            f"{view_label}机位在 {start_s:.2f}–{end_s:.2f} 秒姿态检出率仅 {det_ratio * 100:.0f}%",
         )
     if win is None:
         return ProjectedWindow(
-            None, False, time_cov, det_ratio, f"对侧机位在 {start_s:.2f}–{end_s:.2f} 秒内不足 2 帧"
+            None,
+            False,
+            time_cov,
+            det_ratio,
+            f"{view_label}机位在 {start_s:.2f}–{end_s:.2f} 秒内不足 2 帧",
         )
     return ProjectedWindow(win, True, time_cov, det_ratio)
 

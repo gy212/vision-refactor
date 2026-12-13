@@ -29,7 +29,7 @@ from core.evaluation.scoring.exam_config import (
     validate_exam_scoring_config,
 )
 from core.evaluation.scoring.exam_deductions import recalculate_exam_scores
-from core.evaluation.scoring.exam_dual_alignment import detail_effective_score
+from core.evaluation.scoring.exam_pool_alignment import summarize_pool_combined
 from core.evaluation.scoring.exam_targets import (
     POSE_VARIANT,
     REP_MARGIN_SECONDS,
@@ -522,11 +522,12 @@ def score_exam(
     rule_snapshot = exam_rule_snapshot_payload(exam_config, rule_cfg)
     if rule_snapshot is not None:
         exam_scoring["rule_config"] = rule_snapshot
+    raw_c, raw_p = exam_scoring["combined_score"], exam_scoring["combined_percent"]
     return ExamPoolResult(
         front_score,
         side_score,
-        float(exam_scoring["combined_score"]),
-        int(exam_scoring["combined_percent"]),
+        None if raw_c is None else float(raw_c),
+        None if raw_p is None else int(raw_p),
         front_segment=_first_segment(front_details),
         side_segment=_first_segment(side_details),
         action_scores=tuple(build_action_score_rows(exam_scoring, front_by, side_by)),
@@ -582,9 +583,7 @@ def score_exam_pools(
         )
     reports = rule_reports(f_targets, s_targets, rule_cfg) if rule_cfg is not None else []
     action_scores = f_details + s_details
-    all_scores = [detail_effective_score(d) for d in action_scores]
-    combined = float(np.mean(all_scores)) if all_scores else 0.0
-    pct = int(np.clip(int(round(combined * 100.0)), 0, 100))
+    combined, pct = summarize_pool_combined(action_scores)
     return ExamPoolResult(
         f_score,
         s_score,

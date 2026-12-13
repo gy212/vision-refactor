@@ -203,11 +203,19 @@ class OverviewCards:
             )
         self.exam_mode_var.set(f"计分模式：{banner.scoring_mode_label}{weight_note}")
         self.exam_score_labels["combined"].configure(
-            text=f"{format_points(float(banner.combined_percent))} 分"
+            text=(
+                "暂无法评定"
+                if banner.combined_percent is None
+                else f"{format_points(float(banner.combined_percent))} 分"
+            )
         )
-        self.exam_score_labels["similarity"].configure(
-            text="—" if banner.similarity_percent is None else f"{banner.similarity_percent:.1f}%"
-        )
+        if banner.similarity_percent is not None:
+            sim_text = f"{banner.similarity_percent:.1f}%"
+        elif banner.similarity_unavailable:
+            sim_text = "无法判定"
+        else:
+            sim_text = "—"
+        self.exam_score_labels["similarity"].configure(text=sim_text)
         self.exam_score_labels["rule"].configure(
             text="—" if banner.rule_percent is None else f"{banner.rule_percent:.1f}%"
         )
@@ -220,6 +228,10 @@ class OverviewCards:
             text=f"{banner.needs_review_count or banner.unable_count} 项"
         )
         notes: list[str] = []
+        if banner.similarity_unavailable_reason:
+            notes.append(f"模板相似度无法判定：{banner.similarity_unavailable_reason}")
+        elif banner.similarity_note:
+            notes.append(banner.similarity_note)
         if banner.needs_review_count > 0:
             notes.append(f"待考官复核 {banner.needs_review_count} 项（暂无法判断项不自动扣分）")
         if banner.revoked_count > 0:

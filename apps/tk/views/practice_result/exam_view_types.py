@@ -31,7 +31,7 @@ class ExamScoreBanner:
 
     scoring_mode: str = "hybrid"
     scoring_mode_label: str = "综合评分（相似度 + 规则）"
-    combined_percent: int | float = 0
+    combined_percent: int | float | None = 0
     similarity_percent: float | None = None
     rule_percent: float | None = None
     total_deduction_points: float = 0.0
@@ -45,6 +45,9 @@ class ExamScoreBanner:
     student_class: str = ""
     exam_run_id: str = ""
     attempt_index: int = 1
+    similarity_unavailable: bool = False
+    similarity_unavailable_reason: str = ""
+    similarity_note: str = ""
 
 
 @dataclass(frozen=True)
@@ -169,6 +172,11 @@ def resolve_exam_banner(
             student_class=student_class,
             exam_run_id=exam_run_id,
             attempt_index=attempt_index,
+            similarity_unavailable=bool(getattr(summary, "similarity_unavailable", False)),
+            similarity_unavailable_reason=str(
+                getattr(summary, "similarity_unavailable_reason", "") or ""
+            ),
+            similarity_note=str(getattr(summary, "similarity_note", "") or ""),
         )
     violation_count = sum(1 for c in model.all_checks if c.status == "violation")
     pass_count = sum(1 for c in model.all_checks if c.status == "pass")
@@ -219,7 +227,9 @@ def resolve_exam_action_tabs(
         all_tab = ExamActionTab(
             action="all",
             action_label="全部动作",
-            final_percent=float(banner.combined_percent),
+            final_percent=(
+                None if banner.combined_percent is None else float(banner.combined_percent)
+            ),
             similarity_percent=banner.similarity_percent,
             rule_percent=banner.rule_percent,
             total_deduction_points=banner.total_deduction_points,

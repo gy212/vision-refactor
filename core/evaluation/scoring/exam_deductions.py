@@ -18,7 +18,7 @@ from core.evaluation.rules.sanda_v5 import (
 from core.evaluation.scoring.exam_config import (
     DEFAULT_EXAM_DEDUCTION,
     ExamScoringMode,
-    VALID_EXAM_SCORING_MODES,
+    normalized_exam_weights,
     validate_deduction_map,
     validate_deduction_value,
     validate_finite_number,
@@ -346,23 +346,6 @@ def apply_review_override(
     return updated
 
 
-def _normalized_weights(
-    scoring_mode: ExamScoringMode, similarity_weight: float, rule_weight: float
-) -> tuple[float, float]:
-    if scoring_mode not in VALID_EXAM_SCORING_MODES:
-        raise ValueError(f"不支持的计分模式：{scoring_mode!r}")
-    sim_w = validate_finite_number(similarity_weight, "similarity_weight", min_value=0.0)
-    rul_w = validate_finite_number(rule_weight, "rule_weight", min_value=0.0)
-    if scoring_mode == "rules_only":
-        return 0.0, 1.0
-    if scoring_mode == "template_only":
-        return 1.0, 0.0
-    total = sim_w + rul_w
-    if total <= 0.0:
-        raise ValueError("hybrid 模式下 similarity_weight 与 rule_weight 不能同时为 0")
-    return sim_w / total, rul_w / total
-
-
 def _lookup_review(
     reviews: Mapping[Any, Any] | None, action: str, check_id: str, existing: Any
 ) -> Any:
@@ -376,6 +359,78 @@ def _lookup_review(
     if check_id in reviews:
         return reviews[check_id]
     return existing
+
+
+_ACTION_OPT_KEYS = (
+    "timing_diagnostics",
+    "shared_action_record",
+    "front_score",
+    "side_score",
+    "front_segment",
+    "side_segment",
+    "repetitions",
+    "repetition_note",
+    "dual_alignment",
+    "alignment_note",
+    "similarity_note",
+    "rule_error",
+)
+
+
+def _unique_action_notes(actions: Sequence[Mapping[str, Any]], key: str) -> str:
+    return "；".join(
+        dict.fromkeys(
+            str(a.get(key) or "").strip() for a in actions if str(a.get(key) or "").strip()
+        )
+    )
+
+
+def _attach_similarity_meta(
+    payload: dict[str, Any], recalc_actions: Sequence[Mapping[str, Any]]
+) -> None:
+    unavail = [a for a in recalc_actions if a.get("similarity_unavailable")]
+    if unavail:
+        payload["similarity_unavailable"] = True
+        payload["similarity_unavailable_reason"] = (
+            _unique_action_notes(unavail, "similarity_unavailable_reason")
+            or "双摄无法对齐至同一次动作，无法计算模板相似度"
+        )
+        payload["template_needs_review"] = True
+    sim_note = _unique_action_notes(recalc_actions, "similarity_note")
+    if sim_note:
+        payload["similarity_note"] = sim_note
+    align_note = _unique_action_notes(recalc_actions, "alignment_note")
+    if align_note:
+        payload["alignment_note"] = align_note
+
+
+def _resolve_action_final_score(
+    action: str,
+    *,
+    scoring_mode: ExamScoringMode,
+    sim_score: float | None,
+    rule_score: float | None,
+    norm_sim_w: float,
+    norm_rule_w: float,
+    sim_unavailable: bool,
+) -> float | None:
+    if scoring_mode == "rules_only":
+        assert rule_score is not None
+        return float(rule_score)
+    if scoring_mode == "template_only":
+        if sim_score is None:
+            if not sim_unavailable:
+                raise ValueError(f"动作 {action} 在 template_only 模式下缺少 similarity_score")
+            return None
+        return float(sim_score)
+    if norm_sim_w > 0.0 and sim_score is None:
+        if not sim_unavailable:
+            raise ValueError(f"动作 {action} 在 hybrid 模式下缺少 similarity_score")
+        return None if rule_score is None else float(rule_score)
+    return float(
+        norm_sim_w * (0.0 if sim_score is None else float(sim_score))
+        + norm_rule_w * (0.0 if rule_score is None else float(rule_score))
+    )
 
 
 def _recalculate_action(
@@ -421,19 +476,20 @@ def _recalculate_action(
     else:
         rule_score = None
 
-    if scoring_mode == "rules_only":
-        assert rule_score is not None
-        final_score = float(rule_score)
-    elif scoring_mode == "template_only":
-        if sim_score is None:
-            raise ValueError(f"动作 {action} 在 template_only 模式下缺少 similarity_score")
-        final_score = float(sim_score)
-    else:
-        if norm_sim_w > 0.0 and sim_score is None:
-            raise ValueError(f"动作 {action} 在 hybrid 模式下缺少 similarity_score")
-        sim_val = 0.0 if sim_score is None else float(sim_score)
-        rule_val = 0.0 if rule_score is None else float(rule_score)
-        final_score = float(norm_sim_w * sim_val + norm_rule_w * rule_val)
+    raw_align = act_res.get("dual_alignment")
+    align_unresolved = isinstance(raw_align, Mapping) and raw_align.get("same_instance") is False
+    sim_unavailable = bool(act_res.get("similarity_unavailable")) or (
+        sim_score is None and align_unresolved
+    )
+    final_score = _resolve_action_final_score(
+        action,
+        scoring_mode=scoring_mode,
+        sim_score=sim_score,
+        rule_score=rule_score,
+        norm_sim_w=norm_sim_w,
+        norm_rule_w=norm_rule_w,
+        sim_unavailable=sim_unavailable,
+    )
 
     out: dict[str, Any] = {
         "action": action,
@@ -449,19 +505,16 @@ def _recalculate_action(
         "needs_review_count": needs_review_count,
         "checks": recalc_checks,
     }
-    for opt_key in (
-        "timing_diagnostics",
-        "shared_action_record",
-        "front_score",
-        "side_score",
-        "front_segment",
-        "side_segment",
-        "repetitions",
-        "repetition_note",
-        "dual_alignment",
-        "alignment_note",
-        "rule_error",
-    ):
+    if sim_unavailable and sim_score is None:
+        out["similarity_unavailable"] = True
+        out["similarity_unavailable_reason"] = (
+            str(
+                act_res.get("similarity_unavailable_reason") or act_res.get("alignment_note") or ""
+            ).strip()
+            or "双摄无法对齐至同一次动作，无法计算模板相似度"
+        )
+        out["template_needs_review"] = True
+    for opt_key in _ACTION_OPT_KEYS:
         if opt_key in act_res:
             out[opt_key] = deepcopy(act_res[opt_key])
     return out
@@ -487,7 +540,7 @@ def recalculate_exam_scores(
         resolved_stance = "left"
     if resolved_stance not in STANCES:
         raise ValueError(f"左右式仅支持 left 或 right，当前为 {resolved_stance!r}")
-    norm_sim_w, norm_rule_w = _normalized_weights(scoring_mode, similarity_weight, rule_weight)
+    norm_sim_w, norm_rule_w = normalized_exam_weights(scoring_mode, similarity_weight, rule_weight)
     default_ded = validate_deduction_value(default_deduction, "default_deduction")
     deduction_map = validate_deduction_map(rule_deductions)
 
@@ -506,13 +559,22 @@ def recalculate_exam_scores(
         for act_res in action_results
     ]
     if recalc_actions:
-        combined_score = float(sum(a["final_score"] for a in recalc_actions) / len(recalc_actions))
+        final_vals = [
+            float(a["final_score"]) for a in recalc_actions if a["final_score"] is not None
+        ]
+        combined_score: float | None = (
+            float(sum(final_vals) / len(final_vals)) if final_vals else None
+        )
+        combined_percent: int | None = (
+            max(0, min(100, int(round(combined_score * 100.0))))
+            if combined_score is not None
+            else None
+        )
     else:
-        combined_score = 0.0
-    combined_percent = max(0, min(100, int(round(combined_score * 100.0))))
+        combined_score, combined_percent = 0.0, 0
     sim_vals = [a["similarity_score"] for a in recalc_actions if a["similarity_score"] is not None]
     rule_vals = [a["rule_score"] for a in recalc_actions if a["rule_score"] is not None]
-    return {
+    payload: dict[str, Any] = {
         "scoring_mode": scoring_mode,
         "stance": resolved_stance,
         "similarity_weight": float(similarity_weight),
@@ -532,3 +594,5 @@ def recalculate_exam_scores(
         "total_deduction_points": float(sum(a["total_deduction_points"] for a in recalc_actions)),
         "actions": recalc_actions,
     }
+    _attach_similarity_meta(payload, recalc_actions)
+    return payload

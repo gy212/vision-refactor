@@ -405,11 +405,12 @@ def result_payload(result: Any) -> dict[str, Any]:
     def _opt_float(value: Any) -> float | None:
         return None if value is None else float(value)
 
+    raw_pct = getattr(result, "combined_percent", None)
     payload: dict[str, Any] = {
         "front_score": _opt_float(getattr(result, "front_score", None)),
         "side_score": _opt_float(getattr(result, "side_score", None)),
-        "combined_score": float(result.combined_score),
-        "combined_percent": int(result.combined_percent),
+        "combined_score": _opt_float(getattr(result, "combined_score", None)),
+        "combined_percent": None if raw_pct is None else int(raw_pct),
         "front_matches": to_jsonable(getattr(result, "front_matches", ())),
         "side_matches": to_jsonable(getattr(result, "side_matches", ())),
         "front_segment": _segment(getattr(result, "front_segment", None)),

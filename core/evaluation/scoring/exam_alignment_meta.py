@@ -1,0 +1,207 @@
+# -*- coding: utf-8 -*-
+"""双摄同次对齐结果值对象、时段上下文与冲突说明格式化，供单动作与双池对齐共用。"""
+
+from __future__ import annotations
+
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
+from typing import Any
+
+from core.evaluation.action_catalog import ACTIONS
+from core.evaluation.scoring.exam_clock import (
+    ViewClock,
+    clock_tol,
+    match_bounds,
+    span_to_seconds,
+    spans_agree,
+)
+
+
+@dataclass(frozen=True)
+class DualAlignmentResult:
+    """单个动作的双面同次对齐结果：最终双面匹配、同次双面均分及可追溯元数据。"""
+
+    front_match: Any
+    side_match: Any
+    dual_score: float | None
+    same_instance: bool
+    conflict: bool
+    conflict_reason: str
+    metadata: dict[str, Any]
+    preserve_front: bool = False
+    preserve_side: bool = False
+
+
+@dataclass(frozen=True)
+class PairContext:
+    """双面单动作对齐的时钟与独立匹配快照，供结果封装与冲突文案共用。"""
+
+    front_clock: ViewClock
+    side_clock: ViewClock
+    ind_front: Any
+    ind_side: Any
+    ind_f_sec: tuple[float, float]
+    ind_s_sec: tuple[float, float]
+    order_meta: Mapping[str, Any] | None = None
+    f_active_sec: tuple[float, float] | None = None
+    s_active_sec: tuple[float, float] | None = None
+
+
+def round_span(span: tuple[float, float]) -> list[float]:
+    """将秒区间四舍五入为 4 位小数列表，供结构化元数据序列化。"""
+    return [round(float(span[0]), 4), round(float(span[1]), 4)]
+
+
+def build_pair_context(
+    front_clock: ViewClock,
+    side_clock: ViewClock,
+    ind_front: Any,
+    ind_side: Any,
+    *,
+    order_meta: Mapping[str, Any] | None = None,
+    f_active_sec: tuple[float, float] | None = None,
+    s_active_sec: tuple[float, float] | None = None,
+) -> PairContext:
+    """构造 ``PairContext``，统一换算独立匹配的物理秒区间。"""
+    return PairContext(
+        front_clock=front_clock,
+        side_clock=side_clock,
+        ind_front=ind_front,
+        ind_side=ind_side,
+        ind_f_sec=span_to_seconds(front_clock, *match_bounds(ind_front)[:2]),
+        ind_s_sec=span_to_seconds(side_clock, *match_bounds(ind_side)[:2]),
+        order_meta=order_meta,
+        f_active_sec=f_active_sec,
+        s_active_sec=s_active_sec,
+    )
+
+
+def _format_action_order(order: Sequence[str]) -> str:
+    return "→".join(ACTIONS.get(act, act) for act in order)
+
+
+def _view_entry(
+    match: Any,
+    ind_match: Any,
+    clock: ViewClock,
+    active_sec: tuple[float, float] | None = None,
+) -> dict[str, Any]:
+    s_f, e_f, score = match_bounds(match)
+    is_f, ie_f, ind_score = match_bounds(ind_match)
+    entry: dict[str, Any] = {
+        "segment": [int(s_f), int(e_f)],
+        "seconds": round_span(span_to_seconds(clock, s_f, e_f)),
+        "score": float(score),
+        "independent_segment": [int(is_f), int(ie_f)],
+        "independent_seconds": round_span(span_to_seconds(clock, is_f, ie_f)),
+        "independent_score": float(ind_score),
+    }
+    if active_sec is not None:
+        entry["independent_active_seconds"] = round_span(active_sec)
+    return entry
+
+
+def _conflict_span_summary(ctx: PairContext) -> tuple[str, str]:
+    raw_desc = (
+        f"正面 {ctx.ind_f_sec[0]:.2f}–{ctx.ind_f_sec[1]:.2f} 秒，"
+        f"侧面 {ctx.ind_s_sec[0]:.2f}–{ctx.ind_s_sec[1]:.2f} 秒"
+    )
+    if ctx.f_active_sec is not None and ctx.s_active_sec is not None:
+        tol = clock_tol(ctx.front_clock, ctx.side_clock)
+        if not spans_agree(ctx.f_active_sec, ctx.s_active_sec, tol=tol) and spans_agree(
+            ctx.ind_f_sec, ctx.ind_s_sec, tol=tol
+        ):
+            phase_desc = (
+                f"正面动作核心 {ctx.f_active_sec[0]:.2f}–{ctx.f_active_sec[1]:.2f} 秒，"
+                f"侧面动作核心 {ctx.s_active_sec[0]:.2f}–{ctx.s_active_sec[1]:.2f} 秒；"
+                f"原始匹配区间{raw_desc}"
+            )
+            return "正侧独立最佳匹配动作阶段不相交", phase_desc
+    return "正侧独立最佳匹配区间不相交", raw_desc
+
+
+def build_conflict_reason(
+    ctx: PairContext,
+    *,
+    anchor_view: str | None,
+    interval_s: tuple[float, float] | None,
+    ind_disagreed: bool,
+    rejected: Sequence[Mapping[str, Any]],
+    unresolved_cause: str = "",
+) -> str:
+    """生成带双侧实际物理时段与冲突原因的可读中文说明。"""
+    prefix = ""
+    if ctx.order_meta and ctx.order_meta.get("order_conflict"):
+        f_ord = _format_action_order(ctx.order_meta.get("independent_front_order", ()))
+        s_ord = _format_action_order(ctx.order_meta.get("independent_side_order", ()))
+        u_ord = _format_action_order(ctx.order_meta.get("unified_order", ()))
+        prefix = f"正侧多动作时间顺序冲突（正面：{f_ord}；侧面：{s_ord}），已统一顺序为{u_ord}"
+    head = f"{prefix}；" if prefix else ""
+    label, span_desc = _conflict_span_summary(ctx)
+    if unresolved_cause:
+        if not ind_disagreed:
+            return f"{head}正侧匹配区间（{span_desc}）{unresolved_cause}"
+        return f"{head}{label}（{span_desc}），{unresolved_cause}"
+    if not ind_disagreed:
+        return prefix
+    view_label = {"front": "正面", "side": "侧面", "shared_overlap": "双机位共同覆盖"}.get(
+        anchor_view or "", "同次"
+    )
+    rej_parts = [str(r["reason"]) for r in rejected if r.get("reason")]
+    rej_note = f"（{'；'.join(rej_parts)}）" if rej_parts else ""
+    span_txt = (
+        f"{interval_s[0]:.2f}–{interval_s[1]:.2f} 秒" if interval_s is not None else "同一物理区间"
+    )
+    return (
+        f"{head}{label}（{span_desc}）{rej_note}，已按{view_label}区间 {span_txt} 对齐至同一次动作"
+    )
+
+
+def pack_alignment_result(
+    ctx: PairContext,
+    front_match: Any,
+    side_match: Any,
+    *,
+    status: str,
+    same_instance: bool,
+    conflict: bool,
+    conflict_reason: str,
+    anchor_view: str | None,
+    interval_s: tuple[float, float] | None,
+    dual_score: float | None,
+    rejected: Sequence[dict[str, Any]] = (),
+    extra_meta: Mapping[str, Any] | None = None,
+    preserve_front: bool = False,
+    preserve_side: bool = False,
+) -> DualAlignmentResult:
+    """将双面匹配、冲突说明与可追溯元数据打包为 ``DualAlignmentResult``。"""
+    meta: dict[str, Any] = {
+        "status": status,
+        "same_instance": same_instance,
+        "conflict": conflict,
+        "conflict_reason": conflict_reason,
+        "anchor_view": anchor_view,
+        "interval_seconds": None if interval_s is None else round_span(interval_s),
+        "front": _view_entry(front_match, ctx.ind_front, ctx.front_clock, ctx.f_active_sec),
+        "side": _view_entry(side_match, ctx.ind_side, ctx.side_clock, ctx.s_active_sec),
+    }
+    if ctx.order_meta and ctx.order_meta.get("order_conflict"):
+        meta["order_conflict"] = True
+        meta["independent_front_order"] = list(ctx.order_meta.get("independent_front_order", ()))
+        meta["independent_side_order"] = list(ctx.order_meta.get("independent_side_order", ()))
+        meta["unified_order"] = list(ctx.order_meta.get("unified_order", ()))
+    if rejected:
+        meta["rejected_candidates"] = list(rejected)
+    if extra_meta:
+        meta.update(extra_meta)
+    return DualAlignmentResult(
+        front_match=front_match,
+        side_match=side_match,
+        dual_score=None if dual_score is None else float(dual_score),
+        same_instance=same_instance,
+        conflict=conflict,
+        conflict_reason=conflict_reason,
+        metadata=meta,
+        preserve_front=preserve_front,
+        preserve_side=preserve_side,
+    )
