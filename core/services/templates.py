@@ -13,7 +13,7 @@ import numpy as np
 
 from core.foundation.atomic_io import atomic_commit_staged, temporary_sibling
 from core.foundation.paths import templates_dir
-from core.foundation.signal import motion_energy
+from core.foundation.signal import masked_motion_energy
 from core.foundation.tasks import Cancelled, from_stopped
 from core.pose.engine import EngineSpec
 from core.pose.extract import FORMAL, extract_pose_sequence, formal_engine
@@ -122,10 +122,11 @@ def _resolve_crop_range(
     start: int | None,
     end: int | None,
     auto_crop: bool,
+    valid_mask: np.ndarray | None = None,
 ) -> tuple[int, int, TemplateAutoCropAnalysis, str]:
     """校验显式起止帧或执行自动裁剪/整段截取，返回 ``(start_i, end_i, auto_crop, crop_selection)``。"""
     n_frames = int(features.shape[0])
-    energy = motion_energy(features.reshape(n_frames, -1))
+    energy = masked_motion_energy(features, valid_mask)
     analysis = analyze_template_auto_crop(energy, fps=fps)
 
     if start is None and end is None:
@@ -202,7 +203,7 @@ def _prepare_template_payload(
     if bounds_fn is not None:
         start, end = bounds_fn(int(features.shape[0]), float(fps))
     start_i, end_i, analysis, crop_selection = _resolve_crop_range(
-        features, fps=fps, start=start, end=end, auto_crop=auto_crop
+        features, fps=fps, start=start, end=end, auto_crop=auto_crop, valid_mask=valid_mask
     )
     seg_feats = features[start_i : end_i + 1]
     seg_mask = None if valid_mask is None else valid_mask[start_i : end_i + 1].copy()

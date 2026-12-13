@@ -26,6 +26,7 @@ import numpy as np
 from core.evaluation.matching.engine import match_query
 from core.evaluation.scoring.cost import POSE33_BASELINE, score_from_avg_cost
 from core.evaluation.templates import ONLINE, TemplateError, TemplateStore
+from core.foundation.signal import frame_pair_motion_energy
 from core.foundation.tasks import CancelToken, TaskGroup
 
 _logger = logging.getLogger(__name__)
@@ -102,34 +103,6 @@ def match_window(
     return MatchResult(action=best_name, score=best_score, start_frame=0, end_frame=0)
 
 
-def _masked_frame_motion_energy(
-    prev: np.ndarray,
-    curr: np.ndarray,
-    prev_mask: np.ndarray | None,
-    curr_mask: np.ndarray | None,
-) -> float:
-    """相邻帧 RMS 运动能量：提供掩码时仅统计双帧共同可见关节，缺测/恢复可见不制造虚假位移。"""
-    if prev_mask is None and curr_mask is None:
-        diff = curr.reshape(-1) - prev.reshape(-1)
-        return float(np.sqrt(np.mean(diff * diff)))
-    n_joints = int(curr.shape[0])
-    pm = (
-        np.ones((n_joints,), dtype=bool)
-        if prev_mask is None
-        else np.asarray(prev_mask, dtype=bool).reshape(n_joints)
-    )
-    cm = (
-        np.ones((n_joints,), dtype=bool)
-        if curr_mask is None
-        else np.asarray(curr_mask, dtype=bool).reshape(n_joints)
-    )
-    both = pm & cm
-    if not bool(both.any()):
-        return 0.0
-    diff = curr[both] - prev[both]
-    return float(np.sqrt(np.mean(diff * diff)))
-
-
 class OnlineActionMatcher:
     """喂入归一化单帧特征，后台 DTW 比对模板库，通过 ``on_result`` 回调产出识别结果。
 
@@ -176,7 +149,7 @@ class OnlineActionMatcher:
         # 运动能量：仅统计相邻帧共同可见关节的 RMS 位移，防止单点遮挡/恢复触发误识别。
         if prev is None:
             return
-        energy = _masked_frame_motion_energy(prev, feature, prev_mask, valid_mask)
+        energy = frame_pair_motion_energy(prev, feature, prev_mask, valid_mask)
 
         if self._baseline is None:
             self._baseline = energy

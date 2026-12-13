@@ -255,7 +255,7 @@ def subsequence_dtw_with_path(
 
 @dataclass(frozen=True)
 class QueryMatch:
-    """一段查询特征的子序列 DTW 结果：总代价、按查询帧数平均的代价、匹配区间与覆盖率状态。"""
+    """一段查询特征的子序列 DTW 结果：总代价、按查询帧数平均的代价、匹配区间、对齐路径与覆盖率状态。"""
 
     cost: float
     avg_cost: float
@@ -265,6 +265,7 @@ class QueryMatch:
     valid_frame_ratio: float = 1.0
     valid_frames: int = 0
     unavailable_reason: str = ""
+    path: tuple[tuple[int, int], ...] = ()
 
 
 def _unavailable_query(
@@ -418,6 +419,7 @@ def _evaluate_candidate_span(
             available=True,
             valid_frame_ratio=valid_ratio,
             valid_frames=covered_q,
+            path=tuple((int(i), int(j)) for (i, j) in path),
         ),
         None,
         ("", valid_ratio, covered_s),
@@ -500,7 +502,7 @@ def evaluate_masked_query(
     if n <= 0 or m <= 0:
         return _unavailable_query("有效姿态帧不足（空序列），无法计算模板相似度")
     if query_mask is None and seq_mask is None:
-        cost, start, end = subsequence_dtw(query, seq, stop_evt=stop_evt)
+        cost, start, end, path = subsequence_dtw_with_path(query, seq, stop_evt=stop_evt)
         return QueryMatch(
             float(cost),
             float(avg_cost_of(cost, n)),
@@ -509,6 +511,7 @@ def evaluate_masked_query(
             available=True,
             valid_frame_ratio=1.0,
             valid_frames=n,
+            path=tuple((int(i), int(j)) for (i, j) in path),
         )
 
     qm = normalize_feature_mask(query_mask, query, label="query")

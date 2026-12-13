@@ -3,6 +3,7 @@
 
 数值口径沿用合并前各调用方的实现；调用方之间的差异（窗口奇数化、输出 dtype）写成参数。
 """
+
 from __future__ import annotations
 
 import numpy as np
@@ -78,6 +79,59 @@ def motion_energy(seq: np.ndarray) -> np.ndarray:
     """相邻帧的 RMS 位移，``(T, D)`` → ``(T-1,)``；输入须为有限值。"""
     d = np.diff(seq, axis=0)
     return np.sqrt(np.mean(d * d, axis=1))
+
+
+def masked_motion_energy(features: np.ndarray, valid_mask: np.ndarray | None = None) -> np.ndarray:
+    """相邻帧共同可见关节的 RMS 位移，``(T, J, D)`` → ``(T-1,)``；无掩码时与 ``motion_energy`` 一致。"""
+    raw = np.asarray(features)
+    t = int(raw.shape[0]) if raw.ndim >= 1 else 0
+    if t <= 1:
+        return np.zeros((0,), dtype=np.float32)
+    if valid_mask is None:
+        return motion_energy(raw.reshape(t, -1))
+    vm = np.asarray(valid_mask)
+    if vm.dtype != np.bool_:
+        raise ValueError(f"valid_mask 必须为 bool 布尔掩码，实际 dtype={vm.dtype}")
+    if raw.ndim != 3:
+        raise ValueError(f"传入 valid_mask 时特征必须为 (T, J, D)，实际 {raw.shape}")
+    if vm.shape != raw.shape[:2]:
+        raise ValueError(f"valid_mask 形状 {vm.shape} 与特征 {raw.shape[:2]} 不一致")
+    feat = raw.astype(np.float32, copy=False)
+    both = vm[:-1] & vm[1:]
+    diff = feat[1:] - feat[:-1]
+    sq_joint = np.sum(diff * diff, axis=2, dtype=np.float32)
+    both_cnt = np.count_nonzero(both, axis=1)
+    sq_sum = np.sum(np.where(both, sq_joint, np.float32(0.0)), axis=1, dtype=np.float32)
+    denom = np.where(both_cnt > 0, both_cnt * int(feat.shape[2]), 1).astype(np.float32)
+    return np.where(both_cnt > 0, np.sqrt(sq_sum / denom), np.float32(0.0)).astype(
+        np.float32, copy=False
+    )
+
+
+def frame_pair_motion_energy(
+    prev: np.ndarray,
+    curr: np.ndarray,
+    prev_mask: np.ndarray | None = None,
+    curr_mask: np.ndarray | None = None,
+) -> float:
+    """相邻单帧对 ``(J, D)`` 的共同可见关节 RMS 位移（复用 ``masked_motion_energy`` 同一定义）。"""
+    pair = np.stack(
+        (np.asarray(prev, dtype=np.float32), np.asarray(curr, dtype=np.float32)), axis=0
+    )
+    if prev_mask is None and curr_mask is None:
+        return float(masked_motion_energy(pair, None)[0])
+    n_joints = int(pair.shape[1])
+    pm = (
+        np.ones((n_joints,), dtype=bool)
+        if prev_mask is None
+        else np.asarray(prev_mask, dtype=bool).reshape(n_joints)
+    )
+    cm = (
+        np.ones((n_joints,), dtype=bool)
+        if curr_mask is None
+        else np.asarray(curr_mask, dtype=bool).reshape(n_joints)
+    )
+    return float(masked_motion_energy(pair, np.stack((pm, cm), axis=0))[0])
 
 
 def find_active_range(energy: np.ndarray, pad: int = 10) -> tuple[int, int]:

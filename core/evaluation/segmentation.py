@@ -12,7 +12,12 @@ from typing import Literal
 
 import numpy as np
 
-from core.foundation.signal import find_active_range, longest_segment, motion_energy, smooth_1d
+from core.foundation.signal import (
+    find_active_range,
+    longest_segment,
+    masked_motion_energy,
+    smooth_1d,
+)
 from core.pose.layouts import is_valid_feature_shape
 
 Segment = tuple[int, int]
@@ -137,7 +142,9 @@ def estimate_period_frames(energy: np.ndarray, fps: float) -> int | None:
     return int(best_lag)
 
 
-def select_representative_cycle_range(features: np.ndarray, fps: float) -> tuple[int, int]:
+def select_representative_cycle_range(
+    features: np.ndarray, fps: float, *, valid_mask: np.ndarray | None = None
+) -> tuple[int, int]:
     """返回重复标准动作代表周期的半开区间 ``[start, end)``；估不出稳定周期时返回整段 ``(0, T)``。"""
     t = int(features.shape[0]) if features.ndim >= 1 else 0
     if features.ndim != 3 or not is_valid_feature_shape(features.shape[1:]):
@@ -145,8 +152,7 @@ def select_representative_cycle_range(features: np.ndarray, fps: float) -> tuple
     if t < 30:
         return 0, t
 
-    seq = features.reshape(t, -1)
-    energy = motion_energy(seq)
+    energy = masked_motion_energy(features, valid_mask)
     period = estimate_period_frames(energy, fps=float(fps))
     if period is None or period < 8:
         return 0, t
@@ -185,17 +191,23 @@ def select_representative_cycle_range(features: np.ndarray, fps: float) -> tuple
     return int(start), int(end)
 
 
-def select_representative_cycle(features: np.ndarray, fps: float) -> np.ndarray:
+def select_representative_cycle(
+    features: np.ndarray, fps: float, *, valid_mask: np.ndarray | None = None
+) -> np.ndarray:
     """重复的标准动作取中间一个周期作 DTW 查询；估不出稳定周期时原样返回。
 
     只要求 ``features.shape[1:]`` 是合法的 ``(J, 2)`` 布局（Issue #4：不再写死 22 点）。
     """
-    start, end = select_representative_cycle_range(features, fps)
+    start, end = select_representative_cycle_range(features, fps, valid_mask=valid_mask)
     return features[start:end]
 
 
 def active_window(
-    seq: np.ndarray, seg: Segment | None, *, is_static: bool = False
+    seq: np.ndarray,
+    seg: Segment | None,
+    *,
+    is_static: bool = False,
+    valid_mask: np.ndarray | None = None,
 ) -> tuple[np.ndarray, int]:
     """学员序列的匹配窗口：先取分段（None 为整段），动态动作再收窄到运动最活跃的区间；静态定型动作保留全段避免误裁进退场调整。"""
     last = int(seq.shape[0] - 1)
@@ -206,9 +218,16 @@ def active_window(
         seg_e = max(seg_s, min(int(seg[1]), last))
 
     window = seq[seg_s : seg_e + 1]
+    if valid_mask is not None:
+        vm = np.asarray(valid_mask)
+        if vm.shape[0] != int(seq.shape[0]):
+            raise ValueError(f"valid_mask 帧数 {vm.shape[0]} 与序列帧数 {seq.shape[0]} 不一致")
+        win_mask: np.ndarray | None = vm[seg_s : seg_e + 1]
+    else:
+        win_mask = None
     offset = seg_s
     if not is_static and window.shape[0] >= 2:  # 动态动作剔除静止帧；静态定型动作须保留低能量定型段
-        energy = motion_energy(window.reshape(window.shape[0], -1))
+        energy = masked_motion_energy(window, win_mask)
         a_s, a_e = find_active_range(energy, pad=10)
         a_s = max(0, min(int(a_s), int(window.shape[0] - 1)))
         a_e = max(a_s, min(int(a_e), int(window.shape[0] - 1)))
@@ -299,12 +318,12 @@ def estimate_action_range_from_features(
     fps: float = 30.0,
     trim_head_s: float = 0.5,
     trim_tail_s: float = 0.8,
+    valid_mask: np.ndarray | None = None,
 ) -> tuple[int, int, list[str]]:
     """对 ``(T, J, 2)`` 特征序列估活跃区间（``smart_crop=True``；单测与可选路径）。"""
     if features.ndim != 3 or features.shape[0] < 2:
         return 0, int(getattr(features, "shape", [0])[0] or 0), ["bad_features"]
-    seq = features.reshape(features.shape[0], -1).astype(np.float32)
-    energy = motion_energy(seq)
+    energy = masked_motion_energy(features.astype(np.float32, copy=False), valid_mask)
     return estimate_action_range(
         features.shape[0],
         fps=fps,

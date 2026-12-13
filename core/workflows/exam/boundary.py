@@ -189,6 +189,22 @@ def is_explicit_unavailable_exam_scoring(scoring_dict: Mapping[str, Any]) -> boo
     return bool(top_reason or act_reasons)
 
 
+def resolve_exam_scoring_pair(
+    scoring_dict: Mapping[str, Any],
+    *,
+    label: str,
+    warnings: list[str] | None = None,
+) -> tuple[float | None, int | None, bool]:
+    """按显式无分契约校验 ``exam_scoring`` 载荷中的 ``(combined_score, combined_percent)``。"""
+    return resolve_exam_score_pair(
+        scoring_dict.get("combined_score"),
+        scoring_dict.get("combined_percent"),
+        label=label,
+        allow_unavailable=is_explicit_unavailable_exam_scoring(scoring_dict),
+        warnings=warnings,
+    )
+
+
 def is_explicit_unavailable_actions(result: Mapping[str, Any]) -> tuple[bool, list[str]]:
     """无 ``exam_scoring`` 时严格校验 ``result`` 显式空分键与全部 ``action_scores`` 不可用状态及原因。"""
     if "combined_score" not in result or result["combined_score"] is not None:

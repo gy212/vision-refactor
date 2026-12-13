@@ -450,7 +450,7 @@ def _recalculate_action(
         if (recalc_checks or scoring_mode != "template_only")
         else None
     )
-    sim_unavailable = bool(act_res.get("similarity_unavailable"))
+    sim_unavailable = act_res.get("similarity_unavailable") is True
     final_score = _resolve_action_final_score(
         action,
         scoring_mode=scoring_mode,
@@ -551,7 +551,7 @@ def recalculate_exam_scores(
         combined_percent = 0
     sim_vals = [a["similarity_score"] for a in recalc_actions if a["similarity_score"] is not None]
     rule_vals = [a["rule_score"] for a in recalc_actions if a["rule_score"] is not None]
-    sim_unavail_actions = [a for a in recalc_actions if a.get("similarity_unavailable")]
+    sim_unavail_actions = [a for a in recalc_actions if a.get("similarity_unavailable") is True]
     sim_notes = list(
         dict.fromkeys(
             str(a.get("similarity_note") or "").strip()
@@ -580,17 +580,19 @@ def recalculate_exam_scores(
         "actions": recalc_actions,
     }
     if sim_unavail_actions:
+        multi = len(recalc_actions) > 1
         reasons = list(
             dict.fromkeys(
-                str(a.get("similarity_unavailable_reason") or "").strip()
+                (f"{a['action_label']}：{r}" if multi else r)
                 for a in sim_unavail_actions
-                if str(a.get("similarity_unavailable_reason") or "").strip()
+                for r in (
+                    str(a.get("similarity_unavailable_reason") or "").strip()
+                    or "有效姿态覆盖不足，无法计算模板相似度",
+                )
             )
         )
         payload["similarity_unavailable"] = True
-        payload["similarity_unavailable_reason"] = (
-            "；".join(reasons) if reasons else "有效姿态覆盖不足，无法计算模板相似度"
-        )
+        payload["similarity_unavailable_reason"] = "；".join(reasons)
         payload["template_needs_review"] = True
     if sim_notes:
         payload["similarity_note"] = "；".join(sim_notes)

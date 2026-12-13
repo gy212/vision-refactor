@@ -8,13 +8,19 @@ from __future__ import annotations
 
 from collections import Counter
 from collections.abc import Mapping, Sequence
+from dataclasses import replace
 from typing import Any
 
 from core.evaluation import ExamScoringConfig, FeedbackConfig
 from core.evaluation.action_catalog import ACTIONS, STANCES
 from core.evaluation.rules.sanda_v5 import RULE_VERSION
 from core.reporting.saved_results import custom_threshold_summary
-from core.reporting.exam_checks import collect_evidence_catalog, normalize_exam_check
+from core.reporting.exam_checks import (
+    collect_evidence_catalog,
+    normalize_exam_check,
+    raw_check_id_counts,
+    scoped_check_id,
+)
 from core.reporting.issue_groups import group_checks_by_reason
 from core.reporting.practice_types import (
     SCORING_MODE_LABELS,
@@ -100,34 +106,69 @@ def _mk_headline(title: str, subtitle: str, tone: str, level: str, reason: str) 
     )
 
 
-def _exam_headline(summary: ExamScoreSummary, total_checks: int) -> HeadlineSummary:
+def _template_only_headline(
+    summary: ExamScoreSummary,
+    score_txt: str,
+    missing_actions: tuple[str, ...],
+) -> HeadlineSummary:
+    if summary.similarity_unavailable or missing_actions:
+        if summary.combined_percent is None:
+            return _mk_headline(
+                "有效姿态不足，暂无法计算模板相似度（请复核或重录）",
+                summary.similarity_unavailable_reason
+                or "双视角均缺少足够的有效姿态观测，未产出模板相似度分。",
+                "unable",
+                "warning",
+                "模板相似度有效姿态覆盖不足",
+            )
+        unavail_reason = summary.similarity_unavailable_reason or "有效姿态覆盖不足"
+        if missing_actions and not all(m in unavail_reason for m in missing_actions):
+            detail = f"缺分动作：{'、'.join(missing_actions)}；{unavail_reason}"
+        else:
+            detail = unavail_reason
+        return _mk_headline(
+            f"部分动作模板相似度无法判定，请考官复核（暂定得分 {score_txt}）",
+            f"部分动作模板相似度不可用（{detail}），当前综合分为已评定动作的暂定分，请考官复核。",
+            "notice",
+            "warning",
+            "部分动作模板相似度无法判定",
+        )
+    return _mk_headline(
+        f"纯模板相似度评定完成（综合得分 {score_txt}）",
+        "本次采用纯模板相似度计分模式，未启用规则扣分检查。",
+        "info",
+        "info",
+        "纯模板计分模式无规则检查项",
+    )
+
+
+def _exam_headline(
+    summary: ExamScoreSummary,
+    total_checks: int,
+    missing_actions: tuple[str, ...] = (),
+) -> HeadlineSummary:
     score = summary.combined_percent
     score_txt = "暂无法评定" if score is None else f"{score} 分"
     mode_lbl = summary.scoring_mode_label
     ded_text = _points_text(summary.total_deduction_points)
+    unavail_reason = summary.similarity_unavailable_reason or "有效姿态覆盖不足"
     unavail_suffix = (
-        f" 模板相似度不可用（{summary.similarity_unavailable_reason or '有效姿态覆盖不足'}），"
-        "当前综合分为规则暂定分，请考官复核。"
+        f" 模板相似度不可用（{unavail_reason}），当前综合分为规则暂定分，请考官复核。"
         if summary.similarity_unavailable and summary.scoring_mode == "hybrid"
         else ""
     )
-    if summary.similarity_unavailable and summary.scoring_mode == "template_only" and score is None:
-        return _mk_headline(
-            "有效姿态不足，暂无法计算模板相似度（请复核或重录）",
-            summary.similarity_unavailable_reason
-            or "双视角均缺少足够的有效姿态观测，未产出模板相似度分。",
-            "unable",
-            "warning",
-            "模板相似度有效姿态覆盖不足",
-        )
+    if summary.scoring_mode == "template_only" and (
+        total_checks == 0 or summary.similarity_unavailable or missing_actions
+    ):
+        return _template_only_headline(summary, score_txt, missing_actions)
     if total_checks == 0:
-        if summary.scoring_mode == "template_only":
+        if summary.similarity_unavailable:
             return _mk_headline(
-                f"纯模板相似度评定完成（综合得分 {score_txt}）",
-                "本次采用纯模板相似度计分模式，未启用规则扣分检查。",
-                "info",
-                "info",
-                "纯模板计分模式无规则检查项",
+                f"模板相似度不可用，请考官复核（暂定得分 {score_txt}）",
+                f"本次未记录可展示的规则检查项。{unavail_suffix.strip()}",
+                "notice",
+                "warning",
+                "模板相似度不可用",
             )
         return _mk_headline(
             f"考试评定完成（综合得分 {score_txt}）",
@@ -212,45 +253,22 @@ def _compute_status_counts(
     return counts, violations, revoked, passed, unable
 
 
-def _raw_check_id_counts(raw_actions: Sequence[Any]) -> tuple[Counter[str], Counter[str]]:
-    id_counts: Counter[str] = Counter()
-    action_counts: Counter[str] = Counter()
-    for item in raw_actions:
-        if not isinstance(item, Mapping):
-            continue
-        act = str(item.get("action") or "")
-        action_counts[act] += 1
-        for chk in item.get("checks") or ():
-            if isinstance(chk, Mapping):
-                raw_id = str(chk.get("check_id") or chk.get("id") or "")
-                if raw_id:
-                    id_counts[raw_id] += 1
-    return id_counts, action_counts
-
-
-def _scoped_check_id(
-    raw_chk: Mapping[str, Any],
-    *,
-    action: str,
-    action_idx: int,
-    chk_idx: int,
-    id_counts: Counter[str],
-    action_counts: Counter[str],
-    seen: set[str],
-) -> str:
-    chk_action = str(raw_chk.get("action") or action)
-    raw_id = str(raw_chk.get("check_id") or raw_chk.get("id") or "")
-    if not raw_id:
-        scoped_id = f"{chk_action or 'exam'}:{action_idx}:check_{chk_idx}"
-    elif id_counts[raw_id] > 1:
-        prefix = f"{action}#{action_idx}" if action_counts[action] > 1 else action
-        scoped_id = f"{prefix}::{raw_id}"
-    else:
-        scoped_id = raw_id
-    while scoped_id in seen:
-        scoped_id = f"{scoped_id}#{chk_idx}"
-    seen.add(scoped_id)
-    return scoped_id
+def _check_agg_fields(src: Mapping[str, Any], checks: Sequence[NormalizedCheck]) -> dict[str, Any]:
+    return {
+        "total_deduction_points": _float_or(
+            src.get("total_deduction_points"), sum(c.applied_deduction for c in checks)
+        ),
+        "violation_count": _int_or(
+            src.get("violation_count"), sum(1 for c in checks if c.status == "violation")
+        ),
+        "pass_count": _int_or(src.get("pass_count"), sum(1 for c in checks if c.status == "pass")),
+        "unable_count": _int_or(
+            src.get("unable_count"), sum(1 for c in checks if c.status == "unable")
+        ),
+        "needs_review_count": _int_or(
+            src.get("needs_review_count"), sum(1 for c in checks if c.needs_review)
+        ),
+    }
 
 
 def _build_action_section(
@@ -272,7 +290,7 @@ def _build_action_section(
             continue
         chk_action = str(raw_chk.get("action") or action)
         chk_label = str(raw_chk.get("action_label") or ACTIONS.get(chk_action, action_label))
-        scoped_id = _scoped_check_id(
+        scoped_id = scoped_check_id(
             raw_chk,
             action=action,
             action_idx=action_idx,
@@ -306,19 +324,7 @@ def _build_action_section(
         similarity_percent=sim_pct,
         rule_percent=rule_pct,
         final_percent=final_pct,
-        total_deduction_points=_float_or(
-            item.get("total_deduction_points"), sum(c.applied_deduction for c in checks)
-        ),
-        violation_count=_int_or(
-            item.get("violation_count"), sum(1 for c in checks if c.status == "violation")
-        ),
-        pass_count=_int_or(item.get("pass_count"), sum(1 for c in checks if c.status == "pass")),
-        unable_count=_int_or(
-            item.get("unable_count"), sum(1 for c in checks if c.status == "unable")
-        ),
-        needs_review_count=_int_or(
-            item.get("needs_review_count"), sum(1 for c in checks if c.needs_review)
-        ),
+        **_check_agg_fields(item, checks),
         checks=tuple(checks),
         timing_diagnostics=_resolve_timing_lines(item, shared_record),
         shared_action_record=shared_record,
@@ -383,23 +389,7 @@ def _build_exam_summary(
         combined_percent=combined_percent,
         similarity_percent=_percent_from_unit(exam_scoring.get("similarity_score")),
         rule_percent=_percent_from_unit(exam_scoring.get("rule_score")),
-        total_deduction_points=_float_or(
-            exam_scoring.get("total_deduction_points"),
-            sum(c.applied_deduction for c in all_checks),
-        ),
-        violation_count=_int_or(
-            exam_scoring.get("violation_count"),
-            sum(1 for c in all_checks if c.status == "violation"),
-        ),
-        pass_count=_int_or(
-            exam_scoring.get("pass_count"), sum(1 for c in all_checks if c.status == "pass")
-        ),
-        unable_count=_int_or(
-            exam_scoring.get("unable_count"), sum(1 for c in all_checks if c.status == "unable")
-        ),
-        needs_review_count=_int_or(
-            exam_scoring.get("needs_review_count"), sum(1 for c in all_checks if c.needs_review)
-        ),
+        **_check_agg_fields(exam_scoring, all_checks),
         similarity_weight=sim_weight,
         rule_weight=rule_weight,
         similarity_unavailable=sim_unavail,
@@ -488,18 +478,7 @@ def _build_exam_header(
 
 
 def _prefix_phase(prefix: str, item: PhaseTimelineItem) -> PhaseTimelineItem:
-    return PhaseTimelineItem(
-        segment=item.segment,
-        phase=item.phase,
-        title=f"{prefix} · {item.title}",
-        time_range_text=item.time_range_text,
-        start_seconds=item.start_seconds,
-        end_seconds=item.end_seconds,
-        candidate_count=item.candidate_count,
-        unable_count=item.unable_count,
-        not_observed_count=item.not_observed_count,
-        checks=item.checks,
-    )
+    return replace(item, title=f"{prefix} · {item.title}")
 
 
 def _mapping_field(data: Mapping[str, Any], key: str) -> dict[str, Any]:
@@ -531,7 +510,7 @@ def build_exam_report_model(
     action_list = [
         item for item in (exam_scoring.get("actions") or ()) if isinstance(item, Mapping)
     ]
-    id_counts, action_counts = _raw_check_id_counts(action_list)
+    id_counts, action_counts = raw_check_id_counts(action_list)
 
     sections: list[ActionReportSection] = []
     all_checks: list[NormalizedCheck] = []
@@ -577,9 +556,10 @@ def build_exam_report_model(
     ):
         diagnostics, alignment = timing_payload_from_shared_record(sections[0].shared_action_record)
 
+    missing_actions = tuple(s.action_label for s in sections if s.similarity_unavailable)
     return NormalizedReportModel(
         header=header,
-        headline=_exam_headline(summary, len(all_checks)),
+        headline=_exam_headline(summary, len(all_checks), missing_actions),
         counts=counts,
         phases=phases,
         candidate_groups=group_checks_by_reason(violations),

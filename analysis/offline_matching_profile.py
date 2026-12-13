@@ -201,12 +201,12 @@ def _profile_single_view(
     tpl_features = np.asarray(tpl.features, dtype=np.float32)
     with stages.time(f"{name}_query_select"):
         q_s, q_e = select_representative_cycle_range(
-            tpl_features, fps=float(tpl.raw_meta.get("fps") or fps)
+            tpl_features, fps=float(tpl.raw_meta.get("fps") or fps), valid_mask=tpl.valid_mask
         )
         query = tpl_features[q_s:q_e]
         q_mask = None if tpl.valid_mask is None else tpl.valid_mask[q_s:q_e]
     with stages.time(f"{name}_active_range"):
-        seg_seq, seg_offset = active_window(seq, seg)
+        seg_seq, seg_offset = active_window(seq, seg, valid_mask=seq_mask)
         seg_mask = (
             None if seq_mask is None else seq_mask[seg_offset : seg_offset + seg_seq.shape[0]]
         )

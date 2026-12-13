@@ -17,7 +17,6 @@ from core.workflows.exam.boundary import (
     collect_similarity_warnings,
     extract_action_scores,
     is_explicit_unavailable_actions,
-    is_explicit_unavailable_exam_scoring,
     merge_unique_warnings,
     parse_finite_float,
     parse_finite_int,
@@ -25,6 +24,7 @@ from core.workflows.exam.boundary import (
     relocate_exam_segment_dir,
     relocate_exam_video_path,
     resolve_exam_score_pair,
+    resolve_exam_scoring_pair,
     safe_seq,
     safe_seq_checked,
     sanitize_session_config,
@@ -177,14 +177,10 @@ def _apply_completed_result_json(
     tag = f"片段 {row.segment_id or row.row_id} result.json"
     raw_es = result.get("exam_scoring")
     if isinstance(raw_es, Mapping):
+        if not resolve_exam_scoring_pair(raw_es, label=tag, warnings=warnings)[2]:
+            return
         scoring_dict = _reapply_saved_reviews(row, deepcopy(dict(raw_es)))
-        comb, pct, ok = resolve_exam_score_pair(
-            scoring_dict.get("combined_score"),
-            scoring_dict.get("combined_percent"),
-            label=tag,
-            allow_unavailable=is_explicit_unavailable_exam_scoring(scoring_dict),
-            warnings=warnings,
-        )
+        comb, pct, ok = resolve_exam_scoring_pair(scoring_dict, label=tag, warnings=warnings)
         if not ok:
             return
         scoring_dict["combined_score"], scoring_dict["combined_percent"] = comb, pct

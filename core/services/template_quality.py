@@ -12,7 +12,7 @@ import numpy as np
 from core.evaluation import check_template_mask_coverage
 from core.evaluation.templates import VIEW_SUFFIXES, split_view_suffix
 from core.foundation.paths import templates_dir
-from core.foundation.signal import find_active_range, motion_energy
+from core.foundation.signal import find_active_range, masked_motion_energy
 from core.media.segment_layout import VIDEO_SUFFIXES, SegmentLayout
 from core.pose.validity import DEFAULT_VALID_CONF_THR, derive_valid_mask
 
@@ -189,7 +189,7 @@ def assess_template_quality(
             f"局部遮挡或未检出（检出率 {detected_ratio * 100:.1f}%，躯干核心有效率 {core_valid_ratio * 100:.1f}%）"
         )
     if frame_count >= 2:
-        seg_energy = motion_energy(seg_feats.reshape(frame_count, -1))
+        seg_energy = masked_motion_energy(seg_feats, seg_valid_mask)
         if seg_energy.size > 0 and float(np.percentile(seg_energy, 90)) < 0.01:
             warnings.append("截取片段几乎静止，动作幅度和运动能量极低")
 
