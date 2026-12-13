@@ -170,13 +170,48 @@ def _coverage_rep_note(view: str, record: Mapping[str, Any]) -> str:
     return f"{view_label}录像未完整覆盖该次阶段"
 
 
+def _nonneg_int(value: Any) -> int | None:
+    if isinstance(value, int) and not isinstance(value, bool) and value >= 0:
+        return int(value)
+    return None
+
+
+def _merge_coverage_slot(existing: dict[str, Any] | None, rec: Mapping[str, Any]) -> dict[str, Any]:
+    if existing is None:
+        return dict(rec)
+    merged = dict(existing)
+    prev_cov = bool(merged.get("covered", True))
+    cur_cov = bool(rec.get("covered", True))
+    merged["covered"] = prev_cov and cur_cov
+    prev_s, cur_s = _finite_float(merged.get("start")), _finite_float(rec.get("start"))
+    prev_e, cur_e = _finite_float(merged.get("end")), _finite_float(rec.get("end"))
+    if prev_s is not None and cur_s is not None:
+        merged["start"] = min(prev_s, cur_s)
+    elif cur_s is not None:
+        merged["start"] = cur_s
+    if prev_e is not None and cur_e is not None:
+        merged["end"] = max(prev_e, cur_e)
+    elif cur_e is not None:
+        merged["end"] = cur_e
+    prev_obs = _nonneg_int(merged.get("observedFrames"))
+    cur_obs = _nonneg_int(rec.get("observedFrames"))
+    if not prev_cov and not cur_cov:
+        if prev_obs is not None and cur_obs is not None:
+            merged["observedFrames"] = min(prev_obs, cur_obs)
+        elif cur_obs is not None:
+            merged["observedFrames"] = cur_obs
+    elif not cur_cov:
+        merged["observedFrames"] = cur_obs
+    return merged
+
+
 def _collect_coverage_slots(
     coverage: Mapping[str, Any], scope: str, views: Sequence[str]
-) -> tuple[dict[int, Mapping[str, Any]], dict[int, list[str]], list[str]]:
+) -> tuple[dict[int, dict[str, Any]], dict[int, list[str]], list[str]]:
     per_view = coverage.get(scope, {}).get("views", {}) if isinstance(coverage, Mapping) else {}
     if not isinstance(per_view, Mapping):
         return {}, {}, []
-    expected_slots: dict[int, Mapping[str, Any]] = {}
+    expected_slots: dict[int, dict[str, Any]] = {}
     rep_notes: dict[int, list[str]] = {}
     phase_notes: list[str] = []
     for view in views:
@@ -194,8 +229,7 @@ def _collect_coverage_slots(
                 rep = _positive_rep(rec.get("repetition"))
                 if rep is None:
                     continue
-                if rep not in expected_slots or not rec.get("covered", True):
-                    expected_slots[rep] = rec
+                expected_slots[rep] = _merge_coverage_slot(expected_slots.get(rep), rec)
                 if not rec.get("covered", True):
                     rep_notes.setdefault(rep, []).append(_coverage_rep_note(view, rec))
         elif reason := str(v_cov.get("reason") or "").strip():
@@ -255,9 +289,8 @@ def sanitize_coverage_instances(
     for rep, slot in sorted(expected_slots.items()):
         if rep in seen_reps or slot.get("covered", True):
             continue
-        obs = slot.get("observedFrames")
-        obs_count = obs if isinstance(obs, int) and not isinstance(obs, bool) and obs >= 0 else 0
-        if obs_count > 0 and has_observed_frames:
+        obs_count = _nonneg_int(slot.get("observedFrames")) or 0
+        if not seen_reps and obs_count > 0 and has_observed_frames:
             continue
         entry: dict[str, Any] = {
             "repetition": rep,

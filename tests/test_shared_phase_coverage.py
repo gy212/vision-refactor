@@ -16,7 +16,7 @@ from core.evaluation import (
 from core.evaluation.action_timing import shared_timeline
 from core.evaluation.kick_phases import kick_combo_windows
 from core.evaluation.rules.engine import evaluate_rules
-from core.evaluation.rules.spec import RuleContext
+from core.evaluation.rules.spec import PhaseVerdict, RuleContext, RuleProfile, RuleSpec
 from core.evaluation.scoring.exam_deductions import fuse_exam_view_checks
 from core.evaluation.stance_windows import settled_stance_windows, zero_event_stance_windows
 from core.evaluation.step_reps import step_combo_windows
@@ -512,3 +512,125 @@ def test_single_rep_missing_one_frame_keeps_measured_values_vs_zero_frame_contro
     assert p1["values"][0]["value"] == pytest.approx(180.0, abs=0.5)
     assert p1["values"][0]["exceeded"] is None
     assert "侧面录像未完整覆盖该次阶段（仅 4 帧）" in p1["reason"]
+
+
+def test_dual_view_partial_missing_second_rep_not_swallowed_and_whole_window_unchanged():
+    """R3 对抗回归：双机位 2 轮（第 1 次有效，第 2 次正面 0 帧+侧面 3 帧）不吞第 2 次，整窗站姿缺帧保持空实例。"""
+    cfg = FeedbackConfig()
+    lm = np.repeat(stance_pose("left", "front")[None], 12, axis=0)
+    mask = np.ones((12, 33), dtype=bool)
+    dual_spec = RuleSpec(
+        "front_straight:finish:front:dual_probe",
+        "双机位覆盖探针",
+        lambda arr, *_a: (
+            np.zeros(len(arr), dtype=bool),
+            np.ones(len(arr), dtype=bool),
+            {"肘在肩下距离": (np.full(len(arr), 0.35), "倍上身长")},
+        ),
+        (11, 13),
+        "front",
+        "front_straight:finish",
+        PhaseVerdict(3, 0.6, 0.3),
+        required_views=("front", "side"),
+    )
+    ctx_dual = RuleContext(
+        view="front",
+        action="step_straight_combo",
+        stance="left",
+        phase_windows={"front_straight:finish": np.arange(6)},
+        phase_instances={"front_straight:finish": ((1, np.arange(6)),)},
+        phase_coverage={
+            "front_straight:finish": {
+                "views": {
+                    "front": {
+                        "complete": False,
+                        "reason": "正面录像未完整覆盖第 2 次动作的击出阶段（3.400–3.600 秒）",
+                        "instances": [
+                            {
+                                "repetition": 1,
+                                "start": 1.40,
+                                "end": 1.60,
+                                "covered": True,
+                                "observedFrames": 6,
+                            },
+                            {
+                                "repetition": 2,
+                                "start": 3.40,
+                                "end": 3.60,
+                                "covered": False,
+                                "observedFrames": 0,
+                            },
+                        ],
+                    },
+                    "side": {
+                        "complete": False,
+                        "reason": "侧面录像未完整覆盖第 2 次动作的击出阶段（3.430–3.630 秒）",
+                        "instances": [
+                            {
+                                "repetition": 1,
+                                "start": 1.40,
+                                "end": 1.60,
+                                "covered": True,
+                                "observedFrames": 6,
+                            },
+                            {
+                                "repetition": 2,
+                                "start": 3.43,
+                                "end": 3.63,
+                                "covered": False,
+                                "observedFrames": 3,
+                            },
+                        ],
+                    },
+                }
+            }
+        },
+        baseline=np.arange(4),
+        params=cfg,
+    )
+    out = evaluate_rules(lm, mask, RuleProfile("p", (dual_spec,)), context=ctx_dual)[0]
+    assert out.state == "unable" and out.skip_reason == "phase_not_found"
+    assert [it["repetition"] for it in out.instances] == [1, 2]
+    r1, r2 = out.instances
+    assert r1["measured"] is True and r1["passed"] is None and r1["validFrames"] == 6
+    assert r1["values"][0]["value"] == pytest.approx(0.35) and r1["values"][0]["exceeded"] is None
+    assert r2["measured"] is False and r2["passed"] is None
+    assert r2["validFrames"] == 0 and r2["totalFrames"] == 0 and r2["values"] == []
+    assert r2["startTime"] == pytest.approx(3.40) and r2["endTime"] == pytest.approx(3.63)
+    assert "正面录像未覆盖该次阶段（0 帧）" in r2["reason"]
+    assert "侧面录像未完整覆盖该次阶段（仅 3 帧）" in r2["reason"]
+
+    # 整窗规则（stance:start 无轮次号）缺 1 帧仍保持 instances == () 不退化
+    ctx_stance = RuleContext(
+        view="front",
+        action="stance",
+        stance="left",
+        phase_windows={"stance:start": np.arange(6)},
+        phase_coverage={
+            "stance:start": {
+                "views": {
+                    "front": {
+                        "complete": False,
+                        "reason": "正面录像未完整覆盖起始护位阶段（0.000–0.200 秒）",
+                        "instances": [
+                            {
+                                "repetition": None,
+                                "start": 0.0,
+                                "end": 0.2,
+                                "covered": False,
+                                "observedFrames": 6,
+                            }
+                        ],
+                    }
+                }
+            }
+        },
+        baseline=np.arange(4),
+        params=cfg,
+    )
+    out_st = next(
+        o
+        for o in evaluate_rules(lm, mask, rule_profile("stance", "left", cfg), context=ctx_stance)
+        if o.spec.code == "stance:start:front:stance_height"
+    )
+    assert out_st.state == "unable" and out_st.instances == ()
