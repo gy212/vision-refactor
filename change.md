@@ -1,3 +1,13 @@
+## 2026-12-13: [fix] 修复缺测整次动作时误报各次均达标的问题（Issue #101）
+
+- 问题：多轮次动作（如 `step_straight_combo` 中的三次前手直拳）若某整次在目标阶段无有效关键点（如第 1 次击出窗左肘 0/5 帧可见），但整窗有效帧占比仍达聚合门槛时，L3 `_group_eval_mask` / `_compute_instance_entries` 与 `_phase_evidence` 会静默跳过该次并仅对剩余轮次做 `all(passed)` 汇总，导致练习和考试结果只列第 2、3 次的数值和画面却向教师报告“各次均达标”（且 `verdictLabel` 误写为“各次最高至少”）。
+- 修改：严格恪守兼容边界（不改任何检查规则、状态判定、有效比例、触发比例、阈值、权重与扣分，不新增状态），在 L2/L3/L4 公共层统一收口逐次覆盖核对、诊断证据保留与缺测表述：
+  1. **L2 部位名单一事实来源（`core/pose/validity.py`）**：抽离公共 `landmark_label(index)`，供规则引擎不足诊断与逐次缺测归因共用，替代 `engine.py` 私有 `_point_label`。
+  2. **L3 逐次覆盖核对与缺测记录（`core/evaluation/rules/{instance_coverage,rule_targets,verdict_summary,engine}.py`）**：新建领域模块 `instance_coverage.py`，以 `group_is_measured` 统一证据取帧与实例统计的实测判据；`compute_instance_entries` 对有明确轮次号但缺测的动作次保留结构化记录（`passed=None`、`measured=False`、`startTime`/`endTime`、`validFrames`/`totalFrames`、`missingLandmarks` 与具体缺测原因，不向别次借数）；`engine.py::_phase_evidence` 对缺测轮次产出本轮时段的 `purpose="diagnostic"` 取帧；`rule_targets.py` 在存在缺测时将峰值标签由 `各次最高至少` 改为 `实测最高至少`/`实测最高达`；`verdict_summary.py` 移除仅按过滤后轮次断言“各次均达标”与将 `passed=None` 误归失败的旧路径，准确区分全可见（保留原“各次均达标”）、部分缺测（如 `共 3 次，第 1 次左肘 0/5 帧可见（未测到），第 2、3 次实测均达标`）、局部未达标与未测到并存、违规附带缺测及双视角缺测。
+  3. **L4 练考模型、选图、分层展示、文本/HTML 与 Tk 对齐（`core/reporting/{practice_model,exam_model,exam_checks,measurement_display,evidence_selection,text}.py`、`core/reporting/html/{measurement_tabs,renderer,exam_sections}.py`、`apps/tk/views/practice_result/evidence_formatting.py`）**：通过共享 `reconcile_measurement_instances` 对带 `sharedActionRecord.phaseInstances` 与部分逐次实例的既有保存记录做无副作用对账并重算依据（旧记录缺逐次信息时绝不臆造次数）；`evidence_selection.py` 在候选/违规过滤正常观测次时保留 `diagnostic` 缺测次；`measurement_display.py` 在必要数据与逐次明细中分别露出 `未测到轮次` 与 `（未测到）`；练考 HTML 与纯文本对含缺测轮次的通过/未见异常项展示实测与缺测依据、诊断取帧与测量子页（正常全可见项保持原 HTML 逐字节一致）；Tk `pair_view_selections` 优先展示违规或实测代表帧以与“截图帧”数值保持一致。
+  4. **回归与契约测试（`tests/test_instance_coverage.py`）**：覆盖第 1 次、第 2 次、末次分别全缺、全部可见、全部不可见（单轮/三轮）、局部未达标未触发、缺测与局部未达标/真实违规同场、前直单练/直拳组合/后手伸肘/护手/摆拳弯臂/双视角/缺身体尺度等同级规则、既有保存记录对账与旧记录不臆造次数、双摄同刻伴随帧与 HTML 脱敏转义。
+- 验证：在隔离 worktree（分支 `fix/issue-101-unmeasured-rep-summary`）完成 Issue #101 复现脚本改动前后对照，全量通过受影响 18 份报告/规则/练考/Tk 套件、新增 `tests/test_instance_coverage.py` 与 6 份黄金/契约/架构/格式门禁测试，以及 `scripts/check_format.py origin/main`、`ruff check core apps batch analysis scripts packaging`、`square check .`（0 违规，修改/新增文件 0 警告）与 `git -c core.whitespace=cr-at-eol diff --check origin/main HEAD`。
+
 ## 2026-12-06: [docs] 结合仓库最新状况更新 AGENTS.md 过时条目
 
 - 问题：`AGENTS.md` 上次提交停留在 `b38f1e9`（2026-11-30），部分条目落后于 PR `#75`–`#87` 合入后的仓库现状：测试隔离漏记 `feedback_config.py::repo_root()`、打包产物漏记交付目录与干净工作区校验、测试门禁表缺少考试 v2 / 规则阈值 / 分层测量 / 双摄身份 / 无头 Tk 隔离测试且仍引用已归档的旧已知失败基线，代码地图将 `apps/desktop_launcher.py` 错归至 `apps/tk/` 下且缺少新增核心模块；同时工作区已有“按需必读契约”未提交本地改动。

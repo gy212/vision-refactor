@@ -212,6 +212,47 @@ def render_incomplete_row(
     )
 
 
+def render_unmeasured_pass_row(
+    check: NormalizedCheck,
+    *,
+    evidence_grid_fn: Callable[[NormalizedCheck], str],
+    next_tab_id: Callable[[], str],
+    exam_mode: bool = False,
+) -> str:
+    """渲染含缺测轮次的未见异常/通过检查项，展示实测与缺测依据、诊断图及测量子页。"""
+    view = build_check_measurement_view(check)
+    icon_name = "pass" if exam_mode else "not_observed"
+    if exam_mode and check.review_display:
+        badge = f'<span class="issue-tag tag-adjudicated-pass">{safe_clean(check.review_display)}</span>'
+    elif exam_mode:
+        badge = '<div style="color: var(--color-ok);">通过</div>'
+    else:
+        badge = '<div style="color: var(--color-ok);">已检查未发现</div>'
+    extra_blocks: list[str] = []
+    if check.evidence_refs:
+        extra_blocks.append(evidence_grid_fn(check))
+    if check_has_details(check, view):
+        extra_blocks.append(
+            render_measurement_tabs(
+                check,
+                tab_group=next_tab_id(),
+                exam_mode=exam_mode,
+                indent="              ",
+                view=view,
+            )
+        )
+    extras = "".join(f"\n{block}" for block in extra_blocks)
+    return (
+        '            <li class="item-row incomplete-row">\n'
+        '              <div class="incomplete-head">\n'
+        f"                <div>{status_icon(icon_name, 14)} <strong>{safe_clean(check.segment_label)}/{safe_clean(check.phase_label)}</strong> · {safe_clean(check.name)}</div>\n"
+        f'                <div class="incomplete-status">{badge}</div>\n'
+        "              </div>\n"
+        f'              <div class="incomplete-reason">依据：{safe_clean(check.reason)}</div>{extras}\n'
+        "            </li>"
+    )
+
+
 def render_revoked_row(
     check: NormalizedCheck,
     *,

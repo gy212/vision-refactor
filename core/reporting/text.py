@@ -7,7 +7,12 @@ from collections.abc import Mapping
 from typing import Any
 
 from core.evaluation.action_catalog import SEGMENT_LABELS
+from core.evaluation.rules.instance_coverage import (
+    has_unmeasured_instances,
+    reconcile_measurement_instances,
+)
 from core.evaluation.rules.sanda_v5 import ACTIONS, PHASES, STANCES, STATE_LABELS
+from core.evaluation.rules.verdict_summary import summarize_check_verdict
 from core.media import VIEW_LABELS
 from core.reporting.exam_model import build_exam_report_model
 from core.reporting.measurement_display import format_check_detail_text
@@ -50,9 +55,33 @@ def _append_check_entry(
         lines.extend(f"{indent}{sub_line}" for sub_line in detail_text.splitlines())
 
 
+def _reconcile_practice_check(check: dict, result: Mapping[str, Any]) -> dict:
+    status = _effective_status(check)
+    measurements = check.get("measurements")
+    shared = result.get("sharedActionRecord")
+    raw_phases = shared.get("phaseInstances") if isinstance(shared, Mapping) else None
+    if status == "unable" or not isinstance(measurements, list) or not isinstance(raw_phases, list):
+        return check
+    parts = str(check.get("id") or "").split(":")
+    segment = str(check.get("segment") or (parts[0] if parts else ""))
+    phase = str(check.get("phase") or (parts[1] if len(parts) > 1 else ""))
+    reconciled_m, changed = reconcile_measurement_instances(
+        measurements, raw_phases, segment=segment, phase=phase
+    )
+    if not changed:
+        return check
+    fusion = check.get("fusion") if isinstance(check.get("fusion"), Mapping) else None
+    return {
+        **check,
+        "measurements": reconciled_m,
+        "reason": summarize_check_verdict(status=status, measurements=reconciled_m, fusion=fusion),
+    }
+
+
 def _append_practice_dict_sections(
     lines: list[str], checks: list[dict], result: Mapping[str, Any]
 ) -> None:
+    checks = [_reconcile_practice_check(c, result) for c in checks]
     issues = [
         c for c in checks if _effective_status(c) == "candidate" and c.get("review") != "revoked"
     ]
@@ -326,7 +355,11 @@ def _append_exam_action_lines(lines: list[str], index: int, sec: ActionReportSec
             + (f"（含考官判通过 {len(adjudicated)} 项）" if adjudicated else "")
         )
         for c in passed:
-            if not c.review_display and not c.audit_logs:
+            if (
+                not c.review_display
+                and not c.audit_logs
+                and not has_unmeasured_instances(c.measurements)
+            ):
                 continue
             tag = f"（{c.review_display}）" if c.review_display else ""
             _append_check_entry(

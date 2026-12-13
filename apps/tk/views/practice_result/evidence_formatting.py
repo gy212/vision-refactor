@@ -111,10 +111,17 @@ def pair_view_selections(
         return {}, view_counts
     groups: dict[tuple[int | None, str], dict[str, EvidenceSelection]] = {}
     first_key: tuple[int | None, str] | None = None
+    first_violation_key: tuple[int | None, str] | None = None
+    first_measured_key: tuple[int | None, str] | None = None
     for sel in valid:
         key = (sel.repetition, sel.phase_label)
         if first_key is None:
             first_key = key
+        if first_violation_key is None and sel.purpose == "violation":
+            first_violation_key = key
+        if first_measured_key is None and sel.purpose != "diagnostic":
+            first_measured_key = key
         groups.setdefault(key, {}).setdefault(sel.view, sel)
-    assert first_key is not None
-    return groups[first_key], view_counts
+    chosen_key = first_violation_key or first_measured_key or first_key
+    assert chosen_key is not None
+    return groups[chosen_key], view_counts

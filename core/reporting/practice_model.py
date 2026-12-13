@@ -6,14 +6,17 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from typing import Any
 
+from core.evaluation.rules.instance_coverage import reconcile_measurement_instances
 from core.evaluation.rules.sanda_v5 import (
     ACTIONS,
     PHASES,
     STANCES,
 )
+from core.evaluation.rules.verdict_summary import summarize_check_verdict
 from core.reporting.issue_groups import group_checks_by_reason
 from core.reporting.practice_types import (
     REVIEW_LABELS,
@@ -215,7 +218,13 @@ def _review_map(result: dict) -> dict[str, list[dict]]:
     return review_map
 
 
-def _normalize_check(cid: str, c: dict, audit_logs: list[dict]) -> NormalizedCheck:
+def _normalize_check(
+    cid: str,
+    c: dict,
+    audit_logs: list[dict],
+    *,
+    shared_phase_instances: Sequence[Mapping[str, Any]] | None = None,
+) -> NormalizedCheck:
     """单个检查项归一：状态与复核取值兜底、原因回退、测量摘要。"""
     status = c.get("status")
     if status not in _PRACTICE_STATUSES:
@@ -231,16 +240,26 @@ def _normalize_check(cid: str, c: dict, audit_logs: list[dict]) -> NormalizedChe
     fusion = c.get("fusion")
     if not isinstance(fusion, dict):
         fusion = None
+    segment = str(c.get("segment") or "stance")
+    phase = str(c.get("phase") or "motion")
+    if status != "unable" and measurements and shared_phase_instances:
+        measurements, reconciled = reconcile_measurement_instances(
+            measurements, shared_phase_instances, segment=segment, phase=phase
+        )
+        if reconciled:
+            reason = summarize_check_verdict(
+                status=status, measurements=measurements, fusion=fusion
+            )
     check = NormalizedCheck(
         id=cid,
         code=str(c.get("code") or ""),
         name=_text_or(c.get("name"), "未命名检查项").removesuffix("（试用）"),
         body_part=_text_or(c.get("bodyPart"), "未指定部位"),
-        segment=str(c.get("segment") or "stance"),
+        segment=segment,
         segment_label=str(
             c.get("segmentLabel") or ACTIONS.get(c.get("segment", ""), c.get("segment", ""))
         ),
-        phase=str(c.get("phase") or "motion"),
+        phase=phase,
         phase_label=str(c.get("phaseLabel") or PHASES.get(c.get("phase", ""), c.get("phase", ""))),
         standard=str(c.get("standard") or ""),
         source=str(c.get("source") or ""),
@@ -315,7 +334,13 @@ def build_report_model(record: dict) -> NormalizedReportModel:
         if cid:
             dedup[cid] = c
     review_map = _review_map(result)
-    all_checks = [_normalize_check(cid, c, review_map.get(cid, [])) for cid, c in dedup.items()]
+    shared_record = _dict_field(result, "sharedActionRecord")
+    raw_shared_phases = shared_record.get("phaseInstances")
+    shared_phases = raw_shared_phases if isinstance(raw_shared_phases, list) else None
+    all_checks = [
+        _normalize_check(cid, c, review_map.get(cid, []), shared_phase_instances=shared_phases)
+        for cid, c in dedup.items()
+    ]
     buckets = _Buckets()
     for check in all_checks:
         buckets.add(check)

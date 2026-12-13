@@ -361,7 +361,11 @@ def frame_ratio_summary(
 
 
 def verdict_for_peak_reach(
-    kind: str, issue: bool, rep_records: list[tuple[bool, float, bool]]
+    kind: str,
+    issue: bool,
+    rep_records: list[tuple[bool, float, bool]],
+    *,
+    has_unmeasured: bool = False,
 ) -> tuple[float, str, bool]:
     """计算缺省/峰值可达类规则在各轮次汇总后的核心判定值、标签与超标标记。"""
     is_max = kind == "max"
@@ -382,6 +386,8 @@ def verdict_for_peak_reach(
     val = max(r[1] for r in rep_records) if is_max else min(r[1] for r in rep_records)
     if is_max:
         lbl = "最低收窄至"
+    elif has_unmeasured:
+        lbl = "实测最高达" if len(rep_records) == 1 else "实测最高至少"
     else:
         lbl = "最高达" if len(rep_records) == 1 else "各次最高至少"
     return val, lbl, False
@@ -452,6 +458,7 @@ def compute_metric_verdict(
     rep_records: list[tuple[bool, float, bool]],
     indices: np.ndarray | None = None,
     ungrouped_contiguous_peak: bool = False,
+    has_unmeasured: bool = False,
 ) -> tuple[float, str, bool]:
     """按指标规格与规则聚合口径计算单指标的核心判定值、标签及超标状态。"""
     kind = metric_bound_kind(name)
@@ -463,7 +470,7 @@ def compute_metric_verdict(
             kind, arr, obs_mask, bad, indices, issue=issue, split_contiguous=True
         )
     if is_peak_reach and rep_records:
-        return verdict_for_peak_reach(kind, issue, rep_records)
+        return verdict_for_peak_reach(kind, issue, rep_records, has_unmeasured=has_unmeasured)
     if is_peak_reach:
         return ungrouped_peak_verdict(
             kind, arr, obs_mask, bad, indices, issue=issue, split_contiguous=False

@@ -12,6 +12,12 @@ import numpy as np
 
 from core.evaluation.rules import rule_targets as rt
 from core.evaluation.rules.feedback_config import FeedbackConfig
+from core.evaluation.rules.instance_coverage import (
+    compute_instance_entries,
+    format_unmeasured_clauses,
+    format_unmeasured_pass_reason,
+    is_unmeasured_instance,
+)
 from core.evaluation.rules.rule_targets import (
     effective_rule_params,
     format_metric_value,
@@ -44,140 +50,10 @@ class _EvalEnv:
 
 def _representative_local_pos(indices: np.ndarray, evidence: Sequence[RuleEvidence]) -> int | None:
     rep = next((e for e in evidence if e.representative and e.purpose == "violation"), None)
+    rep = rep or next((e for e in evidence if e.representative and e.purpose != "diagnostic"), None)
     rep = rep or next((e for e in evidence if e.representative), evidence[0] if evidence else None)
     matches = np.flatnonzero(indices == rep.frame) if rep is not None else np.empty(0, int)
     return int(matches[0]) if matches.size else None
-
-
-def _group_eval_mask(inside: np.ndarray, env: _EvalEnv) -> np.ndarray | None:
-    inst_total = int(inside.sum())
-    if inst_total == 0:
-        return None
-    inst_valid = inside & env.valid
-    inst_count = int(inst_valid.sum())
-    agg = env.agg
-    if agg.settled_tail is not None or agg.per_instance:
-        if inst_count < agg.min_valid or (inst_count / inst_total) < agg.valid_ratio:
-            return None
-        return inside & env.eval_mask if agg.settled_tail is not None else inst_valid
-    if agg.absence:
-        return inst_valid if inst_count >= agg.min_valid else None
-    return inst_valid if inst_count > 0 else None
-
-
-def _rep_metric_entry(
-    env: _EvalEnv,
-    name: str,
-    arr: np.ndarray,
-    unit: str,
-    fin: np.ndarray,
-    rep_passed: bool,
-    rep_off: tuple[float | None, str],
-) -> dict[str, Any]:
-    kind = rt.metric_bound_kind(name)
-    is_offset = kind == "hook_offset"
-    if env.is_peak_reach:
-        pick = (fin & ~env.bad) if (rep_passed and (fin & ~env.bad).any()) else fin
-        val = float((np.min if kind == "max" else np.max)(arr[pick]))
-        if rep_passed or is_offset:
-            exc = False
-        else:
-            m_bad = rt.metric_bad_mask(name, arr, env.params, env.details)
-            exc = True if m_bad is None else (len(env.details) == 1 or bool(m_bad[fin].all()))
-    elif is_offset:
-        val, _ = rt.hook_offset_summary(arr, fin, env.bad, env.details, env.params, not rep_passed)
-        exc = False
-    else:
-        m_bad = rt.metric_bad_mask(name, arr, env.params, env.details)
-        if rep_passed:
-            exc = False
-        elif m_bad is None:
-            exc = True
-        else:
-            exc = (
-                bool(m_bad[fin].any())
-                if env.agg.per_instance
-                else float(m_bad[fin].mean()) >= env.agg.trigger_ratio
-            )
-        if exc and m_bad is not None and not env.agg.per_instance:
-            val, _ = rt.frame_ratio_summary(
-                name, kind, arr, fin, m_bad, env.params, hook_off=rep_off
-            )
-        else:
-            val = float(np.median(arr[fin]))
-    target = rt.metric_target_text(
-        name, env.params, wrist_offset=rep_off[0] if kind == "hook_bend" else None
-    )
-    return {"name": name, "unit": unit, "value": val, "targetText": target, "exceeded": exc}
-
-
-def _rep_metric_values(
-    env: _EvalEnv, rep_mask: np.ndarray, rep_passed: bool
-) -> list[dict[str, Any]]:
-    items: list[dict[str, Any]] = []
-    active_idx: list[int] = []
-    rep_off = rt.resolved_hook_offset(env.details, env.bad, rep_mask, env.params, not rep_passed)
-    for name, (raw_vals, unit) in env.details.items():
-        arr = np.asarray(raw_vals, dtype=float)
-        fin = rep_mask & np.isfinite(arr)
-        if not fin.any():
-            continue
-        if rt.metric_bound_kind(name) != "hook_offset":
-            active_idx.append(len(items))
-        items.append(_rep_metric_entry(env, name, arr, unit, fin, rep_passed, rep_off))
-    is_split_peak = env.is_peak_reach and len(env.details) > 1
-    if (
-        not rep_passed
-        and not is_split_peak
-        and active_idx
-        and not any(items[i]["exceeded"] for i in active_idx)
-    ):
-        for i in active_idx:
-            name = items[i]["name"]
-            arr = np.asarray(env.details[name][0], dtype=float)
-            fin = rep_mask & np.isfinite(arr)
-            m_bad = rt.metric_bad_mask(name, arr, env.params, env.details)
-            is_bad = bool(m_bad[fin].any()) if m_bad is not None else True
-            items[i]["exceeded"] = is_bad
-            if is_bad and m_bad is not None and not env.agg.per_instance:
-                items[i]["value"], _ = rt.violating_subset_summary(
-                    name, arr, fin, m_bad, env.params
-                )
-    return items
-
-
-def _compute_instance_entries(
-    env: _EvalEnv, win_times: np.ndarray, groups: Sequence[tuple[int | None, np.ndarray]]
-) -> tuple[list[dict[str, Any]], dict[str, list[tuple[bool, float, bool]]]]:
-    entries: list[dict[str, Any]] = []
-    by_metric: dict[str, list[tuple[bool, float, bool]]] = {name: [] for name in env.details}
-    for seq_idx, (rep_id, inside) in enumerate(groups):
-        rep_mask = _group_eval_mask(inside, env)
-        if rep_mask is None or not rep_mask.any():
-            continue
-        rep_passed = (
-            not bool(env.bad[rep_mask].all())
-            if env.is_peak_reach
-            else float(env.bad[rep_mask].mean()) < env.agg.trigger_ratio
-        )
-        rep_values = _rep_metric_values(env, rep_mask, rep_passed)
-        if not rep_values:
-            continue
-        for item in rep_values:
-            by_metric[item["name"]].append(
-                (rep_passed, float(item["value"]), bool(item["exceeded"]))
-            )
-        pos = np.flatnonzero(inside)
-        entries.append(
-            {
-                "repetition": seq_idx + 1 if rep_id is None else int(rep_id),
-                "passed": bool(rep_passed),
-                "startTime": float(win_times[int(pos[0])]),
-                "endTime": float(win_times[int(pos[-1])]),
-                "values": rep_values,
-            }
-        )
-    return entries, by_metric
 
 
 def _apply_exceeded_fallback(
@@ -205,46 +81,27 @@ def _apply_exceeded_fallback(
             summaries[i]["verdictValue"], summaries[i]["verdictLabel"] = val, lbl
 
 
-def build_verdict_metadata(
-    spec: RuleSpec,
-    ctx: RuleContext,
+def _build_metric_summaries(
+    env: _EvalEnv,
     indices: np.ndarray,
-    valid: np.ndarray,
-    bad: np.ndarray,
-    eval_mask: np.ndarray,
-    details: Mapping[str, tuple[np.ndarray, str]],
-    groups: Sequence[tuple[int | None, np.ndarray]],
-    evidence: Sequence[RuleEvidence],
+    rep_pos: int | None,
+    rep_by_metric: Mapping[str, list[tuple[bool, float, bool]]],
     *,
     issue: bool,
     unable: bool,
-) -> tuple[tuple[dict[str, Any], ...], tuple[dict[str, Any], ...]]:
-    """构造增强的测量值摘要元组（含目标、代表帧值、判定核心值与超标标记）与逐次记录。"""
-    agg = spec.aggregation
-    is_peak_reach = agg.absence or spec.strategy == "elbow_extension_at_peak"
-    env = _EvalEnv(
-        spec, effective_rule_params(spec, ctx), agg, is_peak_reach, valid, bad, eval_mask, details
-    )
-    rep_pos = _representative_local_pos(indices, evidence)
-    has_explicit_reps = any(rep_id is not None for rep_id, _ in groups)
-    ungrouped_contiguous_peak = spec.strategy == "elbow_extension_at_peak" and not has_explicit_reps
-    rep_entries: list[dict[str, Any]] = []
-    rep_by_metric: dict[str, list[tuple[bool, float, bool]]] = {name: [] for name in details}
-    if not unable and not ungrouped_contiguous_peak:
-        rep_entries, rep_by_metric = _compute_instance_entries(
-            env, resolve_window_times(indices, ctx), groups
-        )
-
+    ungrouped_contiguous_peak: bool,
+    has_unmeasured: bool,
+) -> tuple[list[dict[str, Any]], list[int], list[np.ndarray]]:
     summaries: list[dict[str, Any]] = []
     active_idx: list[int] = []
     raw_masks: list[np.ndarray] = []
-    for name, (raw_vals, unit) in details.items():
+    for name, (raw_vals, unit) in env.details.items():
         arr = np.asarray(raw_vals, dtype=float)
-        obs_mask = eval_mask & np.isfinite(arr)
+        obs_mask = env.eval_mask & np.isfinite(arr)
         if not obs_mask.any():
             continue
         obs = arr[obs_mask]
-        rep_ok = rep_pos is not None and bool(valid[rep_pos]) and np.isfinite(arr[rep_pos])
+        rep_ok = rep_pos is not None and bool(env.valid[rep_pos]) and np.isfinite(arr[rep_pos])
         rep_val = float(arr[rep_pos]) if rep_ok else None
         if unable:
             v_val, v_lbl, exc = None, "", None
@@ -253,15 +110,16 @@ def build_verdict_metadata(
                 name,
                 arr,
                 obs_mask,
-                bad,
-                details,
+                env.bad,
+                env.details,
                 env.params,
-                agg,
-                is_peak_reach=is_peak_reach,
+                env.agg,
+                is_peak_reach=env.is_peak_reach,
                 issue=issue,
                 rep_records=rep_by_metric.get(name, []),
                 indices=indices,
                 ungrouped_contiguous_peak=ungrouped_contiguous_peak,
+                has_unmeasured=has_unmeasured,
             )
             if rt.metric_bound_kind(name) != "hook_offset":
                 active_idx.append(len(summaries))
@@ -280,7 +138,62 @@ def build_verdict_metadata(
                 "exceeded": exc,
             }
         )
+    return summaries, active_idx, raw_masks
 
+
+def build_verdict_metadata(
+    spec: RuleSpec,
+    ctx: RuleContext,
+    indices: np.ndarray,
+    valid: np.ndarray,
+    bad: np.ndarray,
+    eval_mask: np.ndarray,
+    details: Mapping[str, tuple[np.ndarray, str]],
+    groups: Sequence[tuple[int | None, np.ndarray]],
+    evidence: Sequence[RuleEvidence],
+    *,
+    issue: bool,
+    unable: bool,
+    phase_mask: np.ndarray | None = None,
+) -> tuple[tuple[dict[str, Any], ...], tuple[dict[str, Any], ...]]:
+    """构造增强的测量值摘要元组（含目标、代表帧值、判定核心值与超标标记）与逐次记录。"""
+    agg = spec.aggregation
+    is_peak_reach = agg.absence or spec.strategy == "elbow_extension_at_peak"
+    env = _EvalEnv(
+        spec, effective_rule_params(spec, ctx), agg, is_peak_reach, valid, bad, eval_mask, details
+    )
+    rep_pos = _representative_local_pos(indices, evidence)
+    has_explicit_reps = any(rep_id is not None for rep_id, _ in groups)
+    ungrouped_contiguous_peak = spec.strategy == "elbow_extension_at_peak" and not has_explicit_reps
+    rep_entries: list[dict[str, Any]] = []
+    rep_by_metric: dict[str, list[tuple[bool, float, bool]]] = {name: [] for name in details}
+    if not unable and not ungrouped_contiguous_peak:
+        rep_entries, rep_by_metric = compute_instance_entries(
+            spec,
+            ctx,
+            env.params,
+            agg,
+            is_peak_reach=is_peak_reach,
+            valid=valid,
+            bad=bad,
+            eval_mask=eval_mask,
+            details=details,
+            win_times=resolve_window_times(indices, ctx),
+            groups=groups,
+            phase_mask=phase_mask,
+            has_explicit_reps=has_explicit_reps,
+        )
+    has_unmeasured = any(is_unmeasured_instance(entry) for entry in rep_entries)
+    summaries, active_idx, raw_masks = _build_metric_summaries(
+        env,
+        indices,
+        rep_pos,
+        rep_by_metric,
+        issue=issue,
+        unable=unable,
+        ungrouped_contiguous_peak=ungrouped_contiguous_peak,
+        has_unmeasured=has_unmeasured,
+    )
     need_exc_fb = not unable and issue and active_idx and not (is_peak_reach and len(details) > 1)
     if need_exc_fb and not any(summaries[i]["exceeded"] for i in active_idx):
         _apply_exceeded_fallback(env, summaries, active_idx, raw_masks)
@@ -288,7 +201,7 @@ def build_verdict_metadata(
     emit_instances = (
         not unable
         and has_explicit_reps
-        and (agg.per_instance or env.is_peak_reach or len(groups) > 1)
+        and (agg.per_instance or env.is_peak_reach or len(groups) > 1 or has_unmeasured)
     )
     return tuple(summaries), tuple(rep_entries) if emit_instances else ()
 
@@ -516,6 +429,39 @@ def _format_mixed_pass_reason(
     return f"总体未超标（{'、'.join(items)}；{local_note}{req}）"
 
 
+def _format_single_issue(
+    values: Sequence[Mapping[str, Any]],
+    instances: Sequence[Mapping[str, Any]],
+    failed: Sequence[Mapping[str, Any]],
+    verdict_mode: str,
+    *,
+    is_hook: bool,
+    hook_p: Mapping[str, Any] | None,
+    hook_o: Mapping[str, Any] | None,
+    violation_ratio: float | None,
+) -> str:
+    if is_hook and hook_p is not None and hook_o is not None:
+        if len(instances) > 1 and failed:
+            return _format_hook_failed_instances(values, instances, failed, verdict_mode)
+        return _hook_bend_reason(hook_p, hook_o, is_issue=True, violation_ratio=violation_ratio)
+    if failed:
+        return _format_failed_instances(
+            values, instances, failed, verdict_mode, violation_ratio=violation_ratio
+        )
+    if (
+        verdict_mode in {"absence", "peak_reach"}
+        and len(values) > 1
+        and not any(v.get("exceeded") is True for v in values)
+    ):
+        return _format_non_simultaneous_reason(values)
+    exceeded = [v for v in values if v.get("exceeded") is True] or [
+        v for v in values if v.get("verdictValue") is not None
+    ]
+    return "；".join(
+        _single_metric_line(v, with_target=True, violation_ratio=violation_ratio) for v in exceeded
+    )
+
+
 def _format_single_view(
     values: Sequence[Mapping[str, Any]],
     instances: Sequence[Mapping[str, Any]],
@@ -527,44 +473,78 @@ def _format_single_view(
     by_name = {v.get("name"): v for v in values}
     hook_p, hook_o = by_name.get("侧面小臂与大臂投影比"), by_name.get("腕相对肘前向偏移")
     is_hook = len(values) == 2 and hook_p is not None and hook_o is not None
+    unmeasured = [inst for inst in instances if is_unmeasured_instance(inst)]
+    local_failed = [inst for inst in instances if inst.get("passed") is False]
     if is_issue:
-        failed = [inst for inst in instances if not inst.get("passed", True)]
-        if is_hook:
-            if len(instances) > 1 and failed:
-                return _format_hook_failed_instances(values, instances, failed, verdict_mode)
-            return _hook_bend_reason(hook_p, hook_o, is_issue=True, violation_ratio=violation_ratio)
-        if failed:
-            return _format_failed_instances(
-                values, instances, failed, verdict_mode, violation_ratio=violation_ratio
-            )
-        if (
-            verdict_mode in {"absence", "peak_reach"}
-            and len(values) > 1
-            and not any(v.get("exceeded") is True for v in values)
-        ):
-            return _format_non_simultaneous_reason(values)
-        exceeded = [v for v in values if v.get("exceeded") is True] or [
-            v for v in values if v.get("verdictValue") is not None
-        ]
-        return "；".join(
-            _single_metric_line(v, with_target=True, violation_ratio=violation_ratio)
-            for v in exceeded
+        base = _format_single_issue(
+            values,
+            instances,
+            local_failed,
+            verdict_mode,
+            is_hook=is_hook,
+            hook_p=hook_p,
+            hook_o=hook_o,
+            violation_ratio=violation_ratio,
         )
+        if base and unmeasured:
+            return f"{base}；另{format_unmeasured_clauses(unmeasured)}"
+        return base
 
-    if is_hook and not (
-        len(instances) > 1 and any(inst.get("passed") is False for inst in instances)
-    ):
-        return _hook_bend_reason(hook_p, hook_o, is_issue=False, violation_ratio=violation_ratio)
+    if is_hook and hook_p is not None and hook_o is not None:
+        if not unmeasured and not (len(instances) > 1 and local_failed):
+            return _hook_bend_reason(
+                hook_p, hook_o, is_issue=False, violation_ratio=violation_ratio
+            )
+        if unmeasured:
+            raw_off = _entry_val(hook_o)
+            side_txt, limit_txt = rt.hook_bend_side_limit(
+                float(raw_off) if raw_off is not None else None,
+                str(hook_p.get("targetText") or ""),
+                FeedbackConfig(),
+            )
+            hook_items = [_single_metric_line(hook_p, with_target=False)]
+            hook_targets: list[str] = []
+            if limit_txt:
+                hook_targets.append(f"{side_txt}，{limit_txt}" if side_txt else limit_txt)
+            hook_req = _notes_paren(side_txt, f"要求 {limit_txt}" if limit_txt else "")
+            return format_unmeasured_pass_reason(
+                hook_items,
+                hook_targets,
+                instances,
+                unmeasured,
+                local_failed,
+                verdict_mode,
+                [hook_p],
+                extra_req=hook_req,
+            )
+
     active = [v for v in values if v.get("name") != "腕相对肘前向偏移"] or list(values)
     items = [_single_metric_line(v, with_target=False) for v in active]
     targets = list(dict.fromkeys(str(v["targetText"]) for v in active if v.get("targetText")))
     req = _notes_paren(f"要求 {'；'.join(targets)}" if targets else "")
+    if unmeasured:
+        return format_unmeasured_pass_reason(
+            items, targets, instances, unmeasured, local_failed, verdict_mode, active
+        )
     if len(instances) > 1:
         if all(inst.get("passed") is True for inst in instances):
             return f"各次均达标（{'、'.join(items)}）{req}"
-        local_failed = [inst for inst in instances if inst.get("passed") is False]
         return _format_mixed_pass_reason(items, targets, local_failed, verdict_mode, active)
     return f"{'、'.join(items)}，符合要求{req}"
+
+
+def _format_dual_view_unmeasured(measured: Sequence[Mapping[str, Any]]) -> str:
+    notes: list[str] = []
+    for m in measured:
+        m_unmeas = [
+            inst
+            for inst in (m.get("instances") or ())
+            if isinstance(inst, Mapping) and is_unmeasured_instance(inst)
+        ]
+        if m_unmeas:
+            v_lbl = VIEW_LABELS.get(str(m.get("view") or ""), str(m.get("view") or ""))
+            notes.append(f"{v_lbl}{format_unmeasured_clauses(m_unmeas)}")
+    return f"；{'；'.join(notes)}" if notes else ""
 
 
 def summarize_check_verdict(
@@ -583,10 +563,11 @@ def summarize_check_verdict(
         name, unit = str(primary.get("name") or ""), str(primary.get("unit") or "")
         target = str(primary.get("targetText") or "")
         view_parts = _format_view_parts(measured, name, unit, is_issue=is_issue)
+        unmeas_tail = _format_dual_view_unmeasured(measured)
         if is_issue and target.startswith("≤ "):
-            return f"{name}超出 {target[2:]}（{view_parts}）"
+            return f"{name}超出 {target[2:]}（{view_parts}）{unmeas_tail}"
         req = f"；要求 {target}" if target else ""
-        return f"{name}{'未达标' if is_issue else '符合要求'}（{view_parts}{req}）"
+        return f"{name}{'未达标' if is_issue else '符合要求'}（{view_parts}{req}）{unmeas_tail}"
     only = measured[0]
     return _format_single_view(
         only["values"],

@@ -3,11 +3,13 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import replace
 from typing import Any
 
 from core.evaluation.action_catalog import ACTIONS, PHASES, SEGMENT_LABELS
+from core.evaluation.rules.instance_coverage import reconcile_measurement_instances
+from core.evaluation.rules.verdict_summary import summarize_check_verdict
 from core.media.segment_layout import VIEW_LABELS
 from core.reporting.measurement_display import (
     build_check_measurement_view,
@@ -110,6 +112,35 @@ def _default_exam_reason(eff: str, skip_reason: str) -> str:
     return "未达到规则规范要求"
 
 
+def _resolve_exam_measurements_and_reason(
+    check: Mapping[str, Any],
+    *,
+    eff: str,
+    segment: str,
+    phase: str,
+    skip_reason: str,
+    shared_phase_instances: Sequence[Mapping[str, Any]] | None,
+) -> tuple[list[dict[str, Any]], dict[str, Any] | None, str, str]:
+    raw_reason = str(check.get("reason") or check.get("detail") or "")
+    raw_desc = str(check.get("description") or "")
+    raw_standard = str(check.get("standard") or "")
+    desc_reason = raw_desc if raw_desc and raw_desc.strip() != raw_standard.strip() else ""
+    measurements = [dict(m) for m in (check.get("measurements") or ()) if isinstance(m, Mapping)]
+    raw_fusion = check.get("fusion")
+    fusion = dict(raw_fusion) if isinstance(raw_fusion, Mapping) else None
+    if eff != "unable" and measurements and shared_phase_instances:
+        measurements, reconciled = reconcile_measurement_instances(
+            measurements, shared_phase_instances, segment=segment, phase=phase
+        )
+        if reconciled:
+            raw_reason = summarize_check_verdict(
+                status=eff, measurements=measurements, fusion=fusion
+            )
+    reason = raw_reason or desc_reason or _default_exam_reason(eff, skip_reason)
+    standard = raw_standard or (raw_desc if raw_reason else "")
+    return measurements, fusion, reason, standard
+
+
 def normalize_exam_check(
     check: Mapping[str, Any],
     *,
@@ -117,6 +148,7 @@ def normalize_exam_check(
     action: str,
     action_label: str,
     evidence_catalog: dict[str, dict],
+    shared_phase_instances: Sequence[Mapping[str, Any]] | None = None,
 ) -> NormalizedCheck:
     """将单条 ``exam_scoring`` 检查项字典归一为共享只读结构 ``NormalizedCheck``。"""
     raw_id = str(check.get("check_id") or check.get("id") or scoped_id)
@@ -142,11 +174,14 @@ def normalize_exam_check(
         applied_deduction = 0.0
     needs_review = bool(check["needs_review"]) if "needs_review" in check else (eff == "unable")
     skip_reason = str(check.get("skip_reason") or "")
-    raw_reason = str(check.get("reason") or check.get("detail") or "")
-    raw_desc = str(check.get("description") or "")
-    raw_standard = str(check.get("standard") or "")
-    desc_reason = raw_desc if raw_desc and raw_desc.strip() != raw_standard.strip() else ""
-    default_reason = _default_exam_reason(eff, skip_reason)
+    measurements, fusion, reason, standard = _resolve_exam_measurements_and_reason(
+        check,
+        eff=eff,
+        segment=segment,
+        phase=phase,
+        skip_reason=skip_reason,
+        shared_phase_instances=shared_phase_instances,
+    )
 
     evidence_details = [
         {**d, "checkId": scoped_id}
@@ -154,9 +189,6 @@ def normalize_exam_check(
         if isinstance(d, Mapping)
     ]
     catalog_refs = collect_evidence_catalog(check.get("evidence_catalog"), evidence_catalog)
-    measurements = [dict(m) for m in (check.get("measurements") or ()) if isinstance(m, Mapping)]
-    raw_fusion = check.get("fusion")
-    fusion = dict(raw_fusion) if isinstance(raw_fusion, Mapping) else None
     view = str(check.get("view") or "")
 
     normalized = NormalizedCheck(
@@ -175,13 +207,13 @@ def normalize_exam_check(
         phase_label=str(
             check.get("phase_label") or check.get("phaseLabel") or PHASES.get(phase, phase)
         ),
-        standard=raw_standard or (raw_desc if raw_reason else ""),
+        standard=standard,
         source=str(check.get("source") or (VIEW_LABELS.get(view, view) if view else "")),
         status=eff,
         status_display=STATUS_LABELS[eff],
         review=review_code,
         review_display=review_display,
-        reason=raw_reason or desc_reason or default_reason,
+        reason=reason,
         evidence_refs=_extract_evidence_refs(check, evidence_details, catalog_refs),
         measurements=measurements,
         fusion=fusion,
