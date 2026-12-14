@@ -1,0 +1,273 @@
+# -*- coding: utf-8 -*-
+"""考试双摄裁剪的流式扫描与有界并发原语：至多 1 个侧面计数任务与 1 帧正面预读。
+
+每个视频 reader 严格由单一线程顺序读取，且任何正常结束、提前退出、取消或异常路径都在
+退出 ``open_video`` 上下文之前收回工作线程，确保不与底层句柄关闭产生竞态。
+静态动作与纯计数同样真实逐帧解码，绝不以容器声明帧数替代实际可读帧数。
+"""
+
+from __future__ import annotations
+
+import threading
+from collections.abc import Callable, Iterator
+from contextlib import AbstractContextManager, nullcontext
+from pathlib import Path
+from typing import Any
+
+import cv2
+import numpy as np
+
+from core.foundation.tasks import Cancelled, CancelToken, TaskGroup, TaskHandle
+from core.media.video_source import DecodeOptions, open_video
+
+_EOF = object()
+
+RecordingActiveFlag = Callable[[], bool] | bool
+FrontScanResult = tuple[np.ndarray | None, int, float, tuple[int, int]]
+DualScanResult = tuple[
+    np.ndarray | None,
+    int,
+    float,
+    tuple[int, int],
+    int,
+    float,
+    tuple[int, int],
+]
+
+
+def is_foreground_recording(foreground_recording: RecordingActiveFlag | None) -> bool:
+    """读取前台录制状态（支持布尔值或零参回调）。"""
+    if callable(foreground_recording):
+        return bool(foreground_recording())
+    return bool(foreground_recording)
+
+
+def _check_cancel(cancel: CancelToken | None) -> None:
+    if cancel is not None:
+        cancel.raise_if_cancelled()
+
+
+class FrontReadAhead:
+    """单工作线程按需预读至多 1 帧；退出上下文前必收回线程，避免与 ``source.close()`` 竞态。"""
+
+    def __init__(
+        self,
+        source: Any,
+        *,
+        cancel: CancelToken | None = None,
+        foreground_recording: RecordingActiveFlag | None = False,
+    ) -> None:
+        self._source = source
+        self._cancel = cancel
+        self._foreground_recording = foreground_recording
+        self._req = threading.Event()
+        self._res = threading.Event()
+        self._closed = False
+        self._value: Any = None
+        self._error: BaseException | None = None
+        self._handle: TaskHandle | None = None
+
+    def __enter__(self) -> Iterator[Any]:
+        self._handle = TaskGroup("exam-clip").spawn(
+            "front-read", self._worker, owner="prepare_exam_pair", daemon=True
+        )
+        return self._iterate()
+
+    def __exit__(self, *_exc: Any) -> None:
+        self._closed = True
+        self._req.set()
+        if self._handle is not None:
+            self._handle.join()
+            self._handle = None
+        self._value = None
+        self._error = None
+
+    def _worker(self, _token: CancelToken) -> None:
+        frames: Iterator[Any] | None = None
+        try:
+            while self._req.wait():
+                self._req.clear()
+                if self._closed:
+                    return
+                if frames is None:
+                    frames = iter(self._source)
+                frame = next(frames, _EOF)
+                if self._closed:
+                    return
+                self._value = frame
+                self._res.set()
+                if frame is _EOF:
+                    return
+        except BaseException as exc:
+            self._error = exc
+            self._res.set()
+
+    def _iterate(self) -> Iterator[Any]:
+        pending = False
+        while True:
+            if not pending:
+                self._req.set()
+            self._res.wait()
+            self._res.clear()
+            error, frame = self._error, self._value
+            self._error = None
+            self._value = None
+            if error is not None:
+                raise error
+            if frame is _EOF:
+                return
+            pending = (
+                frame.bgr is not None
+                and not is_foreground_recording(self._foreground_recording)
+                and (self._cancel is None or not self._cancel.cancelled)
+            )
+            if pending:
+                self._req.set()
+            yield frame
+
+
+def stream_energy_first_n(
+    path: Path,
+    n: int,
+    cancel: CancelToken | None = None,
+    *,
+    read_ahead: bool = False,
+    foreground_recording: RecordingActiveFlag | None = False,
+) -> tuple[np.ndarray, int, float, tuple[int, int]]:
+    """流式读取前 n 帧，只保留上一灰度帧算能量；返回 energy、实际帧数、fps、尺寸。"""
+    diffs: list[float] = []
+    prev: np.ndarray | None = None
+    count = 0
+    size = (0, 0)
+    use_read_ahead = read_ahead and not is_foreground_recording(foreground_recording)
+    with open_video(path, DecodeOptions(end=n - 1)) as source:
+        fps = source.meta.fps
+        stream: AbstractContextManager[Iterator[Any]] = (
+            FrontReadAhead(
+                source,
+                cancel=cancel,
+                foreground_recording=foreground_recording,
+            )
+            if use_read_ahead
+            else nullcontext(iter(source))
+        )
+        with stream as frames:
+            for frame in frames:
+                _check_cancel(cancel)
+                fr = frame.bgr
+                if fr is None:
+                    break
+                if count == 0:
+                    h, w = fr.shape[:2]
+                    size = (int(w), int(h))
+                g = cv2.cvtColor(fr, cv2.COLOR_BGR2GRAY).astype(np.float32)
+                if prev is not None:
+                    diffs.append(float(np.mean((g - prev) ** 2) ** 0.5))
+                prev = g
+                count += 1
+                del fr
+    return np.asarray(diffs, dtype=np.float32), count, fps, size
+
+
+def count_frames_up_to(
+    path: Path, n: int, cancel: CancelToken | None = None
+) -> tuple[int, float, tuple[int, int]]:
+    """流式计数，不保留像素。"""
+    count = 0
+    size = (0, 0)
+    with open_video(path, DecodeOptions(end=n - 1)) as source:
+        fps = source.meta.fps
+        for frame in source:
+            _check_cancel(cancel)
+            if frame.bgr is None:
+                break
+            if count == 0:
+                h, w = frame.bgr.shape[:2]
+                size = (int(w), int(h))
+            count += 1
+    return count, fps, size
+
+
+def _scan_pair_parallel(
+    front_scan: Callable[[CancelToken | None], FrontScanResult],
+    side_source: Path,
+    n: int,
+    cancel: CancelToken | None,
+) -> DualScanResult:
+    """重叠执行正面扫描与至多 1 个侧面计数任务；任意路径退出前必收回侧面线程。"""
+    _check_cancel(cancel)
+    scan_cancel = cancel.child() if cancel is not None else CancelToken()
+    side_result: list[tuple[int, float, tuple[int, int]]] = []
+    side_error: list[BaseException] = []
+
+    def _run_side(_token: CancelToken) -> None:
+        try:
+            side_result.append(count_frames_up_to(side_source, n, scan_cancel))
+        except Cancelled:
+            return
+        except BaseException as exc:
+            side_error.append(exc)
+            scan_cancel.cancel("side_error")
+
+    handle = TaskGroup("exam-clip").spawn(
+        "side-count", _run_side, owner="prepare_exam_pair", daemon=True
+    )
+    try:
+        energy, front_n, fps_f, size_f = front_scan(scan_cancel)
+    except Cancelled:
+        scan_cancel.cancel("scan_cancelled")
+        handle.join()
+        _check_cancel(cancel)
+        if side_error:
+            raise side_error[0] from None
+        raise
+    except BaseException:
+        scan_cancel.cancel("front_error")
+        handle.join()
+        raise
+    handle.join()
+    _check_cancel(cancel)
+    if side_error:
+        raise side_error[0]
+    if not side_result:
+        scan_cancel.raise_if_cancelled()
+        raise RuntimeError("侧面扫描未返回结果")
+    side_n, fps_s, size_s = side_result[0]
+    return energy, front_n, fps_f, size_f, side_n, fps_s, size_s
+
+
+def scan_exam_streams(
+    front_source: Path,
+    side_source: Path,
+    n: int,
+    *,
+    use_pixel_energy: bool,
+    is_static: bool = False,
+    cancel: CancelToken | None = None,
+    parallel_scan: bool = False,
+    read_ahead: bool = False,
+    foreground_recording: RecordingActiveFlag | None = False,
+) -> DualScanResult:
+    """扫描正侧前 n 帧（可选重叠侧面计数与 1 帧正面预读），前台录制活跃时自动退回串行。"""
+    recording_now = (
+        is_foreground_recording(foreground_recording) if (parallel_scan or read_ahead) else False
+    )
+    effective_parallel = bool(parallel_scan) and not recording_now
+    effective_read_ahead = bool(read_ahead) and not recording_now
+
+    def front_scan(token: CancelToken | None) -> FrontScanResult:
+        if use_pixel_energy and not is_static:
+            return stream_energy_first_n(
+                front_source,
+                n,
+                token,
+                read_ahead=effective_read_ahead,
+                foreground_recording=foreground_recording,
+            )
+        return (None, *count_frames_up_to(front_source, n, token))
+
+    if effective_parallel:
+        return _scan_pair_parallel(front_scan, side_source, n, cancel)
+    energy, front_n, fps_f, size_f = front_scan(cancel)
+    side_n, fps_s, size_s = count_frames_up_to(side_source, n, cancel)
+    return energy, front_n, fps_f, size_f, side_n, fps_s, size_s
