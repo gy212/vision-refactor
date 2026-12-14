@@ -145,9 +145,10 @@ def test_split_reps_enforces_same_instance_best_pair_across_modes_and_pools(
     f_tpl, q_f = _save_tpl(tmp_path / "前手直拳_正面.npz", f_good, view="front")
     s_tpl, q_s = _save_tpl(tmp_path / "前手直拳_侧面.npz", s_good, view="side")
 
-    # 独立推导两轮同次双面均分：第 1 轮 (f_good, s_dev) 与第 2 轮 (f_dev, s_good)
+    # 独立推导两轮同次双面均分：第 1 轮 (f_good, s_dev) 与第 2 轮 (f_dev[16:45], s_good)
+    # （正面偏离出拳不得躲到出拳前后的静态护位帧 0..15 / 45..59，须落入侧面真实发力核心 16..44）
     r1_dual = 0.5 * (_expected_dtw_score(q_f, f_good) + _expected_dtw_score(q_s, s_dev))
-    r2_dual = 0.5 * (_expected_dtw_score(q_f, f_dev) + _expected_dtw_score(q_s, s_good))
+    r2_dual = 0.5 * (_expected_dtw_score(q_f, f_dev[16:45]) + _expected_dtw_score(q_s, s_good))
     expected_best = max(r1_dual, r2_dual)
     assert expected_best < 0.99 and r2_dual > r1_dual
 
@@ -384,8 +385,10 @@ def test_different_fps_and_clip_start_offset_project_by_physical_seconds(tmp_pat
         assert res_sync.exam_scoring is not None
         assert res_sync.exam_scoring["actions"][0]["dual_alignment"]["status"] == "agreed"
 
-    # 2. 异帧率跨轮冲突：正面 30fps 第 1 轮 vs 侧面 60fps 第 2 轮（帧号 208..300 -> 正面 104..150）
-    r2_expected = 0.5 * (_expected_dtw_score(q_f, f_dev) + _expected_dtw_score(q_s, s_good60))
+    # 2. 异帧率跨轮冲突：正面 30fps 第 1 轮 vs 侧面 60fps 第 2 轮（帧号 208..300 -> 正面真实发力段）
+    r2_expected = 0.5 * (
+        _expected_dtw_score(q_f, f_dev[16:45]) + _expected_dtw_score(q_s, s_good60)
+    )
     with pose_cache():
         _inject_pose_cache(f_vid, _concat_two_rounds(f_good, f_dev, fps=30.0), fps=30.0)
         _inject_pose_cache(s_vid, _concat_two_rounds(s_dev60, s_good60, fps=60.0), fps=60.0)
@@ -405,7 +408,9 @@ def test_different_fps_and_clip_start_offset_project_by_physical_seconds(tmp_pat
         scoring_mode="template_only",
         templates={"front_straight": ActionTemplateBinding("front_straight", f_tpl, s_tpl30)},
     )
-    r2_off_expected = 0.5 * (_expected_dtw_score(q_f, f_dev) + _expected_dtw_score(q_s30, s_good30))
+    r2_off_expected = 0.5 * (
+        _expected_dtw_score(q_f, f_dev[16:45]) + _expected_dtw_score(q_s30, s_good30)
+    )
     with pose_cache():
         _inject_pose_cache(f_vid, _concat_two_rounds(f_good, f_dev, fps=30.0), fps=30.0, start_ms=0)
         _inject_pose_cache(s_vid, s_good30, fps=30.0, start_ms=3500)
@@ -428,8 +433,8 @@ def test_missing_round_occluded_round_and_zero_overlap_coverage_guards(tmp_path:
     f_tpl, q_f = _save_tpl(tmp_path / "f.npz", f_good, view="front")
     s_tpl, q_s = _save_tpl(tmp_path / "s.npz", s_good, view="side")
 
-    # 正面：第 1 轮偏离，第 2 轮标准 -> 正面独立最优落在第 2 轮；侧面只有第 1 轮标准
-    r1_expected = 0.5 * (_expected_dtw_score(q_f, f_dev) + _expected_dtw_score(q_s, s_good))
+    # 正面：第 1 轮偏离，第 2 轮标准 -> 正面独立最优落在第 2 轮；侧面只有第 1 轮标准（真实发力段 16..44）
+    r1_expected = 0.5 * (_expected_dtw_score(q_f, f_dev[16:45]) + _expected_dtw_score(q_s, s_good))
     cfg = ExamScoringConfig(
         actions=("front_straight",),
         scoring_mode="template_only",
@@ -576,7 +581,8 @@ def test_multi_action_opposite_order_with_different_fps_and_shared_overlap_fallb
     s_good, s_dev = _punch_clip("side"), _punch_clip("side", deviated=True)
     f_tpl, q_f = _save_tpl(tmp_path / "fm.npz", f_good, view="front")
     s_tpl, q_s = _save_tpl(tmp_path / "sm.npz", s_good, view="side")
-    mid_expected = 0.5 * (_expected_dtw_score(q_f, f_dev) + _expected_dtw_score(q_s, s_dev))
+    # 共同覆盖段 [2.0s, 4.0s] 内正面偏离出拳须落在侧面真实发力核心投影段 [17:44]，禁止躲入前导静止护位
+    mid_expected = 0.5 * (_expected_dtw_score(q_f, f_dev[17:44]) + _expected_dtw_score(q_s, s_dev))
     cfg_mid = ExamScoringConfig(
         actions=("front_straight",),
         scoring_mode="template_only",

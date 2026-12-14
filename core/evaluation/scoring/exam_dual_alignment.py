@@ -23,20 +23,17 @@ from core.evaluation.scoring.exam_clock import (
     clock_time_bounds,
     clock_tol,
     match_bounds,
-    span_focus,
     span_to_seconds,
     spans_agree,
-    spans_overlap,
 )
 from core.evaluation.scoring.exam_instances import (
     ActionInstance,
     DynamicMatchEvidence,
-    complementary_segments_agree,
     discover_action_instances,
     inspect_dynamic_match_evidence,
     project_instance_windows,
-    span_crosses_extra_burst,
     verify_matched_pair,
+    verify_segment_spans,
 )
 
 WindowMatcher = Callable[[Path, Path, str, tuple[int, int]], Any | None]
@@ -64,6 +61,8 @@ def _verify_pair_match(
     front: _ViewTarget,
     side: _ViewTarget,
     evidence: DynamicMatchEvidence,
+    *,
+    required_active_s: tuple[float, float] | None = None,
 ) -> tuple[bool, tuple[float, float], str]:
     return verify_matched_pair(
         f_res,
@@ -73,6 +72,7 @@ def _verify_pair_match(
         evidence,
         front_bounds=front.bounds,
         side_bounds=side.bounds,
+        required_active_s=required_active_s,
     )
 
 
@@ -84,9 +84,16 @@ def _evaluate_candidate_pair(
     partner_view: str,
     window_matcher: WindowMatcher,
     evidence: DynamicMatchEvidence,
+    *,
+    interval_override: tuple[float, float] | None = None,
+    required_active_s: tuple[float, float] | None = None,
 ) -> tuple[_PairCandidate | None, dict[str, Any] | None]:
     a_s_f, a_e_f, a_score = match_bounds(anchor_match)
-    interval_s = span_to_seconds(anchor.clock, a_s_f, a_e_f)
+    interval_s = (
+        interval_override
+        if interval_override is not None
+        else span_to_seconds(anchor.clock, a_s_f, a_e_f)
+    )
     front_t, side_t = (anchor, partner) if anchor_view == "front" else (partner, anchor)
     cov = check_simultaneous_coverage(
         front_t.clock,
@@ -113,7 +120,9 @@ def _evaluate_candidate_pair(
     pair = (
         (anchor_match, partner_match) if anchor_view == "front" else (partner_match, anchor_match)
     )
-    ok, v_span, v_err = _verify_pair_match(pair[0], pair[1], front_t, side_t, evidence)
+    ok, v_span, v_err = _verify_pair_match(
+        pair[0], pair[1], front_t, side_t, evidence, required_active_s=required_active_s
+    )
     if not ok:
         return None, {
             "anchor_view": anchor_view,
@@ -131,6 +140,39 @@ def _match_in_window(
     if win[0] <= s_f and e_f <= win[1]:
         return existing
     return matcher(target.tpl, target.video, view, win)
+
+
+def _best_tight_pair(
+    f_res: Any,
+    s_res: Any,
+    sub_f: _ViewTarget,
+    sub_s: _ViewTarget,
+    window_matcher: WindowMatcher,
+    evidence: DynamicMatchEvidence,
+    *,
+    overrides: Sequence[tuple[float, float] | None] = (None,),
+    required_active_s: tuple[float, float] | None = None,
+) -> _PairCandidate | None:
+    cands: list[_PairCandidate] = []
+    for a_view, a_m, a_tgt, p_tgt, p_view in (
+        ("front", f_res, sub_f, sub_s, "side"),
+        ("side", s_res, sub_s, sub_f, "front"),
+    ):
+        for ov in overrides:
+            cand, _ = _evaluate_candidate_pair(
+                a_view,
+                a_m,
+                a_tgt,
+                p_tgt,
+                p_view,
+                window_matcher,
+                evidence,
+                interval_override=ov,
+                required_active_s=required_active_s,
+            )
+            if cand is not None:
+                cands.append(cand)
+    return max(cands, key=_candidate_rank) if cands else None
 
 
 def _evaluate_instance_pair(
@@ -169,24 +211,27 @@ def _evaluate_instance_pair(
             "interval_seconds": round_span(inst.active_s),
             "reason": f"双机位在 {eval_span[0]:.2f}–{eval_span[1]:.2f} 秒动作实例内未返回匹配",
         }
-    ok, v_span, v_err = _verify_pair_match(f_res, s_res, front, side, evidence)
+    req_act = inst.active_s if evidence.is_dynamic else None
+    ok, v_span, v_err = _verify_pair_match(
+        f_res, s_res, front, side, evidence, required_active_s=req_act
+    )
     if ok:
         dual_score = 0.5 * (match_bounds(f_res)[2] + match_bounds(s_res)[2])
         return (inst.source, f_res, s_res, eval_span, dual_score), None
-    sub_f = _ViewTarget(front.tpl, front.video, front.clock, f_win)
-    sub_s = _ViewTarget(side.tpl, side.video, side.clock, s_win)
-    tight_cands: list[_PairCandidate] = []
-    for a_view, a_m, a_tgt, p_tgt, p_view in (
-        ("front", f_res, sub_f, sub_s, "side"),
-        ("side", s_res, sub_s, sub_f, "front"),
-    ):
-        cand, _ = _evaluate_candidate_pair(
-            a_view, a_m, a_tgt, p_tgt, p_view, window_matcher, evidence
-        )
-        if cand is not None:
-            tight_cands.append(cand)
-    if tight_cands:
-        best = max(tight_cands, key=_candidate_rank)
+    overrides: tuple[tuple[float, float] | None, ...] = (
+        (None, v_span, inst.active_s) if v_span != inst.active_s else (None, inst.active_s)
+    )
+    best = _best_tight_pair(
+        f_res,
+        s_res,
+        _ViewTarget(front.tpl, front.video, front.clock, f_win),
+        _ViewTarget(side.tpl, side.video, side.clock, s_win),
+        window_matcher,
+        evidence,
+        overrides=overrides,
+        required_active_s=req_act,
+    )
+    if best is not None:
         return (inst.source, best[1], best[2], best[3], best[4]), None
     return None, {
         "anchor_view": inst.source,
@@ -230,22 +275,15 @@ def _try_shared_overlap_pair(
     if ok:
         ov_s, ov_e = min(f_sec[0], s_sec[0]), max(f_sec[1], s_sec[1])
         return ("shared_overlap", f_sub, s_sub, (ov_s, ov_e), 0.5 * (f_sub_sc + s_sub_sc))
-    sub_f = _ViewTarget(front.tpl, front.video, front.clock, cov.front_window)
-    sub_s = _ViewTarget(side.tpl, side.video, side.clock, cov.side_window)
-    inner_cands = []
-    for a_view, a_m, a_tgt, p_tgt, p_view in (
-        ("front", f_sub, sub_f, sub_s, "side"),
-        ("side", s_sub, sub_s, sub_f, "front"),
-    ):
-        cand, _ = _evaluate_candidate_pair(
-            a_view, a_m, a_tgt, p_tgt, p_view, window_matcher, evidence
-        )
-        if cand is not None:
-            inner_cands.append(cand)
-    if not inner_cands:
-        return None
-    best = max(inner_cands, key=_candidate_rank)
-    return ("shared_overlap", best[1], best[2], best[3], best[4])
+    best = _best_tight_pair(
+        f_sub,
+        s_sub,
+        _ViewTarget(front.tpl, front.video, front.clock, cov.front_window),
+        _ViewTarget(side.tpl, side.video, side.clock, cov.side_window),
+        window_matcher,
+        evidence,
+    )
+    return None if best is None else ("shared_overlap", best[1], best[2], best[3], best[4])
 
 
 def _search_best_pair(
@@ -366,58 +404,6 @@ def _unresolved_alignment(
     )
 
 
-def _phase_focus_spans(
-    ctx: PairContext,
-    evidence: DynamicMatchEvidence,
-    f_sec: tuple[float, float],
-    s_sec: tuple[float, float],
-    tol: float,
-    front_bounds: tuple[int, int] | None,
-    side_bounds: tuple[int, int] | None,
-) -> tuple[bool, list[tuple[float, float]]]:
-    f_segs = evidence.front_seg_active_sec if evidence.is_dynamic else {}
-    s_segs = evidence.side_seg_active_sec if evidence.is_dynamic else {}
-    shared = [k for k in f_segs if k in s_segs]
-    if shared:
-        pairs = [(f_segs[k], s_segs[k]) for k in shared]
-        if not all(spans_agree(a, b, tol=tol) for a, b in pairs):
-            return False, []
-        return True, [
-            *(span_focus(a, b, tol) for a, b in pairs),
-            *(sp for k, sp in f_segs.items() if k not in s_segs),
-            *(sp for k, sp in s_segs.items() if k not in f_segs),
-        ]
-    if f_segs and s_segs:
-        return complementary_segments_agree(
-            evidence,
-            f_segs,
-            s_segs,
-            f_sec,
-            s_sec,
-            ctx.front_clock,
-            ctx.side_clock,
-            front_bounds=front_bounds,
-            side_bounds=side_bounds,
-        )
-    if f_segs or s_segs:
-        act_spans, other_sec = list((f_segs or s_segs).values()), (s_sec if f_segs else f_sec)
-        ok = not span_crosses_extra_burst(
-            evidence,
-            other_sec,
-            act_spans,
-            ctx.front_clock,
-            ctx.side_clock,
-            front_bounds=front_bounds,
-            side_bounds=side_bounds,
-        ) and all(spans_overlap(sp, other_sec, tol=tol) for sp in act_spans)
-        return (True, act_spans) if ok else (False, [])
-    return (
-        (True, [span_focus(f_sec, s_sec, tol)])
-        if spans_agree(f_sec, s_sec, tol=tol)
-        else (False, [])
-    )
-
-
 def _check_phase_agreement(
     ctx: PairContext,
     evidence: DynamicMatchEvidence,
@@ -429,8 +415,20 @@ def _check_phase_agreement(
 ) -> tuple[bool, bool, dict[str, Any] | None]:
     tol = clock_tol(ctx.front_clock, ctx.side_clock)
     ind_raw_disagreed = not spans_agree(ctx.ind_f_sec, ctx.ind_s_sec, tol=tol)
-    phase_agrees, focus_spans = _phase_focus_spans(
-        ctx, evidence, f_sec, s_sec, tol, front_bounds, side_bounds
+    f_segs = evidence.front_seg_active_sec if evidence.is_dynamic else {}
+    s_segs = evidence.side_seg_active_sec if evidence.is_dynamic else {}
+    phase_agrees, focus_spans, _ = verify_segment_spans(
+        f_segs,
+        s_segs,
+        f_sec,
+        s_sec,
+        tol,
+        ctx.front_clock,
+        ctx.side_clock,
+        evidence,
+        front_bounds=front_bounds,
+        side_bounds=side_bounds,
+        allow_guard_endpoint=False,
     )
     ind_disagreed = ind_raw_disagreed or (evidence.is_dynamic and not phase_agrees)
     if not phase_agrees:

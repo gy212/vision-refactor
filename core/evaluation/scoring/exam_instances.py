@@ -4,7 +4,6 @@
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -12,10 +11,7 @@ import numpy as np
 
 from core.evaluation.scoring.exam_action_phases import (
     DEFAULT_MERGE_GAP_SECONDS,
-    MIN_DYNAMIC_DISP,
-    MIN_DYNAMIC_VEL,
     is_known_static_action,
-    segments_respect_catalog_order,
     slice_has_action_motion,
     template_active_core,
 )
@@ -36,7 +32,11 @@ from core.evaluation.scoring.exam_clock import (
     spans_overlap,
 )
 from core.evaluation.scoring.exam_motion_bursts import (
+    DynamicMatchEvidence,
+    complementary_segments_agree,
     detect_view_motion_bursts,
+    dual_motion_bursts,
+    dynamic_seg_map,
     envelope_seconds,
     envelope_span,
     extract_dual_template_cores,
@@ -45,39 +45,9 @@ from core.evaluation.scoring.exam_motion_bursts import (
     matched_active_span,
     matched_segment_spans,
     merge_dual_bursts,
+    partner_stays_at_endpoint_during_core,
+    span_crosses_extra_burst,
 )
-
-
-@dataclass(frozen=True)
-class DynamicMatchEvidence:
-    """双面动态动作的模板分阶段核心、学生特征与 DTW 实际命中核心时段。"""
-
-    is_dynamic: bool
-    front_feats: np.ndarray | None = None
-    side_feats: np.ndarray | None = None
-    front_tpl_feats: np.ndarray | None = None
-    side_tpl_feats: np.ndarray | None = None
-    front_core: tuple[int, int] | None = None
-    side_core: tuple[int, int] | None = None
-    front_active_sec: tuple[float, float] | None = None
-    side_active_sec: tuple[float, float] | None = None
-    merge_gap_s: float = DEFAULT_MERGE_GAP_SECONDS
-    front_seg_cores: Mapping[str, tuple[int, int]] = field(default_factory=dict)
-    side_seg_cores: Mapping[str, tuple[int, int]] = field(default_factory=dict)
-    front_seg_channels: Mapping[str, str] = field(default_factory=dict)
-    side_seg_channels: Mapping[str, str] = field(default_factory=dict)
-    front_seg_active_sec: Mapping[str, tuple[float, float]] = field(default_factory=dict)
-    side_seg_active_sec: Mapping[str, tuple[float, float]] = field(default_factory=dict)
-    front_stance: str = "left"
-    side_stance: str = "left"
-    front_layout: str | None = None
-    side_layout: str | None = None
-    action: str | None = None
-    front_match_sec: tuple[float, float] | None = None
-    side_match_sec: tuple[float, float] | None = None
-    max_tpl_dur_s: float = 0.0
-    front_seg_thresholds: Mapping[str, tuple[float, float, bool]] = field(default_factory=dict)
-    side_seg_thresholds: Mapping[str, tuple[float, float, bool]] = field(default_factory=dict)
 
 
 def slice_has_dynamic_motion(seq_feats: np.ndarray, start_frame: int, end_frame: int) -> bool:
@@ -102,6 +72,7 @@ __all__ = [
     "span_crosses_extra_burst",
     "template_active_core",
     "verify_matched_pair",
+    "verify_segment_spans",
 ]
 
 
@@ -191,136 +162,6 @@ def inspect_dynamic_match_evidence(
     )
 
 
-def _view_burst_params(
-    thrs: Mapping[str, tuple[float, float, bool]],
-) -> tuple[float, float, bool]:
-    if not thrs:
-        return MIN_DYNAMIC_DISP, MIN_DYNAMIC_VEL, True
-    return (
-        min(t[0] for t in thrs.values()),
-        min(t[1] for t in thrs.values()),
-        all(t[2] for t in thrs.values()),
-    )
-
-
-def _dual_motion_bursts(
-    evidence: DynamicMatchEvidence,
-    front_clock: ViewClock,
-    side_clock: ViewClock,
-    *,
-    front_bounds: tuple[int, int] | None = None,
-    side_bounds: tuple[int, int] | None = None,
-) -> list[tuple[float, float]]:
-    if not evidence.is_dynamic or evidence.front_feats is None or evidence.side_feats is None:
-        return []
-    chans = tuple(
-        dict.fromkeys([*evidence.front_seg_channels.values(), *evidence.side_seg_channels.values()])
-    )
-    out: list[tuple[float, float]] = []
-    for view, feats, clk, bnds, thrs, stance, layout in (
-        (
-            "front",
-            evidence.front_feats,
-            front_clock,
-            front_bounds,
-            evidence.front_seg_thresholds,
-            evidence.front_stance,
-            evidence.front_layout,
-        ),
-        (
-            "side",
-            evidence.side_feats,
-            side_clock,
-            side_bounds,
-            evidence.side_seg_thresholds,
-            evidence.side_stance,
-            evidence.side_layout,
-        ),
-    ):
-        md, mv, sup_m = _view_burst_params(thrs)
-        out.extend(
-            detect_view_motion_bursts(
-                feats,
-                clk,
-                bounds_frames=bnds,
-                merge_gap_s=evidence.merge_gap_s,
-                channels=chans,
-                stance=stance,
-                layout=layout,
-                view=view,
-                min_disp=md,
-                min_vel=mv,
-                suppress_mirror=sup_m,
-            )
-        )
-    return out
-
-
-def span_crosses_extra_burst(
-    evidence: DynamicMatchEvidence,
-    span_s: tuple[float, float],
-    covered_spans: Sequence[tuple[float, float]],
-    front_clock: ViewClock,
-    side_clock: ViewClock,
-    *,
-    front_bounds: tuple[int, int] | None = None,
-    side_bounds: tuple[int, int] | None = None,
-) -> bool:
-    """判断给定匹配区间是否跨入了已覆盖动作核心之外的另一轮运动簇。"""
-    tol = clock_tol(front_clock, side_clock)
-    merged = merge_dual_bursts(
-        _dual_motion_bursts(
-            evidence, front_clock, side_clock, front_bounds=front_bounds, side_bounds=side_bounds
-        ),
-        merge_gap_s=evidence.merge_gap_s,
-        forbidden_split=None,
-        tol=tol,
-    )
-    return any(
-        spans_overlap(span_s, b, tol=tol)
-        and not any(spans_overlap(cov_sp, b, tol=tol) for cov_sp in covered_spans)
-        for b in merged
-    )
-
-
-def complementary_segments_agree(
-    evidence: DynamicMatchEvidence,
-    f_segs: Mapping[str, tuple[float, float]],
-    s_segs: Mapping[str, tuple[float, float]],
-    f_sec: tuple[float, float],
-    s_sec: tuple[float, float],
-    front_clock: ViewClock,
-    side_clock: ViewClock,
-    *,
-    front_bounds: tuple[int, int] | None,
-    side_bounds: tuple[int, int] | None,
-) -> tuple[bool, list[tuple[float, float]]]:
-    """核对两视角各自看清组合内不同发力段时是否同属单轮完整组合且未跨多余轮次。"""
-    tol = clock_tol(front_clock, side_clock)
-    all_sp = [*f_segs.values(), *s_segs.values()]
-    env = envelope_seconds(all_sp) or all_sp[0]
-    dur_ok = evidence.max_tpl_dur_s <= 0.0 or (env[1] - env[0]) <= evidence.max_tpl_dur_s + tol
-    no_extra = not any(
-        span_crosses_extra_burst(
-            evidence,
-            sp,
-            all_sp,
-            front_clock,
-            side_clock,
-            front_bounds=front_bounds,
-            side_bounds=side_bounds,
-        )
-        for sp in (f_sec, s_sec)
-    )
-    ok = (
-        spans_agree(f_sec, s_sec, tol=tol)
-        and dur_ok
-        and no_extra
-        and segments_respect_catalog_order(evidence.action, f_segs, s_segs, tol=tol)
-    )
-    return (True, all_sp) if ok else (False, [])
-
-
 def discover_action_instances(
     evidence: DynamicMatchEvidence,
     front_clock: ViewClock,
@@ -353,7 +194,7 @@ def discover_action_instances(
         )
         else None
     )
-    bursts = _dual_motion_bursts(
+    bursts = dual_motion_bursts(
         evidence, front_clock, side_clock, front_bounds=front_bounds, side_bounds=side_bounds
     )
     merged = merge_dual_bursts(
@@ -416,84 +257,76 @@ def _pair_mismatch(label: str, f_sp: tuple[float, float], s_sp: tuple[float, flo
     )
 
 
-def _dynamic_seg_map(
-    tpl_feats: np.ndarray,
-    seq_feats: np.ndarray,
-    match: Any,
-    clock: ViewClock,
-    seg_cores: Mapping[str, tuple[int, int]],
-    channels: Mapping[str, str],
-    thrs: Mapping[str, tuple[float, float, bool]],
+def _single_side_spans_ok(
+    one: Sequence[tuple[float, float]],
     *,
-    stance: str,
-    layout: str | None,
-    view: str,
-) -> dict[str, tuple[float, float]]:
-    s_f, e_f = match_bounds(match)[:2]
-    mapped = matched_segment_spans(tpl_feats, seq_feats, s_f, e_f, seg_cores)
-    out: dict[str, tuple[float, float]] = {}
-    for seg, sp in mapped.items():
-        md, mv, sup_m = thrs.get(seg, (MIN_DYNAMIC_DISP, MIN_DYNAMIC_VEL, True))
-        if slice_has_action_motion(
-            seq_feats,
-            sp[0],
-            sp[1],
-            channel=channels.get(seg),
-            stance=stance,
-            layout=layout,
-            view=view,
-            min_disp=md,
-            min_vel=mv,
-            suppress_mirror=sup_m,
-        ):
-            out[seg] = span_to_seconds(clock, sp[0], sp[1])
-    return out
-
-
-def _verify_segment_spans(
-    f_res: Any,
-    s_res: Any,
-    front_clock: ViewClock,
-    side_clock: ViewClock,
-    evidence: DynamicMatchEvidence,
+    f_is_dyn: bool,
+    f_res: Any | None,
+    s_res: Any | None,
     f_sec: tuple[float, float],
     s_sec: tuple[float, float],
     tol: float,
-) -> tuple[bool, list[tuple[float, float]], str]:
-    if not (
-        evidence.is_dynamic
-        and evidence.front_feats is not None
-        and evidence.side_feats is not None
-        and evidence.front_tpl_feats is not None
-        and evidence.side_tpl_feats is not None
-    ):
-        if not spans_agree(f_sec, s_sec, tol=tol):
-            return False, [f_sec], _pair_mismatch("区间不一致", f_sec, s_sec)
-        return True, [span_focus(f_sec, s_sec, tol)], ""
-    f_dyn_map = _dynamic_seg_map(
-        evidence.front_tpl_feats,
-        evidence.front_feats,
-        f_res,
+    front_clock: ViewClock,
+    side_clock: ViewClock,
+    evidence: DynamicMatchEvidence,
+    front_bounds: tuple[int, int] | None,
+    side_bounds: tuple[int, int] | None,
+    allow_guard_endpoint: bool,
+) -> bool:
+    other_sec = s_sec if f_is_dyn else f_sec
+    if span_crosses_extra_burst(
+        evidence,
+        other_sec,
+        one,
         front_clock,
-        evidence.front_seg_cores,
-        evidence.front_seg_channels,
-        evidence.front_seg_thresholds,
-        stance=evidence.front_stance,
-        layout=evidence.front_layout,
-        view="front",
-    )
-    s_dyn_map = _dynamic_seg_map(
-        evidence.side_tpl_feats,
-        evidence.side_feats,
-        s_res,
         side_clock,
-        evidence.side_seg_cores,
-        evidence.side_seg_channels,
-        evidence.side_seg_thresholds,
-        stance=evidence.side_stance,
-        layout=evidence.side_layout,
-        view="side",
+        front_bounds=front_bounds,
+        side_bounds=side_bounds,
+    ):
+        return False
+    other_match = s_res if f_is_dyn else f_res
+    other_feats = evidence.side_feats if f_is_dyn else evidence.front_feats
+    can_stay = (
+        allow_guard_endpoint
+        and other_match is not None
+        and other_feats is not None
+        and spans_overlap(f_sec, s_sec, tol=tol)
     )
+    for sp in one:
+        if spans_overlap(sp, other_sec, tol=tol):
+            continue
+        if not can_stay or not partner_stays_at_endpoint_during_core(
+            other_feats,
+            side_clock if f_is_dyn else front_clock,
+            other_match,
+            other_sec,
+            sp,
+            evidence.side_seg_thresholds if f_is_dyn else evidence.front_seg_thresholds,
+            src_from_ms=front_clock.from_ms if f_is_dyn else side_clock.from_ms,
+            other_bounds=side_bounds if f_is_dyn else front_bounds,
+        ):
+            return False
+    return True
+
+
+def verify_segment_spans(
+    f_dyn_map: Mapping[str, tuple[float, float]],
+    s_dyn_map: Mapping[str, tuple[float, float]],
+    f_sec: tuple[float, float],
+    s_sec: tuple[float, float],
+    tol: float,
+    front_clock: ViewClock,
+    side_clock: ViewClock,
+    evidence: DynamicMatchEvidence,
+    *,
+    f_res: Any | None = None,
+    s_res: Any | None = None,
+    front_bounds: tuple[int, int] | None = None,
+    side_bounds: tuple[int, int] | None = None,
+    required_active_s: tuple[float, float] | None = None,
+    allow_guard_endpoint: bool = True,
+) -> tuple[bool, list[tuple[float, float]], str]:
+    """统一核对双机位各发力段（双见、互补、单见、静态）的同次时序一致性与候选核心覆盖。"""
     both_spans: list[tuple[float, float]] = []
     for seg in (k for k in f_dyn_map if k in s_dyn_map):
         if not spans_agree(f_dyn_map[seg], s_dyn_map[seg], tol=tol):
@@ -505,27 +338,55 @@ def _verify_segment_spans(
         both_spans.append(span_focus(f_dyn_map[seg], s_dyn_map[seg], tol))
     f_only = [sp for k, sp in f_dyn_map.items() if k not in s_dyn_map]
     s_only = [sp for k, sp in s_dyn_map.items() if k not in f_dyn_map]
+    focus_spans: list[tuple[float, float]]
     if both_spans:
-        return True, [*both_spans, *f_only, *s_only], ""
-    if f_only and s_only:
-        all_sp = [*f_only, *s_only]
-        env = envelope_seconds(all_sp) or f_only[0]
-        dur_ok = evidence.max_tpl_dur_s <= 0.0 or (env[1] - env[0]) <= evidence.max_tpl_dur_s + tol
-        if not (
-            spans_agree(f_sec, s_sec, tol=tol)
-            and dur_ok
-            and segments_respect_catalog_order(evidence.action, f_dyn_map, s_dyn_map, tol=tol)
-        ):
+        focus_spans = [*both_spans, *f_only, *s_only]
+    elif f_only and s_only:
+        ok_c, spans_c = complementary_segments_agree(
+            evidence,
+            f_dyn_map,
+            s_dyn_map,
+            f_sec,
+            s_sec,
+            front_clock,
+            side_clock,
+            front_bounds=front_bounds,
+            side_bounds=side_bounds,
+        )
+        if not ok_c:
             return False, [f_only[0]], _pair_mismatch("实际动作阶段仍不一致", f_only[0], s_only[0])
-        return True, all_sp, ""
-    if f_only or s_only:
+        focus_spans = spans_c
+    elif f_only or s_only:
         one = f_only or s_only
-        if not spans_overlap(f_sec, s_sec, tol=tol):
-            return False, one, _pair_mismatch("区间不重叠", f_sec, s_sec)
-        return True, one, ""
-    if not spans_agree(f_sec, s_sec, tol=tol):
-        return False, [f_sec], _pair_mismatch("区间不一致", f_sec, s_sec)
-    return True, [span_focus(f_sec, s_sec, tol)], ""
+        core_env = envelope_seconds(one) or one[0]
+        if not _single_side_spans_ok(
+            one,
+            f_is_dyn=bool(f_only),
+            f_res=f_res,
+            s_res=s_res,
+            f_sec=f_sec,
+            s_sec=s_sec,
+            tol=tol,
+            front_clock=front_clock,
+            side_clock=side_clock,
+            evidence=evidence,
+            front_bounds=front_bounds,
+            side_bounds=side_bounds,
+            allow_guard_endpoint=allow_guard_endpoint,
+        ):
+            return False, [core_env], _pair_mismatch("未覆盖真实发力阶段", f_sec, s_sec)
+        focus_spans = one
+    else:
+        if required_active_s is not None:
+            return False, [required_active_s], "双机位子窗重匹配后均无目标肢体真实发力"
+        if not spans_agree(f_sec, s_sec, tol=tol):
+            return False, [f_sec], _pair_mismatch("区间不一致", f_sec, s_sec)
+        return True, [span_focus(f_sec, s_sec, tol)], ""
+    if required_active_s is not None and not any(
+        spans_overlap(sp, required_active_s, tol=tol) for sp in focus_spans
+    ):
+        return False, [required_active_s], "双机位子窗重匹配后未覆盖候选动作核心阶段"
+    return True, focus_spans, ""
 
 
 def verify_matched_pair(
@@ -537,13 +398,63 @@ def verify_matched_pair(
     *,
     front_bounds: tuple[int, int] | None = None,
     side_bounds: tuple[int, int] | None = None,
+    required_active_s: tuple[float, float] | None = None,
 ) -> tuple[bool, tuple[float, float], str]:
     """硬不变式：核对正侧匹配结果指向同一次动作实例且全部发力段具备双机位同时有效人体检出覆盖。"""
     f_sec = span_to_seconds(front_clock, *match_bounds(f_res)[:2])
     s_sec = span_to_seconds(side_clock, *match_bounds(s_res)[:2])
     tol = clock_tol(front_clock, side_clock)
-    ok, focus_spans, err = _verify_segment_spans(
-        f_res, s_res, front_clock, side_clock, evidence, f_sec, s_sec, tol
+    has_dyn = (
+        evidence.is_dynamic
+        and evidence.front_feats is not None
+        and evidence.side_feats is not None
+        and evidence.front_tpl_feats is not None
+        and evidence.side_tpl_feats is not None
+    )
+    if has_dyn:
+        assert evidence.front_tpl_feats is not None and evidence.front_feats is not None
+        assert evidence.side_tpl_feats is not None and evidence.side_feats is not None
+        f_dyn = dynamic_seg_map(
+            evidence.front_tpl_feats,
+            evidence.front_feats,
+            f_res,
+            front_clock,
+            evidence.front_seg_cores,
+            evidence.front_seg_channels,
+            evidence.front_seg_thresholds,
+            stance=evidence.front_stance,
+            layout=evidence.front_layout,
+            view="front",
+        )
+        s_dyn = dynamic_seg_map(
+            evidence.side_tpl_feats,
+            evidence.side_feats,
+            s_res,
+            side_clock,
+            evidence.side_seg_cores,
+            evidence.side_seg_channels,
+            evidence.side_seg_thresholds,
+            stance=evidence.side_stance,
+            layout=evidence.side_layout,
+            view="side",
+        )
+    else:
+        f_dyn, s_dyn = {}, {}
+    ok, focus_spans, err = verify_segment_spans(
+        f_dyn,
+        s_dyn,
+        f_sec,
+        s_sec,
+        tol,
+        front_clock,
+        side_clock,
+        evidence,
+        f_res=f_res,
+        s_res=s_res,
+        front_bounds=front_bounds,
+        side_bounds=side_bounds,
+        required_active_s=required_active_s if has_dyn else None,
+        allow_guard_endpoint=True,
     )
     if not ok:
         return False, focus_spans[0], err

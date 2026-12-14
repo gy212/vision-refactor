@@ -566,8 +566,9 @@ def test_tight_five_round_merged_burst_and_tail_never_forge_cross_round_100(
     s_tpl, q_s = _save_tpl(tmp_path / "tight_s.npz", s_good, view="side")
     tail_pause = np.repeat(f_good[:1], 30, axis=0)
     s_tail_pause = np.repeat(s_good[:1], 30, axis=0)
+    # f_dev 为 [12:48] 切片，其中 4..32（原 16..44）为真实发力帧，禁止正面躲到前导护位 0..3
     expected_best = max(
-        0.5 * (_expected_dtw_score(q_f, f_dev) + _expected_dtw_score(q_s, s_good)),
+        0.5 * (_expected_dtw_score(q_f, f_dev[4:33]) + _expected_dtw_score(q_s, s_good)),
         0.5 * (_expected_dtw_score(q_f, f_good) + _expected_dtw_score(q_s, s_dev)),
     )
     assert expected_best < 0.99

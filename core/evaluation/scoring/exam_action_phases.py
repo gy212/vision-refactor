@@ -318,6 +318,9 @@ def extract_channel_core(
         runs, len(d_rest), d_rest, vel, safe_fps, allow_multi_run=allow_multi_run
     )
     lo, hi = runs[0][0], runs[-1][1]
+    nz = np.flatnonzero(d_rest[lo : hi + 1] > min(1e-4, 0.01 * d_max))
+    if len(nz) > 0:
+        lo, hi = lo + int(nz[0]), lo + int(nz[-1])
     in_core = active[(active >= lo) & (active <= hi)]
     gaps = np.diff(in_core) - 1
     max_gap = int(gaps.max()) if len(gaps) > 0 else 0

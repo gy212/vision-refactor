@@ -518,7 +518,8 @@ def test_bilateral_prep_bob_returning_to_guard_blocks_cross_round_and_keeps_same
         view="front",
         fps=30.0,
     )
-    assert bc_cores == {"front_straight": (120, 150)}
+    # 120 与 150 帧为零位移护位边界帧，真实发力核心应精确落在 121..149
+    assert bc_cores == {"front_straight": (121, 149)}
 
     kick_raw = np.repeat(f_good[:1], 165, axis=0).copy()
     kick_raw[:45, 15:23, 1] += 0.12 * u
@@ -534,7 +535,7 @@ def test_bilateral_prep_bob_returning_to_guard_blocks_cross_round_and_keeps_same
         view="side",
         fps=30.0,
     )
-    assert kick_cores == {"front_low_kick": (120, 150)}
+    assert kick_cores == {"front_low_kick": (121, 149)}
 
 
 def test_multi_segment_combo_opposite_view_scaling_preserves_full_match_and_blocks_cross_round(
