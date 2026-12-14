@@ -20,6 +20,7 @@ from apps.tk.views.practice_result.action_bar import ActionBar
 from apps.tk.views.practice_result.action_tabs import ActionTabBar
 from apps.tk.views.practice_result.check_list import CheckList, filter_checks, initial_check_id
 from apps.tk.views.practice_result.diagnostics import DiagnosticsAccordion
+from apps.tk.views.practice_result.evidence_formatting import prioritize_visible_prefetch_checks
 from apps.tk.views.practice_result.evidence_view import EvidenceView
 from apps.tk.views.practice_result.exam_view_types import (
     ExamActionTab,
@@ -364,8 +365,8 @@ class FeedbackResultPanel(ttk.Frame):
         self.actions.status_var.set("")
 
     def destroy(self) -> None:
-        """释放所有 PhotoImage 引用与控件树。"""
-        self.evidence.clear()
+        """释放所有 PhotoImage 引用、后台预取任务与控件树。"""
+        self.evidence.close()
         self._icons.clear()
         super().destroy()
 
@@ -501,6 +502,45 @@ class FeedbackResultPanel(ttk.Frame):
                 self.review_box.clear()
             return
         self.select_check(target)
+        self._prefetch_visible_checks(filtered, current_check_id=target)
+
+    def _exam_cache_prefix(self) -> str:
+        if not self._model:
+            return "exam"
+        header = self._model.header
+        return (
+            f"exam_{header.record_id}_{header.student_id}_"
+            f"{header.student_name}_{header.attempt_index}_{header.created_at_utc}"
+        )
+
+    def _prefetch_visible_checks(
+        self, checks: Sequence[NormalizedCheck], *, current_check_id: str | None
+    ) -> None:
+        if not self._model:
+            return
+        targets = prioritize_visible_prefetch_checks(
+            checks, exam_mode=self._mode == "exam", check_meta=self._check_meta
+        )
+        if len(targets) <= 1:
+            return
+        if self._mode == "exam":
+            self.evidence.prefetch_checks(
+                self._record or {},
+                targets,
+                self._model.evidence_catalog,
+                self._video_dir(),
+                video_paths=self._video_paths,
+                cache_prefix=self._exam_cache_prefix(),
+                current_check_id=current_check_id,
+            )
+            return
+        self.evidence.prefetch_checks(
+            self._record or {},
+            targets,
+            self._model.evidence_catalog,
+            self._video_dir(),
+            current_check_id=current_check_id,
+        )
 
     def _on_tree_select(self) -> None:
         check_id = self.check_list.selected_id()
@@ -520,7 +560,7 @@ class FeedbackResultPanel(ttk.Frame):
                 self._model.evidence_catalog,
                 self._video_dir(),
                 video_paths=self._video_paths,
-                cache_prefix=f"exam_{self._model.header.record_id}",
+                cache_prefix=self._exam_cache_prefix(),
             )
             return
         self.evidence.show_check(check)

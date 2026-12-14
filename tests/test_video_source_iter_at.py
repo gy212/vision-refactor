@@ -175,3 +175,22 @@ def test_frame_apis_accept_valid_numpy_integral_and_empty_iter(tmp_path: Path):
 
     single = read_frame_at(video, np.int64(2))
     assert single is not None and np.array_equal(single, expected[2])
+
+
+def test_iter_frames_at_honors_cancel_token(tmp_path: Path):
+    video = _write_brightness_video(tmp_path / "iter_cancel.avi", "MJPG", frames=8)
+
+    pre_cancelled = CancelToken()
+    pre_cancelled.cancel("before_open")
+    with pytest.raises(Cancelled) as pre_exc:
+        list(iter_frames_at(video, [1, 3, 5], cancel=pre_cancelled))
+    assert pre_exc.value.reason == "before_open"
+
+    mid_token = CancelToken()
+    stream = iter_frames_at(video, [0, 3, 6], cancel=mid_token)
+    idx, _ = next(stream)
+    assert idx == 0
+    mid_token.cancel("mid_scan")
+    with pytest.raises(Cancelled) as mid_exc:
+        next(stream)
+    assert mid_exc.value.reason == "mid_scan"

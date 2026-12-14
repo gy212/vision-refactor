@@ -23,8 +23,9 @@ from core.reporting import (
     format_check_detail_text,
     format_local_datetime,
     format_report,
-    iter_evidence_raw_frames,
+    iter_planned_evidence_frames,
     parse_nonneg_int,
+    plan_video_frame_reads,
     select_evidence,
 )
 
@@ -306,7 +307,7 @@ def _prefetch_history_frames(
 ) -> tuple[dict[tuple[Path, int], Any], dict[str, Path | None]]:
     """按视频路径聚合所需帧号后升序单趟顺序抽帧，避免随机寻帧偏移与重复打开视频。"""
     resolved_paths: dict[str, Path | None] = {}
-    by_path: dict[Path, set[int]] = {}
+    requests: list[tuple[Path, int]] = []
     for sel in selections:
         ev = catalog.get(sel.ref)
         if ev is None:
@@ -319,11 +320,12 @@ def _prefetch_history_frames(
             resolved_paths[view] = _resolve_history_video(directory, record, view)
         video_path = resolved_paths[view]
         if video_path is not None:
-            by_path.setdefault(video_path, set()).add(frame_idx)
-    raw_frames: dict[tuple[Path, int], Any] = {}
-    for video_path, indices in by_path.items():
-        for pos, raw_bgr in iter_evidence_raw_frames(video_path, sorted(indices)):
-            raw_frames[(video_path, pos)] = raw_bgr
+            requests.append((video_path, frame_idx))
+    plan = plan_video_frame_reads(requests)
+    raw_frames = {
+        (video_path, pos): raw_bgr
+        for video_path, pos, raw_bgr in iter_planned_evidence_frames(plan)
+    }
     return raw_frames, resolved_paths
 
 

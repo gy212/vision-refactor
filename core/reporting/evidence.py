@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import base64
 from collections.abc import Iterable, Iterator, Mapping
+import inspect
 import io
 import logging
 from pathlib import Path
@@ -18,11 +19,13 @@ import cv2
 import numpy as np
 from PIL import Image
 
+from core.foundation.tasks import Cancelled, CancelToken
 from core.media.segment_layout import SegmentLayout
 from core.media.video_source import iter_frames_at, read_frame_at
 from core.reporting.practice_types import finite_float
 
 _logger = logging.getLogger(__name__)
+_DEFAULT_ITER_FRAMES_AT = iter_frames_at
 
 SKELETON_BONES = [
     (11, 13),
@@ -165,15 +168,38 @@ def annotate_evidence_frame(
     return canvas
 
 
+def _accepts_cancel_kwarg(fn: Any) -> bool:
+    if fn is _DEFAULT_ITER_FRAMES_AT:
+        return True
+    try:
+        params = inspect.signature(fn).parameters.values()
+    except (TypeError, ValueError):
+        return False
+    return any(p.name == "cancel" or p.kind == inspect.Parameter.VAR_KEYWORD for p in params)
+
+
 def iter_evidence_raw_frames(
-    video_path: Path, frame_indices: Iterable[int]
+    video_path: Path,
+    frame_indices: Iterable[int],
+    *,
+    cancel: CancelToken | None = None,
 ) -> Iterator[tuple[int, np.ndarray]]:
     """校验受管视频路径（非目录、非符号链接）后，按升序单趟流式产出唯一原始 BGR 帧。"""
+    if cancel is not None:
+        cancel.raise_if_cancelled()
     path = video_path if isinstance(video_path, Path) else Path(video_path)
     if not path.is_file() or path.is_symlink():
         return
     try:
-        yield from iter_frames_at(path, frame_indices)
+        if cancel is not None and _accepts_cancel_kwarg(iter_frames_at):
+            yield from iter_frames_at(path, frame_indices, cancel=cancel)
+            return
+        for pos, frame in iter_frames_at(path, frame_indices):
+            if cancel is not None:
+                cancel.raise_if_cancelled()
+            yield pos, frame
+    except Cancelled:
+        raise
     except Exception:
         _logger.debug("批量读取证据帧失败：%s", path, exc_info=True)
 
