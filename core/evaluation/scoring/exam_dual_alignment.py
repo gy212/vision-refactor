@@ -26,13 +26,16 @@ from core.evaluation.scoring.exam_clock import (
     span_focus,
     span_to_seconds,
     spans_agree,
+    spans_overlap,
 )
 from core.evaluation.scoring.exam_instances import (
     ActionInstance,
     DynamicMatchEvidence,
+    complementary_segments_agree,
     discover_action_instances,
     inspect_dynamic_match_evidence,
     project_instance_windows,
+    span_crosses_extra_burst,
     verify_matched_pair,
 )
 
@@ -363,6 +366,58 @@ def _unresolved_alignment(
     )
 
 
+def _phase_focus_spans(
+    ctx: PairContext,
+    evidence: DynamicMatchEvidence,
+    f_sec: tuple[float, float],
+    s_sec: tuple[float, float],
+    tol: float,
+    front_bounds: tuple[int, int] | None,
+    side_bounds: tuple[int, int] | None,
+) -> tuple[bool, list[tuple[float, float]]]:
+    f_segs = evidence.front_seg_active_sec if evidence.is_dynamic else {}
+    s_segs = evidence.side_seg_active_sec if evidence.is_dynamic else {}
+    shared = [k for k in f_segs if k in s_segs]
+    if shared:
+        pairs = [(f_segs[k], s_segs[k]) for k in shared]
+        if not all(spans_agree(a, b, tol=tol) for a, b in pairs):
+            return False, []
+        return True, [
+            *(span_focus(a, b, tol) for a, b in pairs),
+            *(sp for k, sp in f_segs.items() if k not in s_segs),
+            *(sp for k, sp in s_segs.items() if k not in f_segs),
+        ]
+    if f_segs and s_segs:
+        return complementary_segments_agree(
+            evidence,
+            f_segs,
+            s_segs,
+            f_sec,
+            s_sec,
+            ctx.front_clock,
+            ctx.side_clock,
+            front_bounds=front_bounds,
+            side_bounds=side_bounds,
+        )
+    if f_segs or s_segs:
+        act_spans, other_sec = list((f_segs or s_segs).values()), (s_sec if f_segs else f_sec)
+        ok = not span_crosses_extra_burst(
+            evidence,
+            other_sec,
+            act_spans,
+            ctx.front_clock,
+            ctx.side_clock,
+            front_bounds=front_bounds,
+            side_bounds=side_bounds,
+        ) and all(spans_overlap(sp, other_sec, tol=tol) for sp in act_spans)
+        return (True, act_spans) if ok else (False, [])
+    return (
+        (True, [span_focus(f_sec, s_sec, tol)])
+        if spans_agree(f_sec, s_sec, tol=tol)
+        else (False, [])
+    )
+
+
 def _check_phase_agreement(
     ctx: PairContext,
     evidence: DynamicMatchEvidence,
@@ -373,38 +428,13 @@ def _check_phase_agreement(
     side_bounds: tuple[int, int] | None,
 ) -> tuple[bool, bool, dict[str, Any] | None]:
     tol = clock_tol(ctx.front_clock, ctx.side_clock)
-    shared_segs = (
-        [k for k in evidence.front_seg_active_sec if k in evidence.side_seg_active_sec]
-        if evidence.is_dynamic
-        else []
+    ind_raw_disagreed = not spans_agree(ctx.ind_f_sec, ctx.ind_s_sec, tol=tol)
+    phase_agrees, focus_spans = _phase_focus_spans(
+        ctx, evidence, f_sec, s_sec, tol, front_bounds, side_bounds
     )
-    if shared_segs:
-        pairs = [
-            (evidence.front_seg_active_sec[k], evidence.side_seg_active_sec[k]) for k in shared_segs
-        ]
-        phase_agrees = all(spans_agree(f_sp, s_sp, tol=tol) for f_sp, s_sp in pairs)
-        ind_disagreed = (not spans_agree(ctx.ind_f_sec, ctx.ind_s_sec, tol=tol)) or (
-            not phase_agrees
-        )
-        if not phase_agrees:
-            return False, ind_disagreed, None
-        focus_spans = [span_focus(f_sp, s_sp, tol) for f_sp, s_sp in pairs]
-    else:
-        use_active = (
-            evidence.is_dynamic
-            and evidence.front_active_sec is not None
-            and evidence.side_active_sec is not None
-        )
-        f_cmp = evidence.front_active_sec if use_active and evidence.front_active_sec else f_sec
-        s_cmp = evidence.side_active_sec if use_active and evidence.side_active_sec else s_sec
-        phase_agrees = spans_agree(f_cmp, s_cmp, tol=tol)
-        ind_disagreed = (not spans_agree(ctx.ind_f_sec, ctx.ind_s_sec, tol=tol)) or (
-            use_active and not phase_agrees
-        )
-        if not phase_agrees:
-            return False, ind_disagreed, None
-        focus_spans = [span_focus(f_cmp, s_cmp, tol)]
-
+    ind_disagreed = ind_raw_disagreed or (evidence.is_dynamic and not phase_agrees)
+    if not phase_agrees:
+        return False, ind_disagreed, None
     for v_s, v_e in focus_spans:
         sim_cov = check_simultaneous_coverage(
             ctx.front_clock,

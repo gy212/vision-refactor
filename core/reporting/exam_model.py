@@ -114,11 +114,13 @@ def _exam_headline(
                 "纯模板计分模式无规则检查项",
             )
         return _mk_headline(
-            f"考试评定完成（综合得分 {score_txt}）",
+            f"{title_prefix}，请考官复核（暂定得分 {score_txt}）"
+            if summary.similarity_unavailable
+            else f"考试评定完成（综合得分 {score_txt}）",
             f"本次未记录可展示的规则检查项，请结合模板相似度或原始录像核对。{unavail_suffix}",
             "notice" if summary.similarity_unavailable else "info",
             "warning" if summary.similarity_unavailable else "info",
-            "考试结果中无规则检查项",
+            hl_reason if summary.similarity_unavailable else "考试结果中无规则检查项",
         )
     if summary.violation_count == 0 and summary.pass_count == 0 and summary.unable_count > 0:
         return _mk_headline(

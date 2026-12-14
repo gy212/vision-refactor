@@ -1,0 +1,353 @@
+# -*- coding: utf-8 -*-
+"""目标肢体发力段分解、小投影/伴随转体恢复、互补组合段、非对称双臂起伏与重叠实例边界回归。"""
+
+from __future__ import annotations
+
+from pathlib import Path
+from threading import Event
+
+import numpy as np
+import pytest
+
+from core.evaluation import (
+    ActionTemplateBinding,
+    ExamScoringConfig,
+    recalculate_exam_scores,
+    score_exam,
+)
+from core.evaluation.scoring.exam_action_phases import (
+    extract_channel_core,
+    segments_respect_catalog_order,
+)
+from core.evaluation.scoring.exam_clock import ViewClock
+from core.evaluation.scoring.exam_instances import DynamicMatchEvidence, discover_action_instances
+from core.pose.extract import pose_cache
+from core.reporting import build_exam_report_model, render_exam_html, render_report_text
+from tests.test_exam_dual_alignment import (
+    _combo_punch_clip,
+    _expected_dtw_score,
+    _inject_pose_cache,
+    _punch_clip,
+    _save_tpl,
+)
+
+
+@pytest.mark.parametrize("scale", [0.04, 0.0])
+def test_small_z_projection_blocks_cross_round_and_keeps_same_round(
+    tmp_path: Path, scale: float
+) -> None:
+    """正面沿深度轴小投影或零投影时，跨轮仍须重对齐至单轮实例，同轮保留满分。"""
+    f_good, s_good = _punch_clip("front"), _punch_clip("side")
+    s_dev = _punch_clip("side", deviated=True)
+    f_guard, s_guard = np.repeat(f_good[:1], 60, axis=0), np.repeat(s_good[:1], 60, axis=0)
+    f_tiny = f_good[:1] + scale * (f_good - f_good[:1])
+
+    ft, qf = _save_tpl(
+        tmp_path / f"z_f_{scale}.npz", np.concatenate([f_guard, f_tiny]), view="front"
+    )
+    st, qs = _save_tpl(
+        tmp_path / f"z_s_{scale}.npz", np.concatenate([s_guard, s_good]), view="side"
+    )
+    expected_best = max(
+        0.5 * (_expected_dtw_score(qf, f_guard) + _expected_dtw_score(qs, s_good)),
+        0.5 * (_expected_dtw_score(qf, f_tiny) + _expected_dtw_score(qs, s_dev)),
+    )
+    cfg = ExamScoringConfig(
+        actions=("front_straight",),
+        scoring_mode="template_only",
+        templates={"front_straight": ActionTemplateBinding("front_straight", ft, st)},
+    )
+    fv, sv = tmp_path / f"z_f_{scale}.mp4", tmp_path / f"z_s_{scale}.mp4"
+    with pose_cache():
+        _inject_pose_cache(fv, np.concatenate([f_guard, f_tiny]))
+        _inject_pose_cache(sv, np.concatenate([s_good, s_dev]))
+        res_cross = score_exam(fv, sv, cfg, parallel=False, stop_evt=Event())
+
+    assert res_cross.combined_score == pytest.approx(expected_best, abs=1e-4)
+    assert res_cross.front_segment is not None and res_cross.front_segment[1] <= 59
+    assert res_cross.side_segment is not None and res_cross.side_segment[1] <= 59
+    assert res_cross.exam_scoring is not None
+    align = res_cross.exam_scoring["actions"][0]["dual_alignment"]
+    assert align["status"] == "realigned" and align["conflict"] is True
+
+    with pose_cache():
+        _inject_pose_cache(fv, np.concatenate([f_guard, f_tiny]))
+        _inject_pose_cache(sv, np.concatenate([s_guard, s_good]))
+        res_same = score_exam(fv, sv, cfg, parallel=False, stop_evt=Event())
+    assert res_same.combined_percent == 100
+    if scale > 0.0:
+        assert res_same.exam_scoring is not None
+        assert res_same.exam_scoring["actions"][0]["dual_alignment"]["status"] == "agreed"
+
+
+@pytest.mark.parametrize("ratio", [0.75, 0.90])
+def test_front_torso_twist_counter_pull_blocks_cross_round_and_keeps_same_round(
+    tmp_path: Path, ratio: float
+) -> None:
+    """正面出拳时非出拳手 75%–90% 反 X 同 Y 转体伴随移动不得抹空发力核心，跨轮禁拼满分。"""
+    f_good, s_good = _punch_clip("front"), _punch_clip("side")
+    s_dev = _punch_clip("side", deviated=True)
+    f_guard, s_guard = np.repeat(f_good[:1], 60, axis=0), np.repeat(s_good[:1], 60, axis=0)
+
+    f_tw = f_good.copy()
+    dx_l = f_good[:, 13:23:2, 0] - f_good[:1, 13:23:2, 0]
+    dy_l = f_good[:, 13:23:2, 1] - f_good[:1, 13:23:2, 1]
+    f_tw[:, 14:24:2, 0] = f_good[:1, 14:24:2, 0] - ratio * dx_l
+    f_tw[:, 14:24:2, 1] = f_good[:1, 14:24:2, 1] + ratio * dy_l
+
+    ft, qf = _save_tpl(
+        tmp_path / f"tw_f_{ratio}.npz", np.concatenate([f_guard, f_tw]), view="front"
+    )
+    st, qs = _save_tpl(
+        tmp_path / f"tw_s_{ratio}.npz", np.concatenate([s_guard, s_good]), view="side"
+    )
+    expected_best = max(
+        0.5 * (_expected_dtw_score(qf, f_guard) + _expected_dtw_score(qs, s_good)),
+        0.5 * (_expected_dtw_score(qf, f_tw) + _expected_dtw_score(qs, s_dev)),
+    )
+    cfg = ExamScoringConfig(
+        actions=("front_straight",),
+        scoring_mode="template_only",
+        templates={"front_straight": ActionTemplateBinding("front_straight", ft, st)},
+    )
+    fv, sv = tmp_path / f"tw_f_{ratio}.mp4", tmp_path / f"tw_s_{ratio}.mp4"
+    with pose_cache():
+        _inject_pose_cache(fv, np.concatenate([f_guard, f_tw]))
+        _inject_pose_cache(sv, np.concatenate([s_good, s_dev]))
+        res_cross = score_exam(fv, sv, cfg, parallel=False, stop_evt=Event())
+
+    assert res_cross.combined_percent is not None and res_cross.combined_percent < 100
+    assert res_cross.combined_score == pytest.approx(expected_best, abs=1e-4)
+    assert res_cross.exam_scoring is not None
+    assert res_cross.exam_scoring["actions"][0]["dual_alignment"]["status"] == "realigned"
+
+    with pose_cache():
+        _inject_pose_cache(fv, np.concatenate([f_guard, f_tw]))
+        _inject_pose_cache(sv, np.concatenate([s_guard, s_good]))
+        res_same = score_exam(fv, sv, cfg, parallel=False, stop_evt=Event())
+    assert res_same.combined_percent == 100
+    assert res_same.exam_scoring is not None
+    assert res_same.exam_scoring["actions"][0]["dual_alignment"]["status"] == "agreed"
+
+
+@pytest.mark.parametrize("scale", [0.04, 0.0])
+def test_complementary_combo_views_preserve_full_match_and_block_cross_round(
+    tmp_path: Path, scale: float
+) -> None:
+    """组合拳双视角各自仅看清不同拳段时，精确同轮保留 100 分，跨轮与倒序仍被拦下。"""
+    ff = _combo_punch_clip("front", rear_hand=False)
+    fr = _combo_punch_clip("front", rear_hand=True)
+    sf = _combo_punch_clip("side", rear_hand=False)
+    sr = _combo_punch_clip("side", rear_hand=True)
+    fc = np.concatenate([ff[:1] + scale * (ff - ff[:1]), fr])
+    sc = np.concatenate([sf, sr[:1] + scale * (sr - sr[:1])])
+
+    ft, _ = _save_tpl(tmp_path / f"cc_f_{scale}.npz", fc, view="front")
+    st, _ = _save_tpl(tmp_path / f"cc_s_{scale}.npz", sc, view="side")
+    fv, sv = tmp_path / f"cc_f_{scale}.mp4", tmp_path / f"cc_s_{scale}.mp4"
+
+    for mode in ("template_only", "hybrid"):
+        cfg = ExamScoringConfig(
+            actions=("straight_combo",),
+            scoring_mode=mode,
+            templates={"straight_combo": ActionTemplateBinding("straight_combo", ft, st)},
+        )
+        with pose_cache():
+            _inject_pose_cache(fv, fc)
+            _inject_pose_cache(sv, sc)
+            res = score_exam(fv, sv, cfg, parallel=False, stop_evt=Event())
+        assert res.exam_scoring is not None
+        assert res.exam_scoring["similarity_score"] == pytest.approx(1.0, abs=1e-4)
+        align = res.exam_scoring["actions"][0]["dual_alignment"]
+        assert align["status"] == "agreed" and align["conflict"] is False
+        assert res.front_segment == (0, 105)
+        if scale > 0.0:
+            assert res.side_segment == (0, 105)
+        if mode == "template_only":
+            assert res.combined_percent == 100
+
+    # 跨轮反例：正面第 2 轮命中完整组合、侧面第 1 轮命中且第 2 轮偏移 -> 严禁拼 100
+    f_guard = np.repeat(fc[:1], 120, axis=0)
+    s_dev = np.concatenate(
+        [_punch_clip("side", deviated=True), _punch_clip("side", deviated=True, rear_hand=True)]
+    )
+    cfg_tpl = ExamScoringConfig(
+        actions=("straight_combo",),
+        scoring_mode="template_only",
+        templates={"straight_combo": ActionTemplateBinding("straight_combo", ft, st)},
+    )
+    with pose_cache():
+        _inject_pose_cache(fv, np.concatenate([f_guard, fc]))
+        _inject_pose_cache(sv, np.concatenate([sc, s_dev]))
+        res_cross = score_exam(fv, sv, cfg_tpl, parallel=False, stop_evt=Event())
+    assert res_cross.combined_percent is not None and res_cross.combined_percent < 100
+    assert res_cross.exam_scoring is not None
+    assert res_cross.exam_scoring["actions"][0]["dual_alignment"]["status"] == "realigned"
+
+    # 目录前后序校验：前手晚于后手时返回 False
+    assert segments_respect_catalog_order(
+        "straight_combo", {"rear_straight": (2.5, 3.5)}, {"front_straight": (0.5, 1.5)}, tol=0.1
+    )
+    assert not segments_respect_catalog_order(
+        "straight_combo", {"rear_straight": (0.5, 1.5)}, {"front_straight": (2.5, 3.5)}, tol=0.1
+    )
+
+
+def test_asymmetric_fifty_percent_bilateral_bob_and_slow_drift_preserve_real_punch(
+    tmp_path: Path,
+) -> None:
+    """50% 左右幅差的双手同向起伏准备段不压过真实出拳，同轮保留 100 分、跨轮对齐真实第 1 轮。"""
+    f_good, s_good = _punch_clip("front"), _punch_clip("side")
+    s_dev = _punch_clip("side", deviated=True)
+    f_guard, s_guard = np.repeat(f_good[:1], 60, axis=0), np.repeat(s_good[:1], 60, axis=0)
+    u = np.sin(np.linspace(0, np.pi, 45))[:, None]
+
+    f_bob = np.repeat(f_good[:1], 45, axis=0).copy()
+    s_bob = np.repeat(s_good[:1], 45, axis=0).copy()
+    for arr in (f_bob, s_bob):
+        arr[:, 15:23:2, 1] += 0.12 * u
+        arr[:, 13, 1] += 0.06 * u[:, 0]
+        arr[:, 16:24:2, 1] += 0.06 * u
+        arr[:, 14, 1] += 0.03 * u[:, 0]
+
+    f_tpl_seq = np.concatenate([f_bob, f_guard, f_good])
+    s_tpl_seq = np.concatenate([s_bob, s_guard, s_good])
+    ft, qf = _save_tpl(tmp_path / "b50_f.npz", f_tpl_seq, view="front")
+    st, qs = _save_tpl(tmp_path / "b50_s.npz", s_tpl_seq, view="side")
+    r1_dual = 0.5 * (
+        _expected_dtw_score(qf, np.concatenate([f_bob, f_guard]))
+        + _expected_dtw_score(qs, np.concatenate([s_bob, s_good]))
+    )
+    cfg = ExamScoringConfig(
+        actions=("front_straight",),
+        scoring_mode="template_only",
+        templates={"front_straight": ActionTemplateBinding("front_straight", ft, st)},
+    )
+    fv, sv = tmp_path / "b50_f.mp4", tmp_path / "b50_s.mp4"
+
+    with pose_cache():
+        _inject_pose_cache(fv, f_tpl_seq)
+        _inject_pose_cache(sv, s_tpl_seq)
+        res_same = score_exam(fv, sv, cfg, parallel=False, stop_evt=Event())
+    assert res_same.combined_percent == 100
+    assert res_same.front_segment == (0, 150) and res_same.side_segment == (0, 150)
+    assert res_same.exam_scoring is not None
+    assert res_same.exam_scoring["actions"][0]["dual_alignment"]["status"] == "agreed"
+
+    with pose_cache():
+        _inject_pose_cache(fv, f_tpl_seq)
+        _inject_pose_cache(sv, np.concatenate([s_bob, s_good, s_dev]))
+        res_cross = score_exam(fv, sv, cfg, parallel=False, stop_evt=Event())
+    assert res_cross.combined_percent == 99
+    assert res_cross.combined_score == pytest.approx(r1_dual, abs=1e-4)
+    assert res_cross.side_segment == (0, 90)
+    assert res_cross.exam_scoring is not None
+    assert res_cross.exam_scoring["actions"][0]["dual_alignment"]["status"] == "realigned"
+
+    # 长时长低幅缓动（90 帧 0.10）不得凭帧数累加压过真实短促出拳峰值（20 帧 0.45）
+    d_prof = np.zeros(180, dtype=np.float64)
+    v_prof = np.zeros(180, dtype=np.float64)
+    d_prof[10:100] = 0.10
+    v_prof[10:100] = 0.005
+    d_prof[130:150] = 0.45 * np.sin(np.linspace(0, np.pi, 20))
+    v_prof[130:150] = 0.06
+    core = extract_channel_core(d_prof, v_prof, fps=30.0)
+    assert core is not None and core[0] >= 125 and core[1] <= 155
+
+
+def test_overlapping_disjoint_cores_preserve_active_bounds_in_discovered_instances() -> None:
+    """不相交但部分重叠的双核心拆分为候选实例时，每个实例的 window_s 必须完整包裹自身 active_s。"""
+    t_arr = np.arange(240, dtype=np.float64) / 30.0
+    clk = ViewClock(
+        fps=30.0,
+        n_frames=240,
+        times=t_arr,
+        decoded=np.ones(240, dtype=bool),
+        detected=np.ones(240, dtype=bool),
+        from_ms=False,
+    )
+    zeros = np.zeros((240, 22, 2), dtype=np.float32)
+
+    ev_ov = DynamicMatchEvidence(
+        is_dynamic=True,
+        front_feats=zeros,
+        side_feats=zeros,
+        front_active_sec=(0.5, 3.5),
+        side_active_sec=(2.5, 5.5),
+    )
+    insts = discover_action_instances(ev_ov, clk, clk)
+    assert len(insts) == 2
+    for inst in insts:
+        assert inst.window_s[0] <= inst.active_s[0]
+        assert inst.window_s[1] >= inst.active_s[1]
+        assert 0.0 <= inst.window_s[0] <= inst.window_s[1] <= float(t_arr[-1])
+
+    ev_sep = DynamicMatchEvidence(
+        is_dynamic=True,
+        front_feats=zeros,
+        side_feats=zeros,
+        front_active_sec=(2.0, 3.0),
+        side_active_sec=(4.0, 5.0),
+    )
+    sep_insts = discover_action_instances(ev_sep, clk, clk)
+    assert len(sep_insts) == 2
+    assert sep_insts[0].window_s[1] < sep_insts[1].window_s[0]
+    for inst in sep_insts:
+        assert inst.window_s[0] <= inst.active_s[0] and inst.window_s[1] >= inst.active_s[1]
+
+
+def test_hybrid_zero_checks_with_unavailable_similarity_never_claims_completed() -> None:
+    """混合模式无规则项且模板相似度不可用时，标题须提示复核与暂定分，严禁误报考试评定完成。"""
+    es_all = recalculate_exam_scores(
+        [
+            {
+                "action": "front_straight",
+                "stance": "left",
+                "similarity_score": None,
+                "similarity_unavailable": True,
+                "similarity_unavailable_reason": "双摄无共同有效覆盖",
+                "checks": [],
+            }
+        ],
+        scoring_mode="hybrid",
+    )
+    m_all = build_exam_report_model(es_all, student_id="Z1", student_name="甲")
+    assert "考试评定完成" not in m_all.headline.title
+    assert "模板相似度不可用" in m_all.headline.title and "请考官复核" in m_all.headline.title
+    assert "暂定得分" in m_all.headline.title
+    assert m_all.headline.status_tone == "notice" and m_all.headline.level == "warning"
+    assert "当前综合分为规则暂定分" in m_all.headline.subtitle
+
+    es_part = recalculate_exam_scores(
+        [
+            {
+                "action": "front_straight",
+                "stance": "left",
+                "similarity_score": None,
+                "similarity_unavailable": True,
+                "similarity_unavailable_reason": "双摄无共同有效覆盖",
+                "checks": [],
+            },
+            {"action": "rear_straight", "stance": "left", "similarity_score": 0.60, "checks": []},
+        ],
+        scoring_mode="hybrid",
+    )
+    m_part = build_exam_report_model(es_part, student_id="Z2", student_name="乙")
+    assert "考试评定完成" not in m_part.headline.title
+    assert (
+        "部分动作模板相似度不可用" in m_part.headline.title
+        and "请考官复核" in m_part.headline.title
+    )
+    assert (
+        "前手直拳" in m_part.headline.subtitle and "其余动作的模板成绩" in m_part.headline.subtitle
+    )
+    assert "当前综合分为规则暂定分" not in m_part.headline.subtitle
+    assert "部分动作模板相似度不可用" in render_report_text(m_part)
+    assert "部分动作模板相似度不可用" in render_exam_html(m_part)
+
+    es_ok = recalculate_exam_scores(
+        [{"action": "front_straight", "stance": "left", "similarity_score": 0.90, "checks": []}],
+        scoring_mode="hybrid",
+    )
+    m_ok = build_exam_report_model(es_ok, student_id="Z3", student_name="丙")
+    assert "考试评定完成" in m_ok.headline.title and m_ok.headline.status_tone == "info"
