@@ -10,52 +10,13 @@ from pathlib import Path
 import threading
 from typing import Any
 
-from core.evaluation import recalculate_exam_scores
-from core.workflows.exam.boundary import (
-    collect_similarity_warnings,
-    parse_finite_float,
-    safe_seq,
-)
+from core.evaluation import unit_score_to_percent
+from core.workflows.exam.boundary import collect_similarity_warnings
 from core.workflows.exam.records import ExamResultRow
 from core.workflows.exam.scorebook import ExamScorebook
 
 _logger = logging.getLogger(__name__)
 _PROCESSING_STATUSES = frozenset({"queued", "transcoding", "validating", "comparing"})
-
-
-def reapply_saved_reviews(
-    row: ExamResultRow,
-    scoring_dict: dict[str, Any],
-    *,
-    tag: str,
-    warnings: list[str] | None,
-) -> dict[str, Any] | None:
-    """按台账行已保存的考官复核记录重算 ``exam_scoring``；动作数据损坏导致重算失败时记录告警并返回 None。"""
-    actions = safe_seq(scoring_dict.get("actions"))
-    if not row.reviews or not actions:
-        return scoring_dict
-    sim_w = parse_finite_float(scoring_dict.get("similarity_weight"), min_val=0.0)
-    rule_w = parse_finite_float(scoring_dict.get("rule_weight"), min_val=0.0)
-    def_ded = parse_finite_float(scoring_dict.get("default_deduction"), min_val=0.0, max_val=100.0)
-    try:
-        updated = recalculate_exam_scores(
-            actions,
-            scoring_mode=str(scoring_dict.get("scoring_mode") or "hybrid"),  # type: ignore[arg-type]
-            similarity_weight=0.4 if sim_w is None else sim_w,
-            rule_weight=0.6 if rule_w is None else rule_w,
-            default_deduction=5.0 if def_ded is None else def_ded,
-            rule_deductions=scoring_dict.get("rule_deductions"),
-            reviews=row.reviews,
-            stance=str(scoring_dict.get("stance") or "left"),
-        )
-    except (KeyError, TypeError, ValueError) as exc:
-        if warnings is not None:
-            warnings.append(f"{tag} 复核重算失败（{exc}），已拒绝改写为 completed")
-        return None
-    for key, val in scoring_dict.items():
-        if key not in updated:
-            updated[key] = deepcopy(val)
-    return updated
 
 
 def _action_scores_from_update(
@@ -101,7 +62,7 @@ def apply_segment_update(scorebook: ExamScorebook, update: Any) -> ExamResultRow
             if raw_pct is not None:
                 combined_percent: int | None = int(raw_pct)
             elif combined_score is not None:
-                combined_percent = int(round(combined_score * 100.0))
+                combined_percent = unit_score_to_percent(combined_score)
             else:
                 combined_percent = None
             extra_warnings = collect_similarity_warnings(scoring_dict, row.warnings)

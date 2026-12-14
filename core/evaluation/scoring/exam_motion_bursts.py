@@ -10,7 +10,6 @@ from typing import Any
 
 import numpy as np
 
-from core.evaluation.matching.dtw import subsequence_dtw_with_path
 from core.evaluation.scoring.exam_action_phases import (
     DEFAULT_MERGE_GAP_SECONDS,
     MIN_DYNAMIC_DISP,
@@ -240,6 +239,8 @@ def matched_segment_spans(
     seg_cores: Mapping[str, tuple[int, int]],
 ) -> dict[str, tuple[int, int]]:
     """一次 ``subsequence_dtw_with_path`` 回溯模板全部发力段实际映射到的学生帧区间。"""
+    from core.evaluation.matching.dtw import subsequence_dtw_with_path
+
     if len(seq_feats) == 0 or not seg_cores:
         return {}
     lo = max(0, min(len(seq_feats) - 1, int(start_frame)))

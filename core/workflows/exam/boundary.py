@@ -8,6 +8,7 @@ import math
 from pathlib import Path
 from typing import Any
 
+from core.evaluation import unit_score_to_percent
 from core.media.segment_layout import SegmentLayout
 
 _SESSION_CONFIG_KEYS: tuple[str, ...] = (
@@ -153,74 +154,72 @@ def resolve_exam_score_pair(
     if comb is None and pct is not None:
         comb = float(pct) / 100.0
     elif derive_percent and pct is None and comb is not None:
-        pct = int(round(comb * 100.0))
+        pct = unit_score_to_percent(comb)
     return comb, pct, True
 
 
-def validate_raw_exam_scoring_pair(
-    raw_es: Mapping[str, Any],
-    *,
-    label: str,
-    warnings: list[str] | None = None,
-) -> tuple[float | None, int | None, bool]:
-    """在复核重算前先校验原始 ``exam_scoring`` 综合分对或显式不可用载荷合法性，防止重算洗白损坏件。"""
-    return resolve_exam_score_pair(
-        raw_es.get("combined_score"),
-        raw_es.get("combined_percent"),
-        label=label,
-        allow_unavailable=is_explicit_unavailable_exam_scoring(raw_es),
-        warnings=warnings,
-    )
-
-
 def is_explicit_unavailable_exam_scoring(scoring_dict: Mapping[str, Any]) -> bool:
-    """严格校验 ``exam_scoring`` 是否为合法的纯模板显式不可用载荷（防缺分损坏件冒充完成）。"""
-    if str(scoring_dict.get("scoring_mode") or "") != "template_only":
+    """严格校验 ``exam_scoring`` 是否为合法的显式无分记录（仅允许 ``template_only`` 且各字段一致）。"""
+    if str(scoring_dict.get("scoring_mode") or "").strip() != "template_only":
         return False
     if scoring_dict.get("similarity_unavailable") is not True:
         return False
-    if "combined_score" not in scoring_dict or "combined_percent" not in scoring_dict:
+    if "combined_score" not in scoring_dict or scoring_dict["combined_score"] is not None:
         return False
-    if (
-        scoring_dict.get("combined_score") is not None
-        or scoring_dict.get("combined_percent") is not None
-    ):
-        return False
-    reason = str(
-        scoring_dict.get("similarity_unavailable_reason")
-        or scoring_dict.get("alignment_note")
-        or ""
-    ).strip()
-    if not reason:
+    if "combined_percent" not in scoring_dict or scoring_dict["combined_percent"] is not None:
         return False
     actions = safe_seq(scoring_dict.get("actions"))
     if not actions:
         return False
-    for act in actions:
-        if not isinstance(act, Mapping):
+    top_reason = str(
+        scoring_dict.get("similarity_unavailable_reason")
+        or scoring_dict.get("alignment_note")
+        or ""
+    ).strip()
+    act_reasons: list[str] = []
+    for item in actions:
+        if not isinstance(item, Mapping):
             return False
-        if act.get("final_score") is not None or act.get("similarity_score") is not None:
+        if "final_score" not in item or item["final_score"] is not None:
             return False
-        if act.get("similarity_unavailable") is not True:
+        if item.get("similarity_score") is not None or item.get("score") is not None:
             return False
-        act_reason = str(
-            act.get("similarity_unavailable_reason") or act.get("alignment_note") or ""
+        if item.get("similarity_unavailable") is not True and item.get("available") is not False:
+            return False
+        r = str(
+            item.get("similarity_unavailable_reason")
+            or item.get("unavailable_reason")
+            or item.get("alignment_note")
+            or ""
         ).strip()
-        if not act_reason:
-            return False
-    return True
+        if r:
+            act_reasons.append(r)
+    return bool(top_reason or act_reasons)
 
 
-def is_explicit_unavailable_actions(
-    raw_actions: Any, result: Mapping[str, Any] | None = None
-) -> tuple[bool, list[str]]:
-    """无 ``exam_scoring`` 时严格校验是否全动作显式不可用且带原因，并收集原因。"""
-    if result is not None:
-        if "combined_score" not in result or "combined_percent" not in result:
-            return False, []
-        if result.get("combined_score") is not None or result.get("combined_percent") is not None:
-            return False, []
-    items = safe_seq(raw_actions)
+def resolve_exam_scoring_pair(
+    scoring_dict: Mapping[str, Any],
+    *,
+    label: str,
+    warnings: list[str] | None = None,
+) -> tuple[float | None, int | None, bool]:
+    """按显式无分契约校验 ``exam_scoring`` 载荷中的 ``(combined_score, combined_percent)``。"""
+    return resolve_exam_score_pair(
+        scoring_dict.get("combined_score"),
+        scoring_dict.get("combined_percent"),
+        label=label,
+        allow_unavailable=is_explicit_unavailable_exam_scoring(scoring_dict),
+        warnings=warnings,
+    )
+
+
+def is_explicit_unavailable_actions(result: Mapping[str, Any]) -> tuple[bool, list[str]]:
+    """无 ``exam_scoring`` 时严格校验 ``result`` 显式空分键与全部 ``action_scores`` 不可用状态及原因。"""
+    if "combined_score" not in result or result["combined_score"] is not None:
+        return False, []
+    if "combined_percent" not in result or result["combined_percent"] is not None:
+        return False, []
+    items = safe_seq(result.get("action_scores"))
     if not items:
         return False, []
     reasons: list[str] = []
@@ -229,19 +228,19 @@ def is_explicit_unavailable_actions(
             return False, []
         align = item.get("dual_alignment")
         align_unres = isinstance(align, Mapping) and align.get("same_instance") is False
-        if item.get("score") is not None and not align_unres:
+        if "score" not in item or (item["score"] is not None and not align_unres):
             return False, []
+        explicit = (
+            item.get("available") is False
+            or item.get("similarity_unavailable") is True
+            or align_unres
+        )
         reason = str(
             item.get("unavailable_reason")
             or item.get("similarity_unavailable_reason")
             or (item.get("alignment_note") if align_unres else "")
             or ""
         ).strip()
-        explicit = (
-            item.get("available") is False
-            or item.get("similarity_unavailable") is True
-            or align_unres
-        )
         if not explicit or not reason:
             return False, []
         if reason not in reasons:

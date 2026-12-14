@@ -212,7 +212,7 @@ class OverviewCards:
         if banner.similarity_percent is not None:
             sim_text = f"{banner.similarity_percent:.1f}%"
         elif banner.similarity_unavailable:
-            sim_text = "无法判定"
+            sim_text = "不可用"
         else:
             sim_text = "—"
         self.exam_score_labels["similarity"].configure(text=sim_text)
@@ -229,7 +229,7 @@ class OverviewCards:
         )
         notes: list[str] = []
         if banner.similarity_unavailable_reason:
-            notes.append(f"模板相似度无法判定：{banner.similarity_unavailable_reason}")
+            notes.append(f"模板相似度不可用：{banner.similarity_unavailable_reason}")
         elif banner.similarity_note:
             notes.append(banner.similarity_note)
         if banner.needs_review_count > 0:

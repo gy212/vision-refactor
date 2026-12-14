@@ -7,6 +7,7 @@ from collections.abc import Mapping
 from typing import Any
 
 from core.evaluation.action_catalog import SEGMENT_LABELS
+from core.evaluation.rules.instance_coverage import has_unmeasured_instances
 from core.evaluation.rules.sanda_v5 import ACTIONS, PHASES, STANCES, STATE_LABELS
 from core.media import VIEW_LABELS
 from core.reporting.exam_model import build_exam_report_model
@@ -272,7 +273,7 @@ def _fmt_opt_score(score: float | None, *, fallback: str) -> str:
 
 
 def _append_exam_action_lines(lines: list[str], index: int, sec: ActionReportSection) -> None:
-    sim_fallback = "无法判定" if sec.similarity_unavailable else "免模板"
+    sim_fallback = "不可用（无法判定）" if sec.similarity_unavailable else "免模板"
     sim_str = _fmt_opt_score(sec.similarity_percent, fallback=sim_fallback)
     rule_str = _fmt_opt_score(sec.rule_percent, fallback="—")
     final_str = _fmt_opt_score(sec.final_percent, fallback="暂无法评定")
@@ -332,7 +333,11 @@ def _append_exam_action_lines(lines: list[str], index: int, sec: ActionReportSec
             + (f"（含考官判通过 {len(adjudicated)} 项）" if adjudicated else "")
         )
         for c in passed:
-            if not c.review_display and not c.audit_logs:
+            if (
+                not c.review_display
+                and not c.audit_logs
+                and not has_unmeasured_instances(c.measurements)
+            ):
                 continue
             tag = f"（{c.review_display}）" if c.review_display else ""
             _append_check_entry(
@@ -368,7 +373,7 @@ def _format_exam_model_text(model: NormalizedReportModel) -> str:
     _append_custom_threshold_lines(lines, h.custom_threshold_note, h.custom_threshold_items)
     summary = model.exam_score_summary
     if summary is not None:
-        sim_fallback = "无法判定" if summary.similarity_unavailable else "免模板（不计）"
+        sim_fallback = "不可用（无法判定）" if summary.similarity_unavailable else "免模板（不计）"
         sim_str = _fmt_opt_score(summary.similarity_percent, fallback=sim_fallback)
         rule_str = _fmt_opt_score(summary.rule_percent, fallback="—")
         combined_str = (

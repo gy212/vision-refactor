@@ -23,6 +23,7 @@ from core.evaluation.scoring.exam_clock import (
     clock_time_bounds,
     clock_tol,
     match_bounds,
+    match_is_available,
     span_to_seconds,
     spans_agree,
 )
@@ -48,10 +49,24 @@ class _ViewTarget:
     bounds: tuple[int, int] | None
 
 
+def _unavail_reason(*matches: Any) -> str:
+    return next(
+        (
+            str(getattr(m, "unavailable_reason", "") or "").strip()
+            for m in matches
+            if m is not None and not match_is_available(m)
+        ),
+        "",
+    )
+
+
+def _rej(anchor_view: str, span_s: tuple[float, float], reason: str) -> dict[str, Any]:
+    return {"anchor_view": anchor_view, "interval_seconds": round_span(span_s), "reason": reason}
+
+
 def _candidate_rank(cand: _PairCandidate) -> tuple[float, ...]:
     _anchor, f_m, s_m, interval_s, dual_score = cand
-    f_score = match_bounds(f_m)[2]
-    s_score = match_bounds(s_m)[2]
+    f_score, s_score = match_bounds(f_m)[2], match_bounds(s_m)[2]
     return (round(dual_score, 12), round(min(f_score, s_score), 12), -round(interval_s[0], 6))
 
 
@@ -88,6 +103,8 @@ def _evaluate_candidate_pair(
     interval_override: tuple[float, float] | None = None,
     required_active_s: tuple[float, float] | None = None,
 ) -> tuple[_PairCandidate | None, dict[str, Any] | None]:
+    if not match_is_available(anchor_match):
+        return None, None
     a_s_f, a_e_f, a_score = match_bounds(anchor_match)
     interval_s = (
         interval_override
@@ -105,18 +122,15 @@ def _evaluate_candidate_pair(
     )
     partner_win = cov.side_window if anchor_view == "front" else cov.front_window
     if not cov.covered or partner_win is None:
-        return None, {
-            "anchor_view": anchor_view,
-            "interval_seconds": round_span(interval_s),
-            "reason": cov.reason,
-        }
+        return None, _rej(anchor_view, interval_s, cov.reason)
     partner_match = window_matcher(partner.tpl, partner.video, partner_view, partner_win)
-    if partner_match is None:
-        return None, {
-            "anchor_view": anchor_view,
-            "interval_seconds": round_span(interval_s),
-            "reason": f"对侧机位在 {interval_s[0]:.2f}–{interval_s[1]:.2f} 秒子窗内未返回匹配",
-        }
+    if not match_is_available(partner_match):
+        unavail = _unavail_reason(partner_match)
+        return None, _rej(
+            anchor_view,
+            interval_s,
+            unavail or f"对侧机位在 {interval_s[0]:.2f}–{interval_s[1]:.2f} 秒子窗内未返回有效匹配",
+        )
     pair = (
         (anchor_match, partner_match) if anchor_view == "front" else (partner_match, anchor_match)
     )
@@ -124,11 +138,7 @@ def _evaluate_candidate_pair(
         pair[0], pair[1], front_t, side_t, evidence, required_active_s=required_active_s
     )
     if not ok:
-        return None, {
-            "anchor_view": anchor_view,
-            "interval_seconds": round_span(v_span),
-            "reason": v_err,
-        }
+        return None, _rej(anchor_view, v_span, v_err)
     dual_score = 0.5 * (a_score + match_bounds(partner_match)[2])
     return (anchor_view, pair[0], pair[1], interval_s, dual_score), None
 
@@ -136,9 +146,10 @@ def _evaluate_candidate_pair(
 def _match_in_window(
     existing: Any, target: _ViewTarget, view: str, win: tuple[int, int], matcher: WindowMatcher
 ) -> Any | None:
-    s_f, e_f, _ = match_bounds(existing)
-    if win[0] <= s_f and e_f <= win[1]:
-        return existing
+    if match_is_available(existing):
+        s_f, e_f, _ = match_bounds(existing)
+        if win[0] <= s_f and e_f <= win[1]:
+            return existing
     return matcher(target.tpl, target.video, view, win)
 
 
@@ -198,19 +209,16 @@ def _evaluate_instance_pair(
         anchor_span_s=anchor_span_s,
     )
     if err or f_win is None or s_win is None:
-        return None, {
-            "anchor_view": inst.source,
-            "interval_seconds": round_span(inst.active_s),
-            "reason": err,
-        }
+        return None, _rej(inst.source, inst.active_s, err)
     f_res = _match_in_window(front_match, front, "front", f_win, window_matcher)
     s_res = _match_in_window(side_match, side, "side", s_win, window_matcher)
-    if f_res is None or s_res is None:
-        return None, {
-            "anchor_view": inst.source,
-            "interval_seconds": round_span(inst.active_s),
-            "reason": f"双机位在 {eval_span[0]:.2f}–{eval_span[1]:.2f} 秒动作实例内未返回匹配",
-        }
+    if not (match_is_available(f_res) and match_is_available(s_res)):
+        reason = _unavail_reason(f_res, s_res)
+        return None, _rej(
+            inst.source,
+            inst.active_s,
+            reason or f"双机位在 {eval_span[0]:.2f}–{eval_span[1]:.2f} 秒动作实例内未返回有效匹配",
+        )
     req_act = inst.active_s if evidence.is_dynamic else None
     ok, v_span, v_err = _verify_pair_match(
         f_res, s_res, front, side, evidence, required_active_s=req_act
@@ -233,11 +241,7 @@ def _evaluate_instance_pair(
     )
     if best is not None:
         return (inst.source, best[1], best[2], best[3], best[4]), None
-    return None, {
-        "anchor_view": inst.source,
-        "interval_seconds": round_span(v_span),
-        "reason": v_err,
-    }
+    return None, _rej(inst.source, v_span, v_err)
 
 
 def _try_shared_overlap_pair(
@@ -265,7 +269,7 @@ def _try_shared_overlap_pair(
         return None
     f_sub = window_matcher(front.tpl, front.video, "front", cov.front_window)
     s_sub = window_matcher(side.tpl, side.video, "side", cov.side_window)
-    if f_sub is None or s_sub is None:
+    if not (match_is_available(f_sub) and match_is_available(s_sub)):
         return None
     f_sub_s, f_sub_e, f_sub_sc = match_bounds(f_sub)
     s_sub_s, s_sub_e, s_sub_sc = match_bounds(s_sub)
@@ -443,15 +447,7 @@ def _check_phase_agreement(
             side_bounds=side_bounds,
         )
         if not sim_cov.covered:
-            return (
-                False,
-                ind_disagreed,
-                {
-                    "anchor_view": "agreed",
-                    "interval_seconds": round_span((v_s, v_e)),
-                    "reason": sim_cov.reason,
-                },
-            )
+            return False, ind_disagreed, _rej("agreed", (v_s, v_e), sim_cov.reason)
     return True, ind_disagreed, None
 
 
@@ -523,7 +519,19 @@ def align_dual_action_match(
     side_raw: Any = None,
     target_stance: str | None = None,
 ) -> DualAlignmentResult:
-    """对双面模板单次整段/子窗匹配执行同次最佳成对对齐，核对动态动作阶段与双侧同时有效覆盖。"""
+    """对双摄整段及子窗模板单动作同次最佳成对对齐，核对动态动作阶段与双侧同时有效覆盖。"""
+    if not (match_is_available(front_match) and match_is_available(side_match)):
+        ctx = build_pair_context(
+            front_clock,
+            side_clock,
+            front_match if independent_front is None else independent_front,
+            side_match if independent_side is None else independent_side,
+            order_meta=order_meta,
+        )
+        cause = (
+            _unavail_reason(front_match, side_match) or "单侧或双侧模板匹配不可用，未合成双面分数"
+        )
+        return _unresolved_alignment(ctx, front_match, side_match, cause)
     f_span_f, s_span_f = match_bounds(front_match)[:2], match_bounds(side_match)[:2]
     f_sec = span_to_seconds(front_clock, *f_span_f)
     s_sec = span_to_seconds(side_clock, *s_span_f)

@@ -226,6 +226,32 @@ def resolve_layout_by_shape(shape: tuple[int, ...]) -> FeatureLayoutSpec | None:
     return None
 
 
+def resolve_layout_spec(
+    frame_shape: tuple[int, ...],
+    layout: FeatureLayoutSpec | str | None = None,
+) -> FeatureLayoutSpec:
+    """解析并校验单帧特征 shape 对应的已注册布局（显式指定冲突时抛 ``ValueError``）。"""
+    spec: FeatureLayoutSpec | None
+    if isinstance(layout, FeatureLayoutSpec):
+        spec = layout
+    elif isinstance(layout, str):
+        spec = get_layout(layout)
+    else:
+        spec = resolve_layout_by_shape(tuple(int(x) for x in frame_shape))
+
+    if spec is None:
+        raise ValueError(
+            f"无法为单帧 shape {tuple(int(x) for x in frame_shape)} 解析 feature layout；"
+            "请显式传入 layout 名或注册对应布局。"
+        )
+    if tuple(int(x) for x in frame_shape) != tuple(int(x) for x in spec.shape):
+        raise ValueError(
+            f"features 单帧 shape {tuple(int(x) for x in frame_shape)} 与 layout "
+            f"{spec.name!r} 的 shape {tuple(spec.shape)} 不一致"
+        )
+    return spec
+
+
 def is_valid_feature_shape(shape: tuple[int, ...], *, min_joints: int = MIN_LAYOUT_JOINTS) -> bool:
     """判断单帧 shape 是否为合法 ``(J, 2)`` 布局（``J >= min_joints``）。
 

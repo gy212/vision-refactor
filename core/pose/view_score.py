@@ -1,10 +1,18 @@
 # -*- coding: utf-8 -*-
 """单帧"正面程度"视角分数 ``pose_view_score``（正侧切分与模板视角判定用）。输入为 landmark 对象或 ``(33, 4)`` 数组行。"""
+
 from __future__ import annotations
 
 import numpy as np
 
-def pose_view_score(pose_landmarks) -> float | None:
+from core.pose.normalize import pose_anchors_valid
+
+
+def pose_view_score(
+    pose_landmarks,
+    *,
+    valid_conf_thr: float | None = None,
+) -> float | None:
     """
     Heuristic "frontness" score for a single frame.
 
@@ -14,8 +22,14 @@ def pose_view_score(pose_landmarks) -> float | None:
     This uses only a few stable BlazePose landmarks (shoulders/hips) and combines:
       - normalized shoulder width (relative to torso length)
       - left/right visibility balance (front tends to be more symmetric)
+
+    传入 ``valid_conf_thr`` 时先校验肩/髋锚点有效性，缺锚点帧按缺测返回 ``None``。
     """
     if pose_landmarks is None:
+        return None
+    if valid_conf_thr is not None and not pose_anchors_valid(
+        pose_landmarks, valid_conf_thr=float(valid_conf_thr)
+    ):
         return None
 
     lm = pose_landmarks
@@ -25,12 +39,14 @@ def pose_view_score(pose_landmarks) -> float | None:
     L_HIP, R_HIP = 23, 24
 
     if isinstance(lm, np.ndarray):
+
         def xy(i: int) -> np.ndarray:
             return np.array([lm[i, 0], lm[i, 1]], dtype=np.float32)
 
         def vis(i: int) -> float:
             return float(lm[i, 3])
     else:
+
         def xy(i: int) -> np.ndarray:
             return np.array([lm[i].x, lm[i].y], dtype=np.float32)
 
@@ -40,7 +56,12 @@ def pose_view_score(pose_landmarks) -> float | None:
     ls, rs = xy(L_SHOULDER), xy(R_SHOULDER)
     lh, rh = xy(L_HIP), xy(R_HIP)
 
-    if (not np.isfinite(ls).all()) or (not np.isfinite(rs).all()) or (not np.isfinite(lh).all()) or (not np.isfinite(rh).all()):
+    if (
+        (not np.isfinite(ls).all())
+        or (not np.isfinite(rs).all())
+        or (not np.isfinite(lh).all())
+        or (not np.isfinite(rh).all())
+    ):
         return None
 
     shoulder_w = float(np.linalg.norm(ls - rs))

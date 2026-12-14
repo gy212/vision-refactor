@@ -14,6 +14,7 @@ import pytest
 
 from core.foundation import atomic_io
 from core.foundation.atomic_io import (
+    JsonUtf8Chunks,
     atomic_commit_staged,
     atomic_replace_many,
     atomic_target,
@@ -67,9 +68,7 @@ def test_permission_error_is_retried_a_bounded_number_of_times(tmp_path, monkeyp
     assert dst.read_bytes() == b"new" and not src.exists()
 
 
-def test_persistent_lock_raises_and_leaves_target_and_no_temporary(
-    tmp_path, monkeypatch
-):
+def test_persistent_lock_raises_and_leaves_target_and_no_temporary(tmp_path, monkeypatch):
     target = tmp_path / "成绩.xlsx"
     target.write_bytes(b"old")
     attempts = []
@@ -178,9 +177,7 @@ def test_temporary_is_ascii_and_invisible_to_suffix_scans(tmp_path):
         assert list(tmp_path.glob("*.npz")) == []
 
 
-@pytest.mark.skipif(
-    sys.platform != "win32", reason="Windows 下打开中的文件不能被 os.replace 覆盖"
-)
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows 下打开中的文件不能被 os.replace 覆盖")
 def test_real_open_handle_released_during_retry(tmp_path, monkeypatch):
     target = tmp_path / "busy.json"
     target.write_text("old", encoding="utf-8")
@@ -199,9 +196,7 @@ def _write(path: Path, data: bytes) -> Path:
     return path
 
 
-def test_atomic_replace_many_retries_transient_permission_error_on_commit(
-    tmp_path, monkeypatch
-):
+def test_atomic_replace_many_retries_transient_permission_error_on_commit(tmp_path, monkeypatch):
     a, b = tmp_path / "a.bin", tmp_path / "b.bin"
     a.write_bytes(b"old-a")
     b.write_bytes(b"old-b")
@@ -290,3 +285,40 @@ def test_atomic_replace_many_and_commit_staged_validate_missing_dir_and_duplicat
                 pass
         with pytest.raises(ValueError):
             atomic_commit_staged([(src_file, t) for t in pair_targets])
+
+
+def test_atomic_write_json_chunks_matches_json_bytes_and_preserves_old_on_failure(
+    tmp_path, monkeypatch
+):
+    data = {"键": [1, 2], "nested": {"msg": "line1\nline2"}}
+    expected_text = json.dumps(data, ensure_ascii=False, indent=2)
+
+    for linesep, suffix in (("\n", "lf"), ("\r\n", "crlf")):
+        target = tmp_path / f"stream_{suffix}.json"
+        body = expected_text.replace("\n", linesep).encode("utf-8")
+        chunks = JsonUtf8Chunks(chunks=(body[:11], b"", body[11:]), linesep=linesep)
+        atomic_write_json(target, chunks, trailing_newline=True)
+        assert target.read_bytes() == body + linesep.encode("ascii")
+        assert json.loads(target.read_text(encoding="utf-8")) == data
+
+    # 写满失败时保留旧文件且不残留临时文件
+    protected = tmp_path / "protected.json"
+    atomic_write_json(protected, {"v": 1}, trailing_newline=True)
+    before = protected.read_bytes()
+
+    real_replace = atomic_io.replace_file
+
+    def fail_replace(src, dst, **kw):
+        if Path(dst) == protected:
+            raise OSError(28, "No space left on device")
+        return real_replace(src, dst, **kw)
+
+    monkeypatch.setattr(atomic_io, "replace_file", fail_replace)
+    with pytest.raises(OSError, match="No space left on device"):
+        atomic_write_json(
+            protected,
+            JsonUtf8Chunks(chunks=(b'{"v": 2}',), linesep="\n"),
+            trailing_newline=True,
+        )
+    assert protected.read_bytes() == before
+    assert _leftovers(tmp_path, {"stream_lf.json", "stream_crlf.json", "protected.json"}) == []

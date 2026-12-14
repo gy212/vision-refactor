@@ -3,21 +3,29 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import asdict, dataclass, field, replace
+import inspect
 import math
 from pathlib import Path
 from typing import Any, Literal
 
 import numpy as np
 
-from core.evaluation.action_catalog import ACTIONS, STANCES
+from core.evaluation.action_catalog import ACTIONS, STANCES, action_definition
+from core.evaluation.rule_checks import ACTION_BY_NAME
 from core.evaluation.rules.sanda_v5 import (
     FeedbackConfig,
     load_feedback_config,
     select_practice_checks,
 )
-from core.evaluation.templates import EXAM_POOL, TemplateError, TemplateStore, load_template
+from core.evaluation.templates import (
+    EXAM_POOL,
+    TemplateError,
+    TemplateStore,
+    base_action_name,
+    load_template,
+)
 from core.foundation.jsonable import to_jsonable
 from core.foundation.prefs import (
     EXAM_ACTIONS,
@@ -351,24 +359,6 @@ def _validate_mode_weights_and_deductions(cfg: ExamScoringConfig, errors: list[s
             errors.append(f"检查项 {check_id} 的扣分值必须在 0～100 分之间")
 
 
-def normalized_exam_weights(
-    scoring_mode: ExamScoringMode, similarity_weight: float, rule_weight: float
-) -> tuple[float, float]:
-    """按计分模式归一化相似度与规则权重，供计分与重算 SSOT 共用。"""
-    if scoring_mode not in VALID_EXAM_SCORING_MODES:
-        raise ValueError(f"不支持的计分模式：{scoring_mode!r}")
-    sim_w = validate_finite_number(similarity_weight, "similarity_weight", min_value=0.0)
-    rul_w = validate_finite_number(rule_weight, "rule_weight", min_value=0.0)
-    if scoring_mode == "rules_only":
-        return 0.0, 1.0
-    if scoring_mode == "template_only":
-        return 1.0, 0.0
-    total = sim_w + rul_w
-    if total <= 0.0:
-        raise ValueError("hybrid 模式下 similarity_weight 与 rule_weight 不能同时为 0")
-    return sim_w / total, rul_w / total
-
-
 def validate_exam_scoring_config(cfg: ExamScoringConfig) -> list[str]:
     """校验考试评分配置；返回错误描述列表，空列表表示合法。"""
     errors: list[str] = []
@@ -399,6 +389,57 @@ def validate_exam_scoring_config(cfg: ExamScoringConfig) -> list[str]:
     return errors
 
 
+def rule_action_for(name: str) -> str | None:
+    """模板名（可带 ``_正面``/``_侧面`` 后缀）对应的规则目录动作；目录外的动作为 None。"""
+    return ACTION_BY_NAME.get(base_action_name(name))
+
+
+def resolve_pool_actions(
+    templates: list[Path], action_overrides: Sequence[str | None] | None
+) -> tuple[list[str], list[str | None]]:
+    """把模板池映射为展示名列表与规则目录动作 ID 列表。"""
+    if action_overrides is None:
+        names = [Path(t).stem for t in templates]
+        return names, [rule_action_for(n) for n in names]
+    actions = list(action_overrides)
+    names = [
+        ACTIONS[act] if act is not None and act in ACTIONS else Path(t).stem
+        for t, act in zip(templates, actions)
+    ]
+    return names, actions
+
+
+def load_rule_cfg_for_exam(
+    *, strict: bool, loader: Callable[[], FeedbackConfig] = load_feedback_config
+) -> tuple[FeedbackConfig | None, str]:
+    """读取规则配置；``strict=True`` 时配置异常直接抛错，否则降级返回错误信息。"""
+    try:
+        return loader(), ""
+    except ValueError as exc:
+        if strict:
+            raise ValueError(str(exc)) from None
+        return None, str(exc)
+
+
+def collect_exam_template_items(
+    exam_config: ExamScoringConfig,
+) -> tuple[list[tuple[str, Any]], list[tuple[str, Any]]]:
+    """按 ``exam_config.actions`` 与 ``exam_config.templates`` 提取正/侧可用模板列表。"""
+    front_items: list[tuple[str, Any]] = []
+    side_items: list[tuple[str, Any]] = []
+    for act in exam_config.actions:
+        binding = exam_config.templates.get(act)
+        if binding is None:
+            continue
+        front_tpl = usable_template(binding.front_template)
+        side_tpl = usable_template(binding.side_template)
+        if front_tpl is not None:
+            front_items.append((act, front_tpl))
+        if side_tpl is not None:
+            side_items.append((act, side_tpl))
+    return front_items, side_items
+
+
 def exam_scoring_config_from_prefs(store: PreferenceStore | None = None) -> ExamScoringConfig:
     """从持久化偏好构造 ``ExamScoringConfig``（供工作流和 UI 共用）。"""
     target = PreferenceStore() if store is None else store
@@ -421,3 +462,99 @@ def exam_scoring_config_from_prefs(store: PreferenceStore | None = None) -> Exam
         disabled_checks=PRACTICE_DISABLED_CHECKS.read(raw),
         templates=bindings,
     )
+
+
+def unit_score_to_percent(score: float) -> int:
+    """将 ``[0.0, 1.0]`` 单位制综合分按统一取整规则换算为 ``[0, 100]`` 百分制整数分。"""
+    return max(0, min(100, int(round(float(score) * 100.0))))
+
+
+def normalized_exam_weights(
+    scoring_mode: ExamScoringMode, similarity_weight: float, rule_weight: float
+) -> tuple[float, float]:
+    """按计分模式校验并归一化 ``(similarity_weight, rule_weight)``。"""
+    if scoring_mode not in VALID_EXAM_SCORING_MODES:
+        raise ValueError(f"不支持的计分模式：{scoring_mode!r}")
+    sim_w = validate_finite_number(similarity_weight, "similarity_weight", min_value=0.0)
+    rul_w = validate_finite_number(rule_weight, "rule_weight", min_value=0.0)
+    if scoring_mode == "rules_only":
+        return 0.0, 1.0
+    if scoring_mode == "template_only":
+        return 1.0, 0.0
+    total = sim_w + rul_w
+    if total <= 0.0:
+        raise ValueError("hybrid 模式下 similarity_weight 与 rule_weight 不能同时为 0")
+    return sim_w / total, rul_w / total
+
+
+def per_rep_actions(actions: Sequence[str | None]) -> list[str]:
+    """筛选并保序去重属于 ``per_repetition`` 逐次评分策略的动作列表。"""
+    return list(
+        dict.fromkeys(
+            act
+            for act in actions
+            if act is not None and action_definition(act).scoring == "per_repetition"
+        )
+    )
+
+
+def rep_windows(
+    reps: list[tuple[float, float]], fps: float, *, margin_s: float = 0.5
+) -> list[tuple[int, int]]:
+    """各次时间 → 帧范围：前后最多放宽 ``margin_s``，在相邻两次之间的中点截断，避免重复匹配同一次动作。"""
+    windows = [
+        (max(0, int(round((start - margin_s) * fps))), int(round((end + margin_s) * fps)))
+        for start, end in reps
+    ]
+    for i in range(1, len(windows)):
+        boundary = int(round((reps[i - 1][1] + reps[i][0]) * fps / 2))
+        prev_start, prev_end = windows[i - 1]
+        start, end = windows[i]
+        windows[i - 1] = (prev_start, min(prev_end, boundary - 1))
+        windows[i] = (max(start, boundary), end)
+    return windows
+
+
+@dataclass(frozen=True)
+class ExamPoolResult:
+    """考试池与规则扣分/融合结果；保持既有兼容字段并携带结构化 ``exam_scoring``。"""
+
+    front_score: float | None
+    side_score: float | None
+    combined_score: float | None
+    combined_percent: int | None
+    front_matches: tuple = ()
+    side_matches: tuple = ()
+    front_segment: tuple[int, int] | None = None
+    side_segment: tuple[int, int] | None = None
+    action_scores: tuple[dict, ...] = ()
+    rule_checks: tuple[dict, ...] = ()
+    rule_error: str = ""
+    exam_scoring: dict[str, Any] | None = None
+
+
+def _accepts_kwarg(fn: Callable[..., Any], kwarg: str) -> bool:
+    try:
+        sig = inspect.signature(fn)
+    except (TypeError, ValueError):
+        return False
+    return any(
+        p.kind == inspect.Parameter.VAR_KEYWORD or p.name == kwarg for p in sig.parameters.values()
+    )
+
+
+def call_compare(
+    fn: Callable[..., Any],
+    *args: Any,
+    target_stance: str | None = None,
+    view: str | None = None,
+    builtin_fns: tuple[Callable[..., Any], ...] = (),
+    **kwargs: Any,
+) -> Any:
+    """仅当 ``target_stance`` 非空（考试 v2 路径）时透传 ``target_stance`` 与 ``view``。"""
+    if target_stance is not None:
+        if fn in builtin_fns or _accepts_kwarg(fn, "target_stance"):
+            kwargs["target_stance"] = target_stance
+        if view is not None and (fn in builtin_fns or _accepts_kwarg(fn, "view")):
+            kwargs["view"] = view
+    return fn(*args, **kwargs)

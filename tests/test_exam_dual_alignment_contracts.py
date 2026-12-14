@@ -687,10 +687,10 @@ def test_hybrid_partial_vs_all_missing_similarity_report_wording() -> None:
     m_pp = build_exam_report_model(partial_pass, student_id="H1", student_name="甲")
     assert "部分动作模板相似度不可用" in m_pp.headline.title
     assert "前手直拳" in m_pp.headline.subtitle
-    assert "其余动作的模板成绩" in m_pp.headline.subtitle
+    assert "后手直拳的模板成绩" in m_pp.headline.subtitle
     assert "当前综合分为规则暂定分" not in m_pp.headline.subtitle
-    assert "其余动作的模板成绩" in render_report_text(m_pp)
-    assert "其余动作的模板成绩" in render_exam_html(m_pp)
+    assert "后手直拳的模板成绩" in render_report_text(m_pp)
+    assert "后手直拳的模板成绩" in render_exam_html(m_pp)
 
     partial_viol = recalculate_exam_scores(
         [{**unavail_act, "checks": [viol_chk]}, avail_act],
@@ -699,7 +699,7 @@ def test_hybrid_partial_vs_all_missing_similarity_report_wording() -> None:
     )
     m_pv = build_exam_report_model(partial_viol, student_id="H2", student_name="乙")
     assert "前手直拳" in m_pv.headline.subtitle
-    assert "其余动作的模板成绩" in m_pv.headline.subtitle
+    assert "后手直拳的模板成绩" in m_pv.headline.subtitle
     assert "当前综合分为规则暂定分" not in m_pv.headline.subtitle
 
     all_missing = recalculate_exam_scores(

@@ -14,6 +14,7 @@ from core.evaluation.scoring.exam_clock import (
     ViewClock,
     build_equal_partition,
     match_bounds,
+    match_is_available,
     project_partition_to_clock,
     resolve_view_clock,
     unify_multi_action_partitions,
@@ -24,7 +25,11 @@ from core.evaluation.scoring.exam_dual_alignment import (
     align_dual_action_match,
 )
 from core.evaluation.scoring.exam_pool_alignment import align_dual_pool_details
-from core.evaluation.scoring.exam_targets import call_compare
+from core.evaluation.scoring.exam_targets import (
+    POSE_VARIANT,
+    call_compare,
+    whole_clip_detail,
+)
 from core.pose.raw_series import Pose33RawSeries, slice_pose_raw_series
 import numpy as np
 
@@ -206,7 +211,7 @@ def _rematch_view_for_windows(
         if win is None or win[1] <= win[0]:
             continue
         existing = init_map.get(idx)
-        if existing is not None:
+        if match_is_available(existing):
             s_f, e_f, _ = match_bounds(existing)
             if win[0] <= s_f and e_f <= win[1]:
                 continue
@@ -258,7 +263,10 @@ def _evaluate_partition_candidate(
     resolved_dual = 0
     for act in actions:
         fi, si = f_idx_by_act.get(act), s_idx_by_act.get(act)
-        if fi is not None and si is not None and fi in f_cand and si in s_cand:
+        f_ok = fi is not None and fi in f_cand and match_is_available(f_cand[fi])
+        s_ok = si is not None and si in s_cand and match_is_available(s_cand[si])
+        if f_ok and s_ok:
+            assert fi is not None and si is not None
             aligned = align_dual_action_match(
                 f_cand[fi],
                 s_cand[si],
@@ -286,9 +294,11 @@ def _evaluate_partition_candidate(
                 resolved_dual += 1
             if aligned.dual_score is not None:
                 scores.append(aligned.dual_score)
-        elif fi is not None and fi in f_cand:
+        elif f_ok:
+            assert fi is not None
             scores.append(match_bounds(f_cand[fi])[2])
-        elif si is not None and si in s_cand:
+        elif s_ok:
+            assert si is not None
             scores.append(match_bounds(s_cand[si])[2])
     mean_score = sum(scores) / len(scores) if scores else 0.0
     rank = (
@@ -397,13 +407,11 @@ def align_exam_view_details(
     front_score = ctx.front_score
     side_score = ctx.side_score
     if changed_f:
-        front_score = (
-            float(np.mean([d["score"] for d in ctx.front_details])) if ctx.front_details else None
-        )
+        f_vals = [float(d["score"]) for d in ctx.front_details if d.get("score") is not None]
+        front_score = float(np.mean(f_vals)) if f_vals else None
     if changed_s:
-        side_score = (
-            float(np.mean([d["score"] for d in ctx.side_details])) if ctx.side_details else None
-        )
+        s_vals = [float(d["score"]) for d in ctx.side_details if d.get("score") is not None]
+        side_score = float(np.mean(s_vals)) if s_vals else None
     return front_score, side_score, changed_f, changed_s
 
 
@@ -494,3 +502,22 @@ def prepare_multi_action_pools(
     ]
     _, win_f, win_s, front_wins, side_wins, alignments = max(evaluated, key=lambda item: item[0])
     return (win_f or None), (win_s or None), front_wins, side_wins, alignments
+
+
+def rebuild_rule_targets(
+    details: Sequence[dict],
+    video: Path,
+    view: str,
+    raw_series: Callable[..., Any],
+    target_fn: Callable[..., dict],
+) -> list[dict]:
+    """当双面同次对齐更新了起止区间时，按新区间重建规则检查目标。"""
+    actions = [d.get("action") for d in details]
+    if not any(actions):
+        return []
+    series = raw_series(video, pose_variant=POSE_VARIANT)
+    return [
+        target_fn(series, d if match_is_available(d) else whole_clip_detail(series, act), act, view)
+        for d, act in zip(details, actions)
+        if act
+    ]

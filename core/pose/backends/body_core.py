@@ -80,7 +80,8 @@ def _normalize_body_core_sequence(
 
     for t in range(int(arr.shape[0])):
         core_valid = True if mask is None else bool(np.all(mask[t, core_idx]))
-        f = normalize_pose_body_core_v1(arr[t]) if core_valid else None
+        row_mask = None if mask is None else mask[t]
+        f = normalize_pose_body_core_v1(arr[t], valid_mask=row_mask) if core_valid else None
         if f is None:
             f = feats[-1].copy() if feats else zero.copy()
         else:

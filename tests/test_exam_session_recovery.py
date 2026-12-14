@@ -663,3 +663,129 @@ def test_r2_p1_7_result_json_rejects_corrupt_empty_out_of_range_and_filters_blan
     assert by_seg["seg_full_ok"].combined_score == 1.0
     assert by_seg["seg_full_ok"].combined_percent == 100
     loaded.scorebook.close(flush=False)
+
+
+def test_backfill_strict_explicit_unavailable_vs_corrupt_result_json(tmp_path: Path) -> None:
+    """[P1-2] 仅合法纯模板/旧版显式空分可回填 completed；字符串标志、缺键、混合缺总分与动作有分均拒收。"""
+    run_dir = tmp_path / "exam_p12_strict"
+    act_unavail = {
+        "action": "front_straight",
+        "action_label": "前手直拳",
+        "final_score": None,
+        "similarity_score": None,
+        "similarity_unavailable": True,
+    }
+    valid_tpl = {
+        "combined_score": None,
+        "combined_percent": None,
+        "exam_scoring": {
+            "scoring_mode": "template_only",
+            "combined_score": None,
+            "combined_percent": None,
+            "similarity_score": None,
+            "rule_score": None,
+            "similarity_unavailable": True,
+            "similarity_unavailable_reason": "双视角均未检出有效姿态帧",
+            "actions": [act_unavail],
+        },
+    }
+    valid_legacy = {
+        "combined_score": None,
+        "combined_percent": None,
+        "action_scores": [
+            {
+                "name": "前手直拳",
+                "score": None,
+                "available": False,
+                "unavailable_reason": "有效姿态覆盖不足",
+            }
+        ],
+    }
+    reject_cases = {
+        "seg_str_flag": {
+            "exam_scoring": {"scoring_mode": "template_only", "similarity_unavailable": "false"}
+        },
+        "seg_missing_keys": {
+            "exam_scoring": {
+                "scoring_mode": "template_only",
+                "similarity_unavailable": True,
+                "similarity_unavailable_reason": "缺总分键",
+            }
+        },
+        "seg_hybrid_none": {
+            "exam_scoring": {
+                "scoring_mode": "hybrid",
+                "rule_score": 0.8,
+                "combined_score": None,
+                "combined_percent": None,
+                "similarity_unavailable": True,
+                "similarity_unavailable_reason": "缺姿态",
+                "actions": [act_unavail],
+            }
+        },
+        "seg_act_scored": {
+            "exam_scoring": {
+                "scoring_mode": "template_only",
+                "combined_score": None,
+                "combined_percent": None,
+                "similarity_unavailable": True,
+                "similarity_unavailable_reason": "动作有分但总分为空",
+                "actions": [{**act_unavail, "final_score": 0.85}],
+            }
+        },
+        "seg_legacy_str": {
+            "combined_score": None,
+            "combined_percent": None,
+            "action_scores": [
+                {
+                    "name": "前手直拳",
+                    "score": None,
+                    "available": "false",
+                    "unavailable_reason": "坏",
+                }
+            ],
+        },
+    }
+    all_cases = {"seg_valid_tpl": valid_tpl, "seg_valid_legacy": valid_legacy, **reject_cases}
+    rows = []
+    for idx, (seg_id, body) in enumerate(all_cases.items(), start=1):
+        d = run_dir / seg_id
+        d.mkdir(parents=True)
+        (d / "result.json").write_text(
+            json.dumps({"status": "completed", "result": body}, ensure_ascii=False),
+            encoding="utf-8",
+        )
+        rows.append(
+            {
+                "candidate": {"order": idx, "student_id": f"S{idx}", "name": f"生{idx}"},
+                "status": "processing",
+                "segment_id": seg_id,
+            }
+        )
+    (run_dir / EXAM_SESSION_FILENAME).write_text(
+        json.dumps(
+            {
+                "schemaVersion": 1,
+                "run_id": "p12_strict",
+                "phase": "running",
+                "roster": [r["candidate"] for r in rows],
+                "rows": rows,
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+    loaded = load_exam_session(run_dir)
+    by_seg = {r.segment_id: r for r in loaded.scorebook.rows}
+    for ok_id, expect_warn in (
+        ("seg_valid_tpl", "双视角均未检出有效姿态帧"),
+        ("seg_valid_legacy", "有效姿态覆盖不足"),
+    ):
+        row = by_seg[ok_id]
+        assert row.status == "completed" and row.combined_score is None
+        assert row.combined_percent is None and expect_warn in row.warnings
+    for bad_id in reject_cases:
+        row = by_seg[bad_id]
+        assert row.status == "processing" and row.exam_scoring is None
+        assert any(bad_id in w and "拒绝改写为 completed" in w for w in loaded.warnings)
+    loaded.scorebook.close(flush=False)

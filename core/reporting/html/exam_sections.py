@@ -7,6 +7,7 @@ from collections.abc import Callable
 import math
 from string import Template
 
+from core.evaluation.rules.instance_coverage import has_unmeasured_instances
 from core.reporting.html.icons import status_icon
 from core.reporting.html.measurement_tabs import (
     check_has_details,
@@ -15,6 +16,7 @@ from core.reporting.html.measurement_tabs import (
     render_incomplete_row,
     render_issue_details,
     render_revoked_row,
+    render_unmeasured_pass_row,
 )
 from core.reporting.html.sanitize import safe_clean
 from core.reporting.html.timeline import generate_phase_timeline_svg
@@ -69,7 +71,7 @@ def _opt_score(score: float | None, *, fallback: str) -> str:
 
 def render_exam_score_card(summary: ExamScoreSummary) -> str:
     """渲染考试顶部成绩摘要卡。"""
-    sim_fallback = "无法判定" if summary.similarity_unavailable else "免模板（不计）"
+    sim_fallback = "不可用（无法判定）" if summary.similarity_unavailable else "免模板（不计）"
     sim_str = _opt_score(summary.similarity_percent, fallback=sim_fallback)
     rule_str = _opt_score(summary.rule_percent, fallback="—")
     combined_str = (
@@ -234,9 +236,24 @@ def _unable_section(
     return fill_fn("incomplete_section", open="open", count=len(unable), rows="\n".join(rows))
 
 
-def _passed_section(passed: list[NormalizedCheck]) -> str:
+def _passed_section(
+    passed: list[NormalizedCheck],
+    *,
+    evidence_grid_fn: Callable[[NormalizedCheck], str],
+    next_tab_id: Callable[[], str],
+) -> str:
     rows = []
     for c in passed:
+        if has_unmeasured_instances(c.measurements):
+            rows.append(
+                render_unmeasured_pass_row(
+                    c,
+                    evidence_grid_fn=evidence_grid_fn,
+                    next_tab_id=next_tab_id,
+                    exam_mode=True,
+                )
+            )
+            continue
         badge = (
             f'<span class="issue-tag tag-adjudicated-pass">{safe_clean(c.review_display)}</span>'
             if c.review_display
@@ -303,7 +320,13 @@ def _render_exam_status_sections(
             )
         )
     if passed:
-        sections.append(_passed_section(passed))
+        sections.append(
+            _passed_section(
+                passed,
+                evidence_grid_fn=evidence_grid_fn,
+                next_tab_id=next_tab_id,
+            )
+        )
     if revoked:
         sections.append(_revoked_section(revoked, fill_fn=fill_fn))
     return sections
@@ -395,7 +418,7 @@ def render_exam_sections(
 
     blocks: list[str] = []
     for idx, sec in enumerate(model.action_sections, 1):
-        sim_fallback = "无法判定" if sec.similarity_unavailable else "免模板"
+        sim_fallback = "不可用（无法判定）" if sec.similarity_unavailable else "免模板"
         sim_str = _opt_score(sec.similarity_percent, fallback=sim_fallback)
         rule_str = _opt_score(sec.rule_percent, fallback="—")
         final_str = _opt_score(sec.final_percent, fallback="暂无法评定")

@@ -24,24 +24,27 @@ from core.workflows.exam.boundary import (
     relocate_exam_segment_dir,
     relocate_exam_video_path,
     resolve_exam_score_pair,
+    resolve_exam_scoring_pair,
     safe_seq,
     safe_seq_checked,
     sanitize_session_config,
-    validate_raw_exam_scoring_pair,
 )
 from core.workflows.exam.records import (
     EXAM_SESSION_FILENAME,
     ExamCandidate,
     ExamResultRow,
-    build_session_snapshot,
     candidate_from_dict,
+    derive_roster_from_rows,
     exam_config_from_dict,
     exam_config_to_dict,
+    is_scored_completed_row,
     row_from_dict,
     write_session_snapshot,
 )
-from core.workflows.exam.registry import reapply_saved_reviews
+from core.workflows.exam.review_recalc import reapply_saved_row_reviews
+from core.workflows.exam.scoring_integrity import sanitize_exam_scoring_containers
 from core.workflows.exam.scorebook import ExamScorebook
+from core.workflows.exam.snapshot_cache import build_session_snapshot
 from core.workflows.exam.xlsx_recovery import recover_rows_from_xlsx
 
 _logger = logging.getLogger(__name__)
@@ -155,21 +158,30 @@ def _apply_completed_result_json(
     tag = f"片段 {row.segment_id or row.row_id} result.json"
     raw_es = result.get("exam_scoring")
     if isinstance(raw_es, Mapping):
-        comb, pct, ok = validate_raw_exam_scoring_pair(raw_es, label=tag, warnings=warnings)
-        if not ok:
+        raw_comb, raw_pct, raw_ok = resolve_exam_scoring_pair(raw_es, label=tag, warnings=warnings)
+        if not raw_ok:
             return
-        scoring_dict = reapply_saved_reviews(
-            row, deepcopy(dict(raw_es)), tag=tag, warnings=warnings
+        raw_scoring_copy = deepcopy(dict(raw_es))
+        raw_scoring_copy["combined_score"], raw_scoring_copy["combined_percent"] = raw_comb, raw_pct
+        bf_warnings: list[str] = []
+        sanitize_exam_scoring_containers(raw_scoring_copy, label=tag, warnings=bf_warnings)
+        scoring_dict, reviews_applied = reapply_saved_row_reviews(
+            row, raw_scoring_copy, label=tag, warnings=bf_warnings
         )
-        if scoring_dict is None:
+        for msg in bf_warnings:
+            if warnings is not None and msg not in warnings:
+                warnings.append(msg)
+            if msg not in row.warnings:
+                row.warnings.append(msg)
+        if not reviews_applied and is_scored_completed_row(row):
             return
-        if row.reviews:
-            comb, pct, ok = validate_raw_exam_scoring_pair(
-                scoring_dict, label=tag, warnings=warnings
-            )
+        if scoring_dict is raw_scoring_copy:
+            comb, pct = raw_comb, raw_pct
+        else:
+            comb, pct, ok = resolve_exam_scoring_pair(scoring_dict, label=tag, warnings=warnings)
             if not ok:
                 return
-        scoring_dict["combined_score"], scoring_dict["combined_percent"] = comb, pct
+            scoring_dict["combined_score"], scoring_dict["combined_percent"] = comb, pct
         row.exam_scoring = scoring_dict
         row.scoring_mode = str(scoring_dict.get("scoring_mode") or "")
         row.similarity_score = parse_unit_score(scoring_dict.get("similarity_score"))
@@ -185,15 +197,21 @@ def _apply_completed_result_json(
         )
         row.warnings = collect_similarity_warnings(scoring_dict, row.warnings)
     else:
-        all_unavail, unavail_reasons = is_explicit_unavailable_actions(
-            result.get("action_scores"), result
-        )
+        if row.reviews and is_scored_completed_row(row):
+            msg = f"{tag} 缺少 exam_scoring 明细，无法应用已保存复核，已保留原成绩"
+            if warnings is not None and msg not in warnings:
+                warnings.append(msg)
+            if msg not in row.warnings:
+                row.warnings.append(msg)
+            return
+        all_unavail, unavail_reasons = is_explicit_unavailable_actions(result)
+        raw_comb, raw_pct = result.get("combined_score"), result.get("combined_percent")
         comb, pct, ok = resolve_exam_score_pair(
-            result.get("combined_score"),
-            result.get("combined_percent"),
+            raw_comb,
+            raw_pct,
             label=tag,
             allow_unavailable=all_unavail,
-            derive_percent=False,
+            derive_percent=(raw_pct is None),
             warnings=warnings,
         )
         if not ok:
@@ -395,11 +413,7 @@ def load_exam_session(run_dir_or_file: Path | str) -> LoadedExamSession:
         for row in rows:
             _backfill_row_from_result(row, run_dir, warnings)
     if not roster and rows:
-        seen_ids: set[str] = set()
-        for row in rows:
-            if row.candidate.student_id not in seen_ids:
-                seen_ids.add(row.candidate.student_id)
-                roster.append(row.candidate)
+        roster = derive_roster_from_rows(rows)
 
     degraded_snapshot = session_file.is_file() and (data is None or rows_degraded)
     has_dir = run_dir.is_dir()

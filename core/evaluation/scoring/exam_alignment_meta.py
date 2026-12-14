@@ -13,6 +13,7 @@ import numpy as np
 
 from core.evaluation.action_catalog import ACTIONS
 from core.evaluation.phase_alignment import TIME_BOUNDARY_TOLERANCE_SECONDS
+from core.evaluation.scoring.exam_config import unit_score_to_percent
 from core.evaluation.scoring.exam_clock import (
     MIN_DETECTED_RATIO,
     MS_QUANTIZATION_SECONDS,
@@ -354,7 +355,9 @@ def check_simultaneous_coverage(
 
 
 def detail_effective_score(detail: Mapping[str, Any]) -> float | None:
-    """读取明细有效分：存在未消解冲突时返回 None，部分覆盖逐次动作优先用 ``paired_dual_score``。"""
+    """读取明细有效分：存在未消解冲突或覆盖不足时返回 None，部分覆盖逐次动作优先用 ``paired_dual_score``。"""
+    if detail.get("available") is False:
+        return None
     align = detail.get("dual_alignment")
     if isinstance(align, Mapping):
         if align.get("same_instance") is False:
@@ -369,11 +372,11 @@ def detail_effective_score(detail: Mapping[str, Any]) -> float | None:
 def summarize_pool_combined(
     action_scores: Sequence[Mapping[str, Any]],
 ) -> tuple[float | None, int | None]:
-    """汇总双池有效动作均分与百分制分；全为未对齐冲突时返回 ``(None, None)``。"""
+    """汇总双池有效动作均分与百分制分；全为未对齐冲突或覆盖不足时返回 ``(None, None)``。"""
     all_scores = [s for d in action_scores if (s := detail_effective_score(d)) is not None]
     if all_scores:
         combined = float(sum(all_scores) / len(all_scores))
-        return combined, max(0, min(100, int(round(combined * 100.0))))
+        return combined, unit_score_to_percent(combined)
     if action_scores:
         return None, None
     return 0.0, 0
@@ -442,21 +445,27 @@ def apply_alignment_to_details(
     changed_s = False
     if result.same_instance:
         if not result.preserve_front:
+            prev_f = front_detail.get("score")
             changed_f = (
-                int(front_detail["start"]) != f_s
+                prev_f is None
+                or int(front_detail["start"]) != f_s
                 or int(front_detail["end"]) != f_e
-                or not math.isclose(float(front_detail["score"]), f_sc, rel_tol=0.0, abs_tol=1e-12)
+                or not math.isclose(float(prev_f), f_sc, rel_tol=0.0, abs_tol=1e-12)
             )
             front_detail["start"], front_detail["end"] = f_s, f_e
             front_detail["score"] = front_detail["dtw_score"] = f_sc
+            front_detail["available"] = True
         if not result.preserve_side:
+            prev_s = side_detail.get("score")
             changed_s = (
-                int(side_detail["start"]) != s_s
+                prev_s is None
+                or int(side_detail["start"]) != s_s
                 or int(side_detail["end"]) != s_e
-                or not math.isclose(float(side_detail["score"]), s_sc, rel_tol=0.0, abs_tol=1e-12)
+                or not math.isclose(float(prev_s), s_sc, rel_tol=0.0, abs_tol=1e-12)
             )
             side_detail["start"], side_detail["end"] = s_s, s_e
             side_detail["score"] = side_detail["dtw_score"] = s_sc
+            side_detail["available"] = True
     front_detail["dual_alignment"] = result.metadata
     side_detail["dual_alignment"] = result.metadata
     if result.conflict and result.conflict_reason:

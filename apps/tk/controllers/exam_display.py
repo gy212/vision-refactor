@@ -179,7 +179,7 @@ def format_score_table_row(row_like: Any) -> tuple[str, ...]:
 
     tpl_needs_review, missing_actions, review_note = summarize_template_review_status(exam_scoring)
     if sim_score is None and tpl_needs_review:
-        sim_text = "无法判定"
+        sim_text = "不可用"
     elif sim_score is not None and tpl_needs_review:
         suffix = "(部分暂计)" if missing_actions else "(暂定)"
         sim_text = f"{float(sim_score) * 100.0:.1f}%{suffix}"
@@ -215,8 +215,6 @@ def format_score_table_row(row_like: Any) -> tuple[str, ...]:
         combined_text = (
             f"{int(combined_percent)}分(暂定)" if tpl_needs_review else f"{int(combined_percent)}分"
         )
-    elif tpl_needs_review and status in {"completed", "superseded"}:
-        combined_text = "暂无法评定"
     else:
         combined_text = "—"
     note_text = _format_row_note(

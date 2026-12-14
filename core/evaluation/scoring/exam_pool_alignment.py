@@ -23,6 +23,7 @@ from core.evaluation.scoring.exam_clock import (
     clock_time_bounds,
     clock_tol,
     match_bounds,
+    match_is_available,
     resolve_view_clock,
     span_focus,
     span_to_seconds,
@@ -54,6 +55,11 @@ def _match_reps_on_partner(
     paired_scores: list[float] = []
     rejected: list[dict[str, Any]] = []
     for rep_item, rep_s in zip(reps, rep_spans_s):
+        if rep_item.get("score") is None:
+            rejected.append(
+                _rej(rep_view, rep_s, str(rep_item.get("unavailable_reason") or "该次有效姿态不足"))
+            )
+            continue
         cov = check_simultaneous_coverage(
             front_clock,
             side_clock,
@@ -68,7 +74,7 @@ def _match_reps_on_partner(
             continue
         if window_matcher and other_tpl and other_video:
             o_match = window_matcher(other_tpl, other_video, other_view, other_win)
-            if o_match is not None:
+            if match_is_available(o_match):
                 matched_other.append(o_match)
                 paired_scores.append(0.5 * (float(rep_item["score"]) + match_bounds(o_match)[2]))
                 continue
@@ -285,6 +291,11 @@ def _pair_both_repetitions(
     valid_scores: list[float] = []
     rejected: list[dict[str, Any]] = []
     for f_rep, f_sp in zip(f_reps, f_spans):
+        if f_rep.get("score") is None:
+            rejected.append(
+                _rej("front", f_sp, str(f_rep.get("unavailable_reason") or "正面该次有效姿态不足"))
+            )
+            continue
         si = _find_matching_rep_idx(f_sp, s_spans, used_s, tol)
         if si is None:
             rejected.append(
@@ -293,6 +304,11 @@ def _pair_both_repetitions(
             continue
         used_s.add(si)
         s_rep, s_sp = s_reps[si], s_spans[si]
+        if s_rep.get("score") is None:
+            rejected.append(
+                _rej("side", s_sp, str(s_rep.get("unavailable_reason") or "侧面该次有效姿态不足"))
+            )
+            continue
         v_s, v_e = span_focus(f_sp, s_sp, tol)
         cov = check_simultaneous_coverage(
             front_clock,
@@ -447,6 +463,9 @@ def align_dual_pool_details(
     changed_side: set[int] = set()
     for f_idx, s_idx, key in pairs:
         f_det, s_det = front_details[f_idx], side_details[s_idx]
+        if not (match_is_available(f_det) and match_is_available(s_det)):
+            if prealigned is None or key not in prealigned:
+                continue
         f_has_rep = bool(f_det.get("repetitions"))
         s_has_rep = bool(s_det.get("repetitions"))
         f_tpl = front_templates[f_idx] if f_idx < len(front_templates) else None

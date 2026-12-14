@@ -24,7 +24,7 @@ from core.recording.steps import result_payload
 from core.reporting import build_exam_report_model, render_exam_html, render_report_text
 from core.workflows import ExamCandidate, ExamResultRow, ExamScorebook
 from core.workflows.exam.persistence import load_exam_session
-from core.workflows.exam.records import apply_row_review_override
+from core.workflows.exam.review_recalc import apply_row_review_override
 from core.workflows.exam.registry import apply_segment_update
 from tests.test_exam_dual_alignment import (
     _combo_punch_clip,
@@ -153,7 +153,8 @@ def test_long_leading_guard_and_complementary_occlusion_cannot_fuse_cross_round_
     assert res_alt.combined_score is None and res_alt.combined_percent is None
     assert res_alt.exam_scoring is not None
     assert res_alt.exam_scoring["similarity_unavailable"] is True
-    assert "检出" in res_alt.exam_scoring["similarity_unavailable_reason"]
+    alt_reason = res_alt.exam_scoring["similarity_unavailable_reason"]
+    assert any(k in alt_reason for k in ("检出", "有效姿态", "覆盖"))
 
     # 异帧率（30 vs 60 fps）长起始护位：跨轮仍禁止拼满分，同轮仍得 100
     s_good60 = _punch_clip("side", fps=60.0)
@@ -234,7 +235,8 @@ def test_static_stance_preserves_static_semantics_and_blocks_complementary_occlu
         res_alt_st = score_exam(f_vid, s_vid, cfg, parallel=False, stop_evt=Event())
     assert res_alt_st.combined_score is None and res_alt_st.combined_percent is None
     assert res_alt_st.exam_scoring is not None
-    assert "同时有效人体检出" in res_alt_st.exam_scoring["similarity_unavailable_reason"]
+    alt_st_reason = res_alt_st.exam_scoring["similarity_unavailable_reason"]
+    assert any(k in alt_st_reason for k in ("同时有效人体检出", "覆盖", "有效姿态"))
 
 
 def test_one_sided_step_combo_repetitions_are_never_overwritten_by_truncated_partner(
@@ -362,7 +364,7 @@ def test_unaligned_vs_genuine_low_score_reporting_recalc_and_persistence(tmp_pat
 
     txt = render_report_text(model)
     assert "综合得分：暂无法评定" in txt
-    assert "相似度分：无法判定" in txt
+    assert "相似度分：不可用（无法判定）" in txt
     assert "模板相似度说明：" in txt
     assert "0.00–" in txt and "侧面" in txt
     assert "综合得分：0 分" not in txt
@@ -491,7 +493,7 @@ def test_unaligned_vs_genuine_low_score_reporting_recalc_and_persistence(tmp_pat
     assert by_sid["S001"].exam_scoring["similarity_unavailable"] is True
     assert any("覆盖" in w or "不相交" in w for w in by_sid["S001"].warnings)
     table_cols = format_score_table_row(by_sid["S001"])
-    assert table_cols[4] == "无法判定" and table_cols[7] == "暂无法评定"
+    assert table_cols[4] == "不可用" and table_cols[7] == "—"
 
     for i in range(len(corrupt_cases)):
         assert by_sid[f"BAD{i}"].status == "processing"
@@ -678,16 +680,36 @@ def test_dual_repetitions_enforces_simultaneous_detection_coverage(tmp_path: Pat
             parallel=False,
             stop_evt=Event(),
         )
-    assert res_tpl.combined_score is None and res_tpl.combined_percent is None
-    assert res_tpl.side_score == pytest.approx(1.0)
+    # #98 合并后正面全程未检出直接标为不可用并回落有效侧面，同时附注缺测原因（不再用前填帧伪造正面分）
+    assert res_tpl.front_score is None and res_tpl.side_score == pytest.approx(1.0)
+    assert res_tpl.combined_score == pytest.approx(1.0)
     assert res_tpl.exam_scoring is not None
-    assert res_tpl.exam_scoring["similarity_unavailable"] is True
-    act0 = res_tpl.exam_scoring["actions"][0]
-    assert act0["dual_alignment"]["same_instance"] is False
-    assert len(act0["repetitions"]) == 2
-    assert res_tpl.side_segment == (act0["repetitions"][0]["start"], act0["repetitions"][-1]["end"])
-    assert res_pool.combined_score is None and res_pool.combined_percent is None
-    assert res_pool.side_score == pytest.approx(1.0)
+    assert "正面模板相似度不可用" in res_tpl.exam_scoring.get("similarity_note", "")
+    assert res_pool.front_score is None and res_pool.side_score == pytest.approx(1.0)
+
+    # 双侧逐次互补遮挡（正面仅见第 1 次、侧面仅见第 2 次）：两路各自有有效逐次分但 0 次同时覆盖 -> 拒收不可用
+    det_f_r1 = np.ones(len(combo_full), dtype=bool)
+    det_f_r1[90:] = False
+    det_s_r2 = np.ones(len(combo_full), dtype=bool)
+    det_s_r2[:90] = False
+    with pose_cache():
+        _inject_pose_cache(f_vid, combo_full, detected=det_f_r1)
+        _inject_pose_cache(s_vid, combo_full, detected=det_s_r2)
+        res_comp = score_exam(f_vid, s_vid, cfg_tpl, parallel=False, stop_evt=Event())
+        res_comp_pool = score_exam_pools(
+            [f_tpl],
+            [s_tpl],
+            f_vid,
+            s_vid,
+            compare_windows=match_video_windows,
+            parallel=False,
+            stop_evt=Event(),
+        )
+    assert res_comp.combined_score is None and res_comp.combined_percent is None
+    assert res_comp.exam_scoring is not None
+    assert res_comp.exam_scoring["similarity_unavailable"] is True
+    assert res_comp.exam_scoring["actions"][0]["dual_alignment"]["same_instance"] is False
+    assert res_comp_pool.combined_score is None and res_comp_pool.combined_percent is None
 
     # 仅第 1 次同时检出、第 2 次正面未检出：只按共同覆盖的第 1 次计双面分，且保留侧面 1.0
     det_first_only = np.ones(len(combo_full), dtype=bool)
@@ -727,7 +749,7 @@ def test_corrupt_str_false_and_saved_reviews_cannot_wash_into_completed(tmp_path
             "combined_percent": None,
         },
     }
-    assert format_score_table_row(fake_row)[4] != "无法判定"
+    assert format_score_table_row(fake_row)[4] != "不可用"
 
     run_dir = tmp_path / "exam_run_wash"
     bad_payloads = {

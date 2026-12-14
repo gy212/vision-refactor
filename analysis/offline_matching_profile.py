@@ -1,11 +1,5 @@
 # -*- coding: utf-8 -*-
-"""Offline matching profile harness for S5 Issue #44.
-
-This module profiles the existing offline matching algorithms without changing
-their scoring semantics. It intentionally lives under ``analysis/`` and imports
-private helpers from the production modules so the profile can mirror the hot
-path while keeping timers out of core scoring code.
-"""
+"""Offline matching profile harness for S5 Issue #44 (staged vs production timing)."""
 
 from __future__ import annotations
 
@@ -35,37 +29,41 @@ from core.evaluation import (
     CALIBRATION_STATUS_UNVALIDATED,
     POSE33_BASELINE,
     active_window,
+    compare_dual_templates as compare_video_to_dual_templates,
     load_template,
     match_body_core_template,
     match_query,
+    match_query_with_mirror,
     multi_subsequence_matches,
     score_from_avg_cost,
-    select_representative_cycle,
+    select_representative_cycle_range,
     split_front_side,
 )
-from core.evaluation import compare_dual_templates as compare_video_to_dual_templates
 from core.foundation import find_active_range, load_npz, motion_energy, trimmed_mean
-from core.pose import BODY_CORE_V1, POSE33_V3
 from core.media import DecodeOptions, open_video
 from core.pose import (
     AXIS_ORIENTATION_KEY,
     AXIS_ORIENTATION_UPRIGHT,
+    BODY_CORE_V1,
     DEFAULT_VALID_CONF_THR,
+    POSE33_V3,
     as_landmark_objects,
+    create_engine,
     derive_valid_mask,
+    formal_engine,
     normalize_pose_body_core_v1,
     normalize_pose_xy,
     normalize_pose_xy_v1,
+    normalize_pose_xy_v1_with_mask,
     normalize_pose_xy_v3,
+    normalize_pose_xy_v3_with_mask,
+    normalize_pose_xy_with_mask,
     pose_view_score,
 )
-from core.pose import create_engine, formal_engine
 
 
 def _score(avg_cost: float | None, baseline: float) -> float:
-    if avg_cost is None:
-        return 0.0
-    return score_from_avg_cost(float(avg_cost), float(baseline))
+    return 0.0 if avg_cost is None else score_from_avg_cost(float(avg_cost), float(baseline))
 
 
 def _safe_ratio(num: float, den: float) -> float:
@@ -76,16 +74,48 @@ def _normalizer_for_dual_templates(
     front_template: Path, side_template: Path
 ) -> tuple[Callable[[Any], np.ndarray | None], str]:
     version_f = load_template(front_template).normalizer_version
-    version_s = load_template(side_template).normalizer_version
-    if version_f != version_s:
-        raise ValueError(
-            "Front/side templates use different normalizer versions; cannot stage-profile as one production path."
-        )
+    if version_f != load_template(side_template).normalizer_version:
+        raise ValueError("Front/side templates use different normalizer versions.")
     if version_f == "v3":
         return normalize_pose_xy_v3, "v3"
-    if version_f == "v2":
-        return normalize_pose_xy, "v2"
-    return normalize_pose_xy_v1, "v1"
+    return (normalize_pose_xy, "v2") if version_f == "v2" else (normalize_pose_xy_v1, "v1")
+
+
+def _accumulate_pose33(
+    poses: Any, *, stages: StageSet, normalizer: Callable[[Any], np.ndarray | None]
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    feats: list[np.ndarray] = []
+    masks: list[np.ndarray] = []
+    views: list[float] = []
+    last_view, zero = 0.0, np.zeros(tuple(int(x) for x in POSE33_V3.shape), dtype=np.float32)
+    norm_with_mask = {
+        normalize_pose_xy_v3: normalize_pose_xy_v3_with_mask,
+        normalize_pose_xy: normalize_pose_xy_with_mask,
+        normalize_pose_xy_v1: normalize_pose_xy_v1_with_mask,
+    }.get(normalizer)
+    for pose_landmarks in poses:
+        with stages.time("feature_normalization_pose33"):
+            if norm_with_mask is not None:
+                f, m = norm_with_mask(pose_landmarks)
+            else:
+                f = normalizer(pose_landmarks)
+                m = np.full((POSE33_V3.shape[0],), f is not None, dtype=bool)
+        if f is None:
+            f = feats[-1].copy() if feats else zero.copy()
+        feats.append(f)
+        masks.append(m)
+        with stages.time("view_score"):
+            v = pose_view_score(pose_landmarks, valid_conf_thr=DEFAULT_VALID_CONF_THR)
+        last_view = float(v) if v is not None else last_view
+        views.append(last_view)
+    if not feats:
+        z_f = np.zeros((0, *POSE33_V3.shape), dtype=np.float32)
+        return z_f, np.zeros((0,), dtype=np.float32), np.zeros((0, POSE33_V3.shape[0]), dtype=bool)
+    return (
+        np.stack(feats).astype(np.float32),
+        np.asarray(views, dtype=np.float32),
+        np.stack(masks).astype(bool),
+    )
 
 
 def _normalize_pose33_from_raw(
@@ -94,28 +124,12 @@ def _normalize_pose33_from_raw(
     fps: float,
     stages: StageSet,
     normalizer: Callable[[Any], np.ndarray | None],
-) -> tuple[np.ndarray, np.ndarray]:
-    feats: list[np.ndarray] = []
-    views: list[float] = []
-    last_view = 0.0
-    zero = np.zeros(tuple(int(x) for x in POSE33_V3.shape), dtype=np.float32)
-    for row in np.asarray(landmarks, dtype=np.float32):
-        rv = as_landmark_objects(row)
-        with stages.time("feature_normalization_pose33"):
-            f = normalizer(rv)
-        if f is None:
-            f = feats[-1].copy() if feats else zero.copy()
-        feats.append(f)
-        with stages.time("view_score"):
-            v = pose_view_score(rv)
-        if v is None:
-            v = last_view
-        else:
-            last_view = float(v)
-        views.append(float(v))
-    if not feats:
-        return np.zeros((0, *POSE33_V3.shape), dtype=np.float32), np.zeros((0,), dtype=np.float32)
-    return np.stack(feats).astype(np.float32), np.asarray(views, dtype=np.float32)
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    return _accumulate_pose33(
+        (as_landmark_objects(row) for row in np.asarray(landmarks, dtype=np.float32)),
+        stages=stages,
+        normalizer=normalizer,
+    )
 
 
 def _extract_pose33_from_video(
@@ -125,17 +139,13 @@ def _extract_pose33_from_video(
     limit_frames: int | None,
     stages: StageSet,
     normalizer: Callable[[Any], np.ndarray | None],
-) -> tuple[np.ndarray, np.ndarray, float]:
-    end = None if limit_frames is None else int(limit_frames) - 1
-    source = open_video(video_path, DecodeOptions(end=end))
-    feats: list[np.ndarray] = []
-    views: list[float] = []
-    last_view = 0.0
-    zero = np.zeros(tuple(int(x) for x in POSE33_V3.shape), dtype=np.float32)
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, float]:
+    source = open_video(
+        video_path, DecodeOptions(end=None if limit_frames is None else int(limit_frames) - 1)
+    )
     pipe = None
-    try:
-        fps = source.meta.fps
-        pipe = create_engine(formal_engine(pose_variant))
+
+    def _iter_poses():
         frames = iter(source)
         while True:
             with stages.time("video_io_read"):
@@ -144,25 +154,20 @@ def _extract_pose33_from_video(
                 break
             with stages.time("model_inference_mediapipe_pose"):
                 pose_landmarks, _hands = pipe.infer(frame.bgr, timestamp_ms=frame.t_ms)
-            with stages.time("feature_normalization_pose33"):
-                f = normalizer(pose_landmarks)
-            if f is None:
-                f = feats[-1].copy() if feats else zero.copy()
-            feats.append(f)
-            with stages.time("view_score"):
-                v = pose_view_score(pose_landmarks)
-            if v is None:
-                v = last_view
-            else:
-                last_view = float(v)
-            views.append(float(v))
+            yield pose_landmarks
+
+    try:
+        fps, pipe = source.meta.fps, create_engine(formal_engine(pose_variant))
+        feats, views, masks = _accumulate_pose33(
+            _iter_poses(), stages=stages, normalizer=normalizer
+        )
     finally:
         source.close()
         if pipe is not None:
             pipe.close()
-    if not feats:
+    if feats.shape[0] == 0:
         raise RuntimeError(f"视频未产出 pose33_v3 特征：{video_path}")
-    return np.stack(feats).astype(np.float32), np.asarray(views, dtype=np.float32), fps
+    return feats, views, masks, fps
 
 
 def _split_views(
@@ -175,12 +180,84 @@ def _split_views(
     return None, None
 
 
+def _combine_dual(front: float | None, side: float | None) -> float | None:
+    if front is not None and side is not None:
+        return float(np.clip(0.4 * front + 0.6 * side, 0.0, 1.0))
+    if front is not None:
+        return float(np.clip(front, 0.0, 1.0))
+    return None if side is None else float(np.clip(side, 0.0, 1.0))
+
+
+def _profile_single_view(
+    name: str,
+    tpl: Any,
+    seq: np.ndarray,
+    seq_mask: np.ndarray | None,
+    seg: tuple[int, int] | None,
+    *,
+    fps: float,
+    baseline: float,
+    stages: StageSet,
+) -> tuple[float | None, list[Any], dict[str, Any]]:
+    tpl_features = np.asarray(tpl.features, dtype=np.float32)
+    with stages.time(f"{name}_query_select"):
+        q_s, q_e = select_representative_cycle_range(
+            tpl_features, fps=float(tpl.raw_meta.get("fps") or fps), valid_mask=tpl.valid_mask
+        )
+        query = tpl_features[q_s:q_e]
+        q_mask = None if tpl.valid_mask is None else tpl.valid_mask[q_s:q_e]
+    with stages.time(f"{name}_active_range"):
+        seg_seq, seg_offset = active_window(seq, seg, valid_mask=seq_mask)
+        seg_mask = (
+            None if seq_mask is None else seq_mask[seg_offset : seg_offset + seg_seq.shape[0]]
+        )
+    exclusion = max(3, int(round(0.2 * float(query.shape[0]))))
+    max_matches = int(
+        min(30, max(1, round(float(seg_seq.shape[0]) / max(1.0, float(query.shape[0])))))
+    )
+    with stages.time(f"{name}_multi_subsequence_dtw"):
+        matches = multi_subsequence_matches(
+            query,
+            seg_seq,
+            baseline=float(baseline),
+            max_matches=max_matches,
+            exclusion=exclusion,
+            offset=seg_offset,
+            query_mask=q_mask,
+            seq_mask=seg_mask,
+        )
+    meta = {"query_frames": int(query.shape[0]), "segment_frames": int(seg_seq.shape[0])}
+    if not matches and seg_seq.size > 0 and seg_seq.shape[0] < max(8, int(query.shape[0]) // 2):
+        with stages.time(f"{name}_fallback_subsequence_dtw"):
+            m = match_query_with_mirror(query, seg_seq, query_mask=q_mask, seq_mask=seg_mask)
+        if not m.available:
+            return None, [], {**meta, "matches": 0, "fallback": True}
+        return (
+            _score(m.avg_cost, baseline),
+            [],
+            {
+                **meta,
+                "matches": 1,
+                "fallback": True,
+                "start_frame": int(seg_offset + m.start_frame),
+                "end_frame": int(seg_offset + m.end_frame),
+            },
+        )
+    scores = [m.score for m in matches]
+    return (
+        trimmed_mean(scores) if scores else None,
+        matches,
+        {**meta, "matches": int(len(matches)), "fallback": False},
+    )
+
+
 def _profile_multi_view(
     *,
     label: str,
     front_template: Path,
     side_template: Path,
     seq: np.ndarray,
+    seq_mask: np.ndarray | None,
     view_scores: np.ndarray,
     fps: float,
     stages: StageSet,
@@ -188,69 +265,16 @@ def _profile_multi_view(
     baseline: float = POSE33_BASELINE,
 ) -> dict[str, Any]:
     with stages.time("template_load_pose33"):
-        tpl_f = load_template(front_template)
-        tpl_s = load_template(side_template)
-        feat_f = np.asarray(tpl_f.features, dtype=np.float32)
-        feat_s = np.asarray(tpl_s.features, dtype=np.float32)
-        meta_f = dict(tpl_f.raw_meta)
-        meta_s = dict(tpl_s.raw_meta)
-
+        tpl_f, tpl_s = load_template(front_template), load_template(side_template)
     front_seg, side_seg = _split_views(seq, view_scores, fps, stages)
-
-    def score_view(
-        name: str, tpl_features: np.ndarray, tpl_meta: dict, seg: tuple[int, int] | None
-    ) -> tuple[float, list[Any], dict[str, Any]]:
-        with stages.time(f"{name}_query_select"):
-            tpl_fps = float(tpl_meta.get("fps") or fps)
-            query = select_representative_cycle(tpl_features, fps=tpl_fps)
-        with stages.time(f"{name}_active_range"):
-            seg_seq, seg_offset = active_window(seq, seg)
-
-        exclusion = max(3, int(round(0.2 * float(query.shape[0]))))
-        max_matches = int(
-            min(30, max(1, round(float(seg_seq.shape[0]) / max(1.0, float(query.shape[0])))))
-        )
-        with stages.time(f"{name}_multi_subsequence_dtw"):
-            matches = multi_subsequence_matches(
-                query,
-                seg_seq,
-                baseline=float(baseline),
-                max_matches=max_matches,
-                exclusion=exclusion,
-                offset=seg_offset,
-            )
-        if not matches and seg_seq.size > 0:
-            with stages.time(f"{name}_fallback_subsequence_dtw"):
-                m = match_query(query, seg_seq)
-            s, e, avg = m.start_frame, m.end_frame, m.avg_cost
-            score = _score(avg, baseline)
-            return (
-                score,
-                [],
-                {
-                    "query_frames": int(query.shape[0]),
-                    "segment_frames": int(seg_seq.shape[0]),
-                    "matches": 1,
-                    "fallback": True,
-                    "start_frame": int(seg_offset + s),
-                    "end_frame": int(seg_offset + e),
-                },
-            )
-        scores = [m.score for m in matches]
-        return (
-            trimmed_mean(scores),
-            matches,
-            {
-                "query_frames": int(query.shape[0]),
-                "segment_frames": int(seg_seq.shape[0]),
-                "matches": int(len(matches)),
-                "fallback": False,
-            },
-        )
-
-    front_score, front_matches, front_meta = score_view("front", feat_f, meta_f, front_seg)
-    side_score, side_matches, side_meta = score_view("side", feat_s, meta_s, side_seg)
-    combined = float(np.clip((0.4 * float(front_score)) + (0.6 * float(side_score)), 0.0, 1.0))
+    front_score, front_matches, f_meta = _profile_single_view(
+        "front", tpl_f, seq, seq_mask, front_seg, fps=fps, baseline=baseline, stages=stages
+    )
+    side_score, side_matches, s_meta = _profile_single_view(
+        "side", tpl_s, seq, seq_mask, side_seg, fps=fps, baseline=baseline, stages=stages
+    )
+    combined = _combine_dual(front_score, side_score)
+    pct = None if combined is None else int(np.clip(int(round(combined * 100.0)), 0, 100))
     return {
         "profile_id": label,
         "target": "compare_video_to_dual_templates",
@@ -258,18 +282,18 @@ def _profile_multi_view(
         "normalizer_version": str(normalizer_version),
         "frames": int(seq.shape[0]),
         "fps": float(fps),
-        "front_score": float(front_score),
-        "side_score": float(side_score),
-        "combined_score": float(combined),
-        "combined_percent": int(np.clip(int(round(combined * 100.0)), 0, 100)),
-        "front_segment": None if front_seg is None else [int(front_seg[0]), int(front_seg[1])],
-        "side_segment": None if side_seg is None else [int(side_seg[0]), int(side_seg[1])],
-        "front_query_frames": front_meta["query_frames"],
-        "side_query_frames": side_meta["query_frames"],
-        "front_segment_frames": front_meta["segment_frames"],
-        "side_segment_frames": side_meta["segment_frames"],
-        "front_matches": int(len(front_matches)) if front_matches else int(front_meta["matches"]),
-        "side_matches": int(len(side_matches)) if side_matches else int(side_meta["matches"]),
+        "front_score": front_score,
+        "side_score": side_score,
+        "combined_score": combined,
+        "combined_percent": pct,
+        "front_segment": _segment(front_seg),
+        "side_segment": _segment(side_seg),
+        "front_query_frames": f_meta["query_frames"],
+        "side_query_frames": s_meta["query_frames"],
+        "front_segment_frames": f_meta["segment_frames"],
+        "side_segment_frames": s_meta["segment_frames"],
+        "front_matches": int(len(front_matches)) if front_matches else int(f_meta["matches"]),
+        "side_matches": int(len(side_matches)) if side_matches else int(s_meta["matches"]),
         "stages": stages.records(),
     }
 
@@ -328,23 +352,17 @@ def _write_fixture_body_core_template(path: Path, raw: np.ndarray, *, fps: float
 
 
 def _profile_body_core_from_raw(
-    *,
-    label: str,
-    template_path: Path,
-    landmarks: np.ndarray,
-    stages: StageSet,
+    *, label: str, template_path: Path, landmarks: np.ndarray, stages: StageSet
 ) -> dict[str, Any]:
     with stages.time("template_load_body_core"):
         tpl = load_template(template_path)
         query = np.asarray(tpl.features, dtype=np.float32)
-        meta = dict(tpl.raw_meta)
     with stages.time("valid_mask_derivation"):
         valid_mask = derive_valid_mask(landmarks, DEFAULT_VALID_CONF_THR)
     seq, valid_frames = _body_core_from_raw(landmarks, valid_mask, stages)
-    baseline = float(meta.get("baseline", BODY_CORE_V1_CALIBRATED_BASELINE))
+    baseline = float(tpl.raw_meta.get("baseline", BODY_CORE_V1_CALIBRATED_BASELINE))
     with stages.time("subsequence_dtw_body_core"):
         m = match_query(query, seq)
-    start, end, avg = m.start_frame, m.end_frame, m.avg_cost
     return {
         "profile_id": label,
         "target": "match_body_core_template",
@@ -352,10 +370,10 @@ def _profile_body_core_from_raw(
         "frames": int(seq.shape[0]),
         "query_frames": int(query.shape[0]),
         "valid_frame_ratio": _safe_ratio(valid_frames, seq.shape[0]),
-        "start_frame": int(start),
-        "end_frame": int(end),
-        "avg_cost": float(avg),
-        "score": _score(avg, baseline),
+        "start_frame": int(m.start_frame),
+        "end_frame": int(m.end_frame),
+        "avg_cost": float(m.avg_cost),
+        "score": _score(m.avg_cost, baseline),
         "calibration_status": CALIBRATION_STATUS_UNVALIDATED,
         "score_authorized": False,
         "stages": stages.records(),
@@ -405,15 +423,13 @@ def _fixture_production_record(
         fps,
         stages,
         "production_compare_video_to_dual_templates",
-        lambda: (
-            compare_video_to_dual_templates(
-                fixture_dir / "front_template.npz",
-                fixture_dir / "side_template.npz",
-                "golden://student.mp4",
-                pose_variant="full",
-                enable_rules=False,
-                enable_error_analysis=False,
-            )
+        lambda: compare_video_to_dual_templates(
+            fixture_dir / "front_template.npz",
+            fixture_dir / "side_template.npz",
+            "golden://student.mp4",
+            pose_variant="full",
+            enable_rules=False,
+            enable_error_analysis=False,
         ),
     )
     return {
@@ -421,10 +437,10 @@ def _fixture_production_record(
         "target": "compare_video_to_dual_templates",
         "mode": "production_call",
         "frames": int(student_raw.shape[0]),
-        "combined_percent": int(res.combined_percent),
-        "combined_score": float(res.combined_score),
-        "front_score": float(res.front_score),
-        "side_score": float(res.side_score),
+        "combined_percent": None if res.combined_percent is None else int(res.combined_percent),
+        "combined_score": None if res.combined_score is None else float(res.combined_score),
+        "front_score": None if res.front_score is None else float(res.front_score),
+        "side_score": None if res.side_score is None else float(res.side_score),
         "front_segment": _segment(res.front_segment),
         "side_segment": _segment(res.side_segment),
         "front_matches": int(len(res.front_matches)),
@@ -460,22 +476,19 @@ def _fixture_body_core_production_record(
 
 def run_fixture_profile(out_dir: Path) -> dict[str, Any]:
     fixture_dir = _REPO_ROOT / "tests" / "fixtures" / "pose33_v3"
-    front_tpl = fixture_dir / "front_template.npz"
-    side_tpl = fixture_dir / "side_template.npz"
-    student_raw = _load_fixture_raw("student_raw.npz")
-    front_raw = _load_fixture_raw("front_src_raw.npz")
+    front_tpl, side_tpl = fixture_dir / "front_template.npz", fixture_dir / "side_template.npz"
+    student_raw, front_raw = (
+        _load_fixture_raw("student_raw.npz"),
+        _load_fixture_raw("front_src_raw.npz"),
+    )
     fps = 30.0
     records: list[dict[str, Any]] = [
         _fixture_production_record(fixture_dir, front_raw, student_raw, fps)
     ]
-
     pose_stages = StageSet()
     normalizer, normalizer_version = _normalizer_for_dual_templates(front_tpl, side_tpl)
-    seq, views = _normalize_pose33_from_raw(
-        student_raw,
-        fps=fps,
-        stages=pose_stages,
-        normalizer=normalizer,
+    seq, views, seq_mask = _normalize_pose33_from_raw(
+        student_raw, fps=fps, stages=pose_stages, normalizer=normalizer
     )
     records.append(
         _profile_multi_view(
@@ -483,13 +496,13 @@ def run_fixture_profile(out_dir: Path) -> dict[str, Any]:
             front_template=front_tpl,
             side_template=side_tpl,
             seq=seq,
+            seq_mask=seq_mask,
             view_scores=views,
             fps=fps,
             stages=pose_stages,
             normalizer_version=normalizer_version,
         )
     )
-
     body_tpl = _write_fixture_body_core_template(
         out_dir / "fixture_body_core_template.npz", front_raw, fps=fps
     )
@@ -502,10 +515,7 @@ def run_fixture_profile(out_dir: Path) -> dict[str, Any]:
         )
     )
     records.append(_fixture_body_core_production_record(body_tpl, student_raw, fps))
-    return {
-        "profile_kind": "fixture_smoke",
-        "records": records,
-    }
+    return {"profile_kind": "fixture_smoke", "records": records}
 
 
 def run_video_profile(
@@ -518,7 +528,7 @@ def run_video_profile(
 ) -> dict[str, Any]:
     normalizer, normalizer_version = _normalizer_for_dual_templates(front_template, side_template)
     stages = StageSet()
-    seq, views, fps = _extract_pose33_from_video(
+    seq, views, seq_mask, fps = _extract_pose33_from_video(
         video_path,
         pose_variant=pose_variant,
         limit_frames=limit_frames,
@@ -530,6 +540,7 @@ def run_video_profile(
         front_template=front_template,
         side_template=side_template,
         seq=seq,
+        seq_mask=seq_mask,
         view_scores=views,
         fps=fps,
         stages=stages,
@@ -537,31 +548,21 @@ def run_video_profile(
     )
     record["video"] = str(video_path)
     record["limit_frames"] = None if limit_frames is None else int(limit_frames)
-    return {
-        "profile_kind": "local_video",
-        "records": [record],
-    }
+    return {"profile_kind": "local_video", "records": [record]}
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(
-        description="S5 offline DTW / sequence extraction profiler (Issue #44)"
-    )
+    parser = argparse.ArgumentParser(description="S5 offline DTW profiler (Issue #44)")
     parser.add_argument(
-        "--fixture-smoke",
-        action="store_true",
-        help="Run deterministic fixture profile without models/videos",
+        "--fixture-smoke", action="store_true", help="Deterministic fixture profile"
     )
-    parser.add_argument("--front-template", default=None)
-    parser.add_argument("--side-template", default=None)
-    parser.add_argument("--video", default=None)
+    for flag in ("--front-template", "--side-template", "--video"):
+        parser.add_argument(flag, default=None)
     parser.add_argument("--pose-variant", default="full", choices=["lite", "full", "heavy"])
     parser.add_argument("--limit-frames", type=int, default=None)
     parser.add_argument("--out", default="outputs/offline_matching_profile_issue44")
     args = parser.parse_args(argv)
-
-    out_dir = (_REPO_ROOT / args.out).resolve()
-    runs: list[dict[str, Any]] = []
+    out_dir, runs = (_REPO_ROOT / args.out).resolve(), []
     if args.fixture_smoke or not (args.front_template and args.side_template and args.video):
         runs.append(run_fixture_profile(out_dir))
     if args.front_template and args.side_template and args.video:
@@ -574,22 +575,22 @@ def main(argv: list[str] | None = None) -> int:
                 limit_frames=args.limit_frames,
             )
         )
-
-    records: list[dict[str, Any]] = []
-    for run in runs:
-        records.extend(run["records"])
+    records = [rec for run in runs for rec in run["records"]]
     summary = summarize(records)
-    payload = {
-        "generated_at": time.strftime("%Y-%m-%d %H:%M:%S"),
-        "environment": _profile_env(),
-        "runs": [{"profile_kind": r["profile_kind"], "records": len(r["records"])} for r in runs],
-        "summary": summary,
-        "decision_table": decision_table(summary),
-        "records": records,
-    }
-    json_path, csv_path = write_profile(out_dir, payload)
-    print(f"[offline-profile] written: {json_path}")
-    print(f"[offline-profile] written: {csv_path}")
+    json_path, csv_path = write_profile(
+        out_dir,
+        {
+            "generated_at": time.strftime("%Y-%m-%d %H:%M:%S"),
+            "environment": _profile_env(),
+            "runs": [
+                {"profile_kind": r["profile_kind"], "records": len(r["records"])} for r in runs
+            ],
+            "summary": summary,
+            "decision_table": decision_table(summary),
+            "records": records,
+        },
+    )
+    print(f"[offline-profile] written: {json_path}\n[offline-profile] written: {csv_path}")
     return 0
 
 

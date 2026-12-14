@@ -121,14 +121,30 @@ def inspect_dynamic_match_evidence(
     )
     if f_feats is None or s_feats is None:
         return DynamicMatchEvidence(is_dynamic=False)
-    f_map = matched_segment_spans(
-        f_tpl.features, f_feats, front_span_frames[0], front_span_frames[1], f_seg_cores
+    f_seg_sec = dynamic_seg_map(
+        f_tpl.features,
+        f_feats,
+        {"start": front_span_frames[0], "end": front_span_frames[1]},
+        front_clock,
+        f_seg_cores,
+        f_seg_ch,
+        f_thrs,
+        stance=f_stance,
+        layout=f_tpl.layout,
+        view="front",
     )
-    s_map = matched_segment_spans(
-        s_tpl.features, s_feats, side_span_frames[0], side_span_frames[1], s_seg_cores
+    s_seg_sec = dynamic_seg_map(
+        s_tpl.features,
+        s_feats,
+        {"start": side_span_frames[0], "end": side_span_frames[1]},
+        side_clock,
+        s_seg_cores,
+        s_seg_ch,
+        s_thrs,
+        stance=s_stance,
+        layout=s_tpl.layout,
+        view="side",
     )
-    f_seg_sec = {k: span_to_seconds(front_clock, sp[0], sp[1]) for k, sp in f_map.items()}
-    s_seg_sec = {k: span_to_seconds(side_clock, sp[0], sp[1]) for k, sp in s_map.items()}
     max_tpl_dur_s = max(
         len(f_tpl.features) / max(f_tpl_fps, 1.0), len(s_tpl.features) / max(s_tpl_fps, 1.0)
     )
@@ -382,6 +398,12 @@ def verify_segment_spans(
         if not spans_agree(f_sec, s_sec, tol=tol):
             return False, [f_sec], _pair_mismatch("区间不一致", f_sec, s_sec)
         return True, [span_focus(f_sec, s_sec, tol)], ""
+    req_segs = set(evidence.front_seg_cores) & set(evidence.side_seg_cores)
+    if evidence.is_dynamic and len(req_segs) > 1:
+        covered_segs = set(f_dyn_map) | set(s_dyn_map)
+        if not req_segs.issubset(covered_segs):
+            fallback_sp = next(iter(focus_spans), required_active_s or f_sec)
+            return False, [fallback_sp], "双机位匹配未完整覆盖组合动作全部发力段"
     if required_active_s is not None and not any(
         spans_overlap(sp, required_active_s, tol=tol) for sp in focus_spans
     ):

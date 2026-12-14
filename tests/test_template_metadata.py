@@ -36,6 +36,7 @@ from core.evaluation import (  # noqa: E402
     EXAM_POOL_TEMPLATES,
     LEGACY_DEFAULT_FEATURE_LAYOUT,
     ONLINE,
+    TemplateError,
     compare_dual_templates as compare_video_to_dual_templates,
     load_template,
     match_video,
@@ -344,7 +345,8 @@ def _legacy_flipped_v3(raw: np.ndarray) -> np.ndarray:
 def test_load_template_canonicalizes_legacy_v3_flipped_frames(tmp_path, contract, extra_meta):
     """缺 axis_orientation 标记的旧版 v3 模板（含混合倒置、斜肩旋转与零补帧）读取后精确旋正至新坐标系。"""
     side_raw = _load_raw("side_src_raw.npz")[15:47]
-    expected_new, ok = normalize_pose_xy_v3_batch(side_raw)
+    # 历史旧模板不含 valid_mask 且不把低可见关节置零，故以纯 (x, y) 坐标对照旋正精度
+    expected_new, ok = normalize_pose_xy_v3_batch(side_raw[:, :, :2])
     assert ok.all()
     legacy_feats = _legacy_flipped_v3(side_raw)
     # 确认样本确实同时包含倒置帧（sh_y > hip_y）与正立帧（sh_y < hip_y）
@@ -372,7 +374,7 @@ def test_load_template_canonicalizes_legacy_v3_flipped_frames(tmp_path, contract
 def test_load_template_canonicalizes_legacy_body_core_v1(tmp_path):
     """缺 axis_orientation 标记的旧版 body_core_v1 模板（含斜肩旋转与倒置）读取时精确还原。"""
     front_raw = _load_raw("front_src_raw.npz")[:12]
-    expected = np.stack([normalize_pose_body_core_v1(row) for row in front_raw], axis=0)
+    expected = np.stack([normalize_pose_body_core_v1(row[:, :2]) for row in front_raw], axis=0)
     legacy_feats = _legacy_pre99_features(front_raw, source_indices=BODY_CORE_V1.source_indices)
     tpl_path = tmp_path / "legacy_bc.npz"
     meta = {
@@ -485,3 +487,140 @@ def test_legacy_upside_down_template_matches_new_student_video_and_cross_stance(
     assert m_side.score == pytest.approx(1.0, abs=1e-4)
     assert m_cross_front.score >= 0.999
     assert m_cross_side.score == pytest.approx(1.0, abs=1e-4)
+
+
+def test_invalid_shoulder_placeholder_does_not_perturb_dual_template_split_or_score():
+    """[P0-1] 单视频双模板中不可见肩髋占位坐标变化不得左右正侧切分、匹配区间与综合分。"""
+    st_a = _load_raw("student_raw.npz").copy()
+    st_b = st_a.copy()
+    st_a[:50, 11, 3] = 0.0
+    st_a[:50, 11, :2] = (0.38, 0.32)
+    st_b[:50, 11, 3] = 0.0
+    st_b[:50, 11, :2] = (0.90, 0.32)
+    H.clear_registry()
+    H.register_video("golden://p01_split_a.mp4", st_a, fps=FPS)
+    H.register_video("golden://p01_split_b.mp4", st_b, fps=FPS)
+    try:
+        with H.replay_context():
+            ra = compare_video_to_dual_templates(
+                FIX_DIR / "front_template.npz",
+                FIX_DIR / "side_template.npz",
+                "golden://p01_split_a.mp4",
+                pose_variant="full",
+            )
+            rb = compare_video_to_dual_templates(
+                FIX_DIR / "front_template.npz",
+                FIX_DIR / "side_template.npz",
+                "golden://p01_split_b.mp4",
+                pose_variant="full",
+            )
+    finally:
+        H.clear_registry()
+    assert ra.front_segment == rb.front_segment and ra.side_segment == rb.side_segment
+    assert ra.front_score == rb.front_score and ra.side_score == rb.side_score
+    assert ra.combined_percent == rb.combined_percent
+    assert [(m.start_frame, m.end_frame) for m in ra.front_matches] == [
+        (m.start_frame, m.end_frame) for m in rb.front_matches
+    ]
+    assert [(m.start_frame, m.end_frame) for m in ra.side_matches] == [
+        (m.start_frame, m.end_frame) for m in rb.side_matches
+    ]
+
+
+def test_legacy_v1_and_v2_templates_ignore_hidden_wrist_and_reject_hidden_anchor(tmp_path):
+    """[P0-2] 无布局元数据的 v1 模板与 v2 模板在学员侧统一校验锚点与逐关节有效性。"""
+    from core.evaluation import ActionTemplateBinding, ExamScoringConfig, score_exam
+    from core.pose import normalize_pose_xy, normalize_pose_xy_v1
+
+    base = _load_raw("front_src_raw.npz")[10].copy()
+    base[:, 3] = 0.95
+    seq16 = np.repeat(base[None, :, :], 16, axis=0)
+    t_v1 = tmp_path / "legacy_v1.npz"
+    t_v2 = tmp_path / "legacy_v2.npz"
+    np.savez_compressed(
+        t_v1,
+        features=np.stack([normalize_pose_xy_v1(r) for r in seq16], axis=0),
+        meta=np.array({"pose_variant": "heavy", "fps": FPS}, dtype=object),
+    )
+    np.savez_compressed(
+        t_v2,
+        features=np.stack([normalize_pose_xy(r) for r in seq16], axis=0),
+        meta=np.array(
+            {
+                "feature_layout": "pose_indices_11_32_xy_rot_scale_norm_v2",
+                "pose_variant": "heavy",
+                "fps": FPS,
+            },
+            dtype=object,
+        ),
+    )
+    s_hid = seq16.copy()
+    s_hid[:, 15, 3] = 0.0
+    s_hid[:, 15, :2] = (0.02, 0.86)
+    s_vis_moved = seq16.copy()
+    s_vis_moved[:, 15, :2] = (0.02, 0.86)
+    s_bad_sh = seq16.copy()
+    s_bad_sh[:, 11, 3] = 0.0
+    s_bad_sh[:, 11, :2] = (0.02, 0.86)
+
+    H.clear_registry()
+    for name, arr in (
+        ("ok", seq16),
+        ("hid", s_hid),
+        ("moved", s_vis_moved),
+        ("sh", s_bad_sh),
+    ):
+        H.register_video(f"golden://p02_{name}.mp4", arr, fps=FPS)
+    cfg_v1 = ExamScoringConfig(
+        scoring_mode="template_only",
+        actions=("front_straight",),
+        templates={
+            "front_straight": ActionTemplateBinding(action="front_straight", front_template=t_v1)
+        },
+    )
+    try:
+        with H.replay_context():
+            ex_ok = score_exam("golden://p02_ok.mp4", None, cfg_v1)
+            ex_hid = score_exam("golden://p02_hid.mp4", None, cfg_v1)
+            ex_moved = score_exam("golden://p02_moved.mp4", None, cfg_v1)
+            ex_sh = score_exam("golden://p02_sh.mp4", None, cfg_v1)
+            m_v2_ok = match_video([t_v2], "golden://p02_ok.mp4", pose_variant="heavy")[0]
+            m_v2_hid = match_video([t_v2], "golden://p02_hid.mp4", pose_variant="heavy")[0]
+            m_v2_moved = match_video([t_v2], "golden://p02_moved.mp4", pose_variant="heavy")[0]
+            m_v2_sh = match_video([t_v2], "golden://p02_sh.mp4", pose_variant="heavy")[0]
+    finally:
+        H.clear_registry()
+
+    assert ex_ok.combined_percent == 100 and ex_hid.combined_percent == 100
+    assert ex_moved.combined_percent is not None and ex_moved.combined_percent < 70
+    assert ex_sh.combined_percent is None
+    assert m_v2_ok.score == pytest.approx(1.0, abs=1e-5)
+    assert m_v2_hid.score == pytest.approx(1.0, abs=1e-5)
+    assert m_v2_moved.score is not None and m_v2_moved.score < 0.7
+    assert not m_v2_sh.available
+
+
+def test_load_template_rejects_non_bool_and_nan_valid_mask(tmp_path):
+    """[P1-3] 读取模板时拒绝非 bool / 含 NaN 的损坏 valid_mask，缺字段仍按历史模板读取。"""
+    feats = np.zeros((16, 22, 2), dtype=np.float32)
+    meta = np.array(
+        {
+            "feature_layout": EXPECTED_FEATURE_LAYOUT,
+            "normalizer_version": "v3",
+            "pose_variant": "heavy",
+            AXIS_ORIENTATION_KEY: AXIS_ORIENTATION_UPRIGHT,
+        },
+        dtype=object,
+    )
+    nan_tpl = tmp_path / "nan_mask.npz"
+    np.savez_compressed(
+        nan_tpl, features=feats, valid_mask=np.full((16, 22), np.nan, dtype=np.float32), meta=meta
+    )
+    with pytest.raises(ValueError, match="bool"):
+        load_template(nan_tpl, COMPARE)
+    with pytest.raises(TemplateError, match="bool"):
+        load_template(nan_tpl, EXAM_POOL_TEMPLATES)
+
+    legacy_tpl = tmp_path / "no_mask.npz"
+    np.savez_compressed(legacy_tpl, features=feats, meta=meta)
+    assert load_template(legacy_tpl, COMPARE).valid_mask is None

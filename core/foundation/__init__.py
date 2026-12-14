@@ -2,6 +2,7 @@
 
 from core.foundation import diag, prefs
 from core.foundation.atomic_io import (
+    JsonUtf8Chunks,
     atomic_commit_staged,
     atomic_replace_many,
     atomic_target,
@@ -69,7 +70,9 @@ from core.foundation.prefs import (
 from core.foundation.signal import (
     contiguous_runs,
     find_active_range,
+    frame_pair_motion_energy,
     longest_segment,
+    masked_motion_energy,
     motion_energy,
     smooth_1d,
     trimmed_mean,
@@ -110,6 +113,7 @@ __all__ = [
     "EXAM_STANCE",
     "Epoch",
     "FRONT_TEMPLATES",
+    "JsonUtf8Chunks",
     "PRACTICE_DISABLED_CHECKS",
     "PrefKey",
     "PreferenceStore",
@@ -130,6 +134,7 @@ __all__ = [
     "diag",
     "distance",
     "find_active_range",
+    "frame_pair_motion_energy",
     "from_stopped",
     "landmark_xy",
     "load_camera_selection",
@@ -138,6 +143,7 @@ __all__ = [
     "load_record_dir",
     "load_template_pools",
     "longest_segment",
+    "masked_motion_energy",
     "models_dir",
     "ms_summary",
     "motion_energy",

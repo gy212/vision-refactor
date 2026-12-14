@@ -23,9 +23,10 @@ from pathlib import Path
 
 import numpy as np
 
-from core.evaluation.matching.dtw import subsequence_dtw
-from core.evaluation.scoring.cost import POSE33_BASELINE, avg_cost_of, score_from_avg_cost
+from core.evaluation.matching.engine import match_query
+from core.evaluation.scoring.cost import POSE33_BASELINE, score_from_avg_cost
 from core.evaluation.templates import ONLINE, TemplateError, TemplateStore
+from core.foundation.signal import frame_pair_motion_energy
 from core.foundation.tasks import CancelToken, TaskGroup
 
 _logger = logging.getLogger(__name__)
@@ -50,6 +51,7 @@ class MatcherConfig:
 class ActionTemplate:
     name: str
     features: np.ndarray  # (M, 22, 2) pose33_v3
+    valid_mask: np.ndarray | None = None
 
 
 @dataclass(frozen=True)
@@ -67,7 +69,7 @@ def load_template_library(template_dir: str | Path) -> list[ActionTemplate]:
     """``template_dir`` 下所有 ``*.npz`` 模板，文件 stem 作动作名；布局或形状不符直接抛 ``ValueError``。"""
     try:
         return [
-            ActionTemplate(name=t.name, features=t.features)
+            ActionTemplate(name=t.name, features=t.features, valid_mask=t.valid_mask)
             for t in TemplateStore(ONLINE).library(template_dir)
         ]
     except TemplateError as exc:
@@ -75,14 +77,25 @@ def load_template_library(template_dir: str | Path) -> list[ActionTemplate]:
 
 
 def match_window(
-    window: np.ndarray, templates: list[ActionTemplate], cfg: MatcherConfig
+    window: np.ndarray,
+    templates: list[ActionTemplate],
+    cfg: MatcherConfig,
+    *,
+    window_mask: np.ndarray | None = None,
 ) -> MatchResult:
-    """窗口序列 ``(W,22,2)`` 对每个模板做子序列 DTW，取分数最高者；低于拒识阈为无匹配。帧号由调用方填。"""
+    """窗口序列 ``(W,22,2)`` 对每个模板做子序列 DTW，取分数最高者；低于拒识阈或有效覆盖不足为无匹配。"""
     best_name: str | None = None
     best_score = 0.0
     for tpl in templates:
-        cost, _s, _e = subsequence_dtw(tpl.features, window)
-        score = score_from_avg_cost(avg_cost_of(cost, tpl.features.shape[0]), POSE33_BASELINE)
+        m = match_query(
+            tpl.features,
+            window,
+            query_mask=tpl.valid_mask,
+            seq_mask=window_mask,
+        )
+        if not m.available:
+            continue
+        score = score_from_avg_cost(m.avg_cost, POSE33_BASELINE)
         if score > best_score:
             best_score, best_name = score, tpl.name
     if best_name is None or best_score < cfg.reject_score_thr:
@@ -103,7 +116,9 @@ class OnlineActionMatcher:
         self._templates = templates
         self._on_result = on_result
         self._cfg = cfg or MatcherConfig()
-        self._buf: deque[tuple[np.ndarray, float, int]] = deque(maxlen=self._cfg.buffer_frames)
+        self._buf: deque[tuple[np.ndarray, np.ndarray | None, float, int]] = deque(
+            maxlen=self._cfg.buffer_frames
+        )
         self._baseline: float | None = None
         self._armed = False
         self._arm_start_idx: int | None = None
@@ -115,19 +130,26 @@ class OnlineActionMatcher:
             "dtw", self._run_worker, owner="online_matcher", close_budget_s=1.0
         )
 
-    def push(self, feature: np.ndarray, timestamp_ms: float, frame_index: int) -> None:
-        """喂入一帧归一化特征 ``(22,2)``；缺失帧由调用方过滤，不入缓冲。"""
+    def push(
+        self,
+        feature: np.ndarray,
+        timestamp_ms: float,
+        frame_index: int,
+        *,
+        valid_mask: np.ndarray | None = None,
+    ) -> None:
+        """喂入一帧归一化特征 ``(22,2)``（可选逐关节有效掩码 ``(22,)``）；缺失帧由调用方过滤，不入缓冲。"""
         if self._worker.token.cancelled or not self._templates:
             return
         cfg = self._cfg
         prev = self._buf[-1][0] if self._buf else None
-        self._buf.append((feature, float(timestamp_ms), int(frame_index)))
+        prev_mask = self._buf[-1][1] if self._buf else None
+        self._buf.append((feature, valid_mask, float(timestamp_ms), int(frame_index)))
 
-        # 运动能量：与上一帧的 RMS 位移（与 foundation.signal.motion_energy 同款公式）。
+        # 运动能量：仅统计相邻帧共同可见关节的 RMS 位移，防止单点遮挡/恢复触发误识别。
         if prev is None:
             return
-        diff = feature.reshape(-1) - prev.reshape(-1)
-        energy = float(np.sqrt(np.mean(diff * diff)))
+        energy = frame_pair_motion_energy(prev, feature, prev_mask, valid_mask)
 
         if self._baseline is None:
             self._baseline = energy
@@ -140,8 +162,8 @@ class OnlineActionMatcher:
             if energy >= base + cfg.arm_thr:
                 self._armed = True
                 start_pos = max(0, len(self._buf) - 1 - cfg.pre_roll)
-                self._arm_start_idx = self._buf[start_pos][2]
-                self._arm_start_ts = self._buf[start_pos][1]
+                self._arm_start_idx = self._buf[start_pos][3]
+                self._arm_start_ts = self._buf[start_pos][2]
                 self._low_since_ms = None
             return
 
@@ -173,11 +195,17 @@ class OnlineActionMatcher:
             return
         if end_ts - start_ts < cfg.min_window_ms:
             return  # 窗口过短（误触发），丢弃
-        window = np.stack([f for (f, _ts, idx) in self._buf if idx >= start_idx], axis=0)
-        end_idx = self._buf[-1][2]
-        if window.shape[0] < 2:
+        items = [item for item in self._buf if item[3] >= start_idx]
+        if len(items) < 2:
             return
-        self._jobs.put((window, int(start_idx), int(end_idx)))
+        window = np.stack([item[0] for item in items], axis=0)
+        window_mask = (
+            np.stack([item[1] for item in items], axis=0)
+            if all(item[1] is not None for item in items)
+            else None
+        )
+        end_idx = self._buf[-1][3]
+        self._jobs.put((window, window_mask, int(start_idx), int(end_idx)))
 
     def _run_worker(self, token: CancelToken) -> None:
         while not token.cancelled:
@@ -187,9 +215,9 @@ class OnlineActionMatcher:
                 continue
             if job is None:
                 break
-            window, start_idx, end_idx = job
+            window, window_mask, start_idx, end_idx = job
             try:
-                res = match_window(window, self._templates, self._cfg)
+                res = match_window(window, self._templates, self._cfg, window_mask=window_mask)
                 self._on_result(
                     MatchResult(
                         action=res.action, score=res.score, start_frame=start_idx, end_frame=end_idx

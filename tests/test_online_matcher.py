@@ -3,6 +3,7 @@
 
 不依赖摄像头/MediaPipe：直接用 numpy 造归一化特征 (22,2)。
 """
+
 from __future__ import annotations
 
 import threading
@@ -60,7 +61,9 @@ def _build_matcher(on_result, cfg=None):
     return OnlineActionMatcher([tpl_a, tpl_b], on_result, cfg=cfg or _TEST_CFG)
 
 
-def _feed(matcher, frames, *, fps: float = 60.0, start_frame: int = 0, drop_every: int | None = None):
+def _feed(
+    matcher, frames, *, fps: float = 60.0, start_frame: int = 0, drop_every: int | None = None
+):
     """以固定帧间隔喂入 frames；drop_every 模拟丢帧（跳过该帧但时间戳照常推进）。"""
     dt_ms = 1000.0 / fps
     idx = start_frame
@@ -156,3 +159,61 @@ def test_time_window_hysteresis_survives_frame_drops():
         assert results[0].action == "punch_hook"
     finally:
         matcher.close()
+
+
+def test_static_single_wrist_occlusion_and_restore_does_not_trigger_online_match():
+    """[P1-4] 静止姿态单腕遮挡及恢复可见不得制造虚假位移触发识别；真实运动仍正常识别。"""
+    from pathlib import Path
+    from core.pose import normalize_pose_xy_v3_batch_with_mask
+
+    raw = np.asarray(
+        np.load(Path(__file__).resolve().parent / "fixtures" / "pose33_v3" / "front_src_raw.npz")[
+            "landmarks"
+        ],
+        dtype=np.float32,
+    )
+    frame0 = raw[10].copy()
+    frame0[:, 3] = 0.95
+    static_raw = np.repeat(frame0[None, :, :], 30, axis=0)
+    static_raw[8:20, 15, 3] = 0.0  # 第 8 帧起左腕遮挡，第 20 帧恢复可见
+    feats, _ok, masks = normalize_pose_xy_v3_batch_with_mask(static_raw)
+
+    tpl_feats, _tok, tpl_masks = normalize_pose_xy_v3_batch_with_mask(
+        np.repeat(frame0[None, :, :], 16, axis=0)
+    )
+    hits = []
+    matcher = OnlineActionMatcher(
+        [ActionTemplate(name="直拳", features=tpl_feats, valid_mask=tpl_masks)], hits.append
+    )
+    try:
+        for i in range(30):
+            matcher.push(feats[i], timestamp_ms=i * 33.0, frame_index=i, valid_mask=masks[i])
+        time.sleep(0.2)
+        assert hits == [], f"静止遮挡/恢复不应触发误识别，实际：{hits}"
+    finally:
+        matcher.close()
+
+    # 对照：真实运动叠加左腕遮挡仍可正常触发并识别
+    real_hits = []
+    matcher2 = _build_matcher(real_hits.append)
+    try:
+        rs = np.random.RandomState(9)
+        idle_pre = [_idle_frame(rs.randn(22, 2).astype(np.float32)) for _ in range(30)]
+        action = list(_action_traj(amp_axis=1, n=18))
+        idle_post = [_idle_frame(rs.randn(22, 2).astype(np.float32)) for _ in range(30)]
+        m_occ = np.ones((22,), dtype=bool)
+        m_occ[4] = False
+        idx = 0
+        for f in idle_pre:
+            matcher2.push(f, idx * 33.0, idx, valid_mask=m_occ)
+            idx += 1
+        for f in action:
+            matcher2.push(f, idx * 33.0, idx, valid_mask=m_occ)
+            idx += 1
+        for f in idle_post:
+            matcher2.push(f, idx * 33.0, idx, valid_mask=m_occ)
+            idx += 1
+        _wait_results(real_hits, 1)
+        assert len(real_hits) == 1 and real_hits[0].action == "punch_straight"
+    finally:
+        matcher2.close()

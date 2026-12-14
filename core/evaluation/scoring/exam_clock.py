@@ -210,11 +210,24 @@ def match_frame_span(match: Any) -> tuple[int, int]:
     return (start_f, end_f) if start_f <= end_f else (end_f, start_f)
 
 
+def match_is_available(match: Any) -> bool:
+    """判断比对结果或明细字典具备可用有效观测与非空分数（兼容 #98 掩码覆盖不足返回）。"""
+    if match is None:
+        return False
+    if isinstance(match, Mapping):
+        if match.get("available") is False:
+            return False
+        return ("score" not in match) or (match["score"] is not None)
+    if not getattr(match, "available", True):
+        return False
+    return (not hasattr(match, "score")) or (match.score is not None)
+
+
 def match_bounds(match: Any) -> tuple[int, int, float]:
     """统一读取比对结果或明细字典的有序帧区间与分数 ``(start, end, score)``。"""
     start_f, end_f = match_frame_span(match)
-    score = float(match["score"]) if isinstance(match, Mapping) else float(match.score)
-    return start_f, end_f, score
+    raw = match.get("score") if isinstance(match, Mapping) else getattr(match, "score", None)
+    return start_f, end_f, (0.0 if raw is None else float(raw))
 
 
 def frame_to_seconds(clock: ViewClock, frame: int) -> float:
@@ -454,10 +467,10 @@ def build_view_partition(
     timed: list[tuple[float, float, int, str]] = []
     tol = clock_tol(primary_clock, partner_clock)
     for idx, act in enumerate(actions):
-        if act in primary:
+        if act in primary and match_is_available(primary[act]):
             s_f, e_f = match_frame_span(primary[act])
             s_s, e_s = span_to_seconds(primary_clock, s_f, e_f)
-        elif act in partner:
+        elif act in partner and match_is_available(partner[act]):
             s_f, e_f = match_frame_span(partner[act])
             s_s, e_s = span_to_seconds(partner_clock, s_f, e_f)
         else:
@@ -527,6 +540,8 @@ def unify_multi_action_partitions(
         for act in actions
         if act in front_matches
         and act in side_matches
+        and match_is_available(front_matches[act])
+        and match_is_available(side_matches[act])
         and not spans_agree(
             span_to_seconds(front_clock, *match_frame_span(front_matches[act])),
             span_to_seconds(side_clock, *match_frame_span(side_matches[act])),

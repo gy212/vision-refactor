@@ -231,16 +231,18 @@ def _normalize_check(cid: str, c: dict, audit_logs: list[dict]) -> NormalizedChe
     fusion = c.get("fusion")
     if not isinstance(fusion, dict):
         fusion = None
+    segment = str(c.get("segment") or "stance")
+    phase = str(c.get("phase") or "motion")
     check = NormalizedCheck(
         id=cid,
         code=str(c.get("code") or ""),
         name=_text_or(c.get("name"), "未命名检查项").removesuffix("（试用）"),
         body_part=_text_or(c.get("bodyPart"), "未指定部位"),
-        segment=str(c.get("segment") or "stance"),
+        segment=segment,
         segment_label=str(
             c.get("segmentLabel") or ACTIONS.get(c.get("segment", ""), c.get("segment", ""))
         ),
-        phase=str(c.get("phase") or "motion"),
+        phase=phase,
         phase_label=str(c.get("phaseLabel") or PHASES.get(c.get("phase", ""), c.get("phase", ""))),
         standard=str(c.get("standard") or ""),
         source=str(c.get("source") or ""),

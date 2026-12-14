@@ -22,8 +22,14 @@ from core.evaluation.scoring.exam_config import (
     ExamScoringConfig,
     check_pair,
     check_template,
+    collect_exam_template_items,
     exam_rule_snapshot_payload,
+    load_rule_cfg_for_exam,
+    per_rep_actions,
+    rep_windows,
     resolve_exam_rule_config,
+    resolve_pool_actions,
+    rule_action_for,
     usable_pools,
     usable_template,
     validate_exam_scoring_config,
@@ -39,17 +45,11 @@ from core.evaluation.scoring.exam_targets import (
     build_action_score_rows,
     build_pool_details,
     call_compare,
-    collect_exam_template_items,
     evaluate_exam_actions,
-    load_rule_cfg_for_exam,
-    per_rep_actions,
-    rebuild_rule_targets,
-    rep_windows,
-    resolve_pool_actions,
-    rule_action_for,
     rule_reports,
     stepwise_detail,
     stepwise_pool_matches,
+    whole_clip_detail,
 )
 from core.evaluation.scoring.exam_windows import (
     ViewPoolAlignment,
@@ -58,6 +58,7 @@ from core.evaluation.scoring.exam_windows import (
     clamp_detail_to_subwindow,
     memoized_raw,
     prepare_multi_action_pools,
+    rebuild_rule_targets,
     slice_raw_for_action,
 )
 from core.foundation.tasks import Cancelled, from_stopped
@@ -230,9 +231,16 @@ def score_pool(
         set(timed),
         compare_windows,
     )
-    pool_mean = float(np.mean([d["score"] for d in details])) if details else None
+    valid_scores = [float(d["score"]) for d in details if d.get("score") is not None]
+    pool_mean = float(np.mean(valid_scores)) if valid_scores else None
     targets = [
-        rule_target(series, d, action, view, is_multi_action=is_multi_action)
+        rule_target(
+            series,
+            d if d.get("score") is not None else whole_clip_detail(series, action),
+            action,
+            view,
+            is_multi_action=is_multi_action and d.get("score") is not None,
+        )
         for d, action in zip(details, rule_actions)
         if action
     ]
@@ -314,20 +322,10 @@ def _score_aligned_pools(
     prealigned: dict[str, Any] | None = None,
 ) -> tuple[list[dict], float | None, list[dict], list[dict], float | None, list[dict]]:
     f_details, f_score, f_targets = score_pool(
-        front_tpls,
-        front_video,
-        "front",
-        action_overrides=front_actions,
-        prematched=f_pre,
-        **common,
+        front_tpls, front_video, "front", action_overrides=front_actions, prematched=f_pre, **common
     )
     s_details, s_score, s_targets = score_pool(
-        side_tpls,
-        side_video,
-        "side",
-        action_overrides=side_actions,
-        prematched=s_pre,
-        **common,
+        side_tpls, side_video, "side", action_overrides=side_actions, prematched=s_pre, **common
     )
     ctx = ViewPoolAlignment(
         f_details,
@@ -462,8 +460,10 @@ def _run_exam_config_pools(
     return f_details, f_score, s_details, s_score, front_raw, side_raw
 
 
-def _first_segment(details: list[dict]) -> tuple[int, int] | None:
-    return (details[0]["start"], details[0]["end"]) if details else None
+def _first_valid_segment(details: list[dict]) -> tuple[int, int] | None:
+    if details and details[0].get("score") is not None:
+        return int(details[0]["start"]), int(details[0]["end"])
+    return None
 
 
 def score_exam(
@@ -527,8 +527,8 @@ def score_exam(
         side_score,
         None if raw_c is None else float(raw_c),
         None if raw_p is None else int(raw_p),
-        front_segment=_first_segment(front_details),
-        side_segment=_first_segment(side_details),
+        front_segment=_first_valid_segment(front_details),
+        side_segment=_first_valid_segment(side_details),
         action_scores=tuple(build_action_score_rows(exam_scoring, front_by, side_by)),
         rule_checks=tuple(all_reports),
         rule_error=rule_error,
@@ -588,8 +588,8 @@ def score_exam_pools(
         s_score,
         combined,
         pct,
-        front_segment=_first_segment(f_details),
-        side_segment=_first_segment(s_details),
+        front_segment=_first_valid_segment(f_details),
+        side_segment=_first_valid_segment(s_details),
         action_scores=tuple(action_scores),
         rule_checks=tuple(reports),
         rule_error=rule_error,

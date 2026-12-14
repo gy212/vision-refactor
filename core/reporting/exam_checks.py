@@ -3,11 +3,14 @@
 
 from __future__ import annotations
 
+from collections import Counter
 from collections.abc import Mapping, Sequence
 from dataclasses import replace
 from typing import Any
 
 from core.evaluation.action_catalog import ACTIONS, PHASES, SEGMENT_LABELS
+from core.evaluation.rules.instance_coverage import reconcile_measurement_instances
+from core.evaluation.rules.verdict_summary import summarize_check_verdict
 from core.media.segment_layout import VIEW_LABELS
 from core.reporting.measurement_display import (
     build_check_measurement_view,
@@ -16,14 +19,8 @@ from core.reporting.measurement_display import (
 from core.reporting.practice_types import (
     REVIEW_LABELS,
     STATUS_LABELS,
-    ActionReportSection,
-    ExamScoreSummary,
     NormalizedCheck,
     finite_float,
-)
-from core.reporting.timing_diagnostics import (
-    format_timing_diagnostics,
-    timing_payload_from_shared_record,
 )
 
 _EXAM_STATUSES = frozenset({"violation", "pass", "unable"})
@@ -116,6 +113,36 @@ def _default_exam_reason(eff: str, skip_reason: str) -> str:
     return "未达到规则规范要求"
 
 
+def _resolve_exam_measurements_and_reason(
+    check: Mapping[str, Any],
+    *,
+    eff: str,
+    machine: str,
+    segment: str,
+    phase: str,
+    skip_reason: str,
+    shared_phase_instances: Sequence[Mapping[str, Any]] | None,
+) -> tuple[list[dict[str, Any]], dict[str, Any] | None, str, str]:
+    raw_reason = str(check.get("reason") or check.get("detail") or "")
+    raw_desc = str(check.get("description") or "")
+    raw_standard = str(check.get("standard") or "")
+    desc_reason = raw_desc if raw_desc and raw_desc.strip() != raw_standard.strip() else ""
+    measurements = [dict(m) for m in (check.get("measurements") or ()) if isinstance(m, Mapping)]
+    raw_fusion = check.get("fusion")
+    fusion = dict(raw_fusion) if isinstance(raw_fusion, Mapping) else None
+    if machine != "unable" and measurements and shared_phase_instances:
+        measurements, reconciled = reconcile_measurement_instances(
+            measurements, shared_phase_instances, segment=segment, phase=phase
+        )
+        if reconciled:
+            raw_reason = summarize_check_verdict(
+                status=machine, measurements=measurements, fusion=fusion
+            )
+    reason = raw_reason or desc_reason or _default_exam_reason(eff, skip_reason)
+    standard = raw_standard or (raw_desc if raw_reason else "")
+    return measurements, fusion, reason, standard
+
+
 def normalize_exam_check(
     check: Mapping[str, Any],
     *,
@@ -123,6 +150,7 @@ def normalize_exam_check(
     action: str,
     action_label: str,
     evidence_catalog: dict[str, dict],
+    shared_phase_instances: Sequence[Mapping[str, Any]] | None = None,
 ) -> NormalizedCheck:
     """将单条 ``exam_scoring`` 检查项字典归一为共享只读结构 ``NormalizedCheck``。"""
     raw_id = str(check.get("check_id") or check.get("id") or scoped_id)
@@ -148,11 +176,15 @@ def normalize_exam_check(
         applied_deduction = 0.0
     needs_review = bool(check["needs_review"]) if "needs_review" in check else (eff == "unable")
     skip_reason = str(check.get("skip_reason") or "")
-    raw_reason = str(check.get("reason") or check.get("detail") or "")
-    raw_desc = str(check.get("description") or "")
-    raw_standard = str(check.get("standard") or "")
-    desc_reason = raw_desc if raw_desc and raw_desc.strip() != raw_standard.strip() else ""
-    default_reason = _default_exam_reason(eff, skip_reason)
+    measurements, fusion, reason, standard = _resolve_exam_measurements_and_reason(
+        check,
+        eff=eff,
+        machine=machine,
+        segment=segment,
+        phase=phase,
+        skip_reason=skip_reason,
+        shared_phase_instances=shared_phase_instances,
+    )
 
     evidence_details = [
         {**d, "checkId": scoped_id}
@@ -160,9 +192,6 @@ def normalize_exam_check(
         if isinstance(d, Mapping)
     ]
     catalog_refs = collect_evidence_catalog(check.get("evidence_catalog"), evidence_catalog)
-    measurements = [dict(m) for m in (check.get("measurements") or ()) if isinstance(m, Mapping)]
-    raw_fusion = check.get("fusion")
-    fusion = dict(raw_fusion) if isinstance(raw_fusion, Mapping) else None
     view = str(check.get("view") or "")
 
     normalized = NormalizedCheck(
@@ -181,13 +210,13 @@ def normalize_exam_check(
         phase_label=str(
             check.get("phase_label") or check.get("phaseLabel") or PHASES.get(phase, phase)
         ),
-        standard=raw_standard or (raw_desc if raw_reason else ""),
+        standard=standard,
         source=str(check.get("source") or (VIEW_LABELS.get(view, view) if view else "")),
         status=eff,
         status_display=STATUS_LABELS[eff],
         review=review_code,
         review_display=review_display,
-        reason=raw_reason or desc_reason or default_reason,
+        reason=reason,
         evidence_refs=_extract_evidence_refs(check, evidence_details, catalog_refs),
         measurements=measurements,
         fusion=fusion,
@@ -219,11 +248,11 @@ def merge_note_texts(*items: str) -> str:
         text = str(raw or "").strip()
         if not text:
             continue
-        if any(text == prev or prev.startswith(text) for prev in seen):
+        if any(text == prev or text in prev for prev in seen):
             continue
         replaced = False
         for i, prev in enumerate(seen):
-            if text.startswith(prev):
+            if prev in text:
                 seen[i] = text
                 replaced = True
                 break
@@ -332,62 +361,44 @@ def summarize_template_review_status(
     return True, tuple(missing), note
 
 
-def format_hybrid_similarity_unavail(
-    summary: ExamScoreSummary, sections: Sequence[ActionReportSection]
-) -> tuple[str, str, str]:
-    """区分混合模式部分缺分与全缺分的结论提示，返回 ``(标题短语, 结论原因, 副标题后缀)``。"""
-    if not (summary.similarity_unavailable and summary.scoring_mode == "hybrid"):
-        return "模板相似度不可用", "模板相似度不可用，暂按规则分评定", ""
-    reason = summary.similarity_unavailable_reason or "双摄未对齐或有效姿态不足"
-    has_avail = (
-        any(not s.similarity_unavailable and s.similarity_percent is not None for s in sections)
-        or summary.similarity_percent is not None
-    )
-    if has_avail:
-        missing = tuple(
-            dict.fromkeys(
-                s.action_label for s in sections if s.similarity_unavailable and s.action_label
-            )
-        )
-        miss_txt = "、".join(missing) if missing else "部分动作"
-        return (
-            "部分动作模板相似度不可用",
-            "部分动作模板相似度不可用，缺分动作暂按规则计分",
-            f" {miss_txt}模板相似度不可用（{reason}），缺分动作暂按规则计分，当前综合分仍包含其余动作的模板成绩，请考官复核。",
-        )
-    return (
-        "模板相似度不可用",
-        "模板相似度不可用，暂按规则分评定",
-        f" 模板相似度不可用（{reason}），当前综合分为规则暂定分，请考官复核。",
-    )
+def raw_check_id_counts(raw_actions: Sequence[Any]) -> tuple[Counter[str], Counter[str]]:
+    """统计多动作考试中各 ``check_id`` 与动作 ID 的出现次数，供构造作用域唯一 ID。"""
+    id_counts: Counter[str] = Counter()
+    action_counts: Counter[str] = Counter()
+    for item in raw_actions:
+        if not isinstance(item, Mapping):
+            continue
+        act = str(item.get("action") or "")
+        action_counts[act] += 1
+        for chk in item.get("checks") or ():
+            if isinstance(chk, Mapping):
+                raw_id = str(chk.get("check_id") or chk.get("id") or "")
+                if raw_id:
+                    id_counts[raw_id] += 1
+    return id_counts, action_counts
 
 
-def resolve_action_timing_lines(
-    action_item: Mapping[str, Any], shared_record: dict[str, Any] | None
-) -> tuple[str, ...]:
-    """提取单动作的时序诊断文本行，兼容直接列表、``shared_action_record`` 与旧字典格式。"""
-    raw_td = action_item.get("timing_diagnostics")
-    if isinstance(raw_td, Sequence) and not isinstance(raw_td, (str, bytes)):
-        lines = tuple(str(line) for line in raw_td if line is not None and str(line).strip())
-        if lines:
-            return lines
-    if shared_record:
-        diag_p, align_p = timing_payload_from_shared_record(shared_record)
-        return tuple(format_timing_diagnostics(diag_p, align_p))
-    if isinstance(raw_td, Mapping):
-        if "diagnostics" in raw_td or "alignment" in raw_td:
-            diag = raw_td.get("diagnostics")
-            align = raw_td.get("alignment")
-            return tuple(
-                format_timing_diagnostics(
-                    dict(diag) if isinstance(diag, Mapping) else {},
-                    dict(align) if isinstance(align, Mapping) else {},
-                )
-            )
-        if "views" in raw_td or (
-            "timingSource" in raw_td and "front" not in raw_td and "side" not in raw_td
-        ):
-            diag_p, align_p = timing_payload_from_shared_record(raw_td)
-            return tuple(format_timing_diagnostics(diag_p, align_p))
-        return tuple(format_timing_diagnostics(dict(raw_td), {}))
-    return ()
+def scoped_check_id(
+    raw_chk: Mapping[str, Any],
+    *,
+    action: str,
+    action_idx: int,
+    chk_idx: int,
+    id_counts: Counter[str],
+    action_counts: Counter[str],
+    seen: set[str],
+) -> str:
+    """为多动作考试中的规则检查生成不冲突的作用域 ID。"""
+    chk_action = str(raw_chk.get("action") or action)
+    raw_id = str(raw_chk.get("check_id") or raw_chk.get("id") or "")
+    if not raw_id:
+        scoped_id = f"{chk_action or 'exam'}:{action_idx}:check_{chk_idx}"
+    elif id_counts[raw_id] > 1:
+        prefix = f"{action}#{action_idx}" if action_counts[action] > 1 else action
+        scoped_id = f"{prefix}::{raw_id}"
+    else:
+        scoped_id = raw_id
+    while scoped_id in seen:
+        scoped_id = f"{scoped_id}#{chk_idx}"
+    seen.add(scoped_id)
+    return scoped_id

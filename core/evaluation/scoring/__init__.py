@@ -22,6 +22,8 @@ from core.evaluation.scoring.exam_deductions import (
     apply_review_override,
     fuse_exam_view_checks,
     recalculate_exam_scores,
+    summarize_exam_action_scores,
+    unit_score_to_percent,
 )
 from core.evaluation.scoring.exam_pool import (
     POSE_VARIANT,
@@ -93,6 +95,8 @@ __all__ = [
     "score_pool",
     "side_repetitions",
     "stepwise_detail",
+    "summarize_exam_action_scores",
+    "unit_score_to_percent",
     "usable_pools",
     "usable_template",
     "validate_exam_scoring_config",
