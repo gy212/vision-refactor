@@ -281,7 +281,7 @@ def test_exam_clip_step_respects_foreground_recording_and_resource_guard(
         ("seg_cpu", 1, 8.0, False, False),
         ("seg_mem", 8, 0.5, False, False),
     ):
-        monkeypatch.setattr(pair_extract.os, "cpu_count", lambda c=cpus: c)
+        monkeypatch.setattr(pair_extract, "process_available_cpus", lambda c=cpus: c)
         monkeypatch.setattr(pair_extract, "available_memory_gb", lambda m=mem_gb: m)
         ctx = _make_ctx(
             tmp_path / name,
@@ -296,7 +296,7 @@ def test_exam_clip_step_respects_foreground_recording_and_resource_guard(
         assert recorded_calls[-1]["read_ahead"] is expected
 
     # 旧签名与仅声明部分新参数的自定义 clip 不得触发 TypeError 被静默降级为 exam_clip_failed
-    monkeypatch.setattr(pair_extract.os, "cpu_count", lambda: 8)
+    monkeypatch.setattr(pair_extract, "process_available_cpus", lambda: 8)
     monkeypatch.setattr(pair_extract, "available_memory_gb", lambda: 8.0)
     legacy_seen: list[tuple[Path, Path, bool]] = []
     partial_seen: list[bool] = []
@@ -360,7 +360,7 @@ def test_exam_clip_overlap_barrier_bounded_concurrency_and_single_thread_reader(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """固定宿主机资源配额，用 Barrier 证明正侧真重叠、单帧预读不越界且每个 reader 严格单线程读取。"""
-    monkeypatch.setattr(pair_extract.os, "cpu_count", lambda: 8)
+    monkeypatch.setattr(pair_extract, "process_available_cpus", lambda: 8)
     monkeypatch.setattr(pair_extract, "available_memory_gb", lambda: 8.0)
 
     front_path = tmp_path / "front.avi"
@@ -762,7 +762,7 @@ def test_force_finish_and_consecutive_double_runs_match_serial_without_residue(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """全程动作（强制结束无尾空场）及连续两次重入裁剪：输出逐帧一致且零残留线程或临时文件。"""
-    monkeypatch.setattr(pair_extract.os, "cpu_count", lambda: 8)
+    monkeypatch.setattr(pair_extract, "process_available_cpus", lambda: 8)
     monkeypatch.setattr(pair_extract, "available_memory_gb", lambda: 8.0)
 
     front = _write_mjpeg_avi(
