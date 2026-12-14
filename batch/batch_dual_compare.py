@@ -8,9 +8,8 @@ import re
 from datetime import datetime
 from pathlib import Path
 import sys
+from threading import Event
 from typing import Any
-
-import numpy as np
 
 # 允许以 ``python apps/xxx.py``、``python batch/xxx.py`` 方式运行（AGENTS.md 记载的命令）。
 _REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -24,6 +23,7 @@ from batch.backend_options import (
     run_in_order,
 )
 from batch.body_core_compare import run_body_core_batch
+from batch.raw_skeleton_staging import RawSkeletonStager, stage_student_raw
 from core.evaluation import (
     ACTIONS,
     DEFAULT_STANCE,
@@ -34,8 +34,8 @@ from core.evaluation import (
 )
 from core.foundation import outputs_dir, to_jsonable, write_dict_csv
 from core.media import iter_videos
-from core.pose import extract_pose_raw
-from core.services import compare_dual, create_template_from_video
+from core.pose import extract_pose_raw, pose_cache
+from core.services import compare_dual, create_template_pair
 
 
 _FRONT_KEYS = ("正面", "front", "face", "正", "前")
@@ -133,7 +133,14 @@ def _find_standard_video(std_dir: Path, *, kind: str) -> Path:
 
 
 def _compare_pose33(
-    item, paired_mode: bool, front_tpl: Path, side_tpl: Path, args, enable_error_analysis: bool
+    item,
+    paired_mode: bool,
+    front_tpl: Path,
+    side_tpl: Path,
+    args,
+    enable_error_analysis: bool,
+    *,
+    stop_evt: Event | None = None,
 ):
     """一个学员的 pose33_v3 正侧比对：paired 用 ``DUAL_STREAM``（正、侧两段视频），否则 ``DUAL_TEMPLATE``（单视频切分）。"""
     static_action = bool(args.rules) and is_static_action(str(args.rule_action))
@@ -151,6 +158,7 @@ def _compare_pose33(
             rule_stance=str(args.rule_stance),
             enable_error_analysis=enable_error_analysis,
             is_static=static_action,
+            stop_evt=stop_evt,
         )
         video_label = str(student_id)
         error_video_label = str(student_id)
@@ -172,6 +180,7 @@ def _compare_pose33(
             rule_stance=str(args.rule_stance),
             enable_error_analysis=enable_error_analysis,
             is_static=static_action,
+            stop_evt=stop_evt,
         )
         video_label = str(v)
         error_video_label = str(v.name)
@@ -368,17 +377,45 @@ def _pose33_row(res, label: str) -> dict[str, Any]:
 
 
 def _pose33_student(
-    item, *, paired_mode: bool, templates: tuple[Path, Path], args, enable_error_analysis: bool
+    item,
+    *,
+    paired_mode: bool,
+    templates: tuple[Path, Path],
+    args,
+    enable_error_analysis: bool,
+    stager: RawSkeletonStager | None = None,
+    stop_evt: Event | None = None,
 ):
-    """一个学员（单文件或正侧配对）：比对后返回结果、CSV 行、规则与关节误差行、JSONL 附加字段。"""
-    res, video_label, error_label, payload_extra = _compare_pose33(
-        item, paired_mode, templates[0], templates[1], args, enable_error_analysis
-    )
+    """单个学员任务：独立 ``pose_cache`` 内完成比对与可选分段原始骨架暂存，退出即释放序列。"""
+    if stop_evt is not None and stop_evt.is_set():
+        raise InterruptedError("批处理任务已取消")
+    try:
+        with pose_cache(isolated=True):
+            res, video_label, error_label, payload_extra = _compare_pose33(
+                item,
+                paired_mode,
+                templates[0],
+                templates[1],
+                args,
+                enable_error_analysis,
+                stop_evt=stop_evt,
+            )
+            if stop_evt is not None and stop_evt.is_set():
+                raise InterruptedError("批处理任务已取消")
+            staged_raw = (
+                stage_student_raw(res, str(args.pose), stager, extract_raw=extract_pose_raw)
+                if stager is not None
+                else []
+            )
+    except BaseException:
+        if stop_evt is not None:
+            stop_evt.set()
+        raise
     rule_rows = (
         _rule_error_rows(res, error_label) if enable_error_analysis and bool(args.rules) else []
     )
     joint_rows = _joint_error_rows(res, error_label) if enable_error_analysis else []
-    return res, _pose33_row(res, video_label), rule_rows, joint_rows, payload_extra
+    return res, _pose33_row(res, video_label), rule_rows, joint_rows, payload_extra, staged_raw
 
 
 def _work_items(student_dir: Path, paired_mode: bool) -> list:
@@ -393,37 +430,44 @@ def _work_items(student_dir: Path, paired_mode: bool) -> list:
     return paired_students
 
 
-def _save_raw(path: Path, arr, meta: dict) -> None:
-    np.savez_compressed(path, landmarks=arr, meta=np.array(meta, dtype=object))
-
-
-def _export_raw_skeletons(
-    out_dir: Path, pose: str, front_video: Path, side_video: Path, jsonl_path: Path
-) -> None:
-    """导出标准正侧视频与每个学员匹配区间的原始骨架 npz。"""
-    skeleton = out_dir / "skeleton"
-    for kind, video in (("front", front_video), ("side", side_video)):
-        arr, meta = extract_pose_raw(video, pose_variant=pose)
-        _save_raw(skeleton / f"standard_{kind}_raw_{pose}.npz", arr, meta)
-    # Re-read the jsonl for segments to avoid keeping all results in memory as dataclasses.
-    for line in jsonl_path.read_text(encoding="utf-8").splitlines():
-        d = json.loads(line)
-        v = Path(d["video_path"])
-        for kind in ("front", "side"):
-            seg = d.get(f"{kind}_segment")
-            if not seg:
-                continue
-            arr, meta = extract_pose_raw(
-                v, pose_variant=pose, start_frame=int(seg[0]), end_frame=int(seg[1])
-            )
-            meta["segment_kind"] = kind
-            _save_raw(skeleton / f"{v.stem}_{kind}_raw_{pose}.npz", arr, meta)
+def _build_standard_templates_and_raw(
+    front_video: Path,
+    side_video: Path,
+    *,
+    pose: str,
+    out_dir: Path,
+    stager: RawSkeletonStager | None,
+    stop_evt: Event | None,
+) -> tuple[tuple[Path, Path], list[tuple[Path, Path]]]:
+    """在标准对独立 ``pose_cache`` 内成对建库并按需暂存标准原始骨架，退出即释放序列。"""
+    std_staged: list[tuple[Path, Path]] = []
+    out_paths = {
+        "front": out_dir / "templates" / f"standard_front_{pose}.npz",
+        "side": out_dir / "templates" / f"standard_side_{pose}.npz",
+    }
+    with pose_cache(isolated=True):
+        created = create_template_pair(
+            {"front": front_video, "side": side_video},
+            out_paths=out_paths,
+            pose_variant=pose,
+            auto_crop=True,
+            stop_evt=stop_evt,
+        )
+        if stager is not None:
+            for kind, video in (("front", front_video), ("side", side_video)):
+                if stop_evt is not None and stop_evt.is_set():
+                    raise InterruptedError("批处理任务已取消")
+                arr, meta = extract_pose_raw(video, pose_variant=pose)
+                std_staged.append(stager.stage(f"standard_{kind}_raw_{pose}.npz", arr, meta))
+    by_view = {item.view: item.path for item in created}
+    return (by_view["front"], by_view["side"]), std_staged
 
 
 def write_pose33_jsonl(path: Path, results: list) -> None:
     """将 pose33 批量比对结果按行写入 ``compare_results.jsonl``。"""
     with path.open("w", encoding="utf-8") as jf:
-        for res, _row, _rules, _joints, payload_extra in results:
+        for entry in results:
+            res, payload_extra = entry[0], entry[4]
             payload = to_jsonable(res)
             if payload_extra:
                 payload.update(payload_extra)
@@ -431,42 +475,54 @@ def write_pose33_jsonl(path: Path, results: list) -> None:
 
 
 def _run_pose33_batch(
-    args, front_video: Path, side_video: Path, student_dir: Path, out_dir: Path
+    args,
+    front_video: Path,
+    side_video: Path,
+    student_dir: Path,
+    out_dir: Path,
+    *,
+    stop_evt: Event | None = None,
 ) -> None:
-    """默认 MediaPipe pose33_v3 路径：生成正侧模板，逐个学员比对，写 JSONL、CSV、误差表与可选原始骨架。"""
+    """默认 MediaPipe pose33_v3 路径：成对建库，单学员作用域内比对与暂存，按序汇总写盘。"""
     enable_error_analysis = bool(getattr(args, "error_analysis", False))
-    templates = (
-        create_template_from_video(
-            front_video,
-            pose_variant=args.pose,
-            out_path=out_dir / "templates" / f"standard_front_{args.pose}.npz",
-        ),
-        create_template_from_video(
-            side_video,
-            pose_variant=args.pose,
-            out_path=out_dir / "templates" / f"standard_side_{args.pose}.npz",
-        ),
-    )
     paired_mode = bool(getattr(args, "paired", False))
     work_items = _work_items(student_dir, paired_mode)
     export_raw_enabled = bool(args.export_raw) and not paired_mode
     if paired_mode and bool(args.export_raw):
         print("--export_raw is not supported in --paired mode; skipping raw skeleton export.")
 
-    def process(item):
-        return _pose33_student(
-            item,
-            paired_mode=paired_mode,
-            templates=templates,
-            args=args,
-            enable_error_analysis=enable_error_analysis,
+    run_stop = stop_evt if stop_evt is not None else Event()
+    stager = RawSkeletonStager(out_dir / "skeleton") if export_raw_enabled else None
+    try:
+        templates, std_staged = _build_standard_templates_and_raw(
+            front_video,
+            side_video,
+            pose=str(args.pose),
+            out_dir=out_dir,
+            stager=stager,
+            stop_evt=run_stop,
         )
 
-    results = run_in_order(work_items, process, max(1, int(args.workers)))
-    jsonl_path = out_dir / "compare_results.jsonl"
-    write_pose33_jsonl(jsonl_path, results)
-    if export_raw_enabled:
-        _export_raw_skeletons(out_dir, args.pose, front_video, side_video, jsonl_path)
+        def process(item):
+            return _pose33_student(
+                item,
+                paired_mode=paired_mode,
+                templates=templates,
+                args=args,
+                enable_error_analysis=enable_error_analysis,
+                stager=stager,
+                stop_evt=run_stop,
+            )
+
+        results = run_in_order(work_items, process, max(1, int(args.workers)))
+        jsonl_path = out_dir / "compare_results.jsonl"
+        write_pose33_jsonl(jsonl_path, results)
+        if stager is not None:
+            all_staged = [*std_staged, *(pair for r in results for pair in r[5])]
+            stager.commit_in_order(all_staged)
+    finally:
+        if stager is not None:
+            stager.cleanup()
 
     rows = [r[1] for r in results]
     csv_path = out_dir / "compare_results.csv"
