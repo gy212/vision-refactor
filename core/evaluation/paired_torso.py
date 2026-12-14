@@ -7,6 +7,7 @@ import math
 import numpy as np
 
 from core.evaluation.measures.torso import chain_torso, shoulder_width
+from core.evaluation.phase_alignment import match_synchronized_timestamps
 from core.evaluation.rules.spec import PhaseCheck
 
 # shortcut: 默认正交近似的 cot(30°)，实战式优先读取 ctx.params.stance_torso_frontal_ratio；
@@ -16,11 +17,11 @@ STEP_SIDE_VIEW_PROJECTION_RATIO = math.sqrt(3.0)
 
 
 def paired_torso_measurements(views: dict) -> dict[str, tuple[np.ndarray, np.ndarray]]:
-    """只配对相同采集时刻；缺一路或缺失点不补值，也不作为合格证据。"""
+    """按统一同源时钟容差配对唯一同步帧；缺一路、无唯一对应或缺失点不补值，也不作为合格证据。"""
     if set(views) != {"front", "side"}:
         return {}
     front, side = views["front"], views["side"]
-    _, fi, si = np.intersect1d(front["times"], side["times"], return_indices=True)
+    fi, si = match_synchronized_timestamps(front["times"], side["times"])
     projections, validity = [], []
     for series, indices in ((front, fi), (side, si)):
         lm = series["landmarks"][indices]
