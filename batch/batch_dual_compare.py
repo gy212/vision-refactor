@@ -343,12 +343,12 @@ def _joint_error_rows(res, label: str) -> list[dict[str, Any]]:
 
 
 def _pose33_row(res, label: str) -> dict[str, Any]:
-    """一个学员的汇总 CSV 行（分数口径：内部 0..1，综合列 ``combined_percent``）。"""
+    """一个学员的汇总 CSV 行（分数口径：内部 0..1，综合列 ``combined_percent``；不可用时留空）。"""
     return {
         "video": label,
-        "front_score": float(res.front_score),
-        "side_score": float(res.side_score),
-        "combined_percent": int(res.combined_percent),
+        "front_score": "" if res.front_score is None else float(res.front_score),
+        "side_score": "" if res.side_score is None else float(res.side_score),
+        "combined_percent": "" if res.combined_percent is None else int(res.combined_percent),
         # 规则只报告（D-3）：问题项数与证据不足项数，不折算分数。
         "front_rule_issues": _count_state(res.front_rule_checks, "violation"),
         "side_rule_issues": _count_state(res.side_rule_checks, "violation"),

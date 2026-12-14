@@ -25,7 +25,7 @@ from core.pose import (
     draw_cli_hud,
     draw_roi,
     draw_tk_hud,
-    normalize_pose_xy_v3,
+    normalize_pose_xy_v3_with_mask,
     render_pose,
 )
 from core.live.config import LiveControls, SessionConfig
@@ -197,9 +197,11 @@ class OnlineMatchStage:
     def process(self, packet: FramePacket, ctx: StageContext) -> FramePacket:
         pose = packet.pose.get(ctx.config.roles[0])
         if self._matcher is not None and pose is not None:
-            feature = normalize_pose_xy_v3(pose)
+            feature, valid_mask = normalize_pose_xy_v3_with_mask(pose)
             if feature is not None:
-                self._matcher.push(feature, packet.timestamp_ms, packet.index)
+                self._matcher.push(
+                    feature, packet.timestamp_ms, packet.index, valid_mask=valid_mask
+                )
         return packet
 
     def close(self) -> None:

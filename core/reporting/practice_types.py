@@ -222,7 +222,7 @@ class ExamScoreSummary:
 
     scoring_mode: str
     scoring_mode_label: str
-    combined_percent: int
+    combined_percent: int | None
     similarity_percent: float | None
     rule_percent: float | None
     total_deduction_points: float
@@ -232,6 +232,9 @@ class ExamScoreSummary:
     needs_review_count: int
     similarity_weight: float
     rule_weight: float
+    similarity_unavailable: bool = False
+    similarity_unavailable_reason: str = ""
+    similarity_note: str = ""
 
 
 @dataclass(frozen=True)
@@ -242,7 +245,7 @@ class ActionReportSection:
     action_label: str
     similarity_percent: float | None
     rule_percent: float | None
-    final_percent: float
+    final_percent: float | None
     total_deduction_points: float
     violation_count: int
     pass_count: int
@@ -251,6 +254,9 @@ class ActionReportSection:
     checks: tuple[NormalizedCheck, ...] = ()
     timing_diagnostics: tuple[str, ...] = ()
     shared_action_record: dict[str, Any] | None = None
+    similarity_unavailable: bool = False
+    similarity_unavailable_reason: str = ""
+    similarity_note: str = ""
 
 
 @dataclass

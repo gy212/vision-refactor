@@ -273,12 +273,18 @@ def _fmt_opt_score(score: float | None, *, fallback: str) -> str:
 
 
 def _append_exam_action_lines(lines: list[str], index: int, sec: ActionReportSection) -> None:
-    sim_str = _fmt_opt_score(sec.similarity_percent, fallback="免模板")
+    sim_fallback = "不可用（有效姿态不足）" if sec.similarity_unavailable else "免模板"
+    sim_str = _fmt_opt_score(sec.similarity_percent, fallback=sim_fallback)
     rule_str = _fmt_opt_score(sec.rule_percent, fallback="—")
+    final_str = _fmt_opt_score(sec.final_percent, fallback="暂无法评定")
     lines.append(
-        f"\n【动作 {index}】{sec.action_label} | 综合 {sec.final_percent:.1f} 分 | "
+        f"\n【动作 {index}】{sec.action_label} | 综合 {final_str} | "
         f"相似度 {sim_str} | 规则 {rule_str} | 扣分 -{_fmt_pts(sec.total_deduction_points)} 分"
     )
+    if sec.similarity_unavailable_reason:
+        lines.append(f"  模板相似度说明：{sec.similarity_unavailable_reason}")
+    elif sec.similarity_note:
+        lines.append(f"  模板相似度说明：{sec.similarity_note}")
     lines.append(
         f"  检查统计：违规 {sec.violation_count} 项；通过 {sec.pass_count} 项；"
         f"暂无法判断 {sec.unable_count} 项；待复核 {sec.needs_review_count} 项"
@@ -367,18 +373,28 @@ def _format_exam_model_text(model: NormalizedReportModel) -> str:
     _append_custom_threshold_lines(lines, h.custom_threshold_note, h.custom_threshold_items)
     summary = model.exam_score_summary
     if summary is not None:
-        sim_str = _fmt_opt_score(summary.similarity_percent, fallback="免模板（不计）")
+        sim_fallback = (
+            "不可用（有效姿态不足）" if summary.similarity_unavailable else "免模板（不计）"
+        )
+        sim_str = _fmt_opt_score(summary.similarity_percent, fallback=sim_fallback)
         rule_str = _fmt_opt_score(summary.rule_percent, fallback="—")
+        combined_str = (
+            "暂无法评定" if summary.combined_percent is None else f"{summary.combined_percent} 分"
+        )
         lines.extend(
             [
                 "",
                 f"计分模式：{summary.scoring_mode_label}",
-                f"综合得分：{summary.combined_percent} 分",
+                f"综合得分：{combined_str}",
                 f"相似度分：{sim_str}；规则规范分：{rule_str}；规则总扣分：-{_fmt_pts(summary.total_deduction_points)} 分",
                 f"统计汇总：违规扣分 {summary.violation_count} 项；通过 {summary.pass_count} 项；"
                 f"暂无法判断 {summary.unable_count} 项；待复核 {summary.needs_review_count} 项",
             ]
         )
+        if summary.similarity_unavailable_reason:
+            lines.append(f"模板相似度说明：{summary.similarity_unavailable_reason}")
+        elif summary.similarity_note:
+            lines.append(f"模板相似度说明：{summary.similarity_note}")
     lines.extend(["", f"评定结论：{model.headline.title}", model.headline.subtitle])
 
     if model.action_sections:

@@ -26,6 +26,7 @@ from core.workflows.exam import (
     write_scorebook_xlsx,
 )
 from core.workflows.exam.review_recalc import recalculate_exam_scoring_checked
+from core.workflows.exam.scoring_integrity import has_empty_checks_score_conflict
 
 
 def _check_dict(
@@ -651,3 +652,145 @@ def test_shared_exam_action_summary_matches_recalculate_and_checked_recalc() -> 
         "total_deduction_points",
     ):
         assert checked[key] == summary[key]
+
+
+def test_preserved_sim_unavailable_without_action_label_recalc_and_backfill(
+    tmp_path: Path,
+) -> None:
+    """多动作 hybrid 中受损且缺 action_label 的模板不可用动作：重算与历史回填均不得 KeyError。"""
+    base = recalculate_exam_scores(
+        [
+            {
+                "action": "front_straight",
+                "action_label": "前手直拳",
+                "similarity_score": None,
+                "similarity_unavailable": True,
+                "similarity_unavailable_reason": "有效姿态覆盖不足，无法计算模板相似度",
+                "checks": [
+                    _check_dict("c1", "前手伸直", status="violation", deduction=20.0),
+                    _check_dict("c2", "前手收拳", status="pass", deduction=20.0),
+                ],
+            },
+            {
+                "action": "rear_straight",
+                "action_label": "后手直拳",
+                "similarity_score": 0.90,
+                "checks": [
+                    _check_dict("c_rear", "后手伸直", status="pass", deduction=20.0),
+                ],
+            },
+        ],
+        scoring_mode="hybrid",
+        similarity_weight=0.4,
+        rule_weight=0.6,
+        default_deduction=20.0,
+        stance="left",
+    )
+    damaged = deepcopy(base)
+    damaged["actions"][0].pop("action_label")
+    damaged["actions"][0]["checks"] = "corrupted"
+
+    checked = recalculate_exam_scoring_checked(
+        damaged,
+        reviews={"rear_straight": {"c_rear": {"verdict": "pass"}}},
+        target_actions={"rear_straight"},
+        scoring_mode="hybrid",
+        similarity_weight=0.4,
+        rule_weight=0.6,
+        default_deduction=20.0,
+        rule_deductions=None,
+        stance="left",
+    )
+    assert checked["similarity_unavailable"] is True
+    assert checked["similarity_unavailable_reason"].startswith("前手直拳：")
+    assert checked["combined_percent"] == base["combined_percent"]
+    assert checked["actions"][0]["final_score"] == pytest.approx(0.8)
+
+    bf_dir = tmp_path / "sim_unavail_no_label_backfill"
+    _write_v1_backfill_case(
+        bf_dir,
+        examiner_scoring=base,
+        result_scoring=deepcopy(damaged),
+        reviews={"rear_straight": {"c_rear": {"verdict": "pass", "note": "已复核"}}},
+        run_id="sim_unavail_no_label",
+    )
+    loaded = load_exam_session(bf_dir)
+    assert not any("回填失败，已忽略" in w for w in loaded.warnings)
+    assert any("exam_scoring.actions[0].checks" in w for w in loaded.warnings)
+    r0 = loaded.scorebook.rows[0]
+    assert r0.combined_percent == base["combined_percent"]
+    assert r0.exam_scoring is not None
+    assert r0.exam_scoring["similarity_unavailable_reason"].startswith("前手直拳：")
+    loaded.scorebook.close(flush=False)
+
+
+def test_empty_checks_conflict_detects_hybrid_sim_unavailable_fallback() -> None:
+    """hybrid 且 similarity_unavailable=True、rule_score 缺失时，空 checks 低于满分须判冲突防抬分。"""
+    conflicted = {
+        "action": "front_straight",
+        "action_label": "前手直拳",
+        "similarity_score": None,
+        "similarity_unavailable": True,
+        "rule_score": None,
+        "final_score": 0.80,
+        "checks": [],
+    }
+    assert has_empty_checks_score_conflict(
+        conflicted, scoring_mode="hybrid", similarity_weight=0.4, rule_weight=0.6
+    )
+    assert has_empty_checks_score_conflict(
+        conflicted, scoring_mode="hybrid", similarity_weight=None, rule_weight=None
+    )
+
+    legit_full = {**conflicted, "final_score": 1.0}
+    assert not has_empty_checks_score_conflict(
+        legit_full, scoring_mode="hybrid", similarity_weight=0.4, rule_weight=0.6
+    )
+
+    scoring = {
+        "scoring_mode": "hybrid",
+        "stance": "left",
+        "similarity_weight": 0.4,
+        "rule_weight": 0.6,
+        "effective_similarity_weight": 0.4,
+        "effective_rule_weight": 0.6,
+        "default_deduction": 20.0,
+        "rule_deductions": {},
+        "combined_score": 0.88,
+        "combined_percent": 88,
+        "actions": [
+            {
+                **conflicted,
+                "total_deduction_points": 0.0,
+                "violation_count": 0,
+                "pass_count": 0,
+                "unable_count": 0,
+                "needs_review_count": 0,
+            },
+            {
+                "action": "rear_straight",
+                "action_label": "后手直拳",
+                "similarity_score": 0.90,
+                "rule_score": 1.0,
+                "final_score": 0.96,
+                "total_deduction_points": 0.0,
+                "violation_count": 0,
+                "pass_count": 1,
+                "unable_count": 0,
+                "needs_review_count": 0,
+                "checks": [_check_dict("c_rear", "后手伸直", status="pass", deduction=20.0)],
+            },
+        ],
+    }
+    with pytest.raises(ValueError, match="exam_scoring\\.actions\\[0\\]\\.checks"):
+        recalculate_exam_scoring_checked(
+            scoring,
+            reviews={"rear_straight": {"c_rear": {"verdict": "pass"}}},
+            target_actions={"rear_straight"},
+            scoring_mode="hybrid",
+            similarity_weight=0.4,
+            rule_weight=0.6,
+            default_deduction=20.0,
+            rule_deductions=None,
+            stance="left",
+        )

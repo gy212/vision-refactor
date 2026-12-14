@@ -13,7 +13,7 @@ import numpy as np
 
 from core.foundation.atomic_io import atomic_commit_staged, temporary_sibling
 from core.foundation.paths import templates_dir
-from core.foundation.signal import motion_energy
+from core.foundation.signal import masked_motion_energy
 from core.foundation.tasks import Cancelled, from_stopped
 from core.pose.engine import EngineSpec
 from core.pose.extract import FORMAL, extract_pose_sequence, formal_engine
@@ -53,14 +53,30 @@ class TemplateCreateResult:
     preview_path: Path | None = None
 
 
+@dataclass(frozen=True)
+class _StagedTemplate:
+    """待原子写盘的单路模板载荷（特征、逐关节有效掩码、元数据与预览信息）。"""
+
+    view: str
+    video_path: Path
+    target: Path
+    seg_feats: np.ndarray
+    seg_valid_mask: np.ndarray | None
+    meta: dict
+    quality: TemplateQualityReport
+    start_i: int
+    end_i: int
+    fps: float
+
+
 def _extract_pose_and_features(
     video_path: Path,
     *,
     pose_variant: str,
     progress_cb: ProgressCb | None = None,
     stop_evt: Event | None = None,
-) -> tuple[object | None, np.ndarray, float]:
-    """单次顺序提取姿态序列与 pose33_v3 特征；支持测试替身对 ``extract_features`` 的 monkeypatch。"""
+) -> tuple[object | None, np.ndarray, np.ndarray | None, float]:
+    """单次顺序提取姿态序列、pose33_v3 特征与逐关节有效掩码；支持测试替身对 ``extract_features`` 的 monkeypatch。"""
     if extract_features is not _DEFAULT_EXTRACT_FEATURES:
         feats, fps, _view = extract_features(
             video_path,
@@ -73,7 +89,7 @@ def _extract_pose_and_features(
         arr = np.asarray(feats, dtype=np.float32)
         if arr.ndim != 3 or arr.shape[0] <= 0:
             raise RuntimeError("视频为空或无法读取帧")
-        return None, arr, float(fps)
+        return None, arr, None, float(fps)
 
     def progress(done: int, total: int) -> None:
         if progress_cb is not None:
@@ -95,8 +111,8 @@ def _extract_pose_and_features(
         raise InterruptedError("姿态特征提取已取消") from None
     if pose_seq.decoded_count == 0 or len(pose_seq) == 0:
         raise RuntimeError("视频为空或无法读取帧")
-    feats = pose_seq.features(normalize_pose_xy_v3, tuple(POSE33_V3.shape)).copy()
-    return pose_seq, feats, float(pose_seq.meta.fps)
+    feats, valid_mask = pose_seq.features_with_mask(normalize_pose_xy_v3, tuple(POSE33_V3.shape))
+    return pose_seq, feats.copy(), valid_mask.copy(), float(pose_seq.meta.fps)
 
 
 def _resolve_crop_range(
@@ -106,10 +122,11 @@ def _resolve_crop_range(
     start: int | None,
     end: int | None,
     auto_crop: bool,
+    valid_mask: np.ndarray | None = None,
 ) -> tuple[int, int, TemplateAutoCropAnalysis, str]:
     """校验显式起止帧或执行自动裁剪/整段截取，返回 ``(start_i, end_i, auto_crop, crop_selection)``。"""
     n_frames = int(features.shape[0])
-    energy = motion_energy(features.reshape(n_frames, -1))
+    energy = masked_motion_energy(features, valid_mask)
     analysis = analyze_template_auto_crop(energy, fps=fps)
 
     if start is None and end is None:
@@ -176,8 +193,8 @@ def _prepare_template_payload(
     bounds_fn=None,
     progress_cb: ProgressCb | None = None,
     stop_evt: Event | None = None,
-) -> tuple[np.ndarray, dict, TemplateQualityReport, int, int, float]:
-    pose_seq, features, fps = _extract_pose_and_features(
+) -> tuple[np.ndarray, np.ndarray | None, dict, TemplateQualityReport, int, int, float]:
+    pose_seq, features, valid_mask, fps = _extract_pose_and_features(
         video_path,
         pose_variant=pose_variant,
         progress_cb=progress_cb,
@@ -186,11 +203,17 @@ def _prepare_template_payload(
     if bounds_fn is not None:
         start, end = bounds_fn(int(features.shape[0]), float(fps))
     start_i, end_i, analysis, crop_selection = _resolve_crop_range(
-        features, fps=fps, start=start, end=end, auto_crop=auto_crop
+        features, fps=fps, start=start, end=end, auto_crop=auto_crop, valid_mask=valid_mask
     )
     seg_feats = features[start_i : end_i + 1]
+    seg_mask = None if valid_mask is None else valid_mask[start_i : end_i + 1].copy()
     quality = assess_template_quality(
-        pose_seq, seg_feats, start_i, end_i, validate_quality=validate_quality
+        pose_seq,
+        seg_feats,
+        start_i,
+        end_i,
+        seg_valid_mask=seg_mask,
+        validate_quality=validate_quality,
     )
     meta = _build_template_meta(
         video_path,
@@ -203,7 +226,7 @@ def _prepare_template_payload(
         analysis=analysis,
         quality=quality,
     )
-    return seg_feats, meta, quality, start_i, end_i, float(fps)
+    return seg_feats, seg_mask, meta, quality, start_i, end_i, float(fps)
 
 
 def create_template_from_video(
@@ -231,7 +254,7 @@ def create_template_from_video(
     if not overwrite and resolved_out.exists():
         raise FileExistsError(f"模板文件已存在：{resolved_out}")
 
-    seg_feats, meta, quality, start_i, end_i, fps = _prepare_template_payload(
+    seg_feats, seg_mask, meta, quality, start_i, end_i, fps = _prepare_template_payload(
         video_path,
         pose_variant=pose_variant,
         start=start,
@@ -243,16 +266,17 @@ def create_template_from_video(
     )
     results = _commit_staged_pair(
         [
-            (
-                "single",
-                video_path,
-                resolved_out,
-                seg_feats,
-                meta,
-                quality,
-                start_i,
-                end_i,
-                fps,
+            _StagedTemplate(
+                view="single",
+                video_path=video_path,
+                target=resolved_out,
+                seg_feats=seg_feats,
+                seg_valid_mask=seg_mask,
+                meta=meta,
+                quality=quality,
+                start_i=start_i,
+                end_i=end_i,
+                fps=fps,
             )
         ],
         pose_variant=pose_variant,
@@ -271,9 +295,7 @@ def _preview_target_and_stale(target: Path, actual_preview: Path) -> tuple[Path,
 
 
 def _stage_npz_and_previews(
-    staged: Sequence[
-        tuple[str, Path, Path, np.ndarray, dict, TemplateQualityReport, int, int, float]
-    ],
+    staged: Sequence[_StagedTemplate],
     *,
     pose_variant: str,
     preview: bool,
@@ -284,17 +306,23 @@ def _stage_npz_and_previews(
     commit_pairs: list[tuple[Path, Path]] = []
     stale_previews: list[Path] = []
     staged_previews: list[Path | None] = []
-    for _view, _vp, target, seg_feats, meta, _q, _s, _e, _fps in staged:
+    for item in staged:
         if stop_evt is not None and stop_evt.is_set():
             raise InterruptedError("模板生成已取消")
-        target.parent.mkdir(parents=True, exist_ok=True)
-        tmp_npz = temporary_sibling(target)
+        item.target.parent.mkdir(parents=True, exist_ok=True)
+        tmp_npz = temporary_sibling(item.target)
         tmp_cleanup.append(tmp_npz)
+        payload: dict[str, object] = {
+            "features": item.seg_feats,
+            "meta": np.array(item.meta, dtype=object),
+        }
+        if item.seg_valid_mask is not None:
+            payload["valid_mask"] = item.seg_valid_mask
         with open(tmp_npz, "wb") as fh:
-            np.savez_compressed(fh, features=seg_feats, meta=np.array(meta, dtype=object))
-        commit_pairs.append((tmp_npz, target))
+            np.savez_compressed(fh, **payload)
+        commit_pairs.append((tmp_npz, item.target))
 
-    for _view, video_path, target, _sf, _m, _q, start_i, end_i, _fps in staged:
+    for item in staged:
         if not preview:
             staged_previews.append(None)
             continue
@@ -302,19 +330,19 @@ def _stage_npz_and_previews(
             raise InterruptedError("模板生成已取消")
         if progress_cb is not None:
             progress_cb("导出模板预览", 0, 1)
-        tmp_req = target.with_name(f"_tmp_{uuid.uuid4().hex}.preview.mp4")
+        tmp_req = item.target.with_name(f"_tmp_{uuid.uuid4().hex}.preview.mp4")
         tmp_cleanup.extend((tmp_req, tmp_req.with_suffix(".avi")))
         actual_tmp = export_match_preview(
-            video_path,
+            item.video_path,
             out_path=tmp_req,
-            start_frame=start_i,
-            end_frame=end_i,
+            start_frame=item.start_i,
+            end_frame=item.end_i,
             pose_variant=pose_variant,
             progress_cb=progress_cb,
             stop_evt=stop_evt,
         )
         tmp_cleanup.append(actual_tmp)
-        final_prev, stale_prev = _preview_target_and_stale(target, actual_tmp)
+        final_prev, stale_prev = _preview_target_and_stale(item.target, actual_tmp)
         commit_pairs.append((actual_tmp, final_prev))
         stale_previews.append(stale_prev)
         staged_previews.append(final_prev)
@@ -322,9 +350,7 @@ def _stage_npz_and_previews(
 
 
 def _commit_staged_pair(
-    staged: Sequence[
-        tuple[str, Path, Path, np.ndarray, dict, TemplateQualityReport, int, int, float]
-    ],
+    staged: Sequence[_StagedTemplate],
     *,
     pose_variant: str,
     preview: bool,
@@ -334,9 +360,9 @@ def _commit_staged_pair(
 ) -> list[TemplateCreateResult]:
     if stop_evt is not None and stop_evt.is_set():
         raise InterruptedError("模板生成已取消")
-    for _view, _vpath, target, *_rest in staged:
-        if not overwrite and target.exists():
-            raise FileExistsError(f"模板文件已存在：{target}")
+    for item in staged:
+        if not overwrite and item.target.exists():
+            raise FileExistsError(f"模板文件已存在：{item.target}")
 
     tmp_cleanup: list[Path] = []
     try:
@@ -350,9 +376,9 @@ def _commit_staged_pair(
         )
         if stop_evt is not None and stop_evt.is_set():
             raise InterruptedError("模板生成已取消")
-        for _view, _vpath, target, *_rest in staged:
-            if not overwrite and target.exists():
-                raise FileExistsError(f"模板文件已存在：{target}")
+        for item in staged:
+            if not overwrite and item.target.exists():
+                raise FileExistsError(f"模板文件已存在：{item.target}")
         atomic_commit_staged(commit_pairs)
         for stale in stale_previews:
             stale.unlink(missing_ok=True)
@@ -362,26 +388,16 @@ def _commit_staged_pair(
 
     return [
         TemplateCreateResult(
-            view=view,
-            path=target,
-            start_frame=start_i,
-            end_frame=end_i,
-            frame_count=int(seg_feats.shape[0]),
-            fps=float(fps),
-            quality=quality,
+            view=item.view,
+            path=item.target,
+            start_frame=item.start_i,
+            end_frame=item.end_i,
+            frame_count=int(item.seg_feats.shape[0]),
+            fps=float(item.fps),
+            quality=item.quality,
             preview_path=prev_path,
         )
-        for (
-            view,
-            _vp,
-            target,
-            seg_feats,
-            _meta,
-            quality,
-            start_i,
-            end_i,
-            fps,
-        ), prev_path in zip(staged, staged_previews)
+        for item, prev_path in zip(staged, staged_previews)
     ]
 
 
@@ -411,7 +427,7 @@ def create_template_pair(
             if target.exists():
                 raise FileExistsError(f"模板文件已存在：{target}")
 
-    staged = []
+    staged: list[_StagedTemplate] = []
     for view, raw_video in videos.items():
         if stop_evt is not None and stop_evt.is_set():
             raise InterruptedError("姿态特征提取已取消")
@@ -427,7 +443,7 @@ def create_template_pair(
                 frame_ranges=frame_ranges,
             )
 
-        seg_feats, meta, quality, start_i, end_i, fps = _prepare_template_payload(
+        seg_feats, seg_mask, meta, quality, start_i, end_i, fps = _prepare_template_payload(
             video_path,
             pose_variant=pose_variant,
             auto_crop=False,
@@ -437,16 +453,17 @@ def create_template_pair(
             stop_evt=stop_evt,
         )
         staged.append(
-            (
-                view,
-                video_path,
-                paths[view],
-                seg_feats,
-                meta,
-                quality,
-                start_i,
-                end_i,
-                fps,
+            _StagedTemplate(
+                view=view,
+                video_path=video_path,
+                target=paths[view],
+                seg_feats=seg_feats,
+                seg_valid_mask=seg_mask,
+                meta=meta,
+                quality=quality,
+                start_i=start_i,
+                end_i=end_i,
+                fps=fps,
             )
         )
 

@@ -11,16 +11,20 @@ import logging
 from pathlib import Path
 from typing import Any
 
-from core.evaluation import ACTIONS, ExamScoringConfig, unit_score_to_percent
+from core.evaluation import ACTIONS, ExamScoringConfig
 from core.media.segment_layout import SegmentLayout
 from core.workflows.exam.boundary import (
+    collect_similarity_warnings,
     extract_action_scores,
-    parse_exam_score_pair,
+    is_explicit_unavailable_actions,
+    merge_unique_warnings,
     parse_finite_float,
     parse_finite_int,
     parse_unit_score,
     relocate_exam_segment_dir,
     relocate_exam_video_path,
+    resolve_exam_score_pair,
+    resolve_exam_scoring_pair,
     safe_seq,
     safe_seq_checked,
     sanitize_session_config,
@@ -154,7 +158,11 @@ def _apply_completed_result_json(
     tag = f"片段 {row.segment_id or row.row_id} result.json"
     raw_es = result.get("exam_scoring")
     if isinstance(raw_es, Mapping):
+        raw_comb, raw_pct, raw_ok = resolve_exam_scoring_pair(raw_es, label=tag, warnings=warnings)
+        if not raw_ok:
+            return
         raw_scoring_copy = deepcopy(dict(raw_es))
+        raw_scoring_copy["combined_score"], raw_scoring_copy["combined_percent"] = raw_comb, raw_pct
         bf_warnings: list[str] = []
         sanitize_exam_scoring_containers(raw_scoring_copy, label=tag, warnings=bf_warnings)
         scoring_dict, reviews_applied = reapply_saved_row_reviews(
@@ -167,20 +175,13 @@ def _apply_completed_result_json(
                 row.warnings.append(msg)
         if not reviews_applied and is_scored_completed_row(row):
             return
-        comb, pct = parse_exam_score_pair(
-            scoring_dict.get("combined_score"),
-            scoring_dict.get("combined_percent"),
-            label=tag,
-            warnings=warnings,
-        )
-        if comb is None and pct is None:
-            if warnings is not None:
-                warnings.append(f"{tag} 缺少有效的综合成绩，已拒绝改写为 completed")
-            return
-        comb = float(pct) / 100.0 if comb is None and pct is not None else comb
-        pct = unit_score_to_percent(comb) if pct is None and comb is not None else pct
-        scoring_dict["combined_score"] = comb
-        scoring_dict["combined_percent"] = pct
+        if scoring_dict is raw_scoring_copy:
+            comb, pct = raw_comb, raw_pct
+        else:
+            comb, pct, ok = resolve_exam_scoring_pair(scoring_dict, label=tag, warnings=warnings)
+            if not ok:
+                return
+            scoring_dict["combined_score"], scoring_dict["combined_percent"] = comb, pct
         row.exam_scoring = scoring_dict
         row.scoring_mode = str(scoring_dict.get("scoring_mode") or "")
         row.similarity_score = parse_unit_score(scoring_dict.get("similarity_score"))
@@ -194,6 +195,7 @@ def _apply_completed_result_json(
         row.action_scores = extract_action_scores(
             scoring_dict.get("actions"), action_labels=ACTIONS, score_key="final_score"
         )
+        row.warnings = collect_similarity_warnings(scoring_dict, row.warnings)
     else:
         if row.reviews and is_scored_completed_row(row):
             msg = f"{tag} 缺少 exam_scoring 明细，无法应用已保存复核，已保留原成绩"
@@ -202,24 +204,27 @@ def _apply_completed_result_json(
             if msg not in row.warnings:
                 row.warnings.append(msg)
             return
+        all_unavail, unavail_reasons = is_explicit_unavailable_actions(result)
         raw_comb, raw_pct = result.get("combined_score"), result.get("combined_percent")
-        comb, pct = parse_exam_score_pair(raw_comb, raw_pct, label=tag, warnings=warnings)
-        if comb is None and pct is None:
-            if warnings is not None:
-                warnings.append(f"{tag} 缺少有效的综合成绩，已拒绝改写为 completed")
+        comb, pct, ok = resolve_exam_score_pair(
+            raw_comb,
+            raw_pct,
+            label=tag,
+            allow_unavailable=all_unavail,
+            derive_percent=(raw_pct is None),
+            warnings=warnings,
+        )
+        if not ok:
             return
-        if pct is None and comb is not None and raw_pct is None:
-            pct = unit_score_to_percent(comb)
-        if pct is not None:
+        if pct is not None or all_unavail:
             row.combined_percent = pct
-        if comb is not None:
-            row.combined_score = comb
-        elif pct is not None:
-            row.combined_score = float(pct) / 100.0
+        row.combined_score = comb
         if not row.action_scores:
             row.action_scores = extract_action_scores(
                 result.get("action_scores"), score_key="score"
             )
+        if unavail_reasons:
+            row.warnings = merge_unique_warnings(row.warnings, unavail_reasons)
     if row.front_score is None:
         row.front_score = parse_unit_score(result.get("front_score"))
     if row.side_score is None:

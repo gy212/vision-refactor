@@ -1,5 +1,6 @@
 # -*- coding: utf-8 -*-
 """core.foundation.geometry / signal 的边界值：零向量、全无效、偶数窗口、空输入。"""
+
 from __future__ import annotations
 
 import numpy as np
@@ -10,8 +11,10 @@ from core.foundation import (
     contiguous_runs,
     distance,
     find_active_range,
+    frame_pair_motion_energy,
     landmark_xy,
     longest_segment,
+    masked_motion_energy,
     motion_energy,
     smooth_1d,
     torso_length,
@@ -23,7 +26,9 @@ from core.foundation import (
 def test_angle_deg_right_straight_and_zero_vector():
     assert angle_deg(np.array([1.0, 0]), np.zeros(2), np.array([0, 1.0])) == pytest.approx(90.0)
     # 分母带 1e-9，单位长度的平角落在 180° 附近而不是恰好 180°（沿用合并前的口径）
-    assert angle_deg(np.array([-1.0, 0]), np.zeros(2), np.array([1.0, 0])) == pytest.approx(180.0, abs=0.01)
+    assert angle_deg(np.array([-1.0, 0]), np.zeros(2), np.array([1.0, 0])) == pytest.approx(
+        180.0, abs=0.01
+    )
     # 零向量：分母取 eps，cos=0 → 90°，不抛异常、不出 NaN
     assert angle_deg(np.zeros(2), np.zeros(2), np.array([1.0, 0])) == 90.0
 
@@ -70,7 +75,9 @@ def test_smooth_1d_even_window_becomes_odd():
     # 不奇数化、不转 dtype：样本不足或窗口 < 2 时返回输入本身
     assert smooth_1d(x, 6, odd=False, dtype=None) is x
     assert smooth_1d(x, 1, odd=False, dtype=None) is x
-    assert np.allclose(smooth_1d(x, 2, odd=False, dtype=None), np.convolve(x, [0.5, 0.5], mode="same"))
+    assert np.allclose(
+        smooth_1d(x, 2, odd=False, dtype=None), np.convolve(x, [0.5, 0.5], mode="same")
+    )
 
 
 def test_smooth_1d_empty_short_and_trivial_window():
@@ -110,3 +117,38 @@ def test_motion_energy_and_active_range():
     assert find_active_range(np.zeros(0)) == (0, 0)
     # 平坦能量没有高于 70 分位的帧 → 整段
     assert find_active_range(np.ones(5)) == (0, 5)
+
+
+def test_masked_and_frame_pair_motion_energy_shared_contract():
+    feats = np.zeros((10, 4, 2), dtype=np.float32)
+    feats[:, :, 0] = np.arange(4, dtype=np.float32) * 0.5
+    feats[3:6, 1, 0] += 0.25  # 关节 1 真实移动
+    all_true = np.ones((10, 4), dtype=bool)
+    e_raw = motion_energy(feats.reshape(10, -1))
+    assert np.allclose(masked_motion_energy(feats, None), e_raw)
+    assert np.allclose(masked_motion_energy(feats, all_true), e_raw)
+    for t in range(9):
+        assert frame_pair_motion_energy(
+            feats[t], feats[t + 1], all_true[t], all_true[t + 1]
+        ) == pytest.approx(float(e_raw[t]), abs=1e-6)
+
+    # 静止帧段仅隐藏/恢复关节 3 并把其坐标置零：共同可见关节无位移 → 能量恒为 0
+    occ_feats = np.zeros((10, 4, 2), dtype=np.float32)
+    occ_feats[:, :, 0] = 1.0
+    occ_mask = np.ones((10, 4), dtype=bool)
+    occ_feats[4:7, 3, :] = 0.0
+    occ_mask[4:7, 3] = False
+    e_occ = masked_motion_energy(occ_feats, occ_mask)
+    assert np.all(e_occ == 0.0)
+    assert frame_pair_motion_energy(occ_feats[3], occ_feats[4], occ_mask[3], occ_mask[4]) == 0.0
+    assert frame_pair_motion_energy(occ_feats[6], occ_feats[7], occ_mask[6], occ_mask[7]) == 0.0
+
+    # 全无效帧对不除零、不出 NaN
+    empty_mask = np.zeros((3, 4), dtype=bool)
+    assert np.all(masked_motion_energy(occ_feats[:3], empty_mask) == 0.0)
+    assert masked_motion_energy(occ_feats[:1], occ_mask[:1]).size == 0
+
+    with pytest.raises(ValueError, match="bool"):
+        masked_motion_energy(feats, np.ones((10, 4), dtype=np.float32))
+    with pytest.raises(ValueError, match="形状"):
+        masked_motion_energy(feats, np.ones((10, 3), dtype=bool))

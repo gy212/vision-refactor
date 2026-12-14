@@ -27,9 +27,7 @@ class CompareView(Protocol):
     def set_raw(self, text: str) -> None: ...
     def set_running(self, running: bool) -> None: ...
     def reset_scores(self) -> None: ...
-    def show_scores(
-        self, actions: list[tuple[str, float]], match_info: str
-    ) -> None: ...
+    def show_scores(self, actions: list[tuple[str, float]], match_info: str) -> None: ...
 
 
 def usable_template(path: str, existing: Sequence[str]) -> tuple[str | None, bool]:
@@ -45,10 +43,13 @@ def usable_template(path: str, existing: Sequence[str]) -> tuple[str | None, boo
 def compare_report(
     results: Sequence[Any], video: str, workers: int
 ) -> tuple[list[tuple[str, float]], str, dict]:
-    """比对结果 → (逐动作分, 说明文字, 详细数据)。动作名 = 模板文件 stem，综合分为各动作平均。"""
+    """比对结果 → (逐动作分, 说明文字, 详细数据)。动作名 = 模板文件 stem，综合分为各有效动作平均。"""
     actions = [
-        (template_action_name(res.template_path), float(res.score)) for res in results
+        (template_action_name(res.template_path), float(res.score))
+        for res in results
+        if getattr(res, "available", True) and res.score is not None
     ]
+    unavail = [res for res in results if not getattr(res, "available", True) or res.score is None]
     payload: dict = {"video_path": video}
     payload["actions"] = [
         {
@@ -62,6 +63,8 @@ def compare_report(
             "pose_variant": res.pose_variant,
             "workers_used": res.workers_used,
             "template_path": str(res.template_path),
+            "available": bool(getattr(res, "available", True) and res.score is not None),
+            "unavailable_reason": str(getattr(res, "unavailable_reason", "") or ""),
         }
         for res in results
     ]
@@ -69,7 +72,20 @@ def compare_report(
         combined = sum(s for _, s in actions) / len(actions)
         payload["combined_score"] = combined
         payload["combined_percent"] = int(round(combined * 100))
-    match_info = f"共 {len(actions)} 个动作已评分"
+    else:
+        payload["combined_score"] = None
+        payload["combined_percent"] = None
+    if actions and not unavail:
+        match_info = f"共 {len(actions)} 个动作已评分"
+    elif actions and unavail:
+        match_info = (
+            f"共 {len(actions)} 个动作已评分，{len(unavail)} 个动作因有效姿态不足暂无法评分"
+        )
+    elif unavail:
+        reason = str(getattr(unavail[0], "unavailable_reason", "") or "有效姿态覆盖不足")
+        match_info = f"暂无法评分：{reason}"
+    else:
+        match_info = "共 0 个动作已评分"
     if any(r.workers_used and r.workers_used != workers for r in results):
         match_info += "\n说明：模板为 VIDEO 模式，已自动使用单线程以保证准确。"
     return actions, match_info, payload
@@ -115,9 +131,7 @@ class CompareController:
                 actions, match_info, payload = compare_report(results, video, workers)
                 self._post(lambda: self._view.show_scores(actions, match_info))
                 raw = json.dumps(to_jsonable(payload), ensure_ascii=False, indent=2)
-                self._post(
-                    lambda: (self._view.set_raw(raw), self._view.set_status("分析完成"))
-                )
+                self._post(lambda: (self._view.set_raw(raw), self._view.set_status("分析完成")))
             except InterruptedError:
                 self._finish("已停止", "动作比对已停止", "")
             except Exception as exc:

@@ -8,6 +8,7 @@ import math
 from pathlib import Path
 from typing import Any
 
+from core.evaluation import unit_score_to_percent
 from core.media.segment_layout import SegmentLayout
 
 _SESSION_CONFIG_KEYS: tuple[str, ...] = (
@@ -109,6 +110,127 @@ def parse_exam_score_pair(
     if raw_percent is not None and pct is None and warnings is not None:
         warnings.append(f"{label} combined_percent 无效或越界（{raw_percent!r}），已忽略")
     return comb, pct
+
+
+def collect_similarity_warnings(
+    scoring_dict: Mapping[str, Any],
+    existing: Iterable[str] = (),
+) -> list[str]:
+    """提取并去重合并 ``exam_scoring`` 中的缺观测说明与单视角备注。"""
+    extras = (
+        str(scoring_dict.get(k) or "").strip()
+        for k in ("similarity_unavailable_reason", "similarity_note")
+    )
+    return merge_unique_warnings(existing, extras)
+
+
+def merge_unique_warnings(existing: Iterable[str], extras: Iterable[str]) -> list[str]:
+    """按出现顺序去重合并非空告警文本。"""
+    out = list(existing)
+    for msg in extras:
+        text = str(msg or "").strip()
+        if text and text not in out:
+            out.append(text)
+    return out
+
+
+def resolve_exam_score_pair(
+    raw_score: Any,
+    raw_percent: Any,
+    *,
+    label: str,
+    allow_unavailable: bool,
+    derive_percent: bool = True,
+    warnings: list[str] | None = None,
+) -> tuple[float | None, int | None, bool]:
+    """解析并补齐综合分对，返回 ``(comb, pct, accepted)``；缺分且非显式不可用时拒收并记告警。"""
+    comb, pct = parse_exam_score_pair(raw_score, raw_percent, label=label, warnings=warnings)
+    if comb is None and pct is None:
+        if raw_score is None and raw_percent is None and allow_unavailable:
+            return None, None, True
+        if warnings is not None:
+            warnings.append(f"{label} 缺少有效的综合成绩，已拒绝改写为 completed")
+        return None, None, False
+    if comb is None and pct is not None:
+        comb = float(pct) / 100.0
+    elif derive_percent and pct is None and comb is not None:
+        pct = unit_score_to_percent(comb)
+    return comb, pct, True
+
+
+def is_explicit_unavailable_exam_scoring(scoring_dict: Mapping[str, Any]) -> bool:
+    """严格校验 ``exam_scoring`` 是否为合法的显式无分记录（仅允许 ``template_only`` 且各字段一致）。"""
+    if str(scoring_dict.get("scoring_mode") or "").strip() != "template_only":
+        return False
+    if scoring_dict.get("similarity_unavailable") is not True:
+        return False
+    if "combined_score" not in scoring_dict or scoring_dict["combined_score"] is not None:
+        return False
+    if "combined_percent" not in scoring_dict or scoring_dict["combined_percent"] is not None:
+        return False
+    actions = safe_seq(scoring_dict.get("actions"))
+    if not actions:
+        return False
+    top_reason = str(scoring_dict.get("similarity_unavailable_reason") or "").strip()
+    act_reasons: list[str] = []
+    for item in actions:
+        if not isinstance(item, Mapping):
+            return False
+        if "final_score" not in item or item["final_score"] is not None:
+            return False
+        if item.get("similarity_score") is not None or item.get("score") is not None:
+            return False
+        if item.get("similarity_unavailable") is not True and item.get("available") is not False:
+            return False
+        r = str(
+            item.get("similarity_unavailable_reason") or item.get("unavailable_reason") or ""
+        ).strip()
+        if r:
+            act_reasons.append(r)
+    return bool(top_reason or act_reasons)
+
+
+def resolve_exam_scoring_pair(
+    scoring_dict: Mapping[str, Any],
+    *,
+    label: str,
+    warnings: list[str] | None = None,
+) -> tuple[float | None, int | None, bool]:
+    """按显式无分契约校验 ``exam_scoring`` 载荷中的 ``(combined_score, combined_percent)``。"""
+    return resolve_exam_score_pair(
+        scoring_dict.get("combined_score"),
+        scoring_dict.get("combined_percent"),
+        label=label,
+        allow_unavailable=is_explicit_unavailable_exam_scoring(scoring_dict),
+        warnings=warnings,
+    )
+
+
+def is_explicit_unavailable_actions(result: Mapping[str, Any]) -> tuple[bool, list[str]]:
+    """无 ``exam_scoring`` 时严格校验 ``result`` 显式空分键与全部 ``action_scores`` 不可用状态及原因。"""
+    if "combined_score" not in result or result["combined_score"] is not None:
+        return False, []
+    if "combined_percent" not in result or result["combined_percent"] is not None:
+        return False, []
+    items = safe_seq(result.get("action_scores"))
+    if not items:
+        return False, []
+    reasons: list[str] = []
+    for item in items:
+        if not isinstance(item, Mapping):
+            return False, []
+        if "score" not in item or item["score"] is not None:
+            return False, []
+        if item.get("available") is not False and item.get("similarity_unavailable") is not True:
+            return False, []
+        reason = str(
+            item.get("unavailable_reason") or item.get("similarity_unavailable_reason") or ""
+        ).strip()
+        if not reason:
+            return False, []
+        if reason not in reasons:
+            reasons.append(reason)
+    return True, reasons
 
 
 def extract_action_scores(

@@ -417,11 +417,18 @@ def _fallback_exam_scoring(row: ExamResultRow) -> dict[str, Any]:
         and row.combined_score is None
     ):
         raise ValueError(f"考生「{row.candidate.name}」尚未完成评定，无法生成报告")
-    combined = (
-        float(row.combined_score)
-        if row.combined_score is not None
-        else (float(row.combined_percent or 0) / 100.0)
-    )
+    if row.combined_score is not None:
+        combined: float | None = float(row.combined_score)
+    elif row.combined_percent is not None:
+        combined = float(row.combined_percent) / 100.0
+    else:
+        combined = None
+    if row.combined_percent is not None:
+        combined_pct: int | None = int(row.combined_percent)
+    elif combined is not None:
+        combined_pct = unit_score_to_percent(combined)
+    else:
+        combined_pct = None
     mode = row.scoring_mode or "template_only"
     actions_payload = [
         {
@@ -439,7 +446,7 @@ def _fallback_exam_scoring(row: ExamResultRow) -> dict[str, Any]:
         }
         for name, score in row.action_scores.items()
     ]
-    return {
+    out: dict[str, Any] = {
         "scoring_mode": mode,
         "stance": "left",
         "similarity_weight": 1.0 if mode == "template_only" else 0.0,
@@ -447,11 +454,7 @@ def _fallback_exam_scoring(row: ExamResultRow) -> dict[str, Any]:
         "similarity_score": row.similarity_score if row.similarity_score is not None else combined,
         "rule_score": row.rule_score,
         "combined_score": combined,
-        "combined_percent": int(
-            row.combined_percent
-            if row.combined_percent is not None
-            else unit_score_to_percent(combined)
-        ),
+        "combined_percent": combined_pct,
         "violation_count": int(row.violation_count),
         "pass_count": int(row.pass_count),
         "unable_count": int(row.unable_count),
@@ -459,6 +462,10 @@ def _fallback_exam_scoring(row: ExamResultRow) -> dict[str, Any]:
         "total_deduction_points": float(row.total_deduction_points),
         "actions": actions_payload,
     }
+    if combined is None and mode != "rules_only":
+        out["similarity_unavailable"] = True
+        out["similarity_unavailable_reason"] = "有效姿态覆盖不足，无法计算模板相似度"
+    return out
 
 
 def _resolve_exam_run_id(scorebook: ExamScorebook | None) -> str:

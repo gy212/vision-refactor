@@ -18,7 +18,14 @@ from core.evaluation.matching.body_core import (
     MultiPersonReviewRequiredError,
     match_body_core_template,
 )
-from core.evaluation.matching.dtw import subsequence_dtw, subsequence_dtw_with_path
+from core.evaluation.matching.dtw import (
+    MIN_MATCH_VALID_RATIO,
+    MIN_VALID_JOINT_RATIO,
+    check_template_mask_coverage,
+    subsequence_dtw,
+    subsequence_dtw_masked,
+    subsequence_dtw_with_path,
+)
 from core.evaluation.matching.dual import (
     DualCompareResult,
     compare_dual_streams,
@@ -34,6 +41,7 @@ from core.evaluation.matching.engine import (
     match_video,
     match_video_windows,
     template_features,
+    template_features_with_mask,
 )
 from core.evaluation.matching.online import (
     ActionTemplate,
@@ -46,6 +54,7 @@ from core.evaluation.matching.online import (
 from core.evaluation.matching.repetition import (
     JointErrorStat,
     RepetitionMatch,
+    match_query_with_mirror,
     multi_subsequence_matches,
     score_view,
     valid_mask_from_raw,
@@ -139,6 +148,7 @@ from core.evaluation.segmentation import (
     estimate_action_range_from_features,
     estimate_period_frames,
     select_representative_cycle,
+    select_representative_cycle_range,
     split_front_side,
 )
 from core.evaluation.techeval import (
@@ -215,6 +225,8 @@ __all__ = [
     "IndicatorResult",
     "JointErrorStat",
     "LEGACY_DEFAULT_FEATURE_LAYOUT",
+    "MIN_MATCH_VALID_RATIO",
+    "MIN_VALID_JOINT_RATIO",
     "MatchResult",
     "MatcherConfig",
     "MultiPersonReviewRequiredError",
@@ -307,6 +319,7 @@ __all__ = [
     "load_template_library",
     "match_body_core_template",
     "match_query",
+    "match_query_with_mirror",
     "match_templates",
     "match_video",
     "match_video_windows",
@@ -329,15 +342,19 @@ __all__ = [
     "score_view",
     "select_practice_checks",
     "select_representative_cycle",
+    "select_representative_cycle_range",
     "side_label",
     "sides_for_stance",
     "split_front_side",
     "split_front_side_segments",
     "split_view_suffix",
+    "check_template_mask_coverage",
     "subsequence_dtw",
+    "subsequence_dtw_masked",
     "subsequence_dtw_with_path",
     "summarize_exam_action_scores",
     "template_features",
+    "template_features_with_mask",
     "threshold_groups",
     "threshold_spec",
     "unit_score_to_percent",

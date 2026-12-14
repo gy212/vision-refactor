@@ -71,8 +71,12 @@ def _opt_score(score: float | None, *, fallback: str) -> str:
 
 def render_exam_score_card(summary: ExamScoreSummary) -> str:
     """渲染考试顶部成绩摘要卡。"""
-    sim_str = _opt_score(summary.similarity_percent, fallback="免模板（不计）")
+    sim_fallback = "不可用（有效姿态不足）" if summary.similarity_unavailable else "免模板（不计）"
+    sim_str = _opt_score(summary.similarity_percent, fallback=sim_fallback)
     rule_str = _opt_score(summary.rule_percent, fallback="—")
+    combined_str = (
+        "暂无法评定" if summary.combined_percent is None else f"{summary.combined_percent} 分"
+    )
     weight_tag = ""
     if summary.scoring_mode == "hybrid":
         sim_w, rule_w = summary.similarity_weight, summary.rule_weight
@@ -82,6 +86,13 @@ def render_exam_score_card(summary: ExamScoreSummary) -> str:
         weight_tag = (
             f' <span class="exam-mode-tag">权重 相似度 {sim_w:.0%} / 规则 {rule_w:.0%}</span>'
         )
+    note_text = summary.similarity_unavailable_reason or summary.similarity_note
+    note_html = (
+        f'      <div style="margin-top: 10px; font-size: 12px; color: #92400E;">'
+        f"模板相似度说明：{safe_clean(note_text)}</div>\n"
+        if note_text
+        else ""
+    )
     return (
         '    <section class="exam-score-card">\n'
         '      <div class="exam-score-head">\n'
@@ -89,12 +100,13 @@ def render_exam_score_card(summary: ExamScoreSummary) -> str:
         f'        <div><span class="exam-mode-tag">{safe_clean(summary.scoring_mode_label)}</span>{weight_tag}</div>\n'
         "      </div>\n"
         '      <div class="exam-score-grid">\n'
-        f'        <div class="exam-metric"><div class="exam-metric-label">综合得分</div><div class="exam-metric-value">{summary.combined_percent} 分</div></div>\n'
+        f'        <div class="exam-metric"><div class="exam-metric-label">综合得分</div><div class="exam-metric-value">{safe_clean(combined_str)}</div></div>\n'
         f'        <div class="exam-metric"><div class="exam-metric-label">模板相似度分</div><div class="exam-metric-value">{safe_clean(sim_str)}</div></div>\n'
         f'        <div class="exam-metric"><div class="exam-metric-label">规则规范分</div><div class="exam-metric-value">{safe_clean(rule_str)}</div></div>\n'
         f'        <div class="exam-metric"><div class="exam-metric-label">规则总扣分</div><div class="exam-metric-value exam-metric-deduction">-{_pts(summary.total_deduction_points)} 分</div></div>\n'
         f'        <div class="exam-metric"><div class="exam-metric-label">违规 / 通过 / 待复核</div><div class="exam-metric-value">{summary.violation_count} / {summary.pass_count} / {summary.needs_review_count}</div></div>\n'
         "      </div>\n"
+        f"{note_html}"
         "    </section>\n"
     )
 
@@ -406,10 +418,12 @@ def render_exam_sections(
 
     blocks: list[str] = []
     for idx, sec in enumerate(model.action_sections, 1):
-        sim_str = _opt_score(sec.similarity_percent, fallback="免模板")
+        sim_fallback = "不可用（有效姿态不足）" if sec.similarity_unavailable else "免模板"
+        sim_str = _opt_score(sec.similarity_percent, fallback=sim_fallback)
         rule_str = _opt_score(sec.rule_percent, fallback="—")
+        final_str = _opt_score(sec.final_percent, fallback="暂无法评定")
         subscores = (
-            f'<span class="action-subscore-pill">动作综合分：<strong>{sec.final_percent:.1f} 分</strong></span>'
+            f'<span class="action-subscore-pill">动作综合分：<strong>{safe_clean(final_str)}</strong></span>'
             f'<span class="action-subscore-pill">相似度：{safe_clean(sim_str)}</span>'
             f'<span class="action-subscore-pill">规则分：{safe_clean(rule_str)}</span>'
             f'<span class="action-subscore-pill" style="color: {_V_STYLE["fg"]};">扣分：-{_pts(sec.total_deduction_points)} 分</span>'

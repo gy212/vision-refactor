@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+from collections import Counter
 from collections.abc import Mapping, Sequence
 from dataclasses import replace
 from typing import Any
@@ -238,3 +239,46 @@ def normalize_exam_check(
         audit_lines=mview.audit_lines,
         measurements_summary=format_check_detail_text(normalized),
     )
+
+
+def raw_check_id_counts(raw_actions: Sequence[Any]) -> tuple[Counter[str], Counter[str]]:
+    """统计多动作考试中各 ``check_id`` 与动作 ID 的出现次数，供构造作用域唯一 ID。"""
+    id_counts: Counter[str] = Counter()
+    action_counts: Counter[str] = Counter()
+    for item in raw_actions:
+        if not isinstance(item, Mapping):
+            continue
+        act = str(item.get("action") or "")
+        action_counts[act] += 1
+        for chk in item.get("checks") or ():
+            if isinstance(chk, Mapping):
+                raw_id = str(chk.get("check_id") or chk.get("id") or "")
+                if raw_id:
+                    id_counts[raw_id] += 1
+    return id_counts, action_counts
+
+
+def scoped_check_id(
+    raw_chk: Mapping[str, Any],
+    *,
+    action: str,
+    action_idx: int,
+    chk_idx: int,
+    id_counts: Counter[str],
+    action_counts: Counter[str],
+    seen: set[str],
+) -> str:
+    """为多动作考试中的规则检查生成不冲突的作用域 ID。"""
+    chk_action = str(raw_chk.get("action") or action)
+    raw_id = str(raw_chk.get("check_id") or raw_chk.get("id") or "")
+    if not raw_id:
+        scoped_id = f"{chk_action or 'exam'}:{action_idx}:check_{chk_idx}"
+    elif id_counts[raw_id] > 1:
+        prefix = f"{action}#{action_idx}" if action_counts[action] > 1 else action
+        scoped_id = f"{prefix}::{raw_id}"
+    else:
+        scoped_id = raw_id
+    while scoped_id in seen:
+        scoped_id = f"{scoped_id}#{chk_idx}"
+    seen.add(scoped_id)
+    return scoped_id

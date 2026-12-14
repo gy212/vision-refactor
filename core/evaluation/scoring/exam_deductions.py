@@ -18,7 +18,8 @@ from core.evaluation.rules.sanda_v5 import (
 from core.evaluation.scoring.exam_config import (
     DEFAULT_EXAM_DEDUCTION,
     ExamScoringMode,
-    VALID_EXAM_SCORING_MODES,
+    normalized_exam_weights,
+    unit_score_to_percent as unit_score_to_percent,
     validate_deduction_map,
     validate_deduction_value,
     validate_finite_number,
@@ -346,23 +347,6 @@ def apply_review_override(
     return updated
 
 
-def _normalized_weights(
-    scoring_mode: ExamScoringMode, similarity_weight: float, rule_weight: float
-) -> tuple[float, float]:
-    if scoring_mode not in VALID_EXAM_SCORING_MODES:
-        raise ValueError(f"不支持的计分模式：{scoring_mode!r}")
-    sim_w = validate_finite_number(similarity_weight, "similarity_weight", min_value=0.0)
-    rul_w = validate_finite_number(rule_weight, "rule_weight", min_value=0.0)
-    if scoring_mode == "rules_only":
-        return 0.0, 1.0
-    if scoring_mode == "template_only":
-        return 1.0, 0.0
-    total = sim_w + rul_w
-    if total <= 0.0:
-        raise ValueError("hybrid 模式下 similarity_weight 与 rule_weight 不能同时为 0")
-    return sim_w / total, rul_w / total
-
-
 def _lookup_review(
     reviews: Mapping[Any, Any] | None, action: str, check_id: str, existing: Any
 ) -> Any:
@@ -376,6 +360,35 @@ def _lookup_review(
     if check_id in reviews:
         return reviews[check_id]
     return existing
+
+
+def _resolve_action_final_score(
+    action: str,
+    *,
+    scoring_mode: ExamScoringMode,
+    sim_score: float | None,
+    rule_score: float | None,
+    norm_sim_w: float,
+    norm_rule_w: float,
+    sim_unavailable: bool,
+) -> float | None:
+    if scoring_mode == "rules_only":
+        assert rule_score is not None
+        return float(rule_score)
+    if scoring_mode == "template_only":
+        if sim_score is None:
+            if not sim_unavailable:
+                raise ValueError(f"动作 {action} 在 template_only 模式下缺少 similarity_score")
+            return None
+        return float(sim_score)
+    if norm_sim_w > 0.0 and sim_score is None:
+        if not sim_unavailable:
+            raise ValueError(f"动作 {action} 在 hybrid 模式下缺少 similarity_score")
+        # 模板相似度不可用时不抛错、不给伪相似度分，暂按规则分给出暂定成绩并标注待复核。
+        return None if rule_score is None else float(rule_score)
+    sim_val = 0.0 if sim_score is None else float(sim_score)
+    rule_val = 0.0 if rule_score is None else float(rule_score)
+    return float(norm_sim_w * sim_val + norm_rule_w * rule_val)
 
 
 def _recalculate_action(
@@ -416,25 +429,21 @@ def _recalculate_action(
     needs_review_count = sum(1 for c in recalc_checks if c["needs_review"])
     deduction_total = float(sum(float(c["applied_deduction"]) for c in recalc_checks))
 
-    if recalc_checks or scoring_mode != "template_only":
-        rule_score: float | None = max(0.0, 100.0 - deduction_total) / 100.0
-    else:
-        rule_score = None
-
-    if scoring_mode == "rules_only":
-        assert rule_score is not None
-        final_score = float(rule_score)
-    elif scoring_mode == "template_only":
-        if sim_score is None:
-            raise ValueError(f"动作 {action} 在 template_only 模式下缺少 similarity_score")
-        final_score = float(sim_score)
-    else:
-        if norm_sim_w > 0.0 and sim_score is None:
-            raise ValueError(f"动作 {action} 在 hybrid 模式下缺少 similarity_score")
-        sim_val = 0.0 if sim_score is None else float(sim_score)
-        rule_val = 0.0 if rule_score is None else float(rule_score)
-        final_score = float(norm_sim_w * sim_val + norm_rule_w * rule_val)
-
+    rule_score: float | None = (
+        max(0.0, 100.0 - deduction_total) / 100.0
+        if (recalc_checks or scoring_mode != "template_only")
+        else None
+    )
+    sim_unavailable = act_res.get("similarity_unavailable") is True
+    final_score = _resolve_action_final_score(
+        action,
+        scoring_mode=scoring_mode,
+        sim_score=sim_score,
+        rule_score=rule_score,
+        norm_sim_w=norm_sim_w,
+        norm_rule_w=norm_rule_w,
+        sim_unavailable=sim_unavailable,
+    )
     out: dict[str, Any] = {
         "action": action,
         "action_label": action_label,
@@ -449,6 +458,13 @@ def _recalculate_action(
         "needs_review_count": needs_review_count,
         "checks": recalc_checks,
     }
+    if sim_unavailable and sim_score is None:
+        out["similarity_unavailable"] = True
+        out["similarity_unavailable_reason"] = (
+            str(act_res.get("similarity_unavailable_reason") or "").strip()
+            or "有效姿态覆盖不足，无法计算模板相似度"
+        )
+        out["template_needs_review"] = True
     for opt_key in (
         "timing_diagnostics",
         "shared_action_record",
@@ -458,6 +474,7 @@ def _recalculate_action(
         "side_segment",
         "repetitions",
         "repetition_note",
+        "similarity_note",
         "rule_error",
     ):
         if opt_key in act_res:
@@ -465,24 +482,35 @@ def _recalculate_action(
     return out
 
 
-def unit_score_to_percent(score: float) -> int:
-    """将 ``[0.0, 1.0]`` 单位制综合分按统一取整规则换算为 ``[0, 100]`` 百分制整数分。"""
-    return max(0, min(100, int(round(float(score) * 100.0))))
-
-
 def summarize_exam_action_scores(actions: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
     """汇总动作评分列表为统一综合分、百分制分、相似度/规则均分与扣分统计（SSOT）。"""
     action_list = [a if isinstance(a, dict) else dict(a) for a in actions]
     if action_list:
-        combined_score = float(sum(float(a["final_score"]) for a in action_list) / len(action_list))
+        final_vals = [
+            float(a["final_score"]) for a in action_list if a.get("final_score") is not None
+        ]
+        if final_vals:
+            combined_score: float | None = float(sum(final_vals) / len(final_vals))
+            combined_percent: int | None = unit_score_to_percent(combined_score)
+        else:
+            combined_score = None
+            combined_percent = None
     else:
         combined_score = 0.0
-    combined_percent = unit_score_to_percent(combined_score)
+        combined_percent = 0
     sim_vals = [
-        float(a["similarity_score"]) for a in action_list if a["similarity_score"] is not None
+        float(a["similarity_score"]) for a in action_list if a.get("similarity_score") is not None
     ]
-    rule_vals = [float(a["rule_score"]) for a in action_list if a["rule_score"] is not None]
-    return {
+    rule_vals = [float(a["rule_score"]) for a in action_list if a.get("rule_score") is not None]
+    sim_unavail_actions = [a for a in action_list if a.get("similarity_unavailable") is True]
+    sim_notes = list(
+        dict.fromkeys(
+            str(a.get("similarity_note") or "").strip()
+            for a in action_list
+            if str(a.get("similarity_note") or "").strip()
+        )
+    )
+    out: dict[str, Any] = {
         "similarity_score": float(sum(sim_vals) / len(sim_vals)) if sim_vals else None,
         "rule_score": float(sum(rule_vals) / len(rule_vals)) if rule_vals else None,
         "combined_score": combined_score,
@@ -496,6 +524,25 @@ def summarize_exam_action_scores(actions: Sequence[Mapping[str, Any]]) -> dict[s
         ),
         "actions": action_list,
     }
+    if sim_unavail_actions:
+        multi = len(action_list) > 1
+        reasons: list[str] = []
+        for a in sim_unavail_actions:
+            act_id = str(a.get("action") or "").strip()
+            lbl = str(a.get("action_label") or "").strip() or ACTIONS.get(act_id, act_id)
+            reason = (
+                str(a.get("similarity_unavailable_reason") or "").strip()
+                or "有效姿态覆盖不足，无法计算模板相似度"
+            )
+            entry = f"{lbl}：{reason}" if (multi and lbl) else reason
+            if entry not in reasons:
+                reasons.append(entry)
+        out["similarity_unavailable"] = True
+        out["similarity_unavailable_reason"] = "；".join(reasons)
+        out["template_needs_review"] = True
+    if sim_notes:
+        out["similarity_note"] = "；".join(sim_notes)
+    return out
 
 
 def recalculate_exam_scores(
@@ -518,7 +565,7 @@ def recalculate_exam_scores(
         resolved_stance = "left"
     if resolved_stance not in STANCES:
         raise ValueError(f"左右式仅支持 left 或 right，当前为 {resolved_stance!r}")
-    norm_sim_w, norm_rule_w = _normalized_weights(scoring_mode, similarity_weight, rule_weight)
+    norm_sim_w, norm_rule_w = normalized_exam_weights(scoring_mode, similarity_weight, rule_weight)
     default_ded = validate_deduction_value(default_deduction, "default_deduction")
     deduction_map = validate_deduction_map(rule_deductions)
 

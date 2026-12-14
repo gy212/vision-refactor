@@ -47,16 +47,22 @@ def _effective_sim_weight(scoring_mode: str, sim_weight: float, rule_weight: flo
 def _validated_preserved_action(
     act: Mapping[str, Any], *, scoring_mode: str, eff_sim_weight: float
 ) -> dict[str, Any] | None:
-    final_score = parse_unit_score(act.get("final_score"))
-    if final_score is None:
+    sim_unavail = act.get("similarity_unavailable") is True
+    raw_final = act.get("final_score")
+    final_score = parse_unit_score(raw_final) if raw_final is not None else None
+    if raw_final is not None and final_score is None:
+        return None
+    if final_score is None and not (scoring_mode == "template_only" and sim_unavail):
         return None
     raw_sim = act.get("similarity_score")
     sim_score = parse_unit_score(raw_sim) if raw_sim is not None else None
     if raw_sim is not None and sim_score is None:
         return None
     if (
-        scoring_mode == "template_only" or (scoring_mode == "hybrid" and eff_sim_weight > 0.0)
-    ) and (sim_score is None):
+        (scoring_mode == "template_only" or (scoring_mode == "hybrid" and eff_sim_weight > 0.0))
+        and sim_score is None
+        and not sim_unavail
+    ):
         return None
     raw_rule = act.get("rule_score")
     rule_score = parse_unit_score(raw_rule) if raw_rule is not None else None
@@ -72,7 +78,7 @@ def _validated_preserved_action(
     preserved = deepcopy(dict(act))
     preserved["similarity_score"] = sim_score
     preserved["rule_score"] = rule_score
-    preserved["final_score"] = float(final_score)
+    preserved["final_score"] = None if final_score is None else float(final_score)
     preserved["total_deduction_points"] = float(ded_pts)
     preserved["violation_count"] = int(viol_cnt)
     preserved["pass_count"] = int(pass_cnt)
@@ -221,15 +227,18 @@ def _write_back_reviewed_row(
     for act in updated_scoring["actions"]:
         act_id = str(act.get("action") or "")
         key = act_id if use_id_keys else str(act.get("action_label") or ACTIONS.get(act_id, act_id))
-        action_scores[key] = float(act["final_score"])
+        if act.get("final_score") is not None:
+            action_scores[key] = float(act["final_score"])
 
+    raw_c = updated_scoring["combined_score"]
+    raw_p = updated_scoring["combined_percent"]
     row.reviews = reviews_copy
     row.exam_scoring = updated_scoring
     row.scoring_mode = str(updated_scoring["scoring_mode"])
     row.similarity_score = updated_scoring["similarity_score"]
     row.rule_score = updated_scoring["rule_score"]
-    row.combined_score = float(updated_scoring["combined_score"])
-    row.combined_percent = int(updated_scoring["combined_percent"])
+    row.combined_score = None if raw_c is None else float(raw_c)
+    row.combined_percent = None if raw_p is None else int(raw_p)
     row.violation_count = int(updated_scoring["violation_count"])
     row.pass_count = int(updated_scoring["pass_count"])
     row.unable_count = int(updated_scoring["unable_count"])

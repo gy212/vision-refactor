@@ -217,9 +217,10 @@ class ExamReviewController:
         self._active_row_id = updated.row_id
         self._host.refresh_rows()
         self._render_detail(updated, book, select_check_id=check_id)
-        self._host.set_status(
-            f"已更新考官复核：{updated.candidate.name} 当前综合 {updated.combined_percent} 分"
+        score_txt = (
+            "暂无法评定" if updated.combined_percent is None else f"{updated.combined_percent} 分"
         )
+        self._host.set_status(f"已更新考官复核：{updated.candidate.name} 当前综合 {score_txt}")
         return updated
 
     def _report_review_failure(

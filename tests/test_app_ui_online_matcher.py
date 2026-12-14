@@ -8,6 +8,7 @@
 - 单摄顺序与并行两种推理都启用在线识别（配置表守卫，替代旧的 AST 守卫）
 P6 起取代对 App._build_online_matcher / _feed_online_matcher / _post_match 的测试。
 """
+
 from __future__ import annotations
 
 import sys
@@ -30,8 +31,8 @@ class _FakeMatcher:
         self.pushed: list[tuple] = []
         self.closed = False
 
-    def push(self, feat, ts, idx) -> None:
-        self.pushed.append((feat, ts, idx))
+    def push(self, feat, ts, idx, *, valid_mask=None) -> None:
+        self.pushed.append((feat, ts, idx, valid_mask))
 
     def close(self) -> None:
         self.closed = True
@@ -39,7 +40,9 @@ class _FakeMatcher:
 
 def _ctx(events: list) -> StageContext:
     config = camera_session({PRIMARY: CaptureSpec(0)}, skeleton=True)
-    return StageContext(config, LiveControls(), lambda kind, payload: events.append((kind, payload)))
+    return StageContext(
+        config, LiveControls(), lambda kind, payload: events.append((kind, payload))
+    )
 
 
 def _opened_stage(monkeypatch, tmp_path, events, *, templates=("t",)) -> OnlineMatchStage:
@@ -52,6 +55,7 @@ def _opened_stage(monkeypatch, tmp_path, events, *, templates=("t",)) -> OnlineM
 
 
 # --- open ---------------------------------------------------------------------
+
 
 def test_no_templates_disables_matching(monkeypatch, tmp_path):
     events: list = []
@@ -74,21 +78,25 @@ def test_load_error_is_swallowed(monkeypatch, tmp_path):
 
 # --- process ------------------------------------------------------------------
 
+
 def test_process_normalizes_raw_primary_pose_and_pushes(monkeypatch, tmp_path):
     events: list = []
     stage = _opened_stage(monkeypatch, tmp_path, events)
     sentinel = object()
-    monkeypatch.setattr(stages, "normalize_pose_xy_v3", lambda lm: sentinel)
+    mask_sentinel = object()
+    monkeypatch.setattr(
+        stages, "normalize_pose_xy_v3_with_mask", lambda lm: (sentinel, mask_sentinel)
+    )
 
     stage.process(FramePacket(7, {}, timestamp_ms=123, pose={PRIMARY: object()}), _ctx(events))
 
-    assert stage._matcher.pushed == [(sentinel, 123, 7)]
+    assert stage._matcher.pushed == [(sentinel, 123, 7, mask_sentinel)]
 
 
 def test_process_skips_missing_pose_and_invalid_feature(monkeypatch, tmp_path):
     events: list = []
     stage = _opened_stage(monkeypatch, tmp_path, events)
-    monkeypatch.setattr(stages, "normalize_pose_xy_v3", lambda lm: None)
+    monkeypatch.setattr(stages, "normalize_pose_xy_v3_with_mask", lambda lm: (None, object()))
     stage.process(FramePacket(1, {}, pose={PRIMARY: None}), _ctx(events))
     stage.process(FramePacket(2, {}, pose={PRIMARY: object()}), _ctx(events))
     assert stage._matcher.pushed == []
@@ -97,16 +105,23 @@ def test_process_skips_missing_pose_and_invalid_feature(monkeypatch, tmp_path):
 
 # --- 命中事件 ---------------------------------------------------------------------
 
+
 def test_hit_emits_match_event_without_view_suffix(monkeypatch, tmp_path):
     events: list = []
     stage = _opened_stage(monkeypatch, tmp_path, events)
-    stage._matcher.on_result(MatchResult(action="直拳_正面", score=0.87, start_frame=0, end_frame=1))
+    stage._matcher.on_result(
+        MatchResult(action="直拳_正面", score=0.87, start_frame=0, end_frame=1)
+    )
     stage._matcher.on_result(MatchResult(action=None, score=0.1, start_frame=0, end_frame=0))
     assert events == [("match", "识别到：直拳 (0.87)")]
-    assert match_text(MatchResult(action="摆拳_左侧", score=0.5, start_frame=0, end_frame=1)) == "识别到：摆拳 (0.50)"
+    assert (
+        match_text(MatchResult(action="摆拳_左侧", score=0.5, start_frame=0, end_frame=1))
+        == "识别到：摆拳 (0.50)"
+    )
 
 
 # --- 配置守卫：顺序与并行单摄都接在线识别 ---------------------------------------
+
 
 def test_sequential_and_parallel_single_camera_both_match():
     for workers in (1, 4):
