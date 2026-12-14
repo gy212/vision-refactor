@@ -11,7 +11,7 @@ import logging
 from pathlib import Path
 from typing import Any
 
-from core.evaluation import ACTIONS, ExamScoringConfig, recalculate_exam_scores
+from core.evaluation import ACTIONS, ExamScoringConfig, unit_score_to_percent
 from core.media.segment_layout import SegmentLayout
 from core.workflows.exam.boundary import (
     extract_action_scores,
@@ -29,14 +29,18 @@ from core.workflows.exam.records import (
     EXAM_SESSION_FILENAME,
     ExamCandidate,
     ExamResultRow,
-    build_session_snapshot,
     candidate_from_dict,
+    derive_roster_from_rows,
     exam_config_from_dict,
     exam_config_to_dict,
+    is_scored_completed_row,
     row_from_dict,
     write_session_snapshot,
 )
+from core.workflows.exam.review_recalc import reapply_saved_row_reviews
+from core.workflows.exam.scoring_integrity import sanitize_exam_scoring_containers
 from core.workflows.exam.scorebook import ExamScorebook
+from core.workflows.exam.snapshot_cache import build_session_snapshot
 from core.workflows.exam.xlsx_recovery import recover_rows_from_xlsx
 
 _logger = logging.getLogger(__name__)
@@ -141,29 +145,6 @@ def _locate_result_json(row: ExamResultRow, run_dir: Path) -> Path | None:
     return None
 
 
-def _reapply_saved_reviews(row: ExamResultRow, scoring_dict: dict[str, Any]) -> dict[str, Any]:
-    actions = safe_seq(scoring_dict.get("actions"))
-    if not row.reviews or not actions:
-        return scoring_dict
-    sim_w = parse_finite_float(scoring_dict.get("similarity_weight"), min_val=0.0)
-    rule_w = parse_finite_float(scoring_dict.get("rule_weight"), min_val=0.0)
-    def_ded = parse_finite_float(scoring_dict.get("default_deduction"), min_val=0.0, max_val=100.0)
-    updated = recalculate_exam_scores(
-        actions,
-        scoring_mode=str(scoring_dict.get("scoring_mode") or "hybrid"),  # type: ignore[arg-type]
-        similarity_weight=0.4 if sim_w is None else sim_w,
-        rule_weight=0.6 if rule_w is None else rule_w,
-        default_deduction=5.0 if def_ded is None else def_ded,
-        rule_deductions=scoring_dict.get("rule_deductions"),
-        reviews=row.reviews,
-        stance=str(scoring_dict.get("stance") or "left"),
-    )
-    for key, val in scoring_dict.items():
-        if key not in updated:
-            updated[key] = deepcopy(val)
-    return updated
-
-
 def _apply_completed_result_json(
     row: ExamResultRow,
     result: Mapping[str, Any],
@@ -173,7 +154,19 @@ def _apply_completed_result_json(
     tag = f"片段 {row.segment_id or row.row_id} result.json"
     raw_es = result.get("exam_scoring")
     if isinstance(raw_es, Mapping):
-        scoring_dict = _reapply_saved_reviews(row, deepcopy(dict(raw_es)))
+        raw_scoring_copy = deepcopy(dict(raw_es))
+        bf_warnings: list[str] = []
+        sanitize_exam_scoring_containers(raw_scoring_copy, label=tag, warnings=bf_warnings)
+        scoring_dict, reviews_applied = reapply_saved_row_reviews(
+            row, raw_scoring_copy, label=tag, warnings=bf_warnings
+        )
+        for msg in bf_warnings:
+            if warnings is not None and msg not in warnings:
+                warnings.append(msg)
+            if msg not in row.warnings:
+                row.warnings.append(msg)
+        if not reviews_applied and is_scored_completed_row(row):
+            return
         comb, pct = parse_exam_score_pair(
             scoring_dict.get("combined_score"),
             scoring_dict.get("combined_percent"),
@@ -185,7 +178,7 @@ def _apply_completed_result_json(
                 warnings.append(f"{tag} 缺少有效的综合成绩，已拒绝改写为 completed")
             return
         comb = float(pct) / 100.0 if comb is None and pct is not None else comb
-        pct = int(round(comb * 100.0)) if pct is None and comb is not None else pct
+        pct = unit_score_to_percent(comb) if pct is None and comb is not None else pct
         scoring_dict["combined_score"] = comb
         scoring_dict["combined_percent"] = pct
         row.exam_scoring = scoring_dict
@@ -202,16 +195,21 @@ def _apply_completed_result_json(
             scoring_dict.get("actions"), action_labels=ACTIONS, score_key="final_score"
         )
     else:
-        comb, pct = parse_exam_score_pair(
-            result.get("combined_score"),
-            result.get("combined_percent"),
-            label=tag,
-            warnings=warnings,
-        )
+        if row.reviews and is_scored_completed_row(row):
+            msg = f"{tag} 缺少 exam_scoring 明细，无法应用已保存复核，已保留原成绩"
+            if warnings is not None and msg not in warnings:
+                warnings.append(msg)
+            if msg not in row.warnings:
+                row.warnings.append(msg)
+            return
+        raw_comb, raw_pct = result.get("combined_score"), result.get("combined_percent")
+        comb, pct = parse_exam_score_pair(raw_comb, raw_pct, label=tag, warnings=warnings)
         if comb is None and pct is None:
             if warnings is not None:
                 warnings.append(f"{tag} 缺少有效的综合成绩，已拒绝改写为 completed")
             return
+        if pct is None and comb is not None and raw_pct is None:
+            pct = unit_score_to_percent(comb)
         if pct is not None:
             row.combined_percent = pct
         if comb is not None:
@@ -410,11 +408,7 @@ def load_exam_session(run_dir_or_file: Path | str) -> LoadedExamSession:
         for row in rows:
             _backfill_row_from_result(row, run_dir, warnings)
     if not roster and rows:
-        seen_ids: set[str] = set()
-        for row in rows:
-            if row.candidate.student_id not in seen_ids:
-                seen_ids.add(row.candidate.student_id)
-                roster.append(row.candidate)
+        roster = derive_roster_from_rows(rows)
 
     degraded_snapshot = session_file.is_file() and (data is None or rows_degraded)
     has_dir = run_dir.is_dir()
