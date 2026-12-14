@@ -1,5 +1,6 @@
 # -*- coding: utf-8 -*-
 """侧面出拳事件检测：伸展—回收事件、伸展事件与区间合并/取子集，供回收速度、重心、腕角与发力顺序共用。"""
+
 from __future__ import annotations
 
 from typing import Any
@@ -12,13 +13,30 @@ from core.foundation import angle_deg, landmark_xy
 from core.pose.landmarks import L_ELBOW, L_SHOULDER, L_WRIST, R_ELBOW, R_SHOULDER, R_WRIST
 
 
-def _side_arm_series(landmarks: np.ndarray, mask: np.ndarray, arm: str) -> tuple[np.ndarray, np.ndarray]:
-    """一侧手臂逐帧的肘角与腕相对肩的朝向前伸量；朝向或肩肘腕点无效的帧为 NaN。"""
+def _arm_joints(arm: str) -> tuple[int, int, int]:
     if arm.upper() == "L":
-        sh, el, wr = L_SHOULDER, L_ELBOW, L_WRIST
-    else:
-        sh, el, wr = R_SHOULDER, R_ELBOW, R_WRIST
+        return L_SHOULDER, L_ELBOW, L_WRIST
+    return R_SHOULDER, R_ELBOW, R_WRIST
 
+
+def _advance_consecutive_pair(
+    prev_idx: int | None,
+    idx: int,
+    matched: bool,
+) -> tuple[int | None, int | None]:
+    """推进相邻两帧有效观测计数：仅当 ``idx - 1`` 与 ``idx`` 均满足条件时返回真实起点 ``idx - 1``。"""
+    if not matched:
+        return None, None
+    if prev_idx is not None and prev_idx == idx - 1:
+        return idx, prev_idx
+    return idx, None
+
+
+def _side_arm_series(
+    landmarks: np.ndarray, mask: np.ndarray, arm: str
+) -> tuple[np.ndarray, np.ndarray]:
+    """一侧手臂逐帧的肘角与腕相对肩的朝向前伸量；朝向或肩肘腕点无效的帧为 NaN。"""
+    sh, el, wr = _arm_joints(arm)
     ang = np.full((landmarks.shape[0],), np.nan, dtype=np.float32)
     dx = np.full_like(ang, np.nan)
 
@@ -48,66 +66,77 @@ def _arm_retract_events(
     retract_sec_thr: float,
     max_window_frames: int,
 ) -> list[dict[str, Any]]:
-    """一侧手臂的伸展—回收状态机：连续 2 帧伸直前伸记为出拳，连续 2 帧弯回记为回收；超时或到片尾未回收按慢回收记。"""
+    """一侧手臂的伸展—回收状态机：相邻 2 帧有效伸直前伸记为出拳，相邻 2 帧有效弯回记为回收；超时或到片尾未完成有效回收按慢回收记。"""
     events: list[dict[str, Any]] = []
     state = "idle"
     ext_start: int | None = None
-    ext_hold = 0
-    ret_hold = 0
+    ext_prev: int | None = None
+    ret_prev: int | None = None
 
-    last_i = int(ang.size - 1)
     for i in range(int(ang.size)):
+        if state == "extended" and ext_start is not None and (i - ext_start) > max_window_frames:
+            events.append(
+                {
+                    "arm": arm,
+                    "start": int(ext_start),
+                    "end": None,
+                    "duration_sec": None,
+                    "slow": True,
+                }
+            )
+            state = "cooldown"
+            ext_start = None
+            ext_prev = None
+            ret_prev = None
+            continue
+
         a = float(ang[i])
         if not np.isfinite(a):
+            ext_prev = None
+            ret_prev = None
             continue
 
         forward_ok = np.isfinite(dx[i]) and (float(dx[i]) >= float(ext_forward_dx))
         ext_ok = (a >= float(ext_angle_thr)) and bool(forward_ok)
-        ret_ok = (a <= float(retract_angle_thr))
+        ret_ok = a <= float(retract_angle_thr)
 
         if state == "idle":
-            if ext_ok:
-                ext_hold += 1
-                if ext_hold >= 2:
-                    ext_start = int(i - 1)
-                    state = "extended"
-                    ret_hold = 0
-            else:
-                ext_hold = 0
+            ext_prev, pair_start = _advance_consecutive_pair(ext_prev, i, ext_ok)
+            if pair_start is not None:
+                ext_start = int(pair_start)
+                state = "extended"
+                ext_prev = None
+                ret_prev = None
             continue
 
         if state == "extended":
-            if ext_start is not None and (i - ext_start) > max_window_frames:
-                events.append({"arm": arm, "start": int(ext_start), "end": None, "duration_sec": None, "slow": True})
+            ret_prev, pair_start = _advance_consecutive_pair(ret_prev, i, ret_ok)
+            if pair_start is not None and ext_start is not None:
+                end = int(pair_start)
+                dur = float((end - ext_start) / max(1e-6, float(fps)))
+                slow = bool(dur > float(retract_sec_thr))
+                events.append(
+                    {
+                        "arm": arm,
+                        "start": int(ext_start),
+                        "end": int(end),
+                        "duration_sec": dur,
+                        "slow": slow,
+                    }
+                )
                 state = "cooldown"
                 ext_start = None
-                ext_hold = 0
-                ret_hold = 0
-                continue
-
-            if ret_ok:
-                ret_hold += 1
-                if ret_hold >= 2 and ext_start is not None:
-                    end = int(i - 1)
-                    dur = float((end - ext_start) / max(1e-6, float(fps)))
-                    slow = bool(dur > float(retract_sec_thr))
-                    events.append({"arm": arm, "start": int(ext_start), "end": int(end), "duration_sec": dur, "slow": slow})
-                    state = "cooldown"
-                    ext_start = None
-                    ext_hold = 0
-                    ret_hold = 0
-            else:
-                ret_hold = 0
+                ext_prev = None
+                ret_prev = None
             continue
 
         if a < float(ext_angle_thr) - 20.0:
             state = "idle"
 
     if state == "extended" and ext_start is not None:
-        end = int(last_i)
-        dur = float((end - int(ext_start)) / max(1e-6, float(fps)))
-        slow = bool(dur > float(retract_sec_thr))
-        events.append({"arm": arm, "start": int(ext_start), "end": int(end), "duration_sec": dur, "slow": slow})
+        events.append(
+            {"arm": arm, "start": int(ext_start), "end": None, "duration_sec": None, "slow": True}
+        )
 
     return events
 
@@ -136,7 +165,9 @@ def detect_retract_events_side(
         max_window_frames=max_window_frames,
     )
     events = [
-        e for arm in ("L", "R") for e in _arm_retract_events(*_side_arm_series(landmarks, mask, arm), arm, **thresholds)
+        e
+        for arm in ("L", "R")
+        for e in _arm_retract_events(*_side_arm_series(landmarks, mask, arm), arm, **thresholds)
     ]
     return sorted(events, key=lambda d: int(d.get("start") or 0))
 
@@ -179,6 +210,73 @@ def subset_by_intervals(
     return landmarks[sel], clipped, sub_mask
 
 
+def _arm_extension_series(landmarks: np.ndarray, mask: np.ndarray, arm: str) -> np.ndarray:
+    """一侧手臂逐帧的肘角；肩肘腕任一点无效的帧为 NaN。"""
+    sh, el, wr = _arm_joints(arm)
+    ang = np.full((landmarks.shape[0],), np.nan, dtype=np.float32)
+    for i, lm in enumerate(landmarks):
+        if not all_valid(mask[i], (sh, el, wr)):
+            continue
+        ang[i] = float(angle_deg(landmark_xy(lm, sh), landmark_xy(lm, el), landmark_xy(lm, wr)))
+    return ang
+
+
+def _arm_extension_events(
+    ang: np.ndarray, arm: str, *, ext_angle_thr: float
+) -> list[dict[str, Any]]:
+    """一侧手臂的伸展状态机：相邻 2 帧有效伸直记为伸展起点，峰值与结束均落于真实有效帧。"""
+    out: list[dict[str, Any]] = []
+    state = "idle"
+    ext_prev: int | None = None
+    start_i: int | None = None
+    peak_i: int | None = None
+    peak_a = -1.0
+    last_valid_i: int | None = None
+
+    for i in range(int(ang.size)):
+        a = float(ang[i])
+        if not np.isfinite(a):
+            ext_prev = None
+            continue
+
+        last_valid_i = int(i)
+        ext_ok = a >= float(ext_angle_thr)
+        if state == "idle":
+            ext_prev, pair_start = _advance_consecutive_pair(ext_prev, i, ext_ok)
+            if pair_start is not None:
+                start_i = int(pair_start)
+                peak_i = int(i)
+                peak_a = float(a)
+                state = "extended"
+                ext_prev = None
+            continue
+
+        if state == "extended":
+            if a >= peak_a:
+                peak_a = float(a)
+                peak_i = int(i)
+            if a < float(ext_angle_thr) - 20.0:
+                if start_i is not None and peak_i is not None:
+                    out.append(
+                        {"arm": arm, "start": int(start_i), "peak": int(peak_i), "end": int(i)}
+                    )
+                state = "cooldown"
+                ext_prev = None
+                start_i = None
+                peak_i = None
+                peak_a = -1.0
+            continue
+
+        if a < float(ext_angle_thr) - 30.0:
+            state = "idle"
+
+    if state == "extended" and start_i is not None and peak_i is not None:
+        end_i = int(last_valid_i) if last_valid_i is not None else int(peak_i)
+        out.append({"arm": arm, "start": int(start_i), "peak": int(peak_i), "end": end_i})
+
+    return out
+
+
 def detect_extension_events(
     landmarks: np.ndarray,
     *,
@@ -188,67 +286,11 @@ def detect_extension_events(
     valid_mask: np.ndarray | None = None,
 ) -> list[dict[str, Any]]:
     mask = resolve_mask(landmarks, valid_mask, vis_thr)
-
-    def series(arm: str) -> np.ndarray:
-        if arm.upper() == "L":
-            sh, el, wr = L_SHOULDER, L_ELBOW, L_WRIST
-        else:
-            sh, el, wr = R_SHOULDER, R_ELBOW, R_WRIST
-        ang = np.full((landmarks.shape[0],), np.nan, dtype=np.float32)
-        for i, lm in enumerate(landmarks):
-            if not all_valid(mask[i], (sh, el, wr)):
-                continue
-            ang[i] = float(angle_deg(landmark_xy(lm, sh), landmark_xy(lm, el), landmark_xy(lm, wr)))
-        return ang
-
-    def detect(arm: str) -> list[dict[str, Any]]:
-        ang = series(arm)
-        out: list[dict[str, Any]] = []
-        state = "idle"
-        hold = 0
-        start_i: int | None = None
-        peak_i: int | None = None
-        peak_a = -1.0
-
-        last_i = int(ang.size - 1)
-        for i in range(int(ang.size)):
-            a = float(ang[i])
-            if not np.isfinite(a):
-                continue
-
-            ext_ok = a >= float(ext_angle_thr)
-            if state == "idle":
-                if ext_ok:
-                    hold += 1
-                    if hold >= 2:
-                        start_i = int(i - 1)
-                        peak_i = int(i)
-                        peak_a = float(a)
-                        state = "extended"
-                else:
-                    hold = 0
-                continue
-
-            if state == "extended":
-                if a >= peak_a:
-                    peak_a = float(a)
-                    peak_i = int(i)
-                if a < float(ext_angle_thr) - 20.0:
-                    if start_i is not None and peak_i is not None:
-                        out.append({"arm": arm, "start": int(start_i), "peak": int(peak_i), "end": int(i)})
-                    state = "cooldown"
-                    hold = 0
-                    start_i = None
-                    peak_i = None
-                    peak_a = -1.0
-                continue
-
-            if a < float(ext_angle_thr) - 30.0:
-                state = "idle"
-
-        if state == "extended" and start_i is not None and peak_i is not None:
-            out.append({"arm": arm, "start": int(start_i), "peak": int(peak_i), "end": int(last_i)})
-
-        return out
-
-    return sorted(detect("L") + detect("R"), key=lambda d: int(d.get("start") or 0))
+    events = [
+        e
+        for arm in ("L", "R")
+        for e in _arm_extension_events(
+            _arm_extension_series(landmarks, mask, arm), arm, ext_angle_thr=ext_angle_thr
+        )
+    ]
+    return sorted(events, key=lambda d: int(d.get("start") or 0))
