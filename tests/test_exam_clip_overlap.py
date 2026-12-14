@@ -86,6 +86,13 @@ def _clip_worker_threads() -> list[threading.Thread]:
     return [t for t in threading.enumerate() if t.name.startswith("exam-clip/")]
 
 
+def _assert_sources_clean(sources: Any) -> None:
+    for src in sources:
+        assert src.closed and not src.close_while_reading and not src.read_after_close
+        assert len(src.reader_threads) <= 1
+    assert not _clip_worker_threads()
+
+
 def _make_ctx(
     seg_dir: Path,
     front: Path,
@@ -93,21 +100,19 @@ def _make_ctx(
     *,
     front_frames: int,
     side_frames: int,
-    foreground_recording: Any = None,
+    foreground_recording: Any = lambda: False,
 ) -> StepContext:
-    kwargs: dict[str, Any] = {
-        "segment_id": seg_dir.name,
-        "segment_dir": seg_dir,
-        "views": ("front", "side"),
-        "sources": {"front": front, "side": side},
-        "frames": {"front": front_frames, "side": side_frames},
-        "errors": {},
-        "stop_evt": threading.Event(),
-        "publish": lambda _s, _m: None,
-    }
-    if foreground_recording is not None:
-        kwargs["foreground_recording"] = foreground_recording
-    return StepContext(**kwargs)
+    return StepContext(
+        segment_id=seg_dir.name,
+        segment_dir=seg_dir,
+        views=("front", "side"),
+        sources={"front": front, "side": side},
+        frames={"front": front_frames, "side": side_frames},
+        errors={},
+        stop_evt=threading.Event(),
+        publish=lambda _s, _m: None,
+        foreground_recording=foreground_recording,
+    )
 
 
 class _StrictTrackingSource:
@@ -124,7 +129,6 @@ class _StrictTrackingSource:
         fail_at: int | None = None,
         fail_exc: BaseException | None = None,
         on_read: Any = None,
-        on_open_iter: Any = None,
     ) -> None:
         self.path = path
         self._frames = frames
@@ -133,24 +137,9 @@ class _StrictTrackingSource:
         self._fail_at = fail_at
         self._fail_exc = fail_exc
         self._on_read = on_read
-        self._on_open_iter = on_open_iter
-        h, w = (48, 64)
-        for fr in frames:
-            if fr is not None:
-                h, w = fr.shape[:2]
-                break
-        self.meta = VideoMeta(
-            path=path,
-            fps=fps,
-            fps_reported=fps,
-            frame_count=len(frames),
-            width=w,
-            height=h,
-        )
-        self.closed = False
-        self.reading_active = False
-        self.close_while_reading = False
-        self.read_after_close = False
+        h, w = next(((fr.shape[0], fr.shape[1]) for fr in frames if fr is not None), (48, 64))
+        self.meta = VideoMeta(path, fps, fps, len(frames), w, h)
+        self.closed = self.reading_active = self.close_while_reading = self.read_after_close = False
         self.reader_threads: set[int] = set()
         self.reader_daemons: list[bool] = []
         self.read_indices: list[int] = []
@@ -167,8 +156,6 @@ class _StrictTrackingSource:
         self.closed = True
 
     def __iter__(self):
-        if self._on_open_iter is not None:
-            self._on_open_iter(self)
         limit = len(self._frames) if self._end is None else min(len(self._frames), self._end + 1)
         for idx in range(limit):
             if self.closed:
@@ -176,9 +163,8 @@ class _StrictTrackingSource:
                 raise AssertionError(f"{self.path.name} read after close at frame {idx}")
             self.reading_active = True
             try:
-                cur = threading.current_thread()
                 self.reader_threads.add(threading.get_ident())
-                self.reader_daemons.append(cur.daemon)
+                self.reader_daemons.append(threading.current_thread().daemon)
                 if self._delay_s > 0:
                     time.sleep(self._delay_s)
                 if self._on_read is not None:
@@ -186,19 +172,13 @@ class _StrictTrackingSource:
                 if self._fail_at is not None and idx == self._fail_at:
                     raise (self._fail_exc or RuntimeError(f"decode error at {idx}"))
                 self.read_indices.append(idx)
-                bgr = self._frames[idx]
-                yield Frame(idx, int(idx * 1000.0 / self.meta.fps), bgr, (64, 48))  # type: ignore[arg-type]
+                yield Frame(idx, int(idx * 1000.0 / self.meta.fps), self._frames[idx], (64, 48))  # type: ignore[arg-type]
             finally:
                 self.reading_active = False
 
 
 @pytest.mark.parametrize(
-    ("is_static", "use_pixel_energy"),
-    [
-        (False, True),
-        (True, True),
-        (False, False),
-    ],
+    ("is_static", "use_pixel_energy"), [(False, True), (True, True), (False, False)]
 )
 def test_prepare_exam_pair_overlap_modes_match_serial_pixel_for_pixel(
     tmp_path: Path, is_static: bool, use_pixel_energy: bool
@@ -209,31 +189,29 @@ def test_prepare_exam_pair_overlap_modes_match_serial_pixel_for_pixel(
     side = _write_mjpeg_avi(
         tmp_path / "side.avi", 85, active_range=(20, 62), base_color=(30, 30, 30)
     )
-
     modes = [
         ("serial", False, False),
-        ("parallel_only", True, False),
-        ("read_ahead_only", False, True),
+        ("parallel", True, False),
+        ("ahead", False, True),
         ("both", True, True),
     ]
-    baseline: tuple[Any, ...] | None = None
-    for name, parallel_scan, read_ahead in modes:
-        result = prepare_exam_pair(
-            front,
-            side,
-            front_frames=90,
-            side_frames=85,
-            out_dir=tmp_path / f"out_{name}",
-            use_pixel_energy=use_pixel_energy,
-            is_static=is_static,
-            parallel_scan=parallel_scan,
-            read_ahead=read_ahead,
+    sigs = [
+        _clip_signature(
+            prepare_exam_pair(
+                front,
+                side,
+                front_frames=90,
+                side_frames=85,
+                out_dir=tmp_path / f"out_{name}",
+                use_pixel_energy=use_pixel_energy,
+                is_static=is_static,
+                parallel_scan=p_scan,
+                read_ahead=r_ahead,
+            )
         )
-        sig = _clip_signature(result)
-        if baseline is None:
-            baseline = sig
-        else:
-            assert sig == baseline, f"mode {name} diverged from serial baseline"
+        for name, p_scan, r_ahead in modes
+    ]
+    assert all(sig == sigs[0] for sig in sigs[1:])
     assert not _clip_worker_threads()
 
 
@@ -247,27 +225,22 @@ def test_prepare_exam_pair_short_read_and_unequal_lengths_match_serial(tmp_path:
     )
 
     for is_static, use_pixel_energy in ((False, True), (True, True), (False, False)):
-        serial = prepare_exam_pair(
-            front,
-            side,
+        common = dict(
             front_frames=202,
             side_frames=202,
-            out_dir=tmp_path / f"serial_{is_static}_{use_pixel_energy}",
             use_pixel_energy=use_pixel_energy,
             is_static=is_static,
-            parallel_scan=False,
-            read_ahead=False,
+        )
+        serial = prepare_exam_pair(
+            front, side, out_dir=tmp_path / f"s_{is_static}_{use_pixel_energy}", **common
         )
         overlap = prepare_exam_pair(
             front,
             side,
-            front_frames=202,
-            side_frames=202,
-            out_dir=tmp_path / f"overlap_{is_static}_{use_pixel_energy}",
-            use_pixel_energy=use_pixel_energy,
-            is_static=is_static,
+            out_dir=tmp_path / f"o_{is_static}_{use_pixel_energy}",
             parallel_scan=True,
             read_ahead=True,
+            **common,
         )
         assert _clip_signature(overlap) == _clip_signature(serial)
         assert overlap.meta["aligned_n"] == 164
@@ -276,13 +249,7 @@ def test_prepare_exam_pair_short_read_and_unequal_lengths_match_serial(tmp_path:
     # 非 MJPG MP4 同样保持逐帧像素与字段一致
     mp4_front, mp4_side = _write_mp4_pair(tmp_path / "mp4_src", 60, 52)
     serial_mp4 = prepare_exam_pair(
-        mp4_front,
-        mp4_side,
-        front_frames=60,
-        side_frames=52,
-        out_dir=tmp_path / "mp4_serial",
-        parallel_scan=False,
-        read_ahead=False,
+        mp4_front, mp4_side, front_frames=60, side_frames=52, out_dir=tmp_path / "mp4_serial"
     )
     overlap_mp4 = prepare_exam_pair(
         mp4_front,
@@ -308,65 +275,85 @@ def test_exam_clip_step_respects_foreground_recording_and_resource_guard(
         recorded_calls.append(dict(kwargs))
         return prepare_exam_pair(front_src, side_src, **kwargs)
 
-    # 1. 资源充足且未在前台录制 -> 启用重叠扫描与预读
+    for name, cpus, mem_gb, rec_flag, expected in (
+        ("seg_ok", 8, 8.0, False, True),
+        ("seg_rec", 16, 16.0, True, False),
+        ("seg_cpu", 1, 8.0, False, False),
+        ("seg_mem", 8, 0.5, False, False),
+    ):
+        monkeypatch.setattr(pair_extract.os, "cpu_count", lambda c=cpus: c)
+        monkeypatch.setattr(pair_extract, "available_memory_gb", lambda m=mem_gb: m)
+        ctx = _make_ctx(
+            tmp_path / name,
+            front,
+            side,
+            front_frames=40,
+            side_frames=40,
+            foreground_recording=lambda f=rec_flag: f,
+        )
+        ExamClipStep(clip=spy_clip).run(ctx, CancelToken())
+        assert recorded_calls[-1]["parallel_scan"] is expected
+        assert recorded_calls[-1]["read_ahead"] is expected
+
+    # 旧签名与仅声明部分新参数的自定义 clip 不得触发 TypeError 被静默降级为 exam_clip_failed
     monkeypatch.setattr(pair_extract.os, "cpu_count", lambda: 8)
     monkeypatch.setattr(pair_extract, "available_memory_gb", lambda: 8.0)
-    ctx_ok = _make_ctx(
-        tmp_path / "seg_ok",
-        front,
-        side,
-        front_frames=40,
-        side_frames=40,
-        foreground_recording=lambda: False,
-    )
-    ExamClipStep(clip=spy_clip).run(ctx_ok, CancelToken())
-    assert recorded_calls[-1]["parallel_scan"] is True
-    assert recorded_calls[-1]["read_ahead"] is True
+    legacy_seen: list[tuple[Path, Path, bool]] = []
+    partial_seen: list[bool] = []
 
-    # 2. 前台正在录制（即使 16 核 + 16 GiB 空闲内存）-> 一律退回串行
-    monkeypatch.setattr(pair_extract.os, "cpu_count", lambda: 16)
-    monkeypatch.setattr(pair_extract, "available_memory_gb", lambda: 16.0)
-    ctx_rec = _make_ctx(
-        tmp_path / "seg_rec",
-        front,
-        side,
-        front_frames=40,
-        side_frames=40,
-        foreground_recording=lambda: True,
-    )
-    ExamClipStep(clip=spy_clip).run(ctx_rec, CancelToken())
-    assert recorded_calls[-1]["parallel_scan"] is False
-    assert recorded_calls[-1]["read_ahead"] is False
+    def legacy_clip(
+        f: Path,
+        s: Path,
+        *,
+        front_frames: int,
+        side_frames: int,
+        out_dir: Path,
+        cancel=None,
+        is_static: bool = False,
+    ):
+        legacy_seen.append((f, s, is_static))
+        return prepare_exam_pair(
+            f,
+            s,
+            front_frames=front_frames,
+            side_frames=side_frames,
+            out_dir=out_dir,
+            cancel=cancel,
+            is_static=is_static,
+        )
 
-    # 3. 低 CPU（1 核）-> 退回串行
-    monkeypatch.setattr(pair_extract.os, "cpu_count", lambda: 1)
-    monkeypatch.setattr(pair_extract, "available_memory_gb", lambda: 8.0)
-    ctx_cpu = _make_ctx(
-        tmp_path / "seg_cpu",
-        front,
-        side,
-        front_frames=40,
-        side_frames=40,
-        foreground_recording=lambda: False,
-    )
-    ExamClipStep(clip=spy_clip).run(ctx_cpu, CancelToken())
-    assert recorded_calls[-1]["parallel_scan"] is False
-    assert recorded_calls[-1]["read_ahead"] is False
+    def partial_clip(
+        f: Path,
+        s: Path,
+        *,
+        front_frames: int,
+        side_frames: int,
+        out_dir: Path,
+        cancel=None,
+        parallel_scan: bool = False,
+    ):
+        partial_seen.append(parallel_scan)
+        return prepare_exam_pair(
+            f,
+            s,
+            front_frames=front_frames,
+            side_frames=side_frames,
+            out_dir=out_dir,
+            cancel=cancel,
+            parallel_scan=parallel_scan,
+        )
 
-    # 4. 低可用内存（0.5 GiB < 1.0 GiB）-> 退回串行
-    monkeypatch.setattr(pair_extract.os, "cpu_count", lambda: 8)
-    monkeypatch.setattr(pair_extract, "available_memory_gb", lambda: 0.5)
-    ctx_mem = _make_ctx(
-        tmp_path / "seg_mem",
-        front,
-        side,
-        front_frames=40,
-        side_frames=40,
-        foreground_recording=lambda: False,
-    )
-    ExamClipStep(clip=spy_clip).run(ctx_mem, CancelToken())
-    assert recorded_calls[-1]["parallel_scan"] is False
-    assert recorded_calls[-1]["read_ahead"] is False
+    ctx_legacy = _make_ctx(tmp_path / "seg_legacy", front, side, front_frames=40, side_frames=40)
+    ExamClipStep(clip=legacy_clip, is_static=True).run(ctx_legacy, CancelToken())
+    assert legacy_seen == [(front, side, True)]
+    assert not any("exam_clip_failed" in note for note in ctx_legacy.notes)
+    assert ctx_legacy.sources["front"] == tmp_path / "seg_legacy" / "front_exam.avi"
+    assert ctx_legacy.sources["side"] == tmp_path / "seg_legacy" / "side_exam.avi"
+
+    ctx_partial = _make_ctx(tmp_path / "seg_partial", front, side, front_frames=40, side_frames=40)
+    ExamClipStep(clip=partial_clip).run(ctx_partial, CancelToken())
+    assert partial_seen == [True]
+    assert not any("exam_clip_failed" in note for note in ctx_partial.notes)
 
 
 def test_exam_clip_overlap_barrier_bounded_concurrency_and_single_thread_reader(
@@ -450,10 +437,7 @@ def test_exam_clip_overlap_barrier_bounded_concurrency_and_single_thread_reader(
     assert len(side_src.reader_threads) == 1
     assert front_src.reader_threads != side_src.reader_threads
     assert all(front_src.reader_daemons) and all(side_src.reader_daemons)
-    assert front_src.closed and side_src.closed
-    assert not front_src.close_while_reading and not side_src.close_while_reading
-    assert not front_src.read_after_close and not side_src.read_after_close
-    assert not _clip_worker_threads()
+    _assert_sources_clean((front_src, side_src))
 
 
 def test_read_ahead_downgrades_to_sync_when_foreground_recording_starts_mid_stream(
@@ -510,9 +494,7 @@ def test_read_ahead_downgrades_to_sync_when_foreground_recording_starts_mid_stre
     # 切换到录像中后（idx >= 5）：处理第 idx 帧时已读帧数恰等于 idx + 1（零在途超前预读）
     assert reads_after_record
     assert all(total_read == idx + 1 for idx, total_read in reads_after_record)
-    assert len(sources[0].reader_threads) == 1
-    assert sources[0].closed and not sources[0].close_while_reading
-    assert not _clip_worker_threads()
+    _assert_sources_clean(sources[:1])
 
     # 入口已在前台录制中：direct prepare_exam_pair 也不启动任何额外线程
     sources.clear()
@@ -577,13 +559,8 @@ def test_parallel_scan_propagates_view_exception_closes_readers_and_leaks_no_thr
                 parallel_scan=True,
                 read_ahead=True,
             )
-        for src in opened.values():
-            assert src.closed
-            assert not src.close_while_reading
-            assert not src.read_after_close
-            assert len(src.reader_threads) <= 1
+        _assert_sources_clean(opened.values())
         assert not list(out_dir.glob("*_exam.*"))
-        assert not _clip_worker_threads()
 
 
 def test_parallel_scan_cancel_and_none_frame_and_empty_source_cleanup(
@@ -629,12 +606,8 @@ def test_parallel_scan_cancel_and_none_frame_and_empty_source_cleanup(
                 parallel_scan=True,
                 read_ahead=True,
             )
-        assert all(
-            src.closed and not src.close_while_reading and not src.read_after_close
-            for src in opened
-        )
+        _assert_sources_clean(opened)
         assert not list(out_dir.glob("*_exam.*"))
-        assert not _clip_worker_threads()
 
     # 2. 正面中途遇到 frame.bgr is None：立刻停止且不超读后续帧，计数与串行一致
     frames_with_none: list[np.ndarray | None] = [
@@ -664,10 +637,7 @@ def test_parallel_scan_cancel_and_none_frame_and_empty_source_cleanup(
     assert np.array_equal(serial_res[0], overlap_res[0])  # type: ignore[arg-type]
     front_none_src = next(s for s in none_opened if s.path == front_path)
     assert front_none_src.read_indices == list(range(7))  # 读到 index=6 的 None 即停，不读 index=7
-    assert all(
-        s.closed and not s.close_while_reading and not s.read_after_close for s in none_opened
-    )
-    assert not _clip_worker_threads()
+    _assert_sources_clean(none_opened)
 
     # 3. 任一路 0 帧视频 -> 抛 RuntimeError("无法读取录制帧") 且零线程残留
     def open_empty(path: Path | str, options: DecodeOptions = DecodeOptions(), cancel=None):
@@ -729,10 +699,9 @@ def test_read_ahead_waits_for_in_flight_next_before_closing_reader_and_precancel
     with pytest.raises(RuntimeError, match="energy_boom"):
         clip_scan.stream_energy_first_n(front_path, 10, read_ahead=True)
     assert events == ["next1_enter", "next1_exit", "close"]
-    assert opened[0].closed and not opened[0].close_while_reading and not opened[0].read_after_close
-    assert not _clip_worker_threads()
+    _assert_sources_clean(opened)
 
-    # 预取消 token：不打开任何视频、不启动任何线程
+    # 预取消 token：全部 4 种并发/预读组合与静态路径均不打开视频、不启动线程
     monkeypatch.setattr(clip_scan.cv2, "cvtColor", real_cvt)
     monkeypatch.setattr(
         clip_scan,
@@ -741,18 +710,52 @@ def test_read_ahead_waits_for_in_flight_next_before_closing_reader_and_precancel
     )
     pre_cancel = CancelToken()
     pre_cancel.cancel("already_cancelled")
-    with pytest.raises(Cancelled):
-        prepare_exam_pair(
-            front_path,
-            side_path,
-            front_frames=10,
-            side_frames=10,
-            out_dir=tmp_path / "out_precancel",
-            cancel=pre_cancel,
-            parallel_scan=True,
-            read_ahead=True,
-        )
+    for p_scan, r_ahead, static in (
+        (False, False, False),
+        (False, True, False),
+        (True, False, False),
+        (True, True, False),
+        (False, False, True),
+    ):
+        with pytest.raises(Cancelled):
+            prepare_exam_pair(
+                front_path,
+                side_path,
+                front_frames=10,
+                side_frames=10,
+                out_dir=tmp_path / f"precancel_{p_scan}_{r_ahead}_{static}",
+                cancel=pre_cancel,
+                is_static=static,
+                parallel_scan=p_scan,
+                read_ahead=r_ahead,
+            )
     assert not _clip_worker_threads()
+
+    # cancel 透传至 open_video：VideoSource 底层在预读工作线程抛 Cancelled 时正常传播且收回后再关 reader
+    passed_tokens: list[CancelToken | None] = []
+    decode_cancel = CancelToken()
+    cancel_sources: list[_StrictTrackingSource] = []
+
+    def on_read_check_token(idx: int, _src: _StrictTrackingSource) -> None:
+        if idx == 1:
+            decode_cancel.cancel("decode_cancel")
+            tok = passed_tokens[-1]
+            assert tok is not None
+            tok.raise_if_cancelled()
+
+    def open_record_token(path: Path | str, options: DecodeOptions = DecodeOptions(), cancel=None):
+        passed_tokens.append(cancel)
+        src = _StrictTrackingSource(
+            Path(path), frames, end=options.end, on_read=on_read_check_token
+        )
+        cancel_sources.append(src)
+        return src
+
+    monkeypatch.setattr(clip_scan, "open_video", open_record_token)
+    with pytest.raises(Cancelled, match="decode_cancel"):
+        clip_scan.stream_energy_first_n(front_path, 10, decode_cancel, read_ahead=True)
+    assert passed_tokens == [decode_cancel]
+    _assert_sources_clean(cancel_sources)
 
 
 def test_force_finish_and_consecutive_double_runs_match_serial_without_residue(
@@ -769,18 +772,12 @@ def test_force_finish_and_consecutive_double_runs_match_serial_without_residue(
         tmp_path / "side_force.avi", 70, active_range=(0, 70), base_color=(26, 26, 26)
     )
     serial = prepare_exam_pair(
-        front,
-        side,
-        front_frames=70,
-        side_frames=70,
-        out_dir=tmp_path / "serial_force",
-        parallel_scan=False,
-        read_ahead=False,
+        front, side, front_frames=70, side_frames=70, out_dir=tmp_path / "serial_force"
     )
     assert serial.trim_end >= 60  # 强制结束不吞末段动作
 
     same_out = tmp_path / "overlap_repeat"
-    sigs: list[tuple[Any, ...]] = []
+    sigs = []
     for _ in range(2):
         res = prepare_exam_pair(
             front,

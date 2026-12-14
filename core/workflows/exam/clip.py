@@ -13,6 +13,7 @@ P4 从 ``core/exam_clip.py`` 迁入。
 
 from __future__ import annotations
 
+import inspect
 import logging
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -90,6 +91,34 @@ def _allow_clip_overlap(foreground_recording: RecordingActiveFlag | None = False
     if is_foreground_recording(foreground_recording):
         return False
     return can_parallel_pose_pair(foreground_recording=False)
+
+
+def _clip_overlap_kwargs(
+    clip: Callable[..., ClipResult],
+    *,
+    allow_overlap: bool,
+    foreground_recording: RecordingActiveFlag,
+) -> dict[str, Any]:
+    """仅向默认 ``prepare_exam_pair`` 或声明支持相应参数的自定义 ``clip`` 透传重叠开关。"""
+    extras: dict[str, Any] = {
+        "parallel_scan": allow_overlap,
+        "read_ahead": allow_overlap,
+        "foreground_recording": foreground_recording,
+    }
+    if clip is prepare_exam_pair:
+        return extras
+    try:
+        params = tuple(inspect.signature(clip).parameters.values())
+    except (TypeError, ValueError):
+        return {}
+    if any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params):
+        return extras
+    accepted = {
+        p.name
+        for p in params
+        if p.kind in (inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY)
+    }
+    return {k: v for k, v in extras.items() if k in accepted}
 
 
 def _cancel_predicate(cancel: CancelToken | None) -> Callable[[], bool] | None:
@@ -436,9 +465,11 @@ class ExamClipStep:
                 "side_frames": ctx.frames.get("side", 0),
                 "out_dir": ctx.segment_dir,
                 "cancel": cancel,
-                "parallel_scan": allow_overlap,
-                "read_ahead": allow_overlap,
-                "foreground_recording": ctx.foreground_recording,
+                **_clip_overlap_kwargs(
+                    self.clip,
+                    allow_overlap=allow_overlap,
+                    foreground_recording=ctx.foreground_recording,
+                ),
             }
             if self.is_static:
                 kwargs["is_static"] = True

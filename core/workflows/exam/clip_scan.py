@@ -47,6 +47,11 @@ def _check_cancel(cancel: CancelToken | None) -> None:
         cancel.raise_if_cancelled()
 
 
+def _raise_if_already_cancelled(cancel: CancelToken | None) -> None:
+    if cancel is not None and cancel.cancelled:
+        cancel.raise_if_cancelled()
+
+
 class FrontReadAhead:
     """单工作线程按需预读至多 1 帧；退出上下文前必收回线程，避免与 ``source.close()`` 竞态。"""
 
@@ -135,12 +140,13 @@ def stream_energy_first_n(
     foreground_recording: RecordingActiveFlag | None = False,
 ) -> tuple[np.ndarray, int, float, tuple[int, int]]:
     """流式读取前 n 帧，只保留上一灰度帧算能量；返回 energy、实际帧数、fps、尺寸。"""
+    _raise_if_already_cancelled(cancel)
     diffs: list[float] = []
     prev: np.ndarray | None = None
     count = 0
     size = (0, 0)
     use_read_ahead = read_ahead and not is_foreground_recording(foreground_recording)
-    with open_video(path, DecodeOptions(end=n - 1)) as source:
+    with open_video(path, DecodeOptions(end=n - 1), cancel=cancel) as source:
         fps = source.meta.fps
         stream: AbstractContextManager[Iterator[Any]] = (
             FrontReadAhead(
@@ -153,7 +159,7 @@ def stream_energy_first_n(
         )
         with stream as frames:
             for frame in frames:
-                _check_cancel(cancel)
+                _raise_if_already_cancelled(cancel)
                 fr = frame.bgr
                 if fr is None:
                     break
@@ -173,12 +179,13 @@ def count_frames_up_to(
     path: Path, n: int, cancel: CancelToken | None = None
 ) -> tuple[int, float, tuple[int, int]]:
     """流式计数，不保留像素。"""
+    _raise_if_already_cancelled(cancel)
     count = 0
     size = (0, 0)
-    with open_video(path, DecodeOptions(end=n - 1)) as source:
+    with open_video(path, DecodeOptions(end=n - 1), cancel=cancel) as source:
         fps = source.meta.fps
         for frame in source:
-            _check_cancel(cancel)
+            _raise_if_already_cancelled(cancel)
             if frame.bgr is None:
                 break
             if count == 0:
