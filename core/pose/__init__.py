@@ -28,7 +28,10 @@ from core.pose.extract import (
     pose_cache,
 )
 from core.pose.pair_extract import (
+    MIN_AVAILABLE_GB_FOR_PARALLEL,
+    MIN_CPUS_FOR_PARALLEL,
     MIN_CPUS_FOR_RECORDING_PARALLEL,
+    ParallelFlag,
     can_parallel_pose_pair,
     extract_pose_pair,
 )
@@ -164,6 +167,8 @@ __all__ = [
     "L_SHOULDER",
     "L_WRIST",
     "MEDIAPIPE_VALIDITY_POLICY",
+    "MIN_AVAILABLE_GB_FOR_PARALLEL",
+    "MIN_CPUS_FOR_PARALLEL",
     "MIN_CPUS_FOR_RECORDING_PARALLEL",
     "MISSING_MODEL_HINTS",
     "MOUTH_L",
@@ -172,6 +177,7 @@ __all__ = [
     "NOSE",
     "POSE33_V3",
     "PRACTICE_V4",
+    "ParallelFlag",
     "ParallelPoseEngine",
     "PipelineConfig",
     "Pose33RawSeries",

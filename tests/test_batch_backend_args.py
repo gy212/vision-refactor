@@ -27,6 +27,21 @@ from batch.backend_options import meta_for_backend, normalize_backend_layout, yo
 from core.evaluation import SCHEMES, DualCompareResult, RepetitionMatch  # noqa: E402
 
 
+def _fake_template_pair(_videos, *, out_paths, pose_variant: str, **_kw):
+    created = []
+    for view, target in out_paths.items():
+        Path(target).parent.mkdir(parents=True, exist_ok=True)
+        np.savez_compressed(
+            target,
+            features=np.zeros((2, 22, 2), dtype=np.float32),
+            meta=np.array(
+                {"pose_variant": pose_variant, "feature_layout": "pose33_v3"}, dtype=object
+            ),
+        )
+        created.append(SimpleNamespace(view=view, path=Path(target)))
+    return created
+
+
 def _by_scheme(**fakes):
     """``compare_dual`` 的替身：按计分方案名分派；用到未登记的方案即失败（如 paired 模式误走 DUAL_TEMPLATE）。"""
 
@@ -187,17 +202,6 @@ def test_dual_compare_parallel_video_workers_keep_order_and_inner_workers_one(
     out_dir = tmp_path / "out"
     calls: list[tuple[str, int]] = []
 
-    def fake_template(video_path, *, pose_variant: str, out_path: Path):
-        Path(out_path).parent.mkdir(parents=True, exist_ok=True)
-        np.savez_compressed(
-            out_path,
-            features=np.zeros((2, 22, 2), dtype=np.float32),
-            meta=np.array(
-                {"pose_variant": pose_variant, "feature_layout": "pose33_v3"}, dtype=object
-            ),
-        )
-        return Path(out_path)
-
     def fake_compare(front_tpl, side_tpl, video_path, **kwargs):
         video_path = Path(video_path)
         calls.append((video_path.name, int(kwargs["workers"])))
@@ -219,7 +223,7 @@ def test_dual_compare_parallel_video_workers_keep_order_and_inner_workers_one(
             side_segment=(3, 4),
         )
 
-    monkeypatch.setattr(batch_dual_compare, "create_template_from_video", fake_template)
+    monkeypatch.setattr(batch_dual_compare, "create_template_pair", _fake_template_pair)
     monkeypatch.setattr(batch_dual_compare, "compare_dual", _by_scheme(DUAL_TEMPLATE=fake_compare))
     monkeypatch.setattr(
         sys,
@@ -312,17 +316,6 @@ def test_dual_compare_paired_mode_uses_dual_streams_and_skips_raw_export(
     out_dir = tmp_path / "out"
     calls: list[tuple[str, str, int]] = []
 
-    def fake_template(video_path, *, pose_variant: str, out_path: Path):
-        Path(out_path).parent.mkdir(parents=True, exist_ok=True)
-        np.savez_compressed(
-            out_path,
-            features=np.zeros((2, 22, 2), dtype=np.float32),
-            meta=np.array(
-                {"pose_variant": pose_variant, "feature_layout": "pose33_v3"}, dtype=object
-            ),
-        )
-        return Path(out_path)
-
     def fake_compare_dual_streams(front_tpl, side_tpl, front_video, side_video, **kwargs):
         front_video = Path(front_video)
         side_video = Path(side_video)
@@ -346,7 +339,7 @@ def test_dual_compare_paired_mode_uses_dual_streams_and_skips_raw_export(
             side_segment=(0, 11),
         )
 
-    monkeypatch.setattr(batch_dual_compare, "create_template_from_video", fake_template)
+    monkeypatch.setattr(batch_dual_compare, "create_template_pair", _fake_template_pair)
     monkeypatch.setattr(
         batch_dual_compare, "compare_dual", _by_scheme(DUAL_STREAM=fake_compare_dual_streams)
     )
@@ -753,18 +746,13 @@ def test_dual_compare_rules_wires_is_static_for_static_action(tmp_path, monkeypa
         p.write_bytes(b"fake")
     seen: list[tuple[str, bool, str, bool]] = []
 
-    def fake_tpl(_v, *, pose_variant: str, out_path: Path):
-        Path(out_path).parent.mkdir(parents=True, exist_ok=True)
-        Path(out_path).write_bytes(b"tpl")
-        return Path(out_path)
-
     def fake_compare(scheme, f_tpl, s_tpl, *videos, **kw):
         seen.append((scheme.name, kw["enable_rules"], kw["rule_action"], kw["is_static"]))
         m = (RepetitionMatch(0, 10, 0.1, 0.8),)
         fields = (Path(f_tpl), Path(s_tpl), Path(videos[0]), "full", 30.0, 0.8, 0.8, 0.8, 80)
         return DualCompareResult(*fields, m, m, (0, 10), (0, 10))
 
-    monkeypatch.setattr(batch_dual_compare, "create_template_from_video", fake_tpl)
+    monkeypatch.setattr(batch_dual_compare, "create_template_pair", _fake_template_pair)
     monkeypatch.setattr(batch_dual_compare, "compare_dual", fake_compare)
     base = [
         "batch_dual_compare.py",
