@@ -34,6 +34,7 @@ from core.recording.steps import (
     StepContext,
     PostprocessError,
     Terminal,
+    TranscodeGate,
 )
 
 _logger = logging.getLogger(__name__)
@@ -179,6 +180,7 @@ class SegmentFinalizer:
         }
         self._lock = threading.RLock()
         self._persistence_lock = threading.Lock()
+        self._transcode_gate = TranscodeGate()
         self._submitted: set[str] = set()
         self._dir_owners: dict[Any, str] = {}
         self._jobs: dict[str, _Job] = {}
@@ -236,6 +238,7 @@ class SegmentFinalizer:
         for job in victims:
             job.stop_evt.set()
             job.token.cancel("app_close")
+        self._transcode_gate.notify()
 
     def close(self, timeout: float) -> bool:
         """``cancel_all`` 后最多等 ``timeout`` 秒到两条线都空闲；返回是否已空闲。"""
@@ -321,6 +324,7 @@ class SegmentFinalizer:
             stop_evt=job.stop_evt,
             publish=lambda status, message: self._publish(job, status, message),
             foreground_recording=self._recording_active,
+            transcode_gate=self._transcode_gate,
         )
 
     def _finish(self, job: _Job, outcome: Terminal) -> None:

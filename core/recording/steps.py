@@ -9,7 +9,8 @@
 from __future__ import annotations
 
 import threading
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal, Protocol
@@ -54,6 +55,67 @@ def _not_recording() -> bool:
     return False
 
 
+def _check_transcode_cancel(cancel: CancelToken | None, stop_evt: threading.Event | None) -> None:
+    if cancel is not None and cancel.cancelled:
+        raise Cancelled(cancel.reason or "视频转码已取消")
+    if stop_evt is not None and stop_evt.is_set():
+        reason = cancel.reason if cancel is not None and cancel.reason else "视频转码已取消"
+        raise Cancelled(reason)
+
+
+class TranscodeGate:
+    """录制域共享的单一转码协调器：确保初次转码与骨架二次转码同时至多运行 1 个 ffmpeg 进程。
+
+    等待或进入转码前响应取消（``CancelToken`` / ``stop_evt``）与可选的前台录制退让谓词
+    ``yield_while``；退让等待期间不占用名额，避免与无需退让的转码或前台录制互锁。
+    """
+
+    _POLL_INTERVAL_S = 0.02
+
+    def __init__(self, *, poll_interval_s: float = _POLL_INTERVAL_S) -> None:
+        if isinstance(poll_interval_s, bool) or not isinstance(poll_interval_s, (int, float)):
+            raise TypeError(f"poll_interval_s 必须为正数，实际 {type(poll_interval_s).__name__}")
+        if poll_interval_s <= 0:
+            raise ValueError(f"poll_interval_s 必须大于 0，实际 {poll_interval_s}")
+        self._poll_interval_s = float(poll_interval_s)
+        self._cond = threading.Condition(threading.Lock())
+        self._busy = False
+
+    def notify(self) -> None:
+        """唤醒所有等待转码名额的线程（用于取消或外部状态变化时立即响应）。"""
+        with self._cond:
+            self._cond.notify_all()
+
+    @contextmanager
+    def acquire(
+        self,
+        cancel: CancelToken | None = None,
+        *,
+        stop_evt: threading.Event | None = None,
+        yield_while: RecordingActiveFn | None = None,
+    ) -> Iterator[None]:
+        """获取唯一转码名额；进入前检查取消与 ``yield_while``，离开时释放并唤醒等待者。"""
+        while True:
+            _check_transcode_cancel(cancel, stop_evt)
+            if yield_while is not None and yield_while():
+                with self._cond:
+                    _check_transcode_cancel(cancel, stop_evt)
+                    self._cond.wait(self._poll_interval_s)
+                continue
+            with self._cond:
+                _check_transcode_cancel(cancel, stop_evt)
+                if not self._busy:
+                    self._busy = True
+                    break
+                self._cond.wait(self._poll_interval_s)
+        try:
+            yield
+        finally:
+            with self._cond:
+                self._busy = False
+                self._cond.notify_all()
+
+
 class PostprocessError(RuntimeError):
     """步骤失败；``code`` 写进结果 JSON 的 ``error.code``。"""
 
@@ -87,6 +149,7 @@ class StepContext:
     # 计划附带的说明（如考试裁剪的提示），在结果 JSON 里排在步骤警告之后
     notes: list[str] = field(default_factory=list)
     foreground_recording: RecordingActiveFn = _not_recording
+    transcode_gate: TranscodeGate = field(default_factory=TranscodeGate)
 
     def video(self, view: str) -> Path:
         """该路当前最新的视频：转码后的产物，否则是录像源。"""
@@ -235,21 +298,22 @@ class Transcode:
         ctx.publish("transcoding", self.message)
         for view in ctx.views:
             _raise_if_cancelled(ctx, cancel)
-            ctx.videos[view] = self._one(ctx, view)
+            ctx.videos[view] = self._one(ctx, view, cancel)
         return None
 
-    def _one(self, ctx: StepContext, view: str) -> Path | None:
+    def _one(self, ctx: StepContext, view: str, cancel: CancelToken) -> Path | None:
         source = ctx.sources.get(view)
         if source is None:
             return None
         label = VIEW_LABELS.get(view, view)
         source = Path(source)
-        try:
-            final_path = self.transcode(source, ctx.stop_evt)
-        except InterruptedError:
-            raise
-        except Exception as exc:
-            raise PostprocessError("transcode_failed", f"{label}录像转码失败：{exc}") from exc
+        with ctx.transcode_gate.acquire(cancel, stop_evt=ctx.stop_evt):
+            try:
+                final_path = self.transcode(source, ctx.stop_evt)
+            except (Cancelled, InterruptedError):
+                raise
+            except Exception as exc:
+                raise PostprocessError("transcode_failed", f"{label}录像转码失败：{exc}") from exc
         if final_path is None:
             raise PostprocessError("transcode_failed", f"{label}录像转码未返回文件路径")
         final_path = Path(final_path)
