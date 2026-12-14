@@ -21,6 +21,7 @@ from core.evaluation.scoring.exam_clock import (
     clock_time_bounds,
     clock_tol,
     match_bounds,
+    match_is_available,
     project_seconds_to_view,
     resolve_view_clock,
     span_to_seconds,
@@ -123,10 +124,10 @@ def _view_entry(
     entry: dict[str, Any] = {
         "segment": [int(s_f), int(e_f)],
         "seconds": round_span(span_to_seconds(clock, s_f, e_f)),
-        "score": float(score),
+        "score": float(score) if match_is_available(match) else None,
         "independent_segment": [int(is_f), int(ie_f)],
         "independent_seconds": round_span(span_to_seconds(clock, is_f, ie_f)),
-        "independent_score": float(ind_score),
+        "independent_score": float(ind_score) if match_is_available(ind_match) else None,
     }
     if active_sec is not None:
         entry["independent_active_seconds"] = round_span(active_sec)

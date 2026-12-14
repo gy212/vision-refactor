@@ -548,3 +548,188 @@ def test_dual_alignment_seam_with_single_view_unavailable_preserves_fallback_and
     assert res.exam_scoring is not None
     assert "正面" in str(res.exam_scoring.get("similarity_note") or "")
     assert res.exam_scoring["actions"][0].get("dual_alignment") is None
+
+    # 直接调用对齐原语收到单侧 available=False/score=None 时，元数据保留 None 而非误填 0.0
+    from types import SimpleNamespace
+
+    from core.evaluation.scoring.exam_dual_alignment import align_dual_action_match
+    from core.evaluation.scoring.exam_pool_alignment import align_both_repetitions
+
+    clk = ViewClock(fps=30.0, n_frames=60)
+    bad_m = SimpleNamespace(
+        score=None,
+        start_frame=0,
+        end_frame=0,
+        available=False,
+        unavailable_reason="有效帧不足",
+    )
+    ok_m = SimpleNamespace(score=0.92, start_frame=0, end_frame=59, available=True)
+    da = align_dual_action_match(
+        bad_m,
+        ok_m,
+        front_tpl=None,
+        side_tpl=None,
+        front_video=None,
+        side_video=None,
+        front_clock=clk,
+        side_clock=clk,
+        window_matcher=None,
+    )
+    assert da.same_instance is False and da.dual_score is None
+    assert da.metadata["front"]["score"] is None
+    assert da.metadata["front"]["independent_score"] is None
+    assert da.metadata["side"]["score"] == pytest.approx(0.92)
+
+    bad_det = {
+        "score": None,
+        "available": False,
+        "start": 0,
+        "end": 0,
+        "repetitions": [{"start": 0, "end": 0, "score": None, "unavailable_reason": "有效帧不足"}],
+    }
+    ok_det = {
+        "score": 0.90,
+        "available": True,
+        "start": 0,
+        "end": 59,
+        "repetitions": [{"start": 0, "end": 59, "score": 0.90}],
+    }
+    br = align_both_repetitions(
+        bad_det, ok_det, front_clock=clk, side_clock=clk, front_bounds=None, side_bounds=None
+    )
+    assert br is not None and br.same_instance is False and br.dual_score is None
+    assert br.metadata["front"]["score"] is None
+    assert br.metadata["front"]["independent_score"] is None
+    assert br.metadata["side"]["score"] == pytest.approx(0.90)
+
+
+def test_xlsx_snapshot_and_scorebook_persist_match_direct_write_for_unavailable_rows(
+    tmp_path: Path,
+) -> None:
+    """#97 × #104 接缝：轻量 Excel 快照与台账落盘须与直接写盘在 Sheet 1/Sheet 2 逐单元格一致。"""
+    from openpyxl import load_workbook
+
+    from core.workflows.exam.export import snapshot_rows_for_xlsx, write_scorebook_xlsx
+    from core.workflows.exam.records import ExamCandidate, ExamResultRow
+    from core.workflows.exam.scorebook import ExamScorebook
+
+    es_partial = recalculate_exam_scores(
+        [
+            {"action": "front_straight", "stance": "left", "similarity_score": 0.92, "checks": []},
+            {
+                "action": "rear_straight",
+                "stance": "left",
+                "similarity_score": None,
+                "similarity_unavailable": True,
+                "similarity_unavailable_reason": "双机位无共同有效覆盖",
+                "alignment_note": "双机位无共同有效覆盖",
+                "dual_alignment": {
+                    "status": "unresolved",
+                    "same_instance": False,
+                    "conflict": True,
+                    "conflict_reason": "双机位无共同有效覆盖",
+                    "front": {"independent_seconds": [0.0, 1.5], "seconds": [0.0, 1.5]},
+                    "side": {"independent_seconds": [3.5, 5.0], "seconds": [3.5, 5.0]},
+                },
+                "checks": [],
+            },
+        ],
+        scoring_mode="template_only",
+    )
+    es_none = recalculate_exam_scores(
+        [
+            {
+                "action": "front_straight",
+                "stance": "left",
+                "similarity_score": None,
+                "similarity_unavailable": True,
+                "similarity_unavailable_reason": "双摄无共同有效覆盖",
+                "dual_alignment": {
+                    "status": "unresolved",
+                    "same_instance": False,
+                    "conflict": True,
+                    "conflict_reason": "双摄无共同有效覆盖",
+                    "front": {"independent_seconds": [0.2, 1.2]},
+                    "side": {"independent_seconds": [4.0, 5.0]},
+                },
+                "checks": [],
+            }
+        ],
+        scoring_mode="template_only",
+    )
+    r_part = ExamResultRow(
+        candidate=ExamCandidate(order=1, student_id="X1", name="甲", note="原备注"),
+        status="completed",
+        combined_score=es_partial["combined_score"],
+        combined_percent=es_partial["combined_percent"],
+        scoring_mode="template_only",
+        similarity_score=es_partial["similarity_score"],
+        action_scores={"前手直拳": 0.92},
+        exam_scoring=es_partial,
+    )
+    r_none = ExamResultRow(
+        candidate=ExamCandidate(order=2, student_id="X2", name="乙", note=""),
+        status="completed",
+        combined_score=None,
+        combined_percent=None,
+        scoring_mode="template_only",
+        similarity_score=None,
+        action_scores={},
+        exam_scoring=es_none,
+    )
+    rows = [r_part, r_none]
+
+    direct_xlsx = tmp_path / "direct.xlsx"
+    snap_xlsx = tmp_path / "snap.xlsx"
+    sb_xlsx = tmp_path / "run" / "scores.xlsx"
+    write_scorebook_xlsx(direct_xlsx, rows)
+    write_scorebook_xlsx(snap_xlsx, snapshot_rows_for_xlsx(rows))
+
+    sb = ExamScorebook(path=sb_xlsx, run_dir=tmp_path / "run")
+    try:
+        for src in rows:
+            dst = sb.append_retest(src.candidate)
+            sb.update_row(
+                dst,
+                status=src.status,
+                combined_score=src.combined_score,
+                combined_percent=src.combined_percent,
+                scoring_mode=src.scoring_mode,
+                similarity_score=src.similarity_score,
+                action_scores=dict(src.action_scores),
+                exam_scoring=src.exam_scoring,
+            )
+        sb.flush(raise_on_error=True)
+    finally:
+        sb.close()
+
+    def _dump(path: Path) -> dict[str, list[list[object]]]:
+        wb = load_workbook(path)
+        try:
+            return {
+                name: [list(row) for row in wb[name].iter_rows(values_only=True)]
+                for name in wb.sheetnames
+            }
+        finally:
+            wb.close()
+
+    direct_data = _dump(direct_xlsx)
+    assert _dump(snap_xlsx) == direct_data
+    assert _dump(sb_xlsx) == direct_data
+
+    s1 = direct_data["成绩汇总"]
+    hdr = s1[0]
+    note_idx = hdr.index("备注")
+    rear_idx = hdr.index("后手直拳分")
+    sim_idx = hdr.index("相似度分")
+    assert "原备注" in str(s1[1][note_idx]) and "暂定分" in str(s1[1][note_idx])
+    assert "0.00–1.50 秒" in str(s1[1][note_idx]) and "3.50–5.00 秒" in str(s1[1][note_idx])
+    assert s1[1][rear_idx] == "无法判定"
+    assert s1[2][sim_idx] == "无法判定"
+
+    s2 = direct_data["扣分明细"]
+    assert len(s2) == 3  # 表头 + 部分缺分 1 行 + 全缺分 1 行
+    assert s2[1][5:8] == ["后手直拳", "整段模板", "模板相似度"]
+    assert s2[1][11] == "待复核"
+    assert s2[2][5:8] == ["前手直拳", "整段模板", "模板相似度"]
+    assert s2[2][11] == "待复核"

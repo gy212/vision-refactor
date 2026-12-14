@@ -343,6 +343,8 @@ def _collect_deduction_detail_rows(rows: Iterable[ExamResultRow]) -> list[list[A
 
 _XLSX_SCORING_KEYS = (
     "scoring_mode",
+    "combined_score",
+    "combined_percent",
     "similarity_score",
     "rule_score",
     "total_deduction_points",
@@ -350,7 +352,24 @@ _XLSX_SCORING_KEYS = (
     "pass_count",
     "unable_count",
     "needs_review_count",
+    "similarity_unavailable",
+    "similarity_unavailable_reason",
+    "template_needs_review",
+    "alignment_note",
+    "similarity_note",
 )
+_XLSX_ACTION_KEYS = (
+    "action",
+    "action_label",
+    "similarity_score",
+    "final_score",
+    "similarity_unavailable",
+    "similarity_unavailable_reason",
+    "template_needs_review",
+    "alignment_note",
+    "similarity_note",
+)
+_XLSX_DUAL_ALIGN_KEYS = ("same_instance", "status", "conflict", "conflict_reason")
 _XLSX_CHECK_KEYS = (
     "machine_status",
     "effective_status",
@@ -367,6 +386,24 @@ _XLSX_CHECK_KEYS = (
     "description",
     "standard",
 )
+
+
+def _snapshot_dual_alignment_for_xlsx(raw: Any) -> dict[str, Any] | None:
+    if not isinstance(raw, Mapping):
+        return None
+    snap: dict[str, Any] = {k: raw[k] for k in _XLSX_DUAL_ALIGN_KEYS if k in raw}
+    for view_key in ("front", "side"):
+        vm = raw.get(view_key)
+        if not isinstance(vm, Mapping):
+            continue
+        view_snap: dict[str, Any] = {}
+        for sec_key in ("independent_seconds", "seconds"):
+            sec = vm.get(sec_key)
+            if isinstance(sec, (list, tuple)) and len(sec) >= 2:
+                view_snap[sec_key] = [sec[0], sec[1]]
+        if view_snap:
+            snap[view_key] = view_snap
+    return snap
 
 
 def _snapshot_exam_scoring_for_xlsx(raw: Any) -> dict[str, Any] | None:
@@ -387,13 +424,15 @@ def _snapshot_exam_scoring_for_xlsx(raw: Any) -> dict[str, Any] | None:
                 rev = chk.get("review")
                 copied["review"] = dict(rev) if isinstance(rev, Mapping) else rev
                 checks.append(copied)
-            actions.append(
-                {
-                    "action": act.get("action"),
-                    "action_label": act.get("action_label"),
-                    "checks": checks,
-                }
-            )
+            act_snap: dict[str, Any] = {k: act[k] for k in _XLSX_ACTION_KEYS if k in act}
+            act_snap.setdefault("action", act.get("action"))
+            act_snap.setdefault("action_label", act.get("action_label"))
+            if "dual_alignment" in act:
+                act_snap["dual_alignment"] = _snapshot_dual_alignment_for_xlsx(
+                    act.get("dual_alignment")
+                )
+            act_snap["checks"] = checks
+            actions.append(act_snap)
         out["actions"] = actions
     return out
 
