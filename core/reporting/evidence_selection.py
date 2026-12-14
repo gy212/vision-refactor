@@ -215,6 +215,11 @@ def _has_violation_evidence(picks: Sequence[EvidenceSelection]) -> bool:
     return False
 
 
+def _has_diagnostic_evidence(picks: Sequence[EvidenceSelection]) -> bool:
+    """判定单次选图是否包含缺测/无法判定的诊断取帧。"""
+    return any(item.purpose == "diagnostic" for item in picks)
+
+
 def _select_member_picks(
     member: NormalizedCheck,
     catalog: dict[str, dict],
@@ -223,20 +228,25 @@ def _select_member_picks(
     view: str | None,
 ) -> list[EvidenceSelection]:
     candidates = _member_candidates(member, catalog)
-    rep_picks: list[tuple[bool, list[EvidenceSelection]]] = []
+    rep_picks: list[tuple[bool, bool, list[EvidenceSelection]]] = []
     for repetition in dict.fromkeys(candidate.repetition for candidate in candidates):
         group = [candidate for candidate in candidates if candidate.repetition == repetition]
         picks = _instance_representatives(group, catalog)
         has_violation = _has_violation_evidence(picks)
+        has_diagnostic = _has_diagnostic_evidence(picks)
         if view is not None:
             picks = [candidate for candidate in picks if candidate.view == view]
         elif len(picks) == 1:
             extras = [c for c in group if c.view == picks[0].view and c not in picks]
             picks.extend(extras[:1])
-        rep_picks.append((has_violation, picks))
-    if filter_normal_reps and any(has_violation for has_violation, _ in rep_picks):
-        rep_picks = [(has_violation, picks) for has_violation, picks in rep_picks if has_violation]
-    return [item for _, picks in rep_picks for item in picks]
+        rep_picks.append((has_violation, has_diagnostic, picks))
+    if filter_normal_reps and any(has_violation for has_violation, _, _ in rep_picks):
+        rep_picks = [
+            (has_violation, has_diagnostic, picks)
+            for has_violation, has_diagnostic, picks in rep_picks
+            if has_violation or has_diagnostic
+        ]
+    return [item for _, _, picks in rep_picks for item in picks]
 
 
 def _semantic_rank(item: EvidenceSelection) -> tuple[int, bool, float, int]:

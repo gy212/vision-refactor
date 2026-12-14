@@ -94,6 +94,23 @@ def format_exam_check_meta(check: NormalizedCheck, info: ExamCheckViewInfo) -> s
     )
 
 
+def _is_primary_selection(sel: EvidenceSelection) -> bool:
+    return sel.purpose != "reference" and not sel.reference_for
+
+
+def _group_priority(items: Sequence[EvidenceSelection]) -> int:
+    primaries = [sel for sel in items if _is_primary_selection(sel)]
+    if any(sel.purpose == "violation" for sel in primaries):
+        return 0
+    has_measured = any(sel.purpose != "diagnostic" for sel in primaries)
+    has_diagnostic = any(sel.purpose == "diagnostic" for sel in primaries)
+    if has_measured and not has_diagnostic:
+        return 1
+    if has_measured:
+        return 2
+    return 3
+
+
 def pair_view_selections(
     selections: Sequence[EvidenceSelection],
     catalog: Mapping[str, Mapping[str, Any]],
@@ -102,7 +119,8 @@ def pair_view_selections(
     """从单次 ``select_evidence`` 结果中按同 ``(repetition, phase_label)`` 组配对正侧帧。
 
     同组同阶段既有正面又有侧面时成对展示，杜绝把不同次或不同阶段的画面拼在一起；
-    若首组仅有单视角有效图，则如实只返回该单视角，同时统计各视角在其余选图中的总张数。
+    分组优先级仅由独立主图（不含测量参照或伴随观测）决定：违规 > 实测 > 诊断回退，
+    同时统计各视角在其余选图中的总张数。
     """
     view_set = set(views)
     valid = [s for s in selections if s.view in view_set and catalog.get(s.ref) is not None]
@@ -110,11 +128,13 @@ def pair_view_selections(
     if not valid:
         return {}, view_counts
     groups: dict[tuple[int | None, str], dict[str, EvidenceSelection]] = {}
-    first_key: tuple[int | None, str] | None = None
+    group_items: dict[tuple[int | None, str], list[EvidenceSelection]] = {}
     for sel in valid:
         key = (sel.repetition, sel.phase_label)
-        if first_key is None:
-            first_key = key
-        groups.setdefault(key, {}).setdefault(sel.view, sel)
-    assert first_key is not None
-    return groups[first_key], view_counts
+        group_items.setdefault(key, []).append(sel)
+        view_map = groups.setdefault(key, {})
+        existing = view_map.get(sel.view)
+        if existing is None or (not _is_primary_selection(existing) and _is_primary_selection(sel)):
+            view_map[sel.view] = sel
+    chosen_key = min(group_items, key=lambda key: _group_priority(group_items[key]))
+    return groups[chosen_key], view_counts

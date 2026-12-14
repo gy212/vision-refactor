@@ -17,7 +17,7 @@ from core.evaluation.rules.verdict_summary import summarize_check_verdict
 from core.evaluation.scoring.exam_deductions import fuse_exam_view_checks
 from core.evaluation.scoring.exam_pool import rule_reports
 from core.foundation.jsonable import to_jsonable
-from core.pose.landmarks import L_ELBOW, L_SHOULDER, L_WRIST, R_ELBOW
+from core.pose.landmarks import L_ELBOW, L_SHOULDER, L_WRIST, MOUTH_L, MOUTH_R, R_ELBOW, R_WRIST
 from tests import golden_harness as H
 from tests.test_hook_and_step_rules import _make_step_hook_views, _stance_pose, stance_pose
 from tests.test_step_straight_combo import _series
@@ -440,7 +440,14 @@ def test_missing_phase_coverage_sanitizes_verdict_fields_and_instances():
         )
         if o.spec.code == "front_straight:motion:rear:guard_elbow"
     )
-    assert out_s.state == "unable" and out_s.instances == () and out_s.settled_frames is None
+    assert out_s.state == "unable" and out_s.settled_frames is None
+    assert [inst["repetition"] for inst in out_s.instances] == [1, 2]
+    assert all(
+        inst["passed"] is None
+        and "侧面录像未完整覆盖动作过程阶段" in inst["reason"]
+        and all(v["exceeded"] is None for v in inst["values"])
+        for inst in out_s.instances
+    )
     ms = out_s.measurements[0]
     assert ms["verdictValue"] is None and ms["verdictLabel"] == "" and ms["exceeded"] is None
     assert ms["median"] is not None and ms["targetText"]
@@ -656,3 +663,60 @@ def test_multi_rep_dual_metric_or_mixed_violation_recomputes_violating_median():
     reason = _verdict_reason(out, "side")
     assert "0.15 倍上身长" in reason and "0.17 倍上身长" in reason
     assert "-0.33" not in reason
+
+
+def test_settled_tail_unable_preserves_observed_rep_tail_window_value():
+    """R2 P1-1：收拳第 2 次缺测导致整体 unable 时，第 1 次须沿用原尾部稳定帧中位（0.10 而非全窗 0.60）。"""
+    from core.evaluation.rule_checks import rule_series
+    from tests.test_instance_coverage import _combo_signal
+
+    cfg = FeedbackConfig()
+    lm_s = _combo_signal(("ok", "ok"))
+    lm_f = _combo_signal(("ok", "ok"))
+    lm_f[:, [MOUTH_L, MOUTH_R], :2] = (0.58, 0.29)
+    lm_f[75:79, R_WRIST, :2] = (0.58, 0.47)  # 前 4 帧腕嘴距 = 0.60 倍上身长
+    lm_f[79:82, R_WRIST, :2] = (0.58, 0.32)  # 后 3 帧腕嘴距 = 0.10 倍上身长（尾 4 帧中位 0.10）
+    lm_f[135:142, R_WRIST, :2] = (0.58, 0.32)
+
+    views_ok = {
+        "front": rule_series(lm_f.copy(), range(len(lm_f)), 30.0, 1.0),
+        "side": rule_series(lm_s.copy(), range(len(lm_s)), 30.0, 1.0),
+    }
+    lm_f_masked = lm_f.copy()
+    lm_f_masked[135:142, R_WRIST, 3] = 0.0  # 仅遮挡第 2 次收拳右腕，第 1 次画面与时段完全不变
+    views_masked = {
+        "front": rule_series(lm_f_masked, range(len(lm_f_masked)), 30.0, 1.0),
+        "side": rule_series(lm_s.copy(), range(len(lm_s)), 30.0, 1.0),
+    }
+
+    cid = "rear_straight:recovered:rear:punch_recover"
+    ok_p = next(
+        c
+        for c in evaluate_series(ACTION, "left", deepcopy(views_ok), cfg)["checks"]
+        if c["id"] == cid
+    )
+    ok_rep1_val = ok_p["measurements"][0]["instances"][0]["values"][0]["value"]
+    assert ok_p["status"] == "not_observed"
+    assert ok_rep1_val == pytest.approx(0.10, abs=0.01)
+
+    p_res = evaluate_series(ACTION, "left", deepcopy(views_masked), cfg)
+    p_chk = next(c for c in p_res["checks"] if c["id"] == cid)
+    e_judged = judge_views(deepcopy(views_masked), ACTION, "left", cfg)
+    e_chk = next(
+        c for c in fuse_exam_view_checks(e_judged, ACTION, "left", cfg) if c["check_id"] == cid
+    )
+
+    assert p_chk["status"] == "unable"
+    assert e_chk["machine_status"] == "unable" and e_chk["effective_status"] == "unable"
+    assert e_chk["needs_review"] is True and e_chk["applied_deduction"] == 0.0
+    for meas in (p_chk["measurements"][0], e_chk["measurements"][0]):
+        assert meas["settledFrames"] == 4
+        assert meas["values"][0]["median"] == pytest.approx(ok_rep1_val, abs=1e-6)
+        assert meas["values"][0]["verdictValue"] is None and meas["values"][0]["exceeded"] is None
+        rep1, rep2 = meas["instances"]
+        assert rep1["repetition"] == 1 and rep1["measured"] is True and rep1["passed"] is None
+        assert rep1["values"][0]["value"] == pytest.approx(ok_rep1_val, abs=1e-6)
+        assert rep1["values"][0]["exceeded"] is None
+        assert rep2["repetition"] == 2 and rep2["measured"] is False and rep2["passed"] is None
+        assert rep2["validFrames"] == 0 and rep2["totalFrames"] == 7 and rep2["values"] == []
+        assert rep2["reason"] == "右腕 0/7 帧可见" and rep2["missingLandmarks"] == ["右腕"]

@@ -14,9 +14,12 @@ from core.evaluation import (
     format_threshold_display,
     threshold_spec,
 )
+from core.evaluation.rules.instance_coverage import reconcile_measurement_instances
+from core.evaluation.rules.verdict_summary import summarize_check_verdict
 from core.reporting.practice_types import finite_float
 
 _logger = logging.getLogger(__name__)
+_PRACTICE_STATUSES = frozenset({"candidate", "not_observed", "unable"})
 
 MISSING_CHECKS_NOTE = "该记录未保存详细检查清单，无法还原当时各项目的标准、启用状态和判断结果。"
 
@@ -39,12 +42,49 @@ _LEGACY_UNUSED_DEFAULTS: dict[str, float] = {
 }
 
 
-def saved_checks(result: dict) -> list[dict]:
-    """无清单和空清单都保留为空；只接受保存的检查对象。"""
-    checks = result.get("checks")
-    return (
-        [check for check in checks if isinstance(check, dict)] if isinstance(checks, list) else []
+def _shared_phase_instances(result: Mapping[str, Any] | None) -> list[Mapping[str, Any]] | None:
+    if not isinstance(result, Mapping):
+        return None
+    shared = result.get("sharedActionRecord")
+    raw_phases = shared.get("phaseInstances") if isinstance(shared, Mapping) else None
+    return raw_phases if isinstance(raw_phases, list) else None
+
+
+def reconcile_saved_practice_check(
+    check: Mapping[str, Any], result: Mapping[str, Any] | None
+) -> dict[str, Any]:
+    """对单条已保存练习检查项做无副作用逐次覆盖对账；不改原入参，旧记录缺逐次信息时不臆造。"""
+    status = check.get("status")
+    if status not in _PRACTICE_STATUSES:
+        status = "unable"
+    measurements = check.get("measurements")
+    shared_phases = _shared_phase_instances(result)
+    if status == "unable" or not isinstance(measurements, list) or not shared_phases:
+        return dict(check)
+    parts = str(check.get("id") or "").split(":")
+    segment = str(check.get("segment") or (parts[0] if parts else "") or "stance")
+    phase = str(check.get("phase") or (parts[1] if len(parts) > 1 else "") or "motion")
+    reconciled_m, changed = reconcile_measurement_instances(
+        measurements, shared_phases, segment=segment, phase=phase
     )
+    if not changed:
+        return dict(check)
+    fusion = check.get("fusion") if isinstance(check.get("fusion"), Mapping) else None
+    return {
+        **check,
+        "measurements": reconciled_m,
+        "reason": summarize_check_verdict(status=status, measurements=reconciled_m, fusion=fusion),
+    }
+
+
+def saved_checks(result: Mapping[str, Any]) -> list[dict]:
+    """无清单和空清单都保留为空；只接受保存的检查对象并统一做无副作用缺测对账。"""
+    checks = result.get("checks")
+    if not isinstance(checks, list):
+        return []
+    return [
+        reconcile_saved_practice_check(check, result) for check in checks if isinstance(check, dict)
+    ]
 
 
 def skipped_checks_note(result: dict, enabled_count: int) -> str:

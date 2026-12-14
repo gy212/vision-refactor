@@ -11,7 +11,7 @@ import math
 
 import numpy as np
 
-from core.evaluation.phase_alignment import missing_phase_coverage
+from core.evaluation.phase_alignment import missing_phase_coverage, sanitize_coverage_instances
 from core.evaluation.rules.spec import (
     RULE_STATE_PASS,
     RULE_STATE_UNABLE,
@@ -26,8 +26,9 @@ from core.evaluation.rules.spec import (
     RuleProfile,
     RuleSpec,
 )
+from core.evaluation.rules.instance_coverage import group_is_measured
 from core.evaluation.rules.verdict_summary import build_verdict_metadata, verdict_mode_name
-from core.pose.validity import landmark_names, landmarks_missing_for_capabilities
+from core.pose.validity import landmark_label, landmarks_missing_for_capabilities
 from core.foundation.signal import contiguous_runs
 
 
@@ -107,7 +108,7 @@ def _resolve_aggregation(
         if not issue and has_insufficient:
             if instances and not ctx.measurement_issues:
                 ctx.measurement_issues.append("存在有效帧不足的动作次，无法确认全部次数均未违规")
-            return False, out_bad, tail_ratio, True, valid
+            return False, out_bad, tail_ratio, True, tail_mask
         return issue, out_bad, tail_ratio, False, tail_mask
     if count < agg.min_valid or count / total < agg.valid_ratio:
         return False, bad, float((bad & valid).sum() / count) if count else 0.0, True, valid
@@ -161,18 +162,23 @@ def _evaluate_phase(
     )
     if unable:
         diag_evidence = _diagnostic_evidence(indices, ctx, spec)
-        measurements, _ = build_verdict_metadata(
+        unable_eval_mask = summary_mask if summary_mask.any() else valid
+        measurements, inst_meta = build_verdict_metadata(
             spec,
             ctx,
             indices,
             valid,
             out_bad,
-            valid,
+            unable_eval_mask,
             details,
             groups,
             diag_evidence,
             issue=False,
             unable=True,
+            phase_mask=valid_mask[indices],
+        )
+        unable_settled = (
+            int(summary_mask.sum()) if agg.settled_tail is not None and summary_mask.any() else None
         )
         return _insufficient_outcome(
             spec,
@@ -184,6 +190,8 @@ def _evaluate_phase(
             measurements,
             diag_evidence,
             ctx,
+            instances=inst_meta,
+            settled_frames=unable_settled,
         )
     evidence = _phase_evidence(indices, valid, out_bad, issue, instances, details=details, agg=agg)
     measurements, inst_meta = build_verdict_metadata(
@@ -198,6 +206,7 @@ def _evaluate_phase(
         evidence,
         issue=issue,
         unable=False,
+        phase_mask=valid_mask[indices],
     )
     settled_frames = int(summary_mask.sum()) if agg.settled_tail is not None else None
     return RuleOutcome(
@@ -227,8 +236,11 @@ def _insufficient_outcome(
     measurements: tuple[dict, ...],
     evidence: tuple[RuleEvidence, ...],
     ctx: RuleContext,
+    *,
+    instances: tuple[dict, ...] = (),
+    settled_frames: int | None = None,
 ) -> RuleOutcome:
-    """构造有效帧或实例不足的 unable 结论，保留原始选帧与已测数据。"""
+    """构造有效帧或实例不足的 unable 结论，保留原始选帧、已测数据与逐次观测覆盖。"""
     violation = float((bad & valid).sum() / count) if count else 0.0
     return RuleOutcome(
         spec,
@@ -243,6 +255,8 @@ def _insufficient_outcome(
         evidence_instances=evidence,
         verdict_mode=verdict_mode_name(spec.aggregation, spec.strategy),
         trigger_ratio=float(spec.aggregation.trigger_ratio),
+        settled_frames=settled_frames,
+        instances=instances,
     )
 
 
@@ -258,27 +272,6 @@ def _diagnostic_evidence(indices, ctx: RuleContext, spec: RuleSpec) -> tuple[Rul
     return tuple(replace(sample, purpose="diagnostic") for sample in samples)
 
 
-def _point_label(index: int) -> str:
-    """将所需点的稳定名称转成报告可读的身体部位。"""
-    name = landmark_names((index,))[0]
-    for english, chinese in (
-        ("foot_index", "脚尖"),
-        ("shoulder", "肩"),
-        ("elbow", "肘"),
-        ("wrist", "腕"),
-        ("hip", "髋"),
-        ("knee", "膝"),
-        ("ankle", "踝"),
-        ("heel", "脚跟"),
-        ("mouth", "嘴角"),
-        ("nose", "鼻"),
-        ("left", "左"),
-        ("right", "右"),
-    ):
-        name = name.replace(english, chinese)
-    return name.replace("_", "")
-
-
 def _insufficient_detail(spec: RuleSpec, mask: np.ndarray, count: int, ctx: RuleContext) -> str:
     """解释测量卡在所需点还是必需参照，不把所有失败归为录像缺帧。"""
     total = len(mask)
@@ -288,7 +281,7 @@ def _insufficient_detail(spec: RuleSpec, mask: np.ndarray, count: int, ctx: Rule
         f"至少需要{required.min_valid}帧且占比达到{required.valid_ratio:.0%}"
     )
     absent = [
-        f"{_point_label(index)}{int(mask[:, index].sum())}/{total}帧"
+        f"{landmark_label(index)}{int(mask[:, index].sum())}/{total}帧"
         for index in spec.required
         if not mask[:, index].all()
     ]
@@ -485,9 +478,27 @@ def _phase_evidence(
     details: dict | None = None,
     agg: PhaseVerdict | None = None,
 ) -> tuple[RuleEvidence, ...]:
-    """按已识别的每次阶段取首/代表/末帧并标记代表帧；连续或共用边界不改变次数，聚合判断不参与重算。"""
+    """按已识别的每次阶段取首/代表/末帧并标记代表帧；缺测次数保留诊断帧，聚合判断不参与重算。"""
     evidence = []
     for repetition, inside in _instance_groups(indices, instances):
+        if not inside.any():
+            continue
+        if not group_is_measured(inside, valid, agg):
+            if repetition is None and instances:
+                continue
+            observed = indices[np.flatnonzero(inside)]
+            best_pos = len(observed) // 2
+            sample_pos = np.unique([0, best_pos, len(observed) - 1])
+            evidence.extend(
+                RuleEvidence(
+                    int(observed[pos]),
+                    repetition,
+                    "diagnostic",
+                    representative=(int(pos) == best_pos),
+                )
+                for pos in sample_pos
+            )
+            continue
         has_issue = issue and bool((inside & valid & bad).any())
         local_pos = np.flatnonzero(inside & valid & (bad if has_issue else True))
         if local_pos.size:
@@ -526,13 +537,19 @@ def evaluate_rules(
         if spec.view not in ("any", context.view):
             continue
         outcome = _evaluate_phase(spec, landmarks, valid_mask, context, supported_capabilities)
-        missing = missing_phase_coverage(
-            context.phase_coverage, spec.scope, spec.required_views or (context.view,)
-        )
+        views = spec.required_views or (context.view,)
+        missing = missing_phase_coverage(context.phase_coverage, spec.scope, views)
         if missing and outcome.skip_reason != SKIP_MISSING_LANDMARKS:
             sanitized = tuple(
                 {**item, "verdictValue": None, "verdictLabel": "", "exceeded": None}
                 for item in outcome.measurements
+            )
+            sanitized_instances = sanitize_coverage_instances(
+                outcome.instances,
+                context.phase_coverage,
+                spec.scope,
+                views,
+                has_observed_frames=outcome.valid_frames > 0,
             )
             outcome = replace(
                 outcome,
@@ -540,7 +557,7 @@ def evaluate_rules(
                 skip_reason=SKIP_PHASE_NOT_FOUND,
                 detail=missing,
                 measurements=sanitized,
-                instances=(),
+                instances=sanitized_instances,
                 settled_frames=None,
             )
         outcomes.append(outcome)

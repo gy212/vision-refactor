@@ -40,30 +40,14 @@ def check_state_text(check: dict) -> str:
     return REVIEW_LABELS.get(check.get("review"), default_label)
 
 
-def _check_with_audit(record: Mapping[str, Any], check: Mapping[str, Any]) -> Mapping[str, Any]:
-    check_id = check.get("id")
-    result = record.get("result")
-    history = result.get("reviewHistory") if isinstance(result, Mapping) else None
-    if not check_id or not isinstance(history, list):
-        return check
-    logs = [
-        entry
-        for entry in history
-        if isinstance(entry, Mapping) and entry.get("checkId") == check_id
-    ]
-    return {**check, "audit_logs": logs} if logs else check
-
-
 def check_detail_text(record: Mapping[str, Any], check: Mapping[str, Any]) -> str:
-    """检查项的标准、出处、依据、分层测量数据与本地时间复核记录。"""
-    name = str(check.get("name") or "未命名检查项").removesuffix("（试用）")
-    standard = str(check.get("standard") or "未记录")
-    source = str(check.get("source") or "未记录")
-    reason = str(check.get("reason") or check.get("blockedReason") or "暂无法判断")
-    measurement_block = format_check_detail_text(
-        _check_with_audit(record, check),
-        include_detail=True,
-    )
+    """检查项的标准、出处、依据、分层测量数据与本地时间复核记录（复用公共报告模型）。"""
+    norm_check, _ = _resolve_model_and_check(record, check)
+    name = norm_check.name or "未命名检查项"
+    standard = norm_check.standard or "未记录"
+    source = norm_check.source or "未记录"
+    reason = norm_check.reason or "暂无法判断"
+    measurement_block = format_check_detail_text(norm_check, include_detail=True)
     lines = [
         name,
         f"标准：{standard}",
@@ -281,22 +265,25 @@ class HistoryWindow:
             )
 
 
-def _resolve_model_and_check(record: dict, check: dict) -> tuple[NormalizedCheck, dict[str, dict]]:
+def _resolve_model_and_check(
+    record: Mapping[str, Any], check: Mapping[str, Any]
+) -> tuple[NormalizedCheck, dict[str, dict]]:
     """通过公共报告模型归一检查项与证据目录（兼容缺少 id/checks 的旧测试载荷）。"""
     check_id = check.get("id")
-    result = record.get("result") if isinstance(record.get("result"), dict) else {}
+    raw_result = record.get("result")
+    result = dict(raw_result) if isinstance(raw_result, Mapping) else {}
     raw_checks = result.get("checks")
     if isinstance(raw_checks, list) and check_id:
-        model = build_report_model(record)
+        model = build_report_model(dict(record))
         found = next((c for c in model.all_checks if c.id == check_id), None)
         if found is not None:
             return found, model.evidence_catalog
     fallback_id = str(check_id or "__selected__")
     synthetic = {
-        **record,
+        **dict(record),
         "result": {
             **result,
-            "checks": [{**check, "id": fallback_id}],
+            "checks": [{**dict(check), "id": fallback_id}],
         },
     }
     model = build_report_model(synthetic)

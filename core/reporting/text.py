@@ -7,6 +7,7 @@ from collections.abc import Mapping
 from typing import Any
 
 from core.evaluation.action_catalog import SEGMENT_LABELS
+from core.evaluation.rules.instance_coverage import has_unmeasured_instances
 from core.evaluation.rules.sanda_v5 import ACTIONS, PHASES, STANCES, STATE_LABELS
 from core.media import VIEW_LABELS
 from core.reporting.exam_model import build_exam_report_model
@@ -326,7 +327,11 @@ def _append_exam_action_lines(lines: list[str], index: int, sec: ActionReportSec
             + (f"（含考官判通过 {len(adjudicated)} 项）" if adjudicated else "")
         )
         for c in passed:
-            if not c.review_display and not c.audit_logs:
+            if (
+                not c.review_display
+                and not c.audit_logs
+                and not has_unmeasured_instances(c.measurements)
+            ):
                 continue
             tag = f"（{c.review_display}）" if c.review_display else ""
             _append_check_entry(

@@ -164,6 +164,32 @@ def landmark_names(indices) -> tuple[str, ...]:
     return tuple(BLAZE33_LANDMARK_NAMES[int(i)] for i in indices)
 
 
+_LANDMARK_LABEL_REPLACEMENTS: tuple[tuple[str, str], ...] = (
+    ("mouth_left", "左嘴角"),
+    ("mouth_right", "右嘴角"),
+    ("foot_index", "脚尖"),
+    ("shoulder", "肩"),
+    ("elbow", "肘"),
+    ("wrist", "腕"),
+    ("hip", "髋"),
+    ("knee", "膝"),
+    ("ankle", "踝"),
+    ("heel", "脚跟"),
+    ("mouth", "嘴角"),
+    ("nose", "鼻"),
+    ("left", "左"),
+    ("right", "右"),
+)
+
+
+def landmark_label(index: int) -> str:
+    """将 BlazePose33 关键点下标转成报告与诊断可读的中文身体部位名（SSOT）。"""
+    name = BLAZE33_LANDMARK_NAMES[int(index)]
+    for english, chinese in _LANDMARK_LABEL_REPLACEMENTS:
+        name = name.replace(english, chinese)
+    return name.replace("_", "")
+
+
 def landmark_capabilities(indices) -> tuple[str, ...]:
     """把索引序列归并为去重后的能力分组元组（按首次出现顺序）。
 
