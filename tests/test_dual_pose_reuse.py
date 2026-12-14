@@ -695,7 +695,9 @@ def test_batch_paired_mode_parallel_standard_templates_and_skips_raw(
     try:
         with H.replay_context(), pytest.MonkeyPatch.context() as mp:
             # 仅在验证 2 线程并发 Barrier 的用例中固定充足 CPU/内存，避免受宿主机低内存波动干扰
-            mp.setattr("core.pose.pair_extract.os.cpu_count", lambda: 8)
+            mp.setattr("core.foundation.resources.process_available_cpus", lambda: 8)
+            mp.setattr("core.pose.pair_extract.process_available_cpus", lambda: 8)
+            mp.setattr("core.foundation.memory.available_memory_gb", lambda: 8.0)
             mp.setattr("core.pose.pair_extract.available_memory_gb", lambda: 8.0)
             stats = _install_infer_counter(mp, barrier_count=2)
             mp.setattr(

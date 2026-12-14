@@ -23,6 +23,7 @@ def extract_features_with_mask(
     *,
     pose_variant: str,
     workers: int = 1,
+    decode_threads: int | None = None,
     normalizer: Callable = normalize_pose_xy,
     compute_view: bool = False,
     layout: FeatureLayoutSpec = POSE33_V3,
@@ -37,6 +38,7 @@ def extract_features_with_mask(
             progress_cb("提取骨架特征", done, total)
 
     cancel = from_stopped(stop_evt.is_set) if stop_evt is not None else None
+    extra = {"decode_threads": decode_threads} if decode_threads is not None else {}
     try:
         seq = extract_pose_sequence(
             video_path,
@@ -45,6 +47,7 @@ def extract_features_with_mask(
             workers=workers,
             cancel=cancel,
             progress=progress,
+            **extra,
         )
         if cancel is not None:
             cancel.raise_if_cancelled()  # 最后一帧推理期间收到的取消也生效
@@ -67,6 +70,7 @@ def extract_features(
     *,
     pose_variant: str,
     workers: int = 1,
+    decode_threads: int | None = None,
     normalizer: Callable = normalize_pose_xy,
     compute_view: bool = False,
     layout: FeatureLayoutSpec = POSE33_V3,
@@ -82,6 +86,7 @@ def extract_features(
         video_path,
         pose_variant=pose_variant,
         workers=workers,
+        decode_threads=decode_threads,
         normalizer=normalizer,
         compute_view=compute_view,
         layout=layout,

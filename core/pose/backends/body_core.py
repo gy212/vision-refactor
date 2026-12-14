@@ -26,6 +26,7 @@ def _extract_body_core_mediapipe(
     pose_variant: str = "full",
     start_frame: int | None = None,
     end_frame: int | None = None,
+    decode_threads: int | None = None,
 ) -> tuple[np.ndarray, float]:
     """MediaPipe 路径：抽取 ``body_core_v1`` ``(T,12,2)`` 特征。
 
@@ -36,11 +37,13 @@ def _extract_body_core_mediapipe(
 
     复用 ``extract_pose_raw`` 而非自建解码循环，既减少重复，也让 golden harness 能确定性回放本路径。
     """
+    extra = {"decode_threads": decode_threads} if decode_threads is not None else {}
     landmarks, meta = extract_pose_raw(
         video_path,
         pose_variant=pose_variant,
         start_frame=start_frame,
         end_frame=end_frame,
+        **extra,
     )
     fps = float(meta.get("fps") or 30.0)
 
@@ -101,6 +104,7 @@ def _extract_body_core_yolo(
     start_frame: int | None = None,
     end_frame: int | None = None,
     should_stop=None,
+    decode_threads: int | None = None,
 ) -> tuple[np.ndarray, float, dict]:
     """YOLO 路径：抽取 ``body_core_v1`` ``(T,12,2)`` 特征。
 
@@ -120,6 +124,7 @@ def _extract_body_core_yolo(
     )
 
     thr = float(DEFAULT_YOLO_VALID_CONF_THR if valid_conf_thr is None else valid_conf_thr)
+    extra = {"decode_threads": decode_threads} if decode_threads is not None else {}
     landmarks, valid_mask, yolo_meta = extract_yolo_landmark_series(
         video_path,
         yolo_model=yolo_model,
@@ -127,6 +132,7 @@ def _extract_body_core_yolo(
         start_frame=start_frame,
         end_frame=end_frame,
         should_stop=should_stop,
+        **extra,
     )
     if should_stop is not None and should_stop():
         raise InterruptedError("YOLO body_core analysis cancelled")
@@ -153,6 +159,7 @@ def extract_body_core_features(
     start_frame: int | None = None,
     end_frame: int | None = None,
     should_stop=None,
+    decode_threads: int | None = None,
 ) -> tuple[np.ndarray, float, dict]:
     """按后端抽取 ``body_core_v1`` ``(T,12,2)`` 特征，返回 ``(features, fps, backend_meta)``。"""
     backend = str(backend).lower()
@@ -163,6 +170,7 @@ def extract_body_core_features(
             pose_variant=pose_variant,
             start_frame=start_frame,
             end_frame=end_frame,
+            decode_threads=decode_threads,
         )
         return features, fps, {"backend": BACKEND_MEDIAPIPE}
     if backend == BACKEND_YOLO:
@@ -173,6 +181,7 @@ def extract_body_core_features(
             start_frame=start_frame,
             end_frame=end_frame,
             should_stop=should_stop,
+            decode_threads=decode_threads,
         )
     raise ValueError(
         f"未知 backend：{backend!r}（body_core_v1 闭环仅支持 "

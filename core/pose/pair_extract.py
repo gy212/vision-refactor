@@ -8,7 +8,6 @@
 
 from __future__ import annotations
 
-import os
 import threading
 import time
 from collections.abc import Callable, Iterator
@@ -17,6 +16,13 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from core.foundation.memory import available_memory_gb
+from core.foundation.resources import (
+    MIN_AVAILABLE_GB_FOR_PARALLEL,
+    MIN_CPUS_FOR_PARALLEL,
+    MIN_CPUS_FOR_RECORDING_PARALLEL,
+    plan_concurrency_budget,
+    process_available_cpus,
+)
 from core.foundation.tasks import Cancelled, CancelToken, TaskGroup
 from core.pose.engine import EngineSpec
 from core.pose.extract import (
@@ -29,13 +35,11 @@ from core.pose.extract import (
     file_cache_key,
     pose_cache_key,
     pose_cache_lookup,
+    profile_with_decode_threads,
     resolve_engine_factory,
 )
 from core.pose.sequence import PoseSequence
 
-MIN_CPUS_FOR_PARALLEL = 2
-MIN_CPUS_FOR_RECORDING_PARALLEL = 8
-MIN_AVAILABLE_GB_FOR_PARALLEL = 1.0
 ParallelFlag = bool | Callable[[], bool]
 
 
@@ -46,35 +50,23 @@ def can_parallel_pose_pair(
     available_gb: float | None = None,
     min_available_gb: float = MIN_AVAILABLE_GB_FOR_PARALLEL,
 ) -> bool:
-    """判断当前是否允许双摄两路并发提点。
+    """判断当前是否允许双摄两路并发提点（统一委托 L0 ``plan_concurrency_budget``）。
 
-    - 逻辑核数不足时（前台录制需 ``>= 8`` 核，平时需 ``>= 2`` 核）退回单路串行；
+    - 进程实际可用逻辑核数（含亲和性与 cgroup 配额）不足时（前台录制需 ``>= 8`` 核，平时需 ``>= 2`` 核）退回单路串行；
     - 可用物理内存低于 ``min_available_gb``（默认 1.0 GiB；取不到时不阻断）时退回单路串行，
       避免两路独立 MediaPipe 引擎并跑在资源紧张时引发换页或内存峰值过高。
     """
-    if cpu_count is None:
-        cpus = os.cpu_count()
-    else:
-        if isinstance(cpu_count, bool) or not isinstance(cpu_count, int):
-            raise TypeError(f"cpu_count 必须为 int 或 None，实际 {type(cpu_count).__name__}")
-        cpus = cpu_count
-    if foreground_recording:
-        if (cpus or 0) < MIN_CPUS_FOR_RECORDING_PARALLEL:
-            return False
-    elif cpus is not None and cpus < MIN_CPUS_FOR_PARALLEL:
-        return False
-
-    if available_gb is None:
-        avail = available_memory_gb()
-    else:
-        if isinstance(available_gb, bool) or not isinstance(available_gb, (int, float)):
-            raise TypeError(f"available_gb 必须为数字或 None，实际 {type(available_gb).__name__}")
-        avail = float(available_gb)
-    if isinstance(min_available_gb, bool) or not isinstance(min_available_gb, (int, float)):
-        raise TypeError(f"min_available_gb 必须为数字，实际 {type(min_available_gb).__name__}")
-    if avail is not None and avail < float(min_available_gb):
-        return False
-    return True
+    cpus = process_available_cpus() if cpu_count is None else cpu_count
+    avail = available_memory_gb() if available_gb is None else available_gb
+    budget = plan_concurrency_budget(
+        cpu_count=cpus,
+        available_gb=avail,
+        foreground_recording=foreground_recording,
+        streams_per_task=2,
+        mode="interactive_single",
+        min_available_gb=min_available_gb,
+    )
+    return budget.parallel_views >= 2
 
 
 def _same_video_path(first: Path, second: Path) -> bool:
@@ -346,6 +338,7 @@ def extract_pose_pair(
     profile: ExtractionProfile = FORMAL,
     *,
     parallel: ParallelFlag = True,
+    decode_threads: int | None = None,
     cancel: CancelToken | None = None,
     progress: ProgressFn | None = None,
     engine_factory: EngineFactory | None = None,
@@ -362,17 +355,22 @@ def extract_pose_pair(
         raise ValueError(f"elapsed_out 长度至少为 2，实际 {len(elapsed_out)}")
     if cancel is not None:
         cancel.raise_if_cancelled()
+    effective_profile = profile_with_decode_threads(profile, decode_threads)
     first, second = Path(str(first_video)), Path(str(second_video))
     same_file = _same_video_path(first, second)
     store = current_pose_cache() if engine_factory is None else None
     key1 = key2 = hit1 = hit2 = None
     if store is not None:
-        key1 = pose_cache_key(first, engine, profile, 1)
-        key2 = key1 if str(first) == str(second) else pose_cache_key(second, engine, profile, 1)
-        hit1 = pose_cache_lookup(store, key1, profile.decode.end)
+        key1 = pose_cache_key(first, engine, effective_profile, 1)
+        key2 = (
+            key1
+            if str(first) == str(second)
+            else pose_cache_key(second, engine, effective_profile, 1)
+        )
+        hit1 = pose_cache_lookup(store, key1, effective_profile.decode.end)
         if same_file:
             if hit1 is None and key2 != key1:
-                hit1 = pose_cache_lookup(store, key2, profile.decode.end)
+                hit1 = pose_cache_lookup(store, key2, effective_profile.decode.end)
                 if hit1 is not None:
                     _mirror_cache_entries(store, key2, key1)
             elif hit1 is not None:
@@ -381,15 +379,27 @@ def extract_pose_pair(
                 _record_elapsed(elapsed_out, 0.0, 0.0)
                 return hit1, hit1
         else:
-            hit2 = pose_cache_lookup(store, key2, profile.decode.end)
+            hit2 = pose_cache_lookup(store, key2, effective_profile.decode.end)
             if hit1 is not None and hit2 is not None:
                 _record_elapsed(elapsed_out, 0.0, 0.0)
                 return hit1, hit2
-    factory = resolve_engine_factory(engine, profile, engine_factory)
-    plan = _PairPlan(engine, profile, factory, store, (key1, key2), cancel, progress, elapsed_out)
+    factory = resolve_engine_factory(engine, effective_profile, engine_factory)
+    plan = _PairPlan(
+        engine, effective_profile, factory, store, (key1, key2), cancel, progress, elapsed_out
+    )
     if (not _parallel_enabled(parallel)) or same_file or (hit1 is not None) or (hit2 is not None):
         return _extract_pair_sequential(first, second, plan, (hit1, hit2), same_file=same_file)
     allow = parallel if callable(parallel) else None
     return _extract_pair_parallel(
         first, second, plan, order_factory=engine_factory is not None, allow_parallel=allow
     )
+
+
+__all__ = [
+    "MIN_AVAILABLE_GB_FOR_PARALLEL",
+    "MIN_CPUS_FOR_PARALLEL",
+    "MIN_CPUS_FOR_RECORDING_PARALLEL",
+    "ParallelFlag",
+    "can_parallel_pose_pair",
+    "extract_pose_pair",
+]

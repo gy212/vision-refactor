@@ -8,6 +8,7 @@
 
 from __future__ import annotations
 
+import logging
 import math
 from collections.abc import Iterable, Iterator
 from dataclasses import dataclass
@@ -20,6 +21,7 @@ import numpy as np
 
 from core.foundation.tasks import CancelToken
 
+_logger = logging.getLogger(__name__)
 DEFAULT_FPS = 30.0
 NO_END = 10**9  # 帧数未知时的"读到结尾"
 
@@ -60,6 +62,12 @@ class DecodeOptions:
     seek: bool | Literal["verified"] = False
     # True：先定位到 start（分段并行）；"verified"：定位后核对位置，不准就重开并顺序跳过（考试裁剪）；
     # False：从 0 读并跳过 start 之前的帧
+    decode_threads: int | None = (
+        None  # 仅作用于本文件解码器的线程上限，绝不修改全局 cv2.setNumThreads
+    )
+
+    def __post_init__(self) -> None:
+        _validate_decode_threads(self.decode_threads)
 
 
 @dataclass(frozen=True)
@@ -124,6 +132,54 @@ def _parse_frame_indices(indices: Iterable[int]) -> list[int]:
     return sorted({_validate_frame_index(i) for i in indices})
 
 
+def _validate_decode_threads(decode_threads: object) -> int | None:
+    if decode_threads is None:
+        return None
+    if isinstance(decode_threads, bool) or not isinstance(decode_threads, Integral):
+        raise TypeError(
+            f"decode_threads 必须为正整数或 None，收到：{type(decode_threads).__name__}"
+        )
+    value = int(decode_threads)
+    if value < 1:
+        raise ValueError(f"decode_threads 必须 >= 1，收到：{value}")
+    return value
+
+
+def _open_capture(path: Path, decode_threads: int | None):
+    """按可选 ``decode_threads`` 打开单个视频文件；后端拒绝参数或打开失败时记录日志并回退默认打开。"""
+    threads = _validate_decode_threads(decode_threads)
+    if threads is not None:
+        backend = getattr(cv2, "CAP_FFMPEG", None)
+        prop = getattr(cv2, "CAP_PROP_N_THREADS", None)
+        if backend is None or prop is None:
+            _logger.warning(
+                "当前 OpenCV 缺少 CAP_FFMPEG/CAP_PROP_N_THREADS，视频 %s 回退默认打开", path
+            )
+        else:
+            cap = None
+            try:
+                cap = cv2.VideoCapture(str(path), backend, [prop, threads])
+            except (TypeError, cv2.error) as exc:
+                _logger.warning(
+                    "视频后端拒绝按 decode_threads=%d 打开 %s（%s），回退默认打开",
+                    threads,
+                    path,
+                    str(exc),
+                )
+            else:
+                if cap.isOpened():
+                    return cap
+                cap.release()
+                _logger.warning(
+                    "视频后端按 decode_threads=%d 打开 %s 失败，回退默认打开", threads, path
+                )
+    cap = cv2.VideoCapture(str(path))
+    if not cap.isOpened():
+        cap.release()
+        raise VideoOpenError(path)
+    return cap
+
+
 class VideoSource:
     """一次打开的离线视频。迭代产出 ``Frame``；用完 ``close()``，或用 ``with``。"""
 
@@ -131,10 +187,7 @@ class VideoSource:
         self.path = Path(path)
         self.options = options
         self._cancel = cancel
-        self._capture = cv2.VideoCapture(str(self.path))
-        if not self._capture.isOpened():
-            self._capture.release()
-            raise VideoOpenError(self.path)
+        self._capture = _open_capture(self.path, options.decode_threads)
         try:
             self.meta = _probe(self._capture, self.path)
             if options.strict and (
@@ -179,10 +232,7 @@ class VideoSource:
 
     def _reopen_capture(self) -> None:
         self._capture.release()
-        self._capture = cv2.VideoCapture(str(self.path))
-        if not self._capture.isOpened():
-            self._capture.release()
-            raise VideoOpenError(self.path)
+        self._capture = _open_capture(self.path, self.options.decode_threads)
 
     def _rewind_to_start(self) -> None:
         if not self._cursor_dirty and self.frames_scanned == 0 and self._capture_pos() == 0.0:
@@ -291,8 +341,8 @@ def open_video(
 
 
 def probe_video(path: Path | str) -> VideoMeta:
-    """只读容器元数据（帧率、帧数、尺寸），不解码。"""
-    with open_video(path) as source:
+    """只读容器元数据（帧率、帧数、尺寸），不解码；单解码线程打开避免无谓拉起满额解码线程池。"""
+    with open_video(path, DecodeOptions(decode_threads=1)) as source:
         return source.meta
 
 

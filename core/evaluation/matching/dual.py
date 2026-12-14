@@ -45,6 +45,7 @@ from core.pose.features import ProgressCb, extract_features, extract_features_wi
 from core.pose.raw_series import extract_pose_raw_series, slice_pose_raw_series
 
 _DEFAULT_EXTRACT_FEATURES = extract_features
+_DEFAULT_EXTRACT_POSE_RAW_SERIES = extract_pose_raw_series
 
 
 @dataclass(frozen=True)
@@ -108,13 +109,23 @@ def _load_pair(front_path: Path, side_path: Path, pose_variant: str | None, work
     )
 
 
-def _lazy_raw(video: Path, pose_variant: str) -> RawSlice:
+def _lazy_raw(video: Path, pose_variant: str, *, decode_threads: int | None = None) -> RawSlice:
     """同一视频的原始序列只提取一次，规则与关节误差共用（``test_t008_single_pass_reuse``）。"""
     cache: list = []
 
     def raw_slice(start_frame: int | None, end_frame: int | None) -> tuple[np.ndarray, dict]:
         if not cache:
-            cache.append(extract_pose_raw_series(video, pose_variant=pose_variant))
+            if (
+                decode_threads is not None
+                and extract_pose_raw_series is _DEFAULT_EXTRACT_POSE_RAW_SERIES
+            ):
+                cache.append(
+                    extract_pose_raw_series(
+                        video, pose_variant=pose_variant, decode_threads=decode_threads
+                    )
+                )
+            else:
+                cache.append(extract_pose_raw_series(video, pose_variant=pose_variant))
         return slice_pose_raw_series(cache[0], start_frame=start_frame, end_frame=end_frame)
 
     return raw_slice
@@ -238,6 +249,7 @@ def _extract_dual_features(
     pair: _Pair,
     *,
     compute_view: bool,
+    decode_threads: int | None = None,
     progress_cb: ProgressCb | None,
     stop_evt: Event | None,
 ) -> tuple[np.ndarray, np.ndarray | None, float, np.ndarray | None]:
@@ -256,6 +268,7 @@ def _extract_dual_features(
         video_path,
         pose_variant=pair.pose_variant,
         workers=pair.workers,
+        decode_threads=decode_threads,
         normalizer=pair.normalizer,
         compute_view=compute_view,
         progress_cb=progress_cb,
@@ -282,6 +295,7 @@ def compare_dual_templates(
     *,
     pose_variant: str | None = None,
     workers: int = 1,
+    decode_threads: int | None = None,
     w_front: float = 0.4,
     w_side: float = 0.6,
     baseline: float = POSE33_BASELINE,
@@ -308,12 +322,13 @@ def compare_dual_templates(
         video_path,
         pair,
         compute_view=True,
+        decode_threads=decode_threads,
         progress_cb=progress_cb,
         stop_evt=stop_evt,
     )
     _check_video(pair.front, seq, tpl_label="front template", video_label=f"video {video_path}")
     _check_video(pair.side, seq, tpl_label="side template", video_label=f"video {video_path}")
-    raw_slice = _lazy_raw(video_path, pair.pose_variant)
+    raw_slice = _lazy_raw(video_path, pair.pose_variant, decode_threads=decode_threads)
 
     front_seg = side_seg = None
     if view_scores is not None and view_scores.size == seq.shape[0] and seq.shape[0] >= 10:
@@ -368,6 +383,7 @@ def _warm_dual_streams(
     pair: _Pair,
     *,
     parallel: ParallelFlag | None,
+    decode_threads: int | None,
     progress_cb: ProgressCb | None,
     stop_evt: Event,
 ) -> None:
@@ -380,6 +396,7 @@ def _warm_dual_streams(
         else None
     )
     effective_parallel: ParallelFlag = can_parallel_pose_pair() if parallel is None else parallel
+    extra = {"decode_threads": decode_threads} if decode_threads is not None else {}
     try:
         extract_pose_pair(
             front_video,
@@ -389,6 +406,7 @@ def _warm_dual_streams(
             parallel=effective_parallel,
             cancel=from_stopped(stop_evt.is_set),
             progress=progress,
+            **extra,
         )
     except Cancelled:
         raise InterruptedError("姿态特征提取已取消") from None
@@ -400,6 +418,7 @@ def _extract_stream_view(
     video: Path,
     label: str,
     *,
+    decode_threads: int | None = None,
     progress_cb: ProgressCb | None,
     stop_evt: Event,
 ) -> tuple[np.ndarray, np.ndarray | None, float]:
@@ -407,6 +426,7 @@ def _extract_stream_view(
         video,
         pair,
         compute_view=False,
+        decode_threads=decode_threads,
         progress_cb=progress_cb,
         stop_evt=stop_evt,
     )
@@ -415,64 +435,18 @@ def _extract_stream_view(
     return seq, seq_mask, fps
 
 
-@pose_cache()
-def compare_dual_streams(
-    front_template_path: str | Path,
-    side_template_path: str | Path,
-    front_video_path: str | Path,
-    side_video_path: str | Path,
+def _score_stream_views(
+    pair: _Pair,
+    front_stream: tuple[np.ndarray, np.ndarray | None, float, RawSlice],
+    side_stream: tuple[np.ndarray, np.ndarray | None, float, RawSlice],
     *,
-    pose_variant: str | None = None,
-    workers: int = 1,
-    w_front: float = 0.4,
-    w_side: float = 0.6,
-    baseline: float = POSE33_BASELINE,
-    enable_rules: bool = False,
-    rule_action: str = "stance",
-    rule_stance: str = DEFAULT_STANCE,
-    enable_error_analysis: bool = False,
-    is_static: bool = False,
-    progress_cb: ProgressCb | None = None,
-    stop_evt: Event | None = None,
-    parallel: ParallelFlag | None = None,
-    rule_cfg: FeedbackConfig | None = None,
-) -> DualCompareResult:
-    """正、侧两路已知视角的同步视频分别对正/侧模板（``DUAL_STREAM``，``batch --paired``）；每路整段参与，不切分。"""
-    stop_evt = stop_evt or Event()
-    raise_if_cancelled(stop_evt)
-    front_video, side_video = Path(front_video_path), Path(side_video_path)
-    rule_action, rule_stance = _rule_target(enable_rules, rule_action, rule_stance, cfg=rule_cfg)
-    pair = _load_pair(Path(front_template_path), Path(side_template_path), pose_variant, workers)
-    _warm_dual_streams(
-        front_video,
-        side_video,
-        pair,
-        parallel=parallel,
-        progress_cb=progress_cb,
-        stop_evt=stop_evt,
-    )
-    seq_f, mask_f, fps_f = _extract_stream_view(
-        pair, pair.front, front_video, "front", progress_cb=progress_cb, stop_evt=stop_evt
-    )
-    seq_s, mask_s, fps_s = _extract_stream_view(
-        pair, pair.side, side_video, "side", progress_cb=progress_cb, stop_evt=stop_evt
-    )
-    raw_f = _lazy_raw(front_video, pair.pose_variant)
-    raw_s = _lazy_raw(side_video, pair.pose_variant)
-
-    raise_if_cancelled(stop_evt)
-    rules: tuple = (None, None, ())
-    if enable_rules:
-        rules = _synchronized_rules(
-            raw_f,
-            raw_s,
-            action=rule_action,
-            stance=rule_stance,
-            pose_variant=pair.pose_variant,
-            stop_evt=stop_evt,
-            rule_cfg=rule_cfg,
-        )
-    raise_if_cancelled(stop_evt)
+    baseline: float,
+    enable_error_analysis: bool,
+    is_static: bool,
+    stop_evt: Event,
+) -> tuple[tuple, tuple]:
+    seq_f, mask_f, fps_f, raw_f = front_stream
+    seq_s, mask_s, fps_s, raw_s = side_stream
     view_opts = dict(
         baseline=baseline,
         enable_error_analysis=enable_error_analysis,
@@ -503,6 +477,90 @@ def compare_dual_streams(
         **view_opts,
     )
     raise_if_cancelled(stop_evt)
+    return front, side
+
+
+@pose_cache()
+def compare_dual_streams(
+    front_template_path: str | Path,
+    side_template_path: str | Path,
+    front_video_path: str | Path,
+    side_video_path: str | Path,
+    *,
+    pose_variant: str | None = None,
+    workers: int = 1,
+    decode_threads: int | None = None,
+    w_front: float = 0.4,
+    w_side: float = 0.6,
+    baseline: float = POSE33_BASELINE,
+    enable_rules: bool = False,
+    rule_action: str = "stance",
+    rule_stance: str = DEFAULT_STANCE,
+    enable_error_analysis: bool = False,
+    is_static: bool = False,
+    progress_cb: ProgressCb | None = None,
+    stop_evt: Event | None = None,
+    parallel: ParallelFlag | None = None,
+    rule_cfg: FeedbackConfig | None = None,
+) -> DualCompareResult:
+    """正、侧两路已知视角的同步视频分别对正/侧模板（``DUAL_STREAM``，``batch --paired``）；每路整段参与，不切分。"""
+    stop_evt = stop_evt or Event()
+    raise_if_cancelled(stop_evt)
+    front_video, side_video = Path(front_video_path), Path(side_video_path)
+    rule_action, rule_stance = _rule_target(enable_rules, rule_action, rule_stance, cfg=rule_cfg)
+    pair = _load_pair(Path(front_template_path), Path(side_template_path), pose_variant, workers)
+    _warm_dual_streams(
+        front_video,
+        side_video,
+        pair,
+        parallel=parallel,
+        decode_threads=decode_threads,
+        progress_cb=progress_cb,
+        stop_evt=stop_evt,
+    )
+    seq_f, mask_f, fps_f = _extract_stream_view(
+        pair,
+        pair.front,
+        front_video,
+        "front",
+        decode_threads=decode_threads,
+        progress_cb=progress_cb,
+        stop_evt=stop_evt,
+    )
+    seq_s, mask_s, fps_s = _extract_stream_view(
+        pair,
+        pair.side,
+        side_video,
+        "side",
+        decode_threads=decode_threads,
+        progress_cb=progress_cb,
+        stop_evt=stop_evt,
+    )
+    raw_f = _lazy_raw(front_video, pair.pose_variant, decode_threads=decode_threads)
+    raw_s = _lazy_raw(side_video, pair.pose_variant, decode_threads=decode_threads)
+
+    raise_if_cancelled(stop_evt)
+    rules: tuple = (None, None, ())
+    if enable_rules:
+        rules = _synchronized_rules(
+            raw_f,
+            raw_s,
+            action=rule_action,
+            stance=rule_stance,
+            pose_variant=pair.pose_variant,
+            stop_evt=stop_evt,
+            rule_cfg=rule_cfg,
+        )
+    raise_if_cancelled(stop_evt)
+    front, side = _score_stream_views(
+        pair,
+        (seq_f, mask_f, fps_f, raw_f),
+        (seq_s, mask_s, fps_s, raw_s),
+        baseline=baseline,
+        enable_error_analysis=enable_error_analysis,
+        is_static=is_static,
+        stop_evt=stop_evt,
+    )
     segments = ((0, int(seq_f.shape[0] - 1)), (0, int(seq_s.shape[0] - 1)))
     result = _result(pair, front_video, fps_f, (w_front, w_side), front, side, segments, rules)
     raise_if_cancelled(stop_evt)
