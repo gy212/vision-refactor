@@ -10,6 +10,7 @@ from core.foundation.atomic_io import (
     atomic_write_json,
     atomic_write_text,
     replace_file,
+    temporary_sibling,
 )
 from core.foundation.csv_io import write_dict_csv
 from core.foundation.epoch import Epoch
@@ -28,7 +29,7 @@ from core.foundation.host import (
     host_summary,
     system_cpu_times,
 )
-from core.foundation.memory import PagingCounter, memory_snapshot
+from core.foundation.memory import PagingCounter, available_memory_gb, memory_snapshot
 from core.foundation.power import power_status
 from core.foundation.paths import bundle_root, models_dir, outputs_dir, repo_root, templates_dir
 from core.foundation.prefs import (
@@ -129,6 +130,7 @@ __all__ = [
     "atomic_write_bytes",
     "atomic_write_json",
     "atomic_write_text",
+    "available_memory_gb",
     "bundle_root",
     "contiguous_runs",
     "diag",
@@ -158,6 +160,7 @@ __all__ = [
     "save_record_dir",
     "save_template_pools",
     "smooth_1d",
+    "temporary_sibling",
     "templates_dir",
     "to_jsonable",
     "torso_length",

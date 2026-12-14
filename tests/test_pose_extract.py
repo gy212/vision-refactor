@@ -3,6 +3,7 @@
 
 假视频用 golden harness 的回放（``(T,33,4)`` 序列当作视频帧）；真实解码选项用小段合成 AVI。
 """
+
 from __future__ import annotations
 
 import sys
@@ -44,7 +45,9 @@ STUDENT = "golden://p2_student.mp4"
 
 
 def _student_raw() -> np.ndarray:
-    return np.asarray(np.load(FIX_DIR / "student_raw.npz", allow_pickle=True)["landmarks"], dtype=np.float32)
+    return np.asarray(
+        np.load(FIX_DIR / "student_raw.npz", allow_pickle=True)["landmarks"], dtype=np.float32
+    )
 
 
 @pytest.fixture()
@@ -226,7 +229,8 @@ def test_raw_gap_policies(counted_replay):
 def test_pose_cache_infers_each_video_once(counted_replay):
     with pose_cache():
         feats, _fps, views = _extract_pose_features(
-            Path(STUDENT), pose_variant="full", normalizer=normalize_pose_xy_v3, compute_view=True)
+            Path(STUDENT), pose_variant="full", normalizer=normalize_pose_xy_v3, compute_view=True
+        )
         series = extract_pose_raw_series(STUDENT, pose_variant="full")
         part, _meta = extract_pose_raw(STUDENT, pose_variant="full", start_frame=3, end_frame=9)
     assert len(counted_replay) == 1
@@ -239,7 +243,6 @@ def test_pose_cache_infers_each_video_once(counted_replay):
     assert len(counted_replay) == 3
 
 
-
 def test_pose_cache_nested_scope_reuses_outer_store(counted_replay):
     """嵌套作用域沿用外层缓存（评分函数自带作用域，不能切断调用方更大范围的复用）。"""
     with pose_cache():
@@ -250,6 +253,7 @@ def test_pose_cache_nested_scope_reuses_outer_store(counted_replay):
     assert len(counted_replay) == 1
     extract_pose_raw_series(STUDENT, pose_variant="full")
     assert len(counted_replay) == 2
+
 
 def test_pose_cache_prefix_reuse_is_identical_to_fresh_extraction(counted_replay):
     fresh, _ = extract_pose_raw(STUDENT, pose_variant="full", start_frame=0, end_frame=9)
@@ -264,7 +268,7 @@ def test_segmented_results_are_not_reused_by_sequential_consumers(counted_replay
         seg = extract_pose_sequence(STUDENT, formal_engine("full"), FORMAL, workers=3)
         assert seg.meta.tracking == "segmented"
         n_after_segmented = len(counted_replay)
-        seq = extract_pose_raw_series(STUDENT, pose_variant="full")   # 规则：顺序跟踪
+        seq = extract_pose_raw_series(STUDENT, pose_variant="full")  # 规则：顺序跟踪
         assert len(counted_replay) == n_after_segmented + 1
         again = extract_pose_sequence(STUDENT, formal_engine("full"), FORMAL, workers=3)
     assert again is seg
@@ -309,7 +313,8 @@ def test_cache_prefix_reuse_with_nonzero_start_is_not_corrupted(counted_replay):
     """先 start=5,end=None，再 start=5,end=10：错误实现把 10 行前缀当第 10 帧，返回 11 行而非 6 行。"""
     engine = formal_engine("full")
     cached, fresh = _assert_cache_hit_matches_fresh(
-        STUDENT, engine, DecodeOptions(start=5, end=None), DecodeOptions(start=5, end=10))
+        STUDENT, engine, DecodeOptions(start=5, end=None), DecodeOptions(start=5, end=10)
+    )
     assert len(fresh) == 6  # 第 5..10 帧
 
 
@@ -317,7 +322,8 @@ def test_cache_prefix_reuse_after_segment_end_misjudges_eof(counted_replay):
     """先 start=50,end=100，再 start=50,end=None：错误实现按行数误判为读到结尾，返回 51 行而非 130 行。"""
     engine = formal_engine("full")
     cached, fresh = _assert_cache_hit_matches_fresh(
-        STUDENT, engine, DecodeOptions(start=50, end=100), DecodeOptions(start=50, end=None))
+        STUDENT, engine, DecodeOptions(start=50, end=100), DecodeOptions(start=50, end=None)
+    )
     assert len(fresh) == 130  # 第 50..179 帧
 
 
@@ -356,16 +362,23 @@ def test_cache_hit_when_end_exceeds_video_length(counted_replay):
     """end 超过视频长度：命中必须等于读到结尾的全新提取（180 帧）。"""
     engine = formal_engine("full")
     cached, fresh = _assert_cache_hit_matches_fresh(
-        STUDENT, engine, DecodeOptions(end=None), DecodeOptions(end=10**6))
+        STUDENT, engine, DecodeOptions(end=None), DecodeOptions(end=10**6)
+    )
     assert len(fresh) == 180
 
 
 def test_segmented_features_match_legacy_warmup_semantics(counted_replay):
     """分段特征：段内首个归一化失败的帧沿用预热帧的特征，而非补零。"""
     feats, _fps, views = _extract_pose_features(
-        Path(STUDENT), pose_variant="full", workers=3, normalizer=normalize_pose_xy_v3, compute_view=True)
+        Path(STUDENT),
+        pose_variant="full",
+        workers=3,
+        normalizer=normalize_pose_xy_v3,
+        compute_view=True,
+    )
     seq_feats, _fps, _ = _extract_pose_features(
-        Path(STUDENT), pose_variant="full", workers=1, normalizer=normalize_pose_xy_v3)
+        Path(STUDENT), pose_variant="full", workers=1, normalizer=normalize_pose_xy_v3
+    )
     # golden 回放无跟踪状态，分段与顺序逐帧结果应一致（第 5 帧 NaN 由上一帧补）
     assert np.array_equal(feats, seq_feats)
     assert views.dtype == np.float32
@@ -400,8 +413,12 @@ def test_segmented_falls_back_to_sequential_when_sample_fps_given(tmp_path):
             self.n += 1
             from types import SimpleNamespace
 
-            return [SimpleNamespace(x=0.1 * (i + 1) + 0.001 * self.n, y=0.9 - 0.02 * i, z=0.01 * i,
-                                     visibility=0.9) for i in range(33)], []
+            return [
+                SimpleNamespace(
+                    x=0.1 * (i + 1) + 0.001 * self.n, y=0.9 - 0.02 * i, z=0.01 * i, visibility=0.9
+                )
+                for i in range(33)
+            ], []
 
         def close(self):
             pass
@@ -448,3 +465,135 @@ def test_segmented_records_source_wh_for_aspect_corrected_view(tmp_path):
     assert (seq.source_wh == (40, 20)).all()
     with np.errstate(invalid="raise", divide="raise"):
         seq.raw(GapPolicy.ZERO, Coords.ASPECT_CORRECTED)  # 不应抛 FloatingPointError
+
+
+def test_pose_cache_isolated_scope_does_not_leak_or_share_outer_store(counted_replay):
+    """isolated=True 强制开启独立作用域：不读不写外层缓存，内层重入仍共用，退出即释放。"""
+    spec = formal_engine("full")
+    with pose_cache():
+        outer_seq = extract_pose_sequence(STUDENT, spec, FORMAL)
+        assert len(counted_replay) == 1
+        with pose_cache(isolated=True):
+            inner_seq = extract_pose_sequence(STUDENT, spec, FORMAL)
+            assert inner_seq is not outer_seq
+            assert len(counted_replay) == 2
+            with pose_cache():
+                assert extract_pose_sequence(STUDENT, spec, FORMAL) is inner_seq
+                assert len(counted_replay) == 2
+        # 退出 isolated 后外层缓存不受影响
+        assert extract_pose_sequence(STUDENT, spec, FORMAL) is outer_seq
+        assert len(counted_replay) == 2
+
+    # 退出作用域时清空底层字典，即便外部闭包误持有字典引用也不滞留 PoseSequence
+    import gc
+    import weakref
+
+    leaked_store_ref = None
+    seq_ref = None
+    with pose_cache():
+        leaked_store_ref = extract_mod.current_pose_cache()
+        seq_ref = weakref.ref(extract_pose_sequence(STUDENT, spec, FORMAL))
+        assert leaked_store_ref and seq_ref() is not None
+    gc.collect()
+    assert leaked_store_ref == {}
+    assert seq_ref() is None
+
+
+def test_pose_cache_rejects_incompatible_model_decode_stride_and_replaced_file(
+    tmp_path, monkeypatch
+):
+    """同源文件在不同模型/运行模式/解码选项/抽帧步长或原地替换后绝不误命中不兼容缓存。"""
+    import os
+    from core.pose import EngineSpec
+
+    video = _write_avi(tmp_path / "compat.avi", 18, size=(64, 48), fps=30.0)
+    built: list[EngineSpec] = []
+
+    class _NoopPipe:
+        def infer(self, _frame, *, timestamp_ms=None):
+            return None, []
+
+        def close(self) -> None:
+            pass
+
+    monkeypatch.setattr(
+        extract_mod,
+        "create_engine",
+        lambda spec, **_kw: (built.append(spec), _NoopPipe())[1],
+    )
+
+    with pose_cache():
+        base = extract_pose_sequence(video, formal_engine("full"), FORMAL)
+        # 1) 同配置应命中
+        assert extract_pose_sequence(video, formal_engine("full"), FORMAL) is base
+        assert len(built) == 1
+
+        # 2) 模型规格 / 运行模式 / 手部 / 阈值不同均不可命中
+        incompatible_specs = (
+            formal_engine("lite"),
+            formal_engine("heavy"),
+            EngineSpec(pose_variant="full", running_mode="image", enable_hands=False),
+            EngineSpec(pose_variant="full", running_mode="video", enable_hands=True),
+            EngineSpec(
+                pose_variant="full",
+                running_mode="video",
+                enable_hands=False,
+                min_pose_detection_confidence=0.7,
+            ),
+        )
+        for spec in incompatible_specs:
+            seq = extract_pose_sequence(video, spec, FORMAL)
+            assert seq is not base
+        assert len(built) == 1 + len(incompatible_specs)
+
+        # 3) 解码选项 / 抽帧步长 / 缩放 / 严格模式 / 时间戳模式不同均不可命中
+        incompatible_decodes = (
+            DecodeOptions(sample_fps=10),
+            DecodeOptions(sample_fps=15),
+            DecodeOptions(start=2),
+            DecodeOptions(max_edge=32),
+            DecodeOptions(timestamps="round_monotonic"),
+            DecodeOptions(strict=True),
+            DecodeOptions(seek=True),
+        )
+        for dec in incompatible_decodes:
+            seq = extract_pose_sequence(video, formal_engine("full"), replace(FORMAL, decode=dec))
+            assert seq is not base
+        assert len(built) == 1 + len(incompatible_specs) + len(incompatible_decodes)
+
+        # 4) 同路径文件原子替换为新文件（不同 inode/大小）后不可命中旧缓存
+        replacement = _write_avi(tmp_path / "compat_new.avi", 12, size=(64, 48), fps=30.0)
+        os.replace(replacement, video)
+        refreshed = extract_pose_sequence(video, formal_engine("full"), FORMAL)
+        assert refreshed is not base
+        assert len(refreshed) == 12
+
+
+def test_can_parallel_pose_pair_enforces_cpu_and_memory_budgets(monkeypatch):
+    """并发守卫同时受逻辑核数与可用物理内存预算约束，并对非法类型快速失败。"""
+    from core.foundation import available_memory_gb
+    from core.pose import can_parallel_pose_pair
+
+    avail_now = available_memory_gb()
+    assert avail_now is None or avail_now > 0.0
+
+    assert (
+        can_parallel_pose_pair(foreground_recording=False, cpu_count=1, available_gb=8.0) is False
+    )
+    assert (
+        can_parallel_pose_pair(foreground_recording=False, cpu_count=2, available_gb=0.5) is False
+    )
+    assert can_parallel_pose_pair(foreground_recording=False, cpu_count=2, available_gb=1.5) is True
+    assert can_parallel_pose_pair(foreground_recording=True, cpu_count=7, available_gb=8.0) is False
+    assert can_parallel_pose_pair(foreground_recording=True, cpu_count=8, available_gb=0.5) is False
+    assert can_parallel_pose_pair(foreground_recording=True, cpu_count=8, available_gb=2.0) is True
+
+    monkeypatch.setattr("core.pose.pair_extract.available_memory_gb", lambda: 0.4)
+    assert can_parallel_pose_pair(foreground_recording=False, cpu_count=8) is False
+    monkeypatch.setattr("core.pose.pair_extract.available_memory_gb", lambda: None)
+    assert can_parallel_pose_pair(foreground_recording=False, cpu_count=4) is True
+
+    with pytest.raises(TypeError):
+        can_parallel_pose_pair(available_gb=True)  # type: ignore[arg-type]
+    with pytest.raises(TypeError):
+        can_parallel_pose_pair(min_available_gb=False)  # type: ignore[arg-type]

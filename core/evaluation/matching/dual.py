@@ -40,7 +40,7 @@ from core.evaluation.segmentation import split_front_side
 from core.evaluation.templates import COMPARE, Template, load_template, normalizer_for
 from core.foundation.tasks import Cancelled, from_stopped
 from core.pose.extract import FORMAL, formal_engine, pose_cache
-from core.pose.pair_extract import extract_pose_pair
+from core.pose.pair_extract import ParallelFlag, can_parallel_pose_pair, extract_pose_pair
 from core.pose.features import ProgressCb, extract_features, extract_features_with_mask
 from core.pose.raw_series import extract_pose_raw_series, slice_pose_raw_series
 
@@ -367,7 +367,7 @@ def _warm_dual_streams(
     side_video: Path,
     pair: _Pair,
     *,
-    parallel: bool,
+    parallel: ParallelFlag | None,
     progress_cb: ProgressCb | None,
     stop_evt: Event,
 ) -> None:
@@ -379,13 +379,14 @@ def _warm_dual_streams(
         if progress_cb is not None
         else None
     )
+    effective_parallel: ParallelFlag = can_parallel_pose_pair() if parallel is None else parallel
     try:
         extract_pose_pair(
             front_video,
             side_video,
             formal_engine(pair.pose_variant),
             FORMAL,
-            parallel=parallel,
+            parallel=effective_parallel,
             cancel=from_stopped(stop_evt.is_set),
             progress=progress,
         )
@@ -433,7 +434,7 @@ def compare_dual_streams(
     is_static: bool = False,
     progress_cb: ProgressCb | None = None,
     stop_evt: Event | None = None,
-    parallel: bool = True,
+    parallel: ParallelFlag | None = None,
     rule_cfg: FeedbackConfig | None = None,
 ) -> DualCompareResult:
     """正、侧两路已知视角的同步视频分别对正/侧模板（``DUAL_STREAM``，``batch --paired``）；每路整段参与，不切分。"""

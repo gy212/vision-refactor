@@ -16,6 +16,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 
+from core.foundation.memory import available_memory_gb
 from core.foundation.tasks import Cancelled, CancelToken, TaskGroup
 from core.pose.engine import EngineSpec
 from core.pose.extract import (
@@ -32,27 +33,48 @@ from core.pose.extract import (
 )
 from core.pose.sequence import PoseSequence
 
+MIN_CPUS_FOR_PARALLEL = 2
 MIN_CPUS_FOR_RECORDING_PARALLEL = 8
+MIN_AVAILABLE_GB_FOR_PARALLEL = 1.0
 ParallelFlag = bool | Callable[[], bool]
 
 
 def can_parallel_pose_pair(
-    *, foreground_recording: bool = False, cpu_count: int | None = None
+    *,
+    foreground_recording: bool = False,
+    cpu_count: int | None = None,
+    available_gb: float | None = None,
+    min_available_gb: float = MIN_AVAILABLE_GB_FOR_PARALLEL,
 ) -> bool:
     """判断当前是否允许双摄两路并发提点。
 
-    前台未在实时录制时允许并发；若前台正在实时录制，则仅在逻辑核数 ``>= 8`` 时并发，
-    弱 CPU 考场机自动退回单路串行，避免抢占前台 30fps 录像算力。
+    - 逻辑核数不足时（前台录制需 ``>= 8`` 核，平时需 ``>= 2`` 核）退回单路串行；
+    - 可用物理内存低于 ``min_available_gb``（默认 1.0 GiB；取不到时不阻断）时退回单路串行，
+      避免两路独立 MediaPipe 引擎并跑在资源紧张时引发换页或内存峰值过高。
     """
-    if not foreground_recording:
-        return True
     if cpu_count is None:
         cpus = os.cpu_count()
     else:
         if isinstance(cpu_count, bool) or not isinstance(cpu_count, int):
             raise TypeError(f"cpu_count 必须为 int 或 None，实际 {type(cpu_count).__name__}")
         cpus = cpu_count
-    return (cpus or 0) >= MIN_CPUS_FOR_RECORDING_PARALLEL
+    if foreground_recording:
+        if (cpus or 0) < MIN_CPUS_FOR_RECORDING_PARALLEL:
+            return False
+    elif cpus is not None and cpus < MIN_CPUS_FOR_PARALLEL:
+        return False
+
+    if available_gb is None:
+        avail = available_memory_gb()
+    else:
+        if isinstance(available_gb, bool) or not isinstance(available_gb, (int, float)):
+            raise TypeError(f"available_gb 必须为数字或 None，实际 {type(available_gb).__name__}")
+        avail = float(available_gb)
+    if isinstance(min_available_gb, bool) or not isinstance(min_available_gb, (int, float)):
+        raise TypeError(f"min_available_gb 必须为数字，实际 {type(min_available_gb).__name__}")
+    if avail is not None and avail < float(min_available_gb):
+        return False
+    return True
 
 
 def _same_video_path(first: Path, second: Path) -> bool:
@@ -257,7 +279,7 @@ def _extract_pair_parallel(
         try:
             started = time.monotonic()
             slot_prog = dual.for_slot(slot) if dual is not None else None
-            seq, eof = extract_sequential(
+            results[slot], exhausted[slot] = extract_sequential(
                 video,
                 plan.engine,
                 plan.profile,
@@ -268,7 +290,6 @@ def _extract_pair_parallel(
             )
             dur = time.monotonic() - started
             elapsed[slot] = max(0.0, dur - second_wait[0]) if slot == 1 else dur
-            results[slot], exhausted[slot] = seq, eof
         except Cancelled as exc:
             shared.cancel(exc.reason or "cancelled")
         except BaseException as exc:
@@ -296,21 +317,26 @@ def _extract_pair_parallel(
                 handle.join()
             except Cancelled:
                 continue
+        results.clear()
         raise
     for handle in handles:
         handle.join()
-    if plan.cancel is not None:
-        plan.cancel.raise_if_cancelled()
-    for exc in errors:
-        if exc is not None:
-            raise exc
-    shared.raise_if_cancelled()
-    if results[0] is None or results[1] is None:
-        raise RuntimeError("双摄并行提点未返回完整结果")
-    plan.save(0, exhausted[0], results[0])
-    plan.save(1, exhausted[1], results[1])
+    try:
+        if plan.cancel is not None:
+            plan.cancel.raise_if_cancelled()
+        for exc in errors:
+            if exc is not None:
+                raise exc
+        shared.raise_if_cancelled()
+        if results[0] is None or results[1] is None:
+            raise RuntimeError("双摄并行提点未返回完整结果")
+        seq0, seq1 = results[0], results[1]
+    finally:
+        results.clear()
+    plan.save(0, exhausted[0], seq0)
+    plan.save(1, exhausted[1], seq1)
     _record_elapsed(plan.elapsed_out, elapsed[0], elapsed[1])
-    return results[0], results[1]
+    return seq0, seq1
 
 
 def extract_pose_pair(

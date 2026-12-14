@@ -87,19 +87,22 @@ _CACHE: contextvars.ContextVar[dict | None] = contextvars.ContextVar("pose_cache
 
 
 @contextmanager
-def pose_cache() -> Iterator[None]:
+def pose_cache(*, isolated: bool = False) -> Iterator[None]:
     """作用域内缓存提取结果；离开作用域即丢弃。只对当前线程（上下文）生效。
 
-    可重入：已在作用域内时沿用外层缓存，评分函数自带的作用域不会切断调用方更大范围的复用。
+    默认可重入：已在作用域内时沿用外层缓存，评分函数自带的作用域不会切断调用方更大范围的复用；
+    传 ``isolated=True`` 时强制开启独立作用域，退出即释放且不写入外层缓存（批处理单任务隔离用）。
     """
-    if _CACHE.get() is not None:
+    if not isolated and _CACHE.get() is not None:
         yield
         return
-    token = _CACHE.set({})
+    store: dict = {}
+    token = _CACHE.set(store)
     try:
         yield
     finally:
         _CACHE.reset(token)
+        store.clear()
 
 
 def current_pose_cache() -> dict | None:
@@ -110,9 +113,9 @@ def current_pose_cache() -> dict | None:
 def file_cache_key(video: Path) -> tuple:
     try:
         st = video.stat()
-        return (str(video.resolve()), st.st_size, st.st_mtime_ns)
+        return (str(video.resolve()), st.st_size, st.st_mtime_ns, st.st_ino)
     except OSError:
-        return (str(video), None, None)
+        return (str(video), None, None, None)
 
 
 def pose_cache_key(

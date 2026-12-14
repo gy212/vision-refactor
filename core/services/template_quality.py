@@ -3,8 +3,9 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+import os
 from pathlib import Path
 
 import numpy as np
@@ -362,3 +363,39 @@ def analyze_template_auto_crop(
         fps=fps_value,
         activity_groups=groups,
     )
+
+
+def resolve_pair_targets(
+    videos: Mapping[str, str | Path],
+    *,
+    action_name: str,
+    out_dir: str | Path | None,
+    out_paths: Mapping[str, str | Path] | None,
+) -> dict[str, Path]:
+    """解析双路或单路模板建库的目标路径，并拒绝重复落盘路径。"""
+    if out_paths is None:
+        return planned_template_paths(action_name, views=list(videos.keys()), out_dir=out_dir)
+    if set(out_paths.keys()) != set(videos.keys()):
+        raise ValueError(
+            f"out_paths 视角集合 {sorted(out_paths.keys())} 与 videos {sorted(videos.keys())} 不一致"
+        )
+    targets = {view: Path(out_paths[view]) for view in videos}
+    resolved = [os.path.normcase(str(path.resolve(strict=False))) for path in targets.values()]
+    if len(set(resolved)) != len(resolved):
+        raise ValueError(f"不同视角不能写入同一模板路径：{targets}")
+    return targets
+
+
+def validate_pair_frame_ranges(
+    videos: Mapping[str, str | Path],
+    frame_ranges: Mapping[str, tuple[int, int]] | None,
+) -> None:
+    """在提点推理前快速校验双路显式帧区间的合法性（非负且起帧不大于止帧）。"""
+    if frame_ranges is None:
+        return
+    for view in videos:
+        if view not in frame_ranges:
+            continue
+        start_i, end_i = int(frame_ranges[view][0]), int(frame_ranges[view][1])
+        if start_i < 0 or end_i < start_i:
+            raise ValueError(f"{view} 帧区间无效：{start_i}..{end_i}")

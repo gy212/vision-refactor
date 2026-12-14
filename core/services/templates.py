@@ -16,7 +16,7 @@ from core.foundation.paths import templates_dir
 from core.foundation.signal import masked_motion_energy
 from core.foundation.tasks import Cancelled, from_stopped
 from core.pose.engine import EngineSpec
-from core.pose.extract import FORMAL, extract_pose_sequence, formal_engine
+from core.pose.extract import FORMAL, extract_pose_sequence, formal_engine, pose_cache
 from core.pose.features import ProgressCb, extract_features
 from core.pose.layouts import POSE33_V3
 from core.pose.normalize import (
@@ -24,6 +24,7 @@ from core.pose.normalize import (
     AXIS_ORIENTATION_UPRIGHT,
     normalize_pose_xy_v3,
 )
+from core.pose.pair_extract import ParallelFlag, can_parallel_pose_pair, extract_pose_pair
 from core.pose.validity import DEFAULT_VALID_CONF_THR, MEDIAPIPE_VALIDITY_POLICY
 from core.services.preview import export_match_preview
 from core.services.template_quality import (
@@ -32,11 +33,13 @@ from core.services.template_quality import (
     TemplateQualityReport,
     analyze_template_auto_crop,
     assess_template_quality,
-    planned_template_paths,
+    resolve_pair_targets,
     validate_frame_bounds,
+    validate_pair_frame_ranges,
 )
 
 _DEFAULT_EXTRACT_FEATURES = extract_features
+_DEFAULT_EXTRACT_POSE_SEQUENCE = extract_pose_sequence
 
 
 @dataclass(frozen=True)
@@ -401,71 +404,128 @@ def _commit_staged_pair(
     ]
 
 
+def _warm_template_pair(
+    videos: Mapping[str, str | Path],
+    *,
+    pose_variant: str,
+    parallel: ParallelFlag | None,
+    progress_cb: ProgressCb | None,
+    stop_evt: Event | None,
+) -> None:
+    """双路建库在 ``pose_cache`` 内复用 ``extract_pose_pair`` 顺序提点，资源紧张时退回串行。"""
+    if (
+        len(videos) != 2
+        or extract_features is not _DEFAULT_EXTRACT_FEATURES
+        or extract_pose_sequence is not _DEFAULT_EXTRACT_POSE_SEQUENCE
+    ):
+        return
+    paths = [Path(raw) for raw in videos.values()]
+    progress = (
+        (lambda done, total: progress_cb("提取骨架特征", done, total))
+        if progress_cb is not None
+        else None
+    )
+    cancel = from_stopped(stop_evt.is_set) if stop_evt is not None else None
+    effective_parallel: ParallelFlag = can_parallel_pose_pair() if parallel is None else parallel
+    try:
+        extract_pose_pair(
+            paths[0],
+            paths[1],
+            formal_engine(pose_variant),
+            FORMAL,
+            parallel=effective_parallel,
+            cancel=cancel,
+            progress=progress,
+        )
+        if cancel is not None:
+            cancel.raise_if_cancelled()
+    except Cancelled:
+        raise InterruptedError("姿态特征提取已取消") from None
+
+
 def create_template_pair(
     videos: Mapping[str, str | Path],
     *,
-    action_name: str,
+    action_name: str = "",
+    out_paths: Mapping[str, str | Path] | None = None,
     start_s: float | None = None,
     end_s: float | None = None,
     frame_ranges: Mapping[str, tuple[int, int]] | None = None,
     out_dir: str | Path | None = None,
     pose_variant: str = "heavy",
+    auto_crop: bool = False,
+    validate_quality: bool = True,
     preview: bool = False,
     overwrite: bool = True,
+    parallel: ParallelFlag | None = None,
     progress_cb: ProgressCb | None = None,
     stop_evt: Event | None = None,
 ) -> list[TemplateCreateResult]:
-    """按动作名与选段为单路或正/侧双路建库（全视角提取体检通过后再统一原子写盘）。"""
+    """按动作名或显式路径为单路或正/侧双路建库（双路复用共享提取原语，全视角体检通过后再统一原子写盘）。"""
     if not videos:
         raise ValueError("至少需要提供一路视频")
     if start_s is not None and end_s is not None and float(start_s) > float(end_s):
         raise ValueError(f"起始时间 {start_s:.2f}s 不能大于结束时间 {end_s:.2f}s")
+    validate_pair_frame_ranges(videos, frame_ranges)
 
-    paths = planned_template_paths(action_name, views=list(videos.keys()), out_dir=out_dir)
+    paths = resolve_pair_targets(
+        videos, action_name=action_name, out_dir=out_dir, out_paths=out_paths
+    )
     if not overwrite:
         for target in paths.values():
             if target.exists():
                 raise FileExistsError(f"模板文件已存在：{target}")
+    if stop_evt is not None and stop_evt.is_set():
+        raise InterruptedError("姿态特征提取已取消")
 
+    use_auto_crop = bool(auto_crop and start_s is None and end_s is None and frame_ranges is None)
     staged: list[_StagedTemplate] = []
-    for view, raw_video in videos.items():
-        if stop_evt is not None and stop_evt.is_set():
-            raise InterruptedError("姿态特征提取已取消")
-        video_path = Path(raw_video)
-
-        def _bounds(n_frames: int, fps: float, v: str = view) -> tuple[int, int]:
-            return _pair_frame_bounds(
-                view=v,
-                n_frames=n_frames,
-                fps=fps,
-                start_s=start_s,
-                end_s=end_s,
-                frame_ranges=frame_ranges,
-            )
-
-        seg_feats, seg_mask, meta, quality, start_i, end_i, fps = _prepare_template_payload(
-            video_path,
+    with pose_cache():
+        _warm_template_pair(
+            videos,
             pose_variant=pose_variant,
-            auto_crop=False,
-            validate_quality=True,
-            bounds_fn=_bounds,
+            parallel=parallel,
             progress_cb=progress_cb,
             stop_evt=stop_evt,
         )
-        staged.append(
-            _StagedTemplate(
-                view=view,
-                video_path=video_path,
-                target=paths[view],
-                seg_feats=seg_feats,
-                seg_valid_mask=seg_mask,
-                meta=meta,
-                quality=quality,
-                start_i=start_i,
-                end_i=end_i,
-                fps=fps,
+        for view, raw_video in videos.items():
+            if stop_evt is not None and stop_evt.is_set():
+                raise InterruptedError("姿态特征提取已取消")
+            video_path = Path(raw_video)
+
+            def _bounds(n_frames: int, fps: float, v: str = view) -> tuple[int, int]:
+                return _pair_frame_bounds(
+                    view=v,
+                    n_frames=n_frames,
+                    fps=fps,
+                    start_s=start_s,
+                    end_s=end_s,
+                    frame_ranges=frame_ranges,
+                )
+
+            seg_feats, seg_mask, meta, quality, start_i, end_i, fps = _prepare_template_payload(
+                video_path,
+                pose_variant=pose_variant,
+                auto_crop=use_auto_crop,
+                validate_quality=validate_quality,
+                bounds_fn=None if use_auto_crop else _bounds,
+                progress_cb=progress_cb,
+                stop_evt=stop_evt,
             )
-        )
+            staged.append(
+                _StagedTemplate(
+                    view=view,
+                    video_path=video_path,
+                    target=paths[view],
+                    seg_feats=seg_feats,
+                    seg_valid_mask=seg_mask,
+                    meta=meta,
+                    quality=quality,
+                    start_i=start_i,
+                    end_i=end_i,
+                    fps=fps,
+                )
+            )
 
     return _commit_staged_pair(
         staged,
