@@ -122,15 +122,23 @@ def _check_template(template_path: Path, meta: dict, reject_multi_person: bool) 
 
 
 def _video_features(
-    video_path: Path, eff_backend: str, pv: str, yolo_model, valid_conf_thr, precomputed_features
+    video_path: Path,
+    eff_backend: str,
+    pv: str,
+    yolo_model,
+    valid_conf_thr,
+    precomputed_features,
+    decode_threads: int | None = None,
 ) -> tuple[np.ndarray, float, dict]:
     if precomputed_features is None:
+        extra = {"decode_threads": decode_threads} if decode_threads is not None else {}
         return extract_body_core_features(
             video_path,
             backend=eff_backend,
             pose_variant=pv,
             yolo_model=yolo_model,
             valid_conf_thr=valid_conf_thr,
+            **extra,
         )
     seq, fps, backend_meta = precomputed_features
     seq = np.asarray(seq, dtype=np.float32)
@@ -185,6 +193,7 @@ def match_body_core_template(
     valid_conf_thr: float | None = None,
     precomputed_features: tuple[np.ndarray, float, dict] | None = None,
     reject_multi_person: bool = True,
+    decode_threads: int | None = None,
 ) -> BodyCoreMatchResult:
     """用 ``body_core_v1`` 模板匹配视频，产出仅供预览 / 内部标定参考的分数。
 
@@ -199,7 +208,13 @@ def match_body_core_template(
     eff_backend = str(backend or meta.get("backend") or BACKEND_MEDIAPIPE).lower()
     pv = pose_variant or meta.get("pose_variant", "full")
     seq, fps, backend_meta = _video_features(
-        video_path, eff_backend, pv, yolo_model, valid_conf_thr, precomputed_features
+        video_path,
+        eff_backend,
+        pv,
+        yolo_model,
+        valid_conf_thr,
+        precomputed_features,
+        decode_threads=decode_threads,
     )
     gate = _person_gate(meta, backend_meta, video_path, reject_multi_person)
     # 不同 layout / shape 不允许静默比对。

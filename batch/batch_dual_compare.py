@@ -519,9 +519,13 @@ def run_pose33_batch(
             stop_evt=run_stop,
             max_in_flight=controller.max_in_flight,
         )
+        if run_stop.is_set():
+            raise InterruptedError("批处理任务已取消")
         jsonl_path = out_dir / "compare_results.jsonl"
         write_pose33_jsonl(jsonl_path, results)
         if stager is not None:
+            if run_stop.is_set():
+                raise InterruptedError("批处理任务已取消")
             all_staged = [*std_staged, *(pair for r in results for pair in r[5])]
             stager.commit_in_order(all_staged)
     finally:

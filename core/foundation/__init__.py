@@ -44,6 +44,7 @@ from core.foundation.resources import (
     plan_concurrency_budget,
     process_available_cpus,
     resolve_concurrency_budget,
+    windows_process_affinity_cpus,
 )
 from core.foundation.paths import bundle_root, models_dir, outputs_dir, repo_root, templates_dir
 from core.foundation.prefs import (
@@ -202,5 +203,6 @@ __all__ = [
     "volume_info",
     "UnbufferedReader",
     "system_cpu_times",
+    "windows_process_affinity_cpus",
     "write_dict_csv",
 ]

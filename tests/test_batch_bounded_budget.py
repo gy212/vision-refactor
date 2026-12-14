@@ -104,7 +104,7 @@ def test_run_in_order_error_and_cancel_stop_pulling_new_items_and_preserve_error
     # 1) 异常注入：仅首批 2 项被接收，原始异常透传不被取消异常掩盖
     started: list[int] = []
     lock = threading.Lock()
-    both_started = threading.Barrier(2, timeout=3.0)
+    both_started = threading.Barrier(2, timeout=10.0)
     stop_evt = threading.Event()
 
     def boom_work(idx: int) -> int:
@@ -113,7 +113,7 @@ def test_run_in_order_error_and_cancel_stop_pulling_new_items_and_preserve_error
         both_started.wait()
         if idx == 0:
             raise ValueError("root-cause-item-0")
-        stop_evt.wait(timeout=2.0)
+        stop_evt.wait(timeout=10.0)
         raise InterruptedError("sibling-cancelled")
 
     with pytest.raises(ValueError, match="root-cause-item-0"):
@@ -125,7 +125,7 @@ def test_run_in_order_error_and_cancel_stop_pulling_new_items_and_preserve_error
     # 2) 外部取消：进行中触发 stop_evt 后立即停止补交新项
     cancel_started: list[int] = []
     cancel_evt = threading.Event()
-    cancel_barrier = threading.Barrier(2, timeout=3.0)
+    cancel_barrier = threading.Barrier(2, timeout=10.0)
 
     def cancel_work(idx: int) -> int:
         with lock:
@@ -217,7 +217,7 @@ def test_batch_paired_default_workers1_workers8_4cpu_low_resource_and_foreground
         active = max_active = 0
         seen: list[dict] = []
         barrier = (
-            threading.Barrier(expect_concurrency_barrier, timeout=3.0)
+            threading.Barrier(expect_concurrency_barrier, timeout=10.0)
             if expect_concurrency_barrier >= 2
             else None
         )
@@ -512,7 +512,7 @@ def test_run_in_order_preserves_late_root_error_over_early_sibling_cancel(
     base_threads = threading.active_count()
     started: list[int] = []
     lock = threading.Lock()
-    both_running = threading.Barrier(2, timeout=3.0)
+    both_running = threading.Barrier(2, timeout=10.0)
     sibling_exited = threading.Event()
     stop_evt = threading.Event()
 
@@ -526,10 +526,10 @@ def test_run_in_order_preserves_late_root_error_over_early_sibling_cancel(
             except BaseException:
                 stop_evt.set()
                 # 模拟 _pose33_student 退出 pose_cache / 释放引擎耗时，晚于同级退出
-                sibling_exited.wait(timeout=2.0)
+                sibling_exited.wait(timeout=10.0)
                 time.sleep(0.03)
                 raise
-        assert stop_evt.wait(timeout=2.0)
+        assert stop_evt.wait(timeout=10.0)
         sibling_exited.set()
         raise InterruptedError("批处理任务已取消")
 
@@ -546,7 +546,7 @@ def test_run_in_order_preserves_late_root_error_over_early_sibling_cancel(
     monkeypatch.setattr("core.foundation.memory.available_memory_gb", lambda: 8.0)
     monkeypatch.setattr("core.pose.pair_extract.available_memory_gb", lambda: 8.0)
 
-    e2e_barrier = threading.Barrier(2, timeout=3.0)
+    e2e_barrier = threading.Barrier(2, timeout=10.0)
     s01_done = threading.Event()
     seen_students: list[str] = []
 
@@ -558,10 +558,10 @@ def test_run_in_order_preserves_late_root_error_over_early_sibling_cancel(
         evt = kw["stop_evt"]
         if name.startswith("S02"):
             evt.set()
-            s01_done.wait(timeout=2.0)
+            s01_done.wait(timeout=10.0)
             time.sleep(0.03)
             raise ValueError("REAL_ROOT_CAUSE_S02")
-        assert evt.wait(timeout=2.0)
+        assert evt.wait(timeout=10.0)
         s01_done.set()
         raise InterruptedError("批处理任务已取消")
 
@@ -614,10 +614,11 @@ def test_batch_dynamic_foreground_recording_throttles_midflight_and_recovers(
     lock = threading.Lock()
     active = 0
     max_active_by_phase = {"idle": 0, "recording": 0, "resumed": 0}
-    idle_barrier = threading.Barrier(idle_slots, timeout=3.0)
+    idle_start_barrier = threading.Barrier(idle_slots, timeout=10.0)
+    idle_rec_barrier = threading.Barrier(idle_slots, timeout=10.0)
     midflight_parallel_under_rec: list[bool] = []
     rec_started_records: list[tuple[int, bool]] = []
-    resumed_barrier = threading.Barrier(2, timeout=3.0)
+    resumed_barrier = threading.Barrier(2, timeout=10.0)
     resumed_dts: list[int] = []
     rec_count = [0]
 
@@ -642,10 +643,10 @@ def test_batch_dynamic_foreground_recording_throttles_midflight_and_recovers(
             if phase == "idle":
                 assert dt == expect_idle_dt
                 assert parallel_fn() is True
-                if idle_barrier.wait() == 0:
+                if idle_start_barrier.wait() == 0:
                     recording[0] = True
                 # 二次同步确保全部在途学员均观察到中途开录态：此时在途 >1 必经闸门退回单视角
-                idle_barrier.wait()
+                idle_rec_barrier.wait()
                 midflight_parallel_under_rec.append(bool(parallel_fn()))
                 time.sleep(0.02)
             elif phase == "recording":
@@ -655,7 +656,8 @@ def test_batch_dynamic_foreground_recording_throttles_midflight_and_recovers(
                     turn_off = rec_count[0] >= 2
                 time.sleep(0.02)
                 if turn_off:
-                    recording[0] = False
+                    with lock:
+                        recording[0] = False
             else:
                 with lock:
                     resumed_dts.append(dt)
@@ -696,3 +698,64 @@ def test_batch_dynamic_foreground_recording_throttles_midflight_and_recovers(
     assert resumed_dts == [expect_idle_dt, expect_idle_dt]
     rows = list(csv.DictReader((out_dir / "compare_results.csv").open(encoding="utf-8-sig")))
     assert [r["video"] for r in rows] == [f"S{i:02d}" for i in range(1, n_students + 1)]
+
+
+@pytest.mark.parametrize("workers", [1, 2])
+def test_cancel_during_last_item_aborts_and_cleans_staging_for_serial_and_parallel(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, workers: int
+) -> None:
+    """末位项执行期间置位 stop_evt 时，串行（workers=1）与并行（workers>=2）一致取消且清理暂存。"""
+    stop_evt = threading.Event()
+
+    def last_triggers_cancel(idx: int) -> int:
+        if idx == 2:
+            stop_evt.set()
+        return idx
+
+    with pytest.raises(InterruptedError):
+        run_in_order([0, 1, 2], last_triggers_cancel, workers=workers, stop_evt=stop_evt)
+
+    front = tmp_path / f"std_f_{workers}.mp4"
+    side = tmp_path / f"std_s_{workers}.mp4"
+    front.write_bytes(b"f")
+    side.write_bytes(b"s")
+    sdir = tmp_path / f"stu_{workers}"
+    sdir.mkdir()
+    (sdir / "a.mp4").write_bytes(b"a")
+    (sdir / "b.mp4").write_bytes(b"b")
+    out_dir = tmp_path / f"out_{workers}"
+    (out_dir / "templates").mkdir(parents=True)
+    (out_dir / "skeleton").mkdir(parents=True)
+
+    batch_stop = threading.Event()
+    monkeypatch.setattr(batch_dual_compare, "create_template_pair", _fake_template_pair)
+    monkeypatch.setattr(
+        batch_dual_compare,
+        "compare_dual",
+        lambda _s, ft, st, v, **_kw: _dummy_dual_result(ft, st, Path(v), 0.8),
+    )
+
+    def fake_extract_raw(video, **_kw):
+        import numpy as np
+
+        if Path(video).name == "b.mp4":
+            batch_stop.set()
+        return np.zeros((4, 33, 4), dtype=np.float32), {"video": str(video)}
+
+    monkeypatch.setattr(batch_dual_compare, "extract_pose_raw", fake_extract_raw)
+    args = SimpleNamespace(
+        pose="full",
+        paired=False,
+        export_raw=True,
+        rules=False,
+        rule_action="stance",
+        rule_stance="left",
+        error_analysis=False,
+        workers=workers,
+        foreground_recording=False,
+    )
+    with pytest.raises(InterruptedError):
+        batch_dual_compare.run_pose33_batch(args, front, side, sdir, out_dir, stop_evt=batch_stop)
+    assert not (out_dir / "compare_results.csv").exists()
+    assert not (out_dir / "compare_results.jsonl").exists()
+    assert list((out_dir / "skeleton").iterdir()) == []

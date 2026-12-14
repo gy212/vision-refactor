@@ -3,7 +3,11 @@
 
 from __future__ import annotations
 
+import ctypes
+from ctypes import wintypes
+import json
 import os
+import subprocess
 import sys
 from pathlib import Path
 
@@ -16,6 +20,7 @@ from core.foundation import (
     plan_concurrency_budget,
     process_available_cpus,
     resolve_concurrency_budget,
+    windows_process_affinity_cpus,
 )
 from core.pose import can_parallel_pose_pair
 
@@ -110,9 +115,10 @@ def test_process_available_cpus_combines_affinity_cgroup_and_windows_fallback(
     monkeypatch.setattr("core.foundation.resources.cgroup_cpu_limit", lambda: 2)
     assert process_available_cpus() == 2
 
-    # 模拟 Windows：无 sched_getaffinity 且跳过 cgroup，优雅回落 os.cpu_count()
+    # 模拟 Windows：无 sched_getaffinity 且亲和性 API 不可用时跳过 cgroup，优雅回落 os.cpu_count()
     monkeypatch.setattr(sys, "platform", "win32")
     monkeypatch.delattr(os, "sched_getaffinity", raising=False)
+    monkeypatch.setattr("core.foundation.resources.windows_process_affinity_cpus", lambda: None)
     monkeypatch.setattr(
         "core.foundation.resources.cgroup_cpu_limit",
         lambda: pytest.fail("非 Linux 平台不应读取 cgroup"),
@@ -122,6 +128,212 @@ def test_process_available_cpus_combines_affinity_cgroup_and_windows_fallback(
     # 全部探针均不可得时返回 None
     monkeypatch.setattr(os, "cpu_count", lambda: None)
     assert process_available_cpus() is None
+
+
+def test_windows_process_affinity_cpus_masks_fallback_and_budget_integration(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Windows GetProcessAffinityMask 掩码按 64 位安全解析并收敛并发预算；失败时优雅回落。"""
+    state: dict[str, object] = {"mask": 0b1111, "ok": 1, "raise_err": None}
+
+    class _FakeWinFn:
+        def __init__(self, impl) -> None:
+            self.argtypes = None
+            self.restype = None
+            self._impl = impl
+
+        def __call__(self, *args):
+            return self._impl(*args)
+
+    def fake_get_current_process() -> int:
+        return 0xFFFFFFFFFFFFFFFF
+
+    def fake_get_affinity(handle, proc_ptr, sys_ptr) -> int:
+        assert handle == 0xFFFFFFFFFFFFFFFF
+        err = state["raise_err"]
+        if err is not None:
+            raise err
+        if state["ok"]:
+            mask = int(state["mask"])
+            ctypes.memmove(
+                proc_ptr, ctypes.byref(ctypes.c_size_t(mask)), ctypes.sizeof(ctypes.c_size_t)
+            )
+            ctypes.memmove(
+                sys_ptr, ctypes.byref(ctypes.c_size_t(mask)), ctypes.sizeof(ctypes.c_size_t)
+            )
+        return int(state["ok"])
+
+    fake_kernel32 = type(
+        "FakeKernel32",
+        (),
+        {
+            "GetCurrentProcess": _FakeWinFn(fake_get_current_process),
+            "GetProcessAffinityMask": _FakeWinFn(fake_get_affinity),
+        },
+    )()
+
+    # 非 Windows 平台绝不加载 kernel32
+    monkeypatch.setattr("core.foundation.winapi.is_windows", lambda: False)
+    monkeypatch.setattr(
+        "core.foundation.winapi.library",
+        lambda _name: pytest.fail("非 Windows 平台不应查询 kernel32"),
+    )
+    assert windows_process_affinity_cpus() is None
+
+    # 模拟 Windows 22 逻辑核宿主机，受亲和性掩码收敛
+    monkeypatch.setattr(sys, "platform", "win32")
+    monkeypatch.delattr(os, "sched_getaffinity", raising=False)
+    monkeypatch.setattr(os, "cpu_count", lambda: 22)
+    monkeypatch.setattr("core.foundation.winapi.is_windows", lambda: True)
+    monkeypatch.setattr(
+        "core.foundation.winapi.library", lambda name: fake_kernel32 if name == "kernel32" else None
+    )
+    monkeypatch.setattr("core.foundation.memory.available_memory_gb", lambda: 15.0)
+    monkeypatch.setattr("core.pose.pair_extract.available_memory_gb", lambda: 15.0)
+    monkeypatch.setattr(
+        "core.foundation.resources.cgroup_cpu_limit",
+        lambda: pytest.fail("Windows 平台不应读取 cgroup"),
+    )
+
+    # 1) 4 核掩码 -> 2 学员 × 2 视角 × 1 解码线程；校验 64 位安全 argtypes/restype
+    state["mask"] = 0b1111
+    assert windows_process_affinity_cpus() == 4
+    assert fake_kernel32.GetCurrentProcess.argtypes == []
+    assert fake_kernel32.GetCurrentProcess.restype is wintypes.HANDLE
+    assert fake_kernel32.GetProcessAffinityMask.argtypes == [
+        wintypes.HANDLE,
+        ctypes.POINTER(ctypes.c_size_t),
+        ctypes.POINTER(ctypes.c_size_t),
+    ]
+    assert fake_kernel32.GetProcessAffinityMask.restype is wintypes.BOOL
+    assert process_available_cpus() == 4
+    b4 = resolve_concurrency_budget(streams_per_task=2, mode="offline_batch")
+    assert (b4.max_tasks, b4.parallel_views, b4.max_streams, b4.decode_threads) == (2, 2, 4, 1)
+    assert can_parallel_pose_pair(foreground_recording=True) is False
+
+    # 2) 1 核掩码 -> 退回 1×1 单视角单解码线程
+    state["mask"] = 0b1
+    assert windows_process_affinity_cpus() == 1
+    assert process_available_cpus() == 1
+    b1 = resolve_concurrency_budget(streams_per_task=2, mode="offline_batch")
+    assert (b1.max_tasks, b1.parallel_views, b1.max_streams, b1.decode_threads) == (1, 1, 1, 1)
+
+    # 3) 64 位高位掩码（bit 63 / 62 / 0）：绝不按 32 位截断
+    if ctypes.sizeof(ctypes.c_size_t) >= 8:
+        state["mask"] = (1 << 63) | (1 << 62) | 1
+        assert windows_process_affinity_cpus() == 3
+        assert process_available_cpus() == 3
+
+    # 4) 多处理器组返回零掩码 / API 返回 0 / 抛 OSError：优雅回落 os.cpu_count()=22
+    state["mask"] = 0
+    assert windows_process_affinity_cpus() is None
+    assert process_available_cpus() == 22
+
+    state["mask"] = 0b1111
+    state["ok"] = 0
+    assert windows_process_affinity_cpus() is None
+    assert process_available_cpus() == 22
+
+    state["ok"] = 1
+    state["raise_err"] = OSError("kernel32 unavailable")
+    assert windows_process_affinity_cpus() is None
+    assert process_available_cpus() == 22
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows 真实进程亲和性子进程测试")
+def test_windows_real_subprocess_affinity_shrinks_budget() -> None:
+    """在真实 Windows 子进程用 SetProcessAffinityMask 限制 1 核与 4 核，验证预算自动收敛且不限制时维持宿主机核数。"""
+    repo_root = str(Path(__file__).resolve().parents[1])
+    env = dict(os.environ)
+    env["PYTHONPATH"] = repo_root + (
+        os.pathsep + env["PYTHONPATH"] if env.get("PYTHONPATH") else ""
+    )
+
+    script = r"""
+import ctypes, json, os, sys
+from ctypes import wintypes
+from core.foundation import (
+    plan_concurrency_budget,
+    process_available_cpus,
+    resolve_concurrency_budget,
+    windows_process_affinity_cpus,
+)
+
+target = int(sys.argv[1])
+kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+kernel32.GetCurrentProcess.argtypes = []
+kernel32.GetCurrentProcess.restype = wintypes.HANDLE
+kernel32.GetProcessAffinityMask.argtypes = [
+    wintypes.HANDLE,
+    ctypes.POINTER(ctypes.c_size_t),
+    ctypes.POINTER(ctypes.c_size_t),
+]
+kernel32.GetProcessAffinityMask.restype = wintypes.BOOL
+kernel32.SetProcessAffinityMask.argtypes = [wintypes.HANDLE, ctypes.c_size_t]
+kernel32.SetProcessAffinityMask.restype = wintypes.BOOL
+
+proc = kernel32.GetCurrentProcess()
+p_mask = ctypes.c_size_t(0)
+s_mask = ctypes.c_size_t(0)
+assert kernel32.GetProcessAffinityMask(proc, ctypes.byref(p_mask), ctypes.byref(s_mask))
+orig_mask = int(p_mask.value)
+bits = [1 << i for i in range(orig_mask.bit_length()) if (orig_mask >> i) & 1]
+
+applied = False
+if target > 0 and len(bits) >= target:
+    new_mask = 0
+    for b in bits[:target]:
+        new_mask |= b
+    assert kernel32.SetProcessAffinityMask(proc, ctypes.c_size_t(new_mask))
+    applied = True
+
+b = resolve_concurrency_budget(streams_per_task=2, available_gb=16.0, mode="offline_batch")
+print(json.dumps({
+    "applied": applied,
+    "orig_bits": len(bits),
+    "host": os.cpu_count(),
+    "win_aff": windows_process_affinity_cpus(),
+    "avail": process_available_cpus(),
+    "budget": [b.max_tasks, b.parallel_views, b.max_streams, b.decode_threads],
+}))
+"""
+
+    def _run_probe(target: int) -> dict:
+        proc = subprocess.run(
+            [sys.executable, "-c", script, str(target)],
+            env=env,
+            check=True,
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        return json.loads(proc.stdout.strip().splitlines()[-1])
+
+    unrestricted = _run_probe(0)
+    assert unrestricted["win_aff"] == unrestricted["orig_bits"]
+    assert unrestricted["avail"] == min(unrestricted["host"], unrestricted["win_aff"])
+    exp_full = plan_concurrency_budget(
+        cpu_count=unrestricted["avail"], available_gb=16.0, streams_per_task=2
+    )
+    assert unrestricted["budget"] == [
+        exp_full.max_tasks,
+        exp_full.parallel_views,
+        exp_full.max_streams,
+        exp_full.decode_threads,
+    ]
+
+    one_cpu = _run_probe(1)
+    assert one_cpu["applied"] is True
+    assert one_cpu["win_aff"] == 1
+    assert one_cpu["avail"] == 1
+    assert one_cpu["budget"] == [1, 1, 1, 1]
+
+    if unrestricted["orig_bits"] >= 4:
+        four_cpu = _run_probe(4)
+        assert four_cpu["applied"] is True
+        assert four_cpu["win_aff"] == 4
+        assert four_cpu["avail"] == 4
+        assert four_cpu["budget"] == [2, 2, 4, 1]
 
 
 # --------------------------------------------------------------------------- #

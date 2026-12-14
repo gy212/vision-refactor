@@ -2,22 +2,28 @@
 """进程级可用逻辑 CPU 探测与离线/练考/前台录像统一并发与解码资源预算（L0 纯基座）。
 
 综合 ``os.cpu_count()``、Linux ``os.sched_getaffinity(0)`` 与 cgroup v2（``cpu.max``）/
-v1（``cpu.cfs_quota_us``、``cpu.cfs_period_us``）配额解析进程实际可用逻辑 CPU 数，
-结合 ``core.foundation.memory.available_memory_gb`` 确定性计算在途任务数、单任务视角并发、
-总在途流数与每文件解码线程预算，避免跨层重复读取核数或无界超订。
+v1（``cpu.cfs_quota_us``、``cpu.cfs_period_us``）配额以及 Windows ``GetProcessAffinityMask``
+解析进程实际可用逻辑 CPU 数，结合 ``core.foundation.memory.available_memory_gb`` 确定性计算
+在途任务数、单任务视角并发、总在途流数与每文件解码线程预算，避免跨层重复读取核数或无界超订。
 """
 
 from __future__ import annotations
 
+import ctypes
+from ctypes import wintypes
 import math
 import os
 import sys
 from dataclasses import dataclass
 from numbers import Integral, Real
 from pathlib import Path
+from threading import Lock
 from typing import Literal
 
 from core.foundation import memory as _memory
+from core.foundation import winapi as _winapi
+
+_WIN_AFFINITY_LOCK = Lock()
 
 MIN_CPUS_FOR_PARALLEL = 2
 MIN_CPUS_FOR_RECORDING_PARALLEL = 8
@@ -157,11 +163,49 @@ def cgroup_cpu_limit(
     return min(limits) if limits else None
 
 
+def windows_process_affinity_cpus() -> int | None:
+    """在 Windows 上通过 ``GetProcessAffinityMask`` 查询当前进程允许调度的逻辑核数。
+
+    非 Windows、系统 API 不可用、多处理器组返回零掩码或调用失败时返回 ``None``，由调用方优雅回落其余探针。
+    """
+    if not _winapi.is_windows():
+        return None
+    try:
+        kernel32 = _winapi.library("kernel32")
+        get_current_process = kernel32.GetCurrentProcess
+        get_affinity_mask = kernel32.GetProcessAffinityMask
+        with _WIN_AFFINITY_LOCK:
+            if hasattr(get_current_process, "argtypes"):
+                get_current_process.argtypes = []
+                get_current_process.restype = wintypes.HANDLE
+            if hasattr(get_affinity_mask, "argtypes"):
+                get_affinity_mask.argtypes = [
+                    wintypes.HANDLE,
+                    ctypes.POINTER(ctypes.c_size_t),
+                    ctypes.POINTER(ctypes.c_size_t),
+                ]
+                get_affinity_mask.restype = wintypes.BOOL
+        process_mask = ctypes.c_size_t(0)
+        system_mask = ctypes.c_size_t(0)
+        ok = get_affinity_mask(
+            get_current_process(),
+            ctypes.byref(process_mask),
+            ctypes.byref(system_mask),
+        )
+    except (OSError, AttributeError, TypeError, ValueError, ctypes.ArgumentError):
+        return None
+    if not ok:
+        return None
+    count = int(process_mask.value).bit_count()
+    return count if count > 0 else None
+
+
 def process_available_cpus() -> int | None:
     """返回当前进程实际可用的逻辑 CPU 上限。
 
-    综合 ``os.cpu_count()``、进程亲和性 ``os.sched_getaffinity(0)``（支持该接口的平台）与
-    Linux cgroup v2/v1 CPU 配额取最小值；Windows 上无亲和性/cgroup 时优雅回落 ``os.cpu_count()``。
+    综合 ``os.cpu_count()``、进程亲和性 ``os.sched_getaffinity(0)``（支持该接口的平台）、
+    Windows ``GetProcessAffinityMask`` 与 Linux cgroup v2/v1 CPU 配额取最小值；
+    任一探针不可用或失败时优雅回落其余探针。
     """
     limits: list[int] = []
     host_cpus = os.cpu_count()
@@ -176,6 +220,10 @@ def process_available_cpus() -> int | None:
             affinity = None
         if affinity:
             limits.append(len(affinity))
+
+    win_affinity = windows_process_affinity_cpus()
+    if win_affinity is not None and win_affinity > 0:
+        limits.append(win_affinity)
 
     if sys.platform == "linux":
         cg_limit = cgroup_cpu_limit()
@@ -361,4 +409,5 @@ __all__ = [
     "plan_concurrency_budget",
     "process_available_cpus",
     "resolve_concurrency_budget",
+    "windows_process_affinity_cpus",
 ]

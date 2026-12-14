@@ -104,6 +104,7 @@ def create_body_core_template(
     out_path: str | Path | None = None,
     yolo_model=None,
     valid_conf_thr: float | None = None,
+    decode_threads: int | None = None,
 ) -> Path:
     """从视频生成 ``body_core_v1`` 模板（YOLO 或 MediaPipe）。
 
@@ -113,12 +114,14 @@ def create_body_core_template(
     """
     backend = str(backend).lower()
     video_path = Path(video_path)
+    extra = {"decode_threads": decode_threads} if decode_threads is not None else {}
     features, fps, backend_meta = extract_body_core_features(
         video_path,
         backend=backend,
         pose_variant=pose_variant,
         yolo_model=yolo_model,
         valid_conf_thr=valid_conf_thr,
+        **extra,
     )
     if features.shape[0] == 0:
         raise RuntimeError(f"视频未产出任何 body_core_v1 帧：{video_path}")

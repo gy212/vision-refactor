@@ -236,6 +236,8 @@ def run_in_order(
             if stop_evt is not None and stop_evt.is_set():
                 raise InterruptedError("批处理任务已取消")
             out.append(process(item))
+        if stop_evt is not None and stop_evt.is_set():
+            raise InterruptedError("批处理任务已取消")
         return out
 
     limit = min(max_workers, total)
