@@ -16,6 +16,7 @@ if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
 from batch.backend_options import (
+    BatchBudgetController,
     add_backend_layout_args,
     is_default_pose33_path,
     normalize_backend_layout,
@@ -412,7 +413,42 @@ def _parallel_flag(
     return True
 
 
-def _run_pose33_batch(
+def _write_pose33_reports(
+    out_dir: Path,
+    results: list,
+    *,
+    templates: tuple[Path, Path],
+    jsonl_path: Path,
+    enable_error_analysis: bool,
+    enable_rules: bool,
+    export_raw_enabled: bool,
+) -> None:
+    csv_path = out_dir / "compare_results.csv"
+    write_dict_csv(csv_path, [r[1] for r in results])
+    if enable_error_analysis and enable_rules:
+        write_dict_csv(
+            out_dir / "error_rules.csv",
+            [x for r in results for x in r[2]],
+            list(ERROR_RULE_FIELDS),
+        )
+    if enable_error_analysis:
+        write_dict_csv(
+            out_dir / "error_joints.csv",
+            [x for r in results for x in r[3]],
+            list(ERROR_JOINT_FIELDS),
+        )
+    print(f"Saved templates: {templates[0]} , {templates[1]}")
+    print(f"Saved results:   {csv_path}")
+    print(f"Saved jsonl:     {jsonl_path}")
+    if export_raw_enabled:
+        print(f"Saved skeleton:  {out_dir / 'skeleton'}")
+    if enable_error_analysis and enable_rules:
+        print(f"Saved error rules: {out_dir / 'error_rules.csv'}")
+    if enable_error_analysis:
+        print(f"Saved error joints: {out_dir / 'error_joints.csv'}")
+
+
+def run_pose33_batch(
     args,
     front_video: Path,
     side_video: Path,
@@ -430,19 +466,16 @@ def _run_pose33_batch(
         if foreground_recording is None
         else foreground_recording
     )
-    recording_active = bool(fg_source()) if callable(fg_source) else bool(fg_source)
-    requested_workers = getattr(args, "workers", None)
+    controller = BatchBudgetController(
+        paired_mode=paired_mode,
+        requested_workers=getattr(args, "workers", None),
+        fg_source=fg_source,
+    )
     std_budget = resolve_batch_budget(
         paired_mode=True,
         requested_workers=1,
-        foreground_recording=recording_active,
+        foreground_recording=controller.is_recording(),
         mode="interactive_single",
-    )
-    student_budget = resolve_batch_budget(
-        paired_mode=paired_mode,
-        requested_workers=requested_workers,
-        foreground_recording=recording_active,
-        mode="offline_batch",
     )
     work_items = _work_items(student_dir, paired_mode)
     export_raw_enabled = bool(args.export_raw) and not paired_mode
@@ -463,22 +496,29 @@ def _run_pose33_batch(
             decode_threads=std_budget.decode_threads,
         )
 
-        student_parallel = _parallel_flag(student_budget.parallel_views >= 2, fg_source)
+        student_parallel = controller.parallel_flag()
 
         def process(item):
-            return _pose33_student(
-                item,
-                paired_mode=paired_mode,
-                templates=templates,
-                args=args,
-                enable_error_analysis=enable_error_analysis,
-                parallel=student_parallel,
-                decode_threads=student_budget.decode_threads,
-                stager=stager,
-                stop_evt=run_stop,
-            )
+            with controller.track_student():
+                return _pose33_student(
+                    item,
+                    paired_mode=paired_mode,
+                    templates=templates,
+                    args=args,
+                    enable_error_analysis=enable_error_analysis,
+                    parallel=student_parallel,
+                    decode_threads=controller.current_decode_threads(),
+                    stager=stager,
+                    stop_evt=run_stop,
+                )
 
-        results = run_in_order(work_items, process, student_budget.max_tasks, stop_evt=run_stop)
+        results = run_in_order(
+            work_items,
+            process,
+            controller.pool_workers,
+            stop_evt=run_stop,
+            max_in_flight=controller.max_in_flight,
+        )
         jsonl_path = out_dir / "compare_results.jsonl"
         write_pose33_jsonl(jsonl_path, results)
         if stager is not None:
@@ -488,30 +528,15 @@ def _run_pose33_batch(
         if stager is not None:
             stager.cleanup()
 
-    csv_path = out_dir / "compare_results.csv"
-    write_dict_csv(csv_path, [r[1] for r in results])
-    if enable_error_analysis and bool(args.rules):
-        write_dict_csv(
-            out_dir / "error_rules.csv",
-            [x for r in results for x in r[2]],
-            list(ERROR_RULE_FIELDS),
-        )
-    if enable_error_analysis:
-        write_dict_csv(
-            out_dir / "error_joints.csv",
-            [x for r in results for x in r[3]],
-            list(ERROR_JOINT_FIELDS),
-        )
-
-    print(f"Saved templates: {templates[0]} , {templates[1]}")
-    print(f"Saved results:   {csv_path}")
-    print(f"Saved jsonl:     {jsonl_path}")
-    if export_raw_enabled:
-        print(f"Saved skeleton:  {out_dir / 'skeleton'}")
-    if enable_error_analysis and bool(args.rules):
-        print(f"Saved error rules: {out_dir / 'error_rules.csv'}")
-    if enable_error_analysis:
-        print(f"Saved error joints: {out_dir / 'error_joints.csv'}")
+    _write_pose33_reports(
+        out_dir,
+        results,
+        templates=templates,
+        jsonl_path=jsonl_path,
+        enable_error_analysis=enable_error_analysis,
+        enable_rules=bool(args.rules),
+        export_raw_enabled=export_raw_enabled,
+    )
 
 
 def main() -> None:
@@ -539,7 +564,7 @@ def main() -> None:
             out_dir=out_dir,
         )
         return
-    _run_pose33_batch(args, front_video, side_video, student_dir, out_dir)
+    run_pose33_batch(args, front_video, side_video, student_dir, out_dir)
 
 
 if __name__ == "__main__":

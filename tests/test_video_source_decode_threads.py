@@ -172,13 +172,38 @@ def test_decode_threads_validation_and_nonexistent_video_errors(tmp_path: Path) 
     video = _write_test_video(tmp_path / "val.avi", frames=3)
     for bad_type in (True, False, 1.5, "2"):
         with pytest.raises(TypeError):
-            open_video(video, DecodeOptions(decode_threads=bad_type))  # type: ignore[arg-type]
+            DecodeOptions(decode_threads=bad_type)  # type: ignore[arg-type]
     for bad_value in (0, -1, -8):
         with pytest.raises(ValueError):
-            open_video(video, DecodeOptions(decode_threads=bad_value))
+            DecodeOptions(decode_threads=bad_value)
 
     with pytest.raises(VideoOpenError):
         open_video(tmp_path / "missing_file.mp4", DecodeOptions(decode_threads=2))
+
+
+def test_decode_threads_validation_fails_fast_even_on_pose_cache_hit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    video = _write_test_video(tmp_path / "cached.avi", frames=5)
+
+    class _NoopPipe:
+        def infer(self, _frame, *, timestamp_ms=None):
+            return None, []
+
+        def close(self) -> None:
+            pass
+
+    monkeypatch.setattr(extract_mod, "create_engine", lambda _spec, **_kw: _NoopPipe())
+    spec = formal_engine("full")
+    with pose_cache(isolated=True):
+        seq = extract_pose_sequence(video, spec, FORMAL, decode_threads=2)
+        assert len(seq) == 5
+        with pytest.raises(ValueError):
+            extract_pose_sequence(video, spec, FORMAL, decode_threads=0)
+        with pytest.raises(ValueError):
+            extract_pose_sequence(video, spec, FORMAL, decode_threads=-1)
+        with pytest.raises(ValueError):
+            extract_pose_pair(video, video, spec, FORMAL, decode_threads=0)
 
 
 def test_decode_threads_passthrough_across_pose_dual_templates_and_cache_reuse(

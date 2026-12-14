@@ -66,6 +66,9 @@ class DecodeOptions:
         None  # 仅作用于本文件解码器的线程上限，绝不修改全局 cv2.setNumThreads
     )
 
+    def __post_init__(self) -> None:
+        _validate_decode_threads(self.decode_threads)
+
 
 @dataclass(frozen=True)
 class VideoMeta:

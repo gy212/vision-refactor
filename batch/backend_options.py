@@ -6,10 +6,12 @@ from __future__ import annotations
 import argparse
 from collections.abc import Callable, Sequence
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
-from threading import Event
+from contextlib import contextmanager
+from threading import Event, Lock
 from typing import Any, TypeVar, cast
 
 from core.foundation import BudgetMode, ConcurrencyBudget, resolve_concurrency_budget
+from core.pose import ParallelFlag, can_parallel_pose_pair
 from core.pose.backends import (
     BACKEND_MEDIAPIPE,
     BACKEND_YOLO,
@@ -112,6 +114,82 @@ def resolve_batch_budget(
     )
 
 
+class BatchBudgetController:
+    """在途学员计数与动态前台录制退让策略（空闲离线档 <-> 前台录制单任务退让）。"""
+
+    def __init__(
+        self,
+        *,
+        paired_mode: bool,
+        requested_workers: int | None,
+        fg_source: bool | Callable[[], bool],
+    ) -> None:
+        self._fg_source = fg_source
+        self._dynamic = callable(fg_source)
+        self.idle = resolve_batch_budget(
+            paired_mode=paired_mode,
+            requested_workers=requested_workers,
+            foreground_recording=False,
+            mode="offline_batch",
+        )
+        self.recording = resolve_batch_budget(
+            paired_mode=paired_mode,
+            requested_workers=requested_workers,
+            foreground_recording=True,
+            mode="offline_batch",
+        )
+        self._lock = Lock()
+        self._in_flight = 0
+
+    def is_recording(self) -> bool:
+        return bool(self._fg_source()) if callable(self._fg_source) else bool(self._fg_source)
+
+    @property
+    def pool_workers(self) -> int:
+        if self._dynamic:
+            return self.idle.max_tasks
+        return self.recording.max_tasks if self._fg_source else self.idle.max_tasks
+
+    @property
+    def max_in_flight(self) -> Callable[[], int] | None:
+        if not self._dynamic:
+            return None
+        return lambda: self.recording.max_tasks if self.is_recording() else self.idle.max_tasks
+
+    def current_decode_threads(self) -> int:
+        return (self.recording if self.is_recording() else self.idle).decode_threads
+
+    def parallel_flag(self) -> ParallelFlag:
+        if not self._dynamic:
+            active_budget = self.recording if self._fg_source else self.idle
+            return active_budget.parallel_views >= 2
+        if self.idle.parallel_views < 2 and self.recording.parallel_views < 2:
+            return False
+
+        def allow() -> bool:
+            if self.is_recording():
+                with self._lock:
+                    active_students = self._in_flight
+                if active_students > 1:
+                    return False
+                return self.recording.parallel_views >= 2 and can_parallel_pose_pair(
+                    foreground_recording=True
+                )
+            return self.idle.parallel_views >= 2
+
+        return allow
+
+    @contextmanager
+    def track_student(self):
+        with self._lock:
+            self._in_flight += 1
+        try:
+            yield
+        finally:
+            with self._lock:
+                self._in_flight -= 1
+
+
 def _prefer_root_error(current: BaseException | None, incoming: BaseException) -> BaseException:
     if current is None:
         return incoming
@@ -145,6 +223,7 @@ def run_in_order(
     workers: int,
     *,
     stop_evt: Event | None = None,
+    max_in_flight: Callable[[], int] | None = None,
 ) -> list[_R]:
     """按有界在途上限执行任务并严格按输入顺序返回结果；遇异常或取消立即停止补交并快速失败。"""
     total = len(items)
@@ -160,6 +239,12 @@ def run_in_order(
         return out
 
     limit = min(max_workers, total)
+
+    def current_cap() -> int:
+        if max_in_flight is None:
+            return limit
+        return max(1, min(limit, int(max_in_flight())))
+
     results: list[_R | None] = [None] * total
     todo = iter(enumerate(items))
     pending: dict[Future[_R], int] = {}
@@ -167,7 +252,7 @@ def run_in_order(
     first_error: BaseException | None = None
     try:
         while True:
-            while len(pending) < limit:
+            while len(pending) < current_cap():
                 if stop_evt is not None and stop_evt.is_set():
                     break
                 entry = next(todo, None)
@@ -189,6 +274,9 @@ def run_in_order(
                     if stop_evt is not None:
                         stop_evt.set()
             if first_error is not None:
+                if stop_evt is not None:
+                    stop_evt.set()
+                first_error = _drain_pending_after_cancel(pending, first_error)
                 raise first_error
             if stop_evt is not None and stop_evt.is_set():
                 first_error = _drain_pending_after_cancel(pending, first_error)

@@ -498,3 +498,201 @@ def test_body_core_batch_accepts_default_workers_none_and_single_stream_budget(
     )
     rows = list(csv.DictReader((out_dir / "compare_results.csv").open(encoding="utf-8-sig")))
     assert len(rows) == 1 and Path(rows[0]["video"]).name == "v1.mp4"
+
+
+# --------------------------------------------------------------------------- #
+# 3) 红队回归：晚退出根因异常不被先退出取消异常吞掉 + 动态前台录像中途开录退让与恢复
+# --------------------------------------------------------------------------- #
+
+
+def test_run_in_order_preserves_late_root_error_over_early_sibling_cancel(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """异常任务触发 stop_evt 后若因清理更晚退出，仍必须透传真实根因异常而非先退出的 InterruptedError。"""
+    base_threads = threading.active_count()
+    started: list[int] = []
+    lock = threading.Lock()
+    both_running = threading.Barrier(2, timeout=3.0)
+    sibling_exited = threading.Event()
+    stop_evt = threading.Event()
+
+    def worker(idx: int) -> int:
+        with lock:
+            started.append(idx)
+        both_running.wait()
+        if idx == 1:
+            try:
+                raise ValueError("REAL_ROOT_CAUSE_CORRUPT_VIDEO")
+            except BaseException:
+                stop_evt.set()
+                # 模拟 _pose33_student 退出 pose_cache / 释放引擎耗时，晚于同级退出
+                sibling_exited.wait(timeout=2.0)
+                time.sleep(0.03)
+                raise
+        assert stop_evt.wait(timeout=2.0)
+        sibling_exited.set()
+        raise InterruptedError("批处理任务已取消")
+
+    with pytest.raises(ValueError, match="REAL_ROOT_CAUSE_CORRUPT_VIDEO"):
+        run_in_order(list(range(8)), worker, workers=2, stop_evt=stop_evt)
+    assert sorted(started) == [0, 1]
+    assert threading.active_count() <= base_threads
+
+    # 端到端 batch_dual_compare 回归：同级 S01 先感知 stop_evt 抛 InterruptedError，S02 清理后再抛真实异常
+    front, side, sdir = _prepare_paired_stubs(tmp_path, count=6)
+    monkeypatch.setattr(batch_dual_compare, "create_template_pair", _fake_template_pair)
+    monkeypatch.setattr("core.foundation.resources.process_available_cpus", lambda: 8)
+    monkeypatch.setattr("core.pose.pair_extract.process_available_cpus", lambda: 8)
+    monkeypatch.setattr("core.foundation.memory.available_memory_gb", lambda: 8.0)
+    monkeypatch.setattr("core.pose.pair_extract.available_memory_gb", lambda: 8.0)
+
+    e2e_barrier = threading.Barrier(2, timeout=3.0)
+    s01_done = threading.Event()
+    seen_students: list[str] = []
+
+    def failing_compare(_scheme, _f_tpl, _s_tpl, *videos, **kw):
+        name = Path(videos[0]).name
+        with lock:
+            seen_students.append(name)
+        e2e_barrier.wait()
+        evt = kw["stop_evt"]
+        if name.startswith("S02"):
+            evt.set()
+            s01_done.wait(timeout=2.0)
+            time.sleep(0.03)
+            raise ValueError("REAL_ROOT_CAUSE_S02")
+        assert evt.wait(timeout=2.0)
+        s01_done.set()
+        raise InterruptedError("批处理任务已取消")
+
+    monkeypatch.setattr(batch_dual_compare, "compare_dual", failing_compare)
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "batch_dual_compare.py",
+            "--front",
+            str(front),
+            "--side",
+            str(side),
+            "--student_dir",
+            str(sdir),
+            "--out_dir",
+            str(tmp_path / "out_late_err"),
+            "--paired",
+            "--workers",
+            "2",
+        ],
+    )
+    with pytest.raises(ValueError, match="REAL_ROOT_CAUSE_S02"):
+        batch_dual_compare.main()
+    assert sorted(seen_students) == ["S01_front.mp4", "S02_front.mp4"]
+
+
+@pytest.mark.parametrize(
+    ("cpus", "idle_slots", "expect_rec_single_parallel", "expect_idle_dt"),
+    [(22, 4, True, 2), (4, 2, False, 1)],
+)
+def test_batch_dynamic_foreground_recording_throttles_midflight_and_recovers(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    cpus: int,
+    idle_slots: int,
+    expect_rec_single_parallel: bool,
+    expect_idle_dt: int,
+) -> None:
+    """空闲启动高并发 -> 中途前台开录立即收敛在途学员 <=1、下调 decode_threads=1 并压低视角并发 -> 录完恢复。"""
+    n_students = idle_slots + 4
+    front, side, sdir = _prepare_paired_stubs(tmp_path, count=n_students)
+    monkeypatch.setattr(batch_dual_compare, "create_template_pair", _fake_template_pair)
+    monkeypatch.setattr("core.foundation.resources.process_available_cpus", lambda: cpus)
+    monkeypatch.setattr("core.pose.pair_extract.process_available_cpus", lambda: cpus)
+    monkeypatch.setattr("core.foundation.memory.available_memory_gb", lambda: 15.0)
+    monkeypatch.setattr("core.pose.pair_extract.available_memory_gb", lambda: 15.0)
+
+    recording = [False]
+    lock = threading.Lock()
+    active = 0
+    max_active_by_phase = {"idle": 0, "recording": 0, "resumed": 0}
+    idle_barrier = threading.Barrier(idle_slots, timeout=3.0)
+    midflight_parallel_under_rec: list[bool] = []
+    rec_started_records: list[tuple[int, bool]] = []
+    resumed_barrier = threading.Barrier(2, timeout=3.0)
+    resumed_dts: list[int] = []
+    rec_count = [0]
+
+    def fake_compare(_scheme, f_tpl, s_tpl, *videos, **kw):
+        nonlocal active
+        sid_num = int(Path(videos[0]).name[1:3])
+        dt = int(kw["decode_threads"])
+        parallel_fn = kw["parallel"]
+        assert callable(parallel_fn)
+        is_rec_start = recording[0]
+        if sid_num <= idle_slots:
+            phase = "idle"
+        elif is_rec_start:
+            phase = "recording"
+        else:
+            phase = "resumed"
+
+        with lock:
+            active += 1
+            max_active_by_phase[phase] = max(max_active_by_phase[phase], active)
+        try:
+            if phase == "idle":
+                assert dt == expect_idle_dt
+                assert parallel_fn() is True
+                if idle_barrier.wait() == 0:
+                    recording[0] = True
+                # 二次同步确保全部在途学员均观察到中途开录态：此时在途 >1 必经闸门退回单视角
+                idle_barrier.wait()
+                midflight_parallel_under_rec.append(bool(parallel_fn()))
+                time.sleep(0.02)
+            elif phase == "recording":
+                with lock:
+                    rec_started_records.append((dt, bool(parallel_fn())))
+                    rec_count[0] += 1
+                    turn_off = rec_count[0] >= 2
+                time.sleep(0.02)
+                if turn_off:
+                    recording[0] = False
+            else:
+                with lock:
+                    resumed_dts.append(dt)
+                assert parallel_fn() is True
+                if sid_num <= idle_slots + 4:
+                    resumed_barrier.wait()
+            return _dummy_dual_result(f_tpl, s_tpl, Path(videos[0]), 0.80)
+        finally:
+            with lock:
+                active -= 1
+
+    monkeypatch.setattr(batch_dual_compare, "compare_dual", fake_compare)
+    out_dir = tmp_path / f"out_dyn_{cpus}c"
+    out_dir.mkdir()
+    (out_dir / "templates").mkdir()
+    (out_dir / "skeleton").mkdir()
+    args = SimpleNamespace(
+        pose="full",
+        paired=True,
+        export_raw=False,
+        rules=False,
+        rule_action="stance",
+        rule_stance="left",
+        error_analysis=False,
+        workers=None,
+        foreground_recording=False,
+    )
+    batch_dual_compare.run_pose33_batch(
+        args, front, side, sdir, out_dir, foreground_recording=lambda: recording[0]
+    )
+
+    assert max_active_by_phase["idle"] == idle_slots
+    assert midflight_parallel_under_rec == [False] * idle_slots
+    assert max_active_by_phase["recording"] == 1
+    assert len(rec_started_records) == 2
+    assert all(dt == 1 and p is expect_rec_single_parallel for dt, p in rec_started_records)
+    assert max_active_by_phase["resumed"] == 2
+    assert resumed_dts == [expect_idle_dt, expect_idle_dt]
+    rows = list(csv.DictReader((out_dir / "compare_results.csv").open(encoding="utf-8-sig")))
+    assert [r["video"] for r in rows] == [f"S{i:02d}" for i in range(1, n_students + 1)]
