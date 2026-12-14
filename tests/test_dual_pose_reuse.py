@@ -18,7 +18,7 @@ import sys
 import threading
 import time
 import weakref
-from pathlib import Path
+from pathlib import Path, PurePosixPath, PureWindowsPath
 from types import SimpleNamespace
 
 import numpy as np
@@ -53,6 +53,33 @@ def _compare_meta_exact(a: dict, b: dict) -> None:
             _compare_meta_exact(va, vb)
         else:
             assert va == vb
+
+
+def _relative_template_posix(raw_path: str, out_dir: Path | str) -> str:
+    """把模板路径归一化为相对输出根目录的 POSIX 路径，兼容 Windows 反斜杠转义并校验归属目录。"""
+    root_text = str(out_dir)
+    is_win = (
+        "\\" in raw_path
+        or "\\" in root_text
+        or (len(root_text) >= 2 and root_text[1] == ":")
+        or (len(raw_path) >= 2 and raw_path[1] == ":")
+    )
+    if is_win:
+        rel = PureWindowsPath(raw_path).relative_to(PureWindowsPath(root_text))
+    else:
+        rel = PurePosixPath(raw_path).relative_to(PurePosixPath(root_text))
+    return rel.as_posix()
+
+
+def _normalize_jsonl_records(jsonl_text: str, out_dir: Path | str) -> list[dict]:
+    """逐行解析 JSONL，仅把正/侧模板路径转为相对各自输出根目录的 POSIX 路径，保留其余字段与顺序。"""
+    records: list[dict] = []
+    for line in jsonl_text.splitlines():
+        rec = json.loads(line)
+        for key in ("front_template_path", "side_template_path"):
+            rec[key] = _relative_template_posix(str(rec[key]), out_dir)
+        records.append(rec)
+    return records
 
 
 def _compare_npz_exact(path_a: Path, path_b: Path) -> None:
@@ -371,20 +398,18 @@ def test_batch_raw_export_zero_extra_infer_and_exact_parity_across_workers(tmp_p
                     assert stats["infer"] == expected_infer
                     assert not list((out_dir / "skeleton").glob("*.tmp"))
 
-            # 1 线程与 2 线程产物逐字节/归一化一致
+            # 1 线程与 2 线程产物逐字节/归一化一致（逐行解析 JSON，避免 Windows 反斜杠转义失配）
             for name in ("compare_results.csv", "error_rules.csv", "error_joints.csv"):
                 assert (out_w1 / name).read_bytes() == (out_w2 / name).read_bytes()
-            j1 = (
-                (out_w1 / "compare_results.jsonl")
-                .read_text(encoding="utf-8")
-                .replace(str(out_w1), "<OUT>")
+            recs_w1 = _normalize_jsonl_records(
+                (out_w1 / "compare_results.jsonl").read_text(encoding="utf-8"), out_w1
             )
-            j2 = (
-                (out_w2 / "compare_results.jsonl")
-                .read_text(encoding="utf-8")
-                .replace(str(out_w2), "<OUT>")
+            recs_w2 = _normalize_jsonl_records(
+                (out_w2 / "compare_results.jsonl").read_text(encoding="utf-8"), out_w2
             )
-            assert j1 == j2
+            assert recs_w1 == recs_w2
+            assert recs_w1[0]["front_template_path"] == "templates/standard_front_full.npz"
+            assert recs_w1[0]["side_template_path"] == "templates/standard_side_full.npz"
             for sub in ("templates", "skeleton"):
                 files1 = sorted(p.name for p in (out_w1 / sub).glob("*.npz"))
                 files2 = sorted(p.name for p in (out_w2 / sub).glob("*.npz"))
@@ -669,6 +694,9 @@ def test_batch_paired_mode_parallel_standard_templates_and_skips_raw(
     out_dir = tmp_path / "out_paired"
     try:
         with H.replay_context(), pytest.MonkeyPatch.context() as mp:
+            # 仅在验证 2 线程并发 Barrier 的用例中固定充足 CPU/内存，避免受宿主机低内存波动干扰
+            mp.setattr("core.pose.pair_extract.os.cpu_count", lambda: 8)
+            mp.setattr("core.pose.pair_extract.available_memory_gb", lambda: 8.0)
             stats = _install_infer_counter(mp, barrier_count=2)
             mp.setattr(
                 sys,
@@ -701,3 +729,56 @@ def test_batch_paired_mode_parallel_standard_templates_and_skips_raw(
             assert [r["video"] for r in rows] == ["P2"]
     finally:
         H.clear_registry()
+
+
+def test_jsonl_normalization_handles_windows_escaped_paths_and_detects_diffs(
+    tmp_path: Path,
+) -> None:
+    """经 write_pose33_jsonl 写出含 Windows 反斜杠路径的 JSONL 时可跨平台归一化且保留差异检测。"""
+    root_a = r"C:\tmp\run_out_w1"
+    root_b = r"C:\tmp\run_out_w2"
+
+    def _write_case(
+        filename: str,
+        root: str,
+        *,
+        front_name: str = "standard_front_full.npz",
+        front_seg: tuple[int, int] = (10, 40),
+        score: float = 0.85,
+    ) -> Path:
+        res = {
+            "front_template_path": f"{root}\\templates\\{front_name}",
+            "side_template_path": f"{root}\\templates\\standard_side_full.npz",
+            "video_path": r"C:\data\students\a_stu.mp4",
+            "front_score": score,
+            "front_segment": list(front_seg),
+            "side_segment": [50, 80],
+        }
+        out = tmp_path / filename
+        batch_dual_compare.write_pose33_jsonl(out, [(res, {}, [], [], None, [])])
+        return out
+
+    raw_a = _write_case("a.jsonl", root_a).read_text(encoding="utf-8")
+    raw_b = _write_case("b.jsonl", root_b).read_text(encoding="utf-8")
+    # 确认 JSON 原文确实包含双反斜杠转义（直接 .replace(root_a, ...) 会失效）
+    assert r"C:\\tmp\\run_out_w1\\templates\\standard_front_full.npz" in raw_a
+    assert raw_a.replace(root_a, "<OUT>") != raw_b.replace(root_b, "<OUT>")
+
+    norm_a = _normalize_jsonl_records(raw_a, root_a)
+    norm_b = _normalize_jsonl_records(raw_b, root_b)
+    assert norm_a == norm_b
+    assert norm_a[0]["front_template_path"] == "templates/standard_front_full.npz"
+    assert norm_a[0]["side_template_path"] == "templates/standard_side_full.npz"
+
+    # 改动模板名、匹配区间或分数均能检出差异
+    diff_tpl = _write_case("diff_tpl.jsonl", root_b, front_name="standard_front_heavy.npz")
+    diff_seg = _write_case("diff_seg.jsonl", root_b, front_seg=(10, 41))
+    diff_score = _write_case("diff_score.jsonl", root_b, score=0.84)
+    assert _normalize_jsonl_records(diff_tpl.read_text(encoding="utf-8"), root_b) != norm_a
+    assert _normalize_jsonl_records(diff_seg.read_text(encoding="utf-8"), root_b) != norm_a
+    assert _normalize_jsonl_records(diff_score.read_text(encoding="utf-8"), root_b) != norm_a
+
+    # 模板路径脱离当前输出根目录时必须报错
+    escaped = _write_case("escaped.jsonl", r"D:\other_out")
+    with pytest.raises(ValueError):
+        _normalize_jsonl_records(escaped.read_text(encoding="utf-8"), root_b)
