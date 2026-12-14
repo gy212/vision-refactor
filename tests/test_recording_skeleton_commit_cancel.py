@@ -7,7 +7,9 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import subprocess
 import threading
+import time
 from pathlib import Path
 
 import cv2
@@ -19,7 +21,8 @@ import core.pose.annotate as annotate_mod
 import core.pose.pair_extract as pair_extract
 import core.recording.skeleton as skeleton_mod
 from core.foundation.tasks import CancelToken
-from core.media import open_recording_writer
+from core.media import ffmpeg_executable, open_recording_writer
+from core.media.ffmpeg import NO_WINDOW
 from core.pose import EngineSpec
 from core.recording import (
     FinishedSegment,
@@ -308,12 +311,13 @@ def test_cancel_after_commit_point_publishes_committed_terminal_matching_disk(
 class _DeterministicMarkerEngine:
     """离线确定性假引擎：按帧号和视角尺寸在左上角绘制高亮色块，模拟真实 annotate_video 逐帧渲染。"""
 
-    def __init__(self) -> None:
+    def __init__(self, *, color: tuple[int, int, int] = (20, 240, 240)) -> None:
+        self.color = color
         self.closed = False
 
     def annotate(self, frame: np.ndarray, *, timestamp_ms: int | None = None):
         out = frame.copy()
-        out[:12, :12] = (20, 240, 240)
+        out[:12, :12] = self.color
         return out, []
 
     def close(self) -> None:
@@ -336,8 +340,12 @@ def _write_test_recording_pair(base_dir: Path, stamp: str, frames: int = 8) -> F
     return FinishedSegment(ref, videos, True)
 
 
-def _decoded_frames_sha256(path: Path) -> tuple[int, str]:
+def _h264_video_signature(path: Path) -> tuple[int, int, int, float, str, str]:
+    """返回 (帧数, 宽, 高, 帧率, 全部解码 BGR 帧 SHA-256, 裸 H.264 码流 SHA-256)，不依赖 MP4 容器时间戳。"""
     cap = cv2.VideoCapture(str(path))
+    width = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
+    height = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
+    fps = round(float(cap.get(cv2.CAP_PROP_FPS)), 3)
     hasher = hashlib.sha256()
     count = 0
     while True:
@@ -347,13 +355,57 @@ def _decoded_frames_sha256(path: Path) -> tuple[int, str]:
         hasher.update(frame.tobytes())
         count += 1
     cap.release()
-    return count, hasher.hexdigest()
+    proc = subprocess.run(
+        [
+            ffmpeg_executable(),
+            "-v",
+            "error",
+            "-i",
+            str(path),
+            "-map",
+            "0:v:0",
+            "-c:v",
+            "copy",
+            "-f",
+            "h264",
+            "-",
+        ],
+        check=True,
+        capture_output=True,
+        creationflags=NO_WINDOW,
+    )
+    assert proc.stdout, f"未抽取到 H.264 裸视频码流：{path}"
+    stream_sha = hashlib.sha256(proc.stdout).hexdigest()
+    return count, width, height, fps, hasher.hexdigest(), stream_sha
+
+
+def _remux_with_creation_time(src: Path, dst: Path, creation_time: str) -> None:
+    subprocess.run(
+        [
+            ffmpeg_executable(),
+            "-y",
+            "-v",
+            "error",
+            "-i",
+            str(src),
+            "-map",
+            "0:v:0",
+            "-c:v",
+            "copy",
+            "-metadata",
+            f"creation_time={creation_time}",
+            str(dst),
+        ],
+        check=True,
+        capture_output=True,
+        creationflags=NO_WINDOW,
+    )
 
 
 def test_real_8frame_dual_pipeline_fsync_cancel_keeps_raw_and_normal_matches_h264(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """端到端双路 8 帧真实录像→初次 H.264 转码→骨架渲染→二次转码：fsync 取消保双原片，正常成片逐帧一致。"""
+    """端到端双路 8 帧真实录像→初次 H.264 转码→骨架渲染→二次转码：fsync 取消保双原片，跨秒成片码流与逐帧一致。"""
     _fix_abundant_resources(monkeypatch)
     monkeypatch.setattr(annotate_mod, "create_engine", lambda _spec: _DeterministicMarkerEngine())
 
@@ -365,6 +417,7 @@ def test_real_8frame_dual_pipeline_fsync_cancel_keeps_raw_and_normal_matches_h26
     seg_dir = seg_cancel.directory
     assert seg_dir is not None
     raw_snapshots: dict[str, bytes] = {}
+    raw_sigs: dict[str, tuple[int, int, int, float, str, str]] = {}
     in_commit = threading.Event()
     fsync_hit = threading.Event()
     release_fsync = threading.Event()
@@ -374,8 +427,10 @@ def test_real_8frame_dual_pipeline_fsync_cancel_keeps_raw_and_normal_matches_h26
     def on_update_cancel(update: SegmentUpdate) -> None:
         updates_cancel.append(update)
         if update.status == "rendering":
-            raw_snapshots["front"] = (seg_dir / "front.mp4").read_bytes()
-            raw_snapshots["side"] = (seg_dir / "side.mp4").read_bytes()
+            for view in ("front", "side"):
+                mp4 = seg_dir / f"{view}.mp4"
+                raw_snapshots[view] = mp4.read_bytes()
+                raw_sigs[view] = _h264_video_signature(mp4)
 
     def mark_commit(*args, **kwargs):
         in_commit.set()
@@ -417,9 +472,12 @@ def test_real_8frame_dual_pipeline_fsync_cancel_keeps_raw_and_normal_matches_h26
         updates_cancel,
     )
 
-    # 2. 正常完成：并行模式 vs 顺序模式均交付有效 8 帧 H.264 MP4，文件与全部解码帧 SHA-256 完全一致
-    outputs: dict[str, dict[str, tuple[str, int, str]]] = {}
-    for mode, cpus in (("parallel", 8), ("sequential", 1)):
+    # 2. 正常完成（显式跨秒）：并行与顺序成片的帧数、尺寸、帧率、全部解码 BGR 帧及裸 H.264 码流 100% 一致
+    outputs: dict[str, dict[str, tuple[int, int, int, float, str, str]]] = {}
+    output_paths: dict[str, dict[str, Path]] = {}
+    for idx, (mode, cpus) in enumerate((("parallel", 8), ("sequential", 1))):
+        if idx > 0:
+            time.sleep(1.1)  # 刻意跨秒触发容器 mvhd/tkhd/mdhd 时间差异
         monkeypatch.setattr(os, "cpu_count", lambda c=cpus: c)
         seg_ok = _write_test_recording_pair(tmp_path / f"ok_{mode}", "20261214_100000_000002", 8)
         plan_ok = build_segment_plan(seg_ok, PlanSettings(record_skeleton=True, auto_compare=False))
@@ -435,13 +493,47 @@ def test_real_8frame_dual_pipeline_fsync_cancel_keeps_raw_and_normal_matches_h26
         assert ok_dir is not None
         assert sorted(p.name for p in ok_dir.iterdir()) == ["front.mp4", "result.json", "side.mp4"]
         outputs[mode] = {}
-        for view in ("front", "side"):
+        output_paths[mode] = {}
+        for view, expected_wh in (("front", (48, 64)), ("side", (64, 48))):
             mp4 = ok_dir / f"{view}.mp4"
-            file_sha = hashlib.sha256(mp4.read_bytes()).hexdigest()
-            cnt, frames_sha = _decoded_frames_sha256(mp4)
-            assert cnt == 8
-            outputs[mode][view] = (file_sha, cnt, frames_sha)
+            sig = _h264_video_signature(mp4)
+            assert sig[:4] == (8, expected_wh[0], expected_wh[1], 30.0)
+            outputs[mode][view] = sig
+            output_paths[mode][view] = mp4
 
     assert outputs["parallel"] == outputs["sequential"]
-    assert outputs["parallel"]["front"][0] != hashlib.sha256(raw_snapshots["front"]).hexdigest()
-    assert outputs["parallel"]["side"][0] != hashlib.sha256(raw_snapshots["side"]).hexdigest()
+    for view in ("front", "side"):
+        # 成片确已绘制标注：解码像素与 H.264 裸码流均区别于原片
+        assert outputs["parallel"][view][4] != raw_sigs[view][4]
+        assert outputs["parallel"][view][5] != raw_sigs[view][5]
+
+    # 3. 容差与敏感度反证：仅改 MP4 容器创建时间（整文件字节变化）仍判定一致；改动标注像素必检出差异
+    front_mp4 = output_paths["parallel"]["front"]
+    remux_a = tmp_path / "front_ts_a.mp4"
+    remux_b = tmp_path / "front_ts_b.mp4"
+    _remux_with_creation_time(front_mp4, remux_a, "2025-01-01T00:00:00Z")
+    _remux_with_creation_time(front_mp4, remux_b, "2026-06-15T12:34:56Z")
+    assert hashlib.sha256(remux_a.read_bytes()).hexdigest() != (
+        hashlib.sha256(remux_b.read_bytes()).hexdigest()
+    )
+    assert _h264_video_signature(remux_a) == _h264_video_signature(remux_b)
+    assert _h264_video_signature(remux_a) == outputs["parallel"]["front"]
+
+    monkeypatch.setattr(
+        annotate_mod,
+        "create_engine",
+        lambda _spec: _DeterministicMarkerEngine(color=(240, 20, 20)),
+    )
+    monkeypatch.setattr(os, "cpu_count", lambda: 8)
+    seg_alt = _write_test_recording_pair(tmp_path / "ok_alt", "20261214_100000_000003", 8)
+    plan_alt = build_segment_plan(seg_alt, PlanSettings(record_skeleton=True, auto_compare=False))
+    pool_alt = SegmentFinalizer()
+    try:
+        assert pool_alt.submit(seg_alt, plan_alt) and pool_alt.wait_idle(30.0)
+    finally:
+        pool_alt.close(5.0)
+    assert seg_alt.directory is not None
+    alt_sig = _h264_video_signature(seg_alt.directory / "front.mp4")
+    assert alt_sig[:4] == outputs["parallel"]["front"][:4]
+    assert alt_sig[4] != outputs["parallel"]["front"][4]
+    assert alt_sig[5] != outputs["parallel"]["front"][5]
