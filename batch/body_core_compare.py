@@ -16,6 +16,7 @@ from batch.backend_options import (
     FEATURE_LAYOUT_BODY_CORE,
     csv_meta_fields,
     meta_for_backend,
+    resolve_batch_budget,
     run_in_order,
 )
 from core.evaluation import COMPARE, load_template
@@ -189,7 +190,12 @@ def run_body_core_batch(
             batch_meta=batch_meta,
         )
 
-    results = run_in_order(student_videos, process, max(1, int(getattr(args, "workers", 1))))
+    budget = resolve_batch_budget(
+        paired_mode=False,
+        requested_workers=getattr(args, "workers", None),
+        foreground_recording=bool(getattr(args, "foreground_recording", False)),
+    )
+    results = run_in_order(student_videos, process, budget.max_tasks)
     csv_path, jsonl_path = _write_body_core_outputs(out_dir, results)
     print(f"Saved templates: {templates[0]} , {templates[1]}")
     print(f"Saved debug/calibration results: {csv_path}")

@@ -3,13 +3,12 @@
 from __future__ import annotations
 
 import argparse
-import json
+from collections.abc import Callable
 import re
 from datetime import datetime
 from pathlib import Path
 import sys
 from threading import Event
-from typing import Any
 
 # 允许以 ``python apps/xxx.py``、``python batch/xxx.py`` 方式运行（AGENTS.md 记载的命令）。
 _REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -20,9 +19,18 @@ from batch.backend_options import (
     add_backend_layout_args,
     is_default_pose33_path,
     normalize_backend_layout,
+    resolve_batch_budget,
     run_in_order,
 )
 from batch.body_core_compare import run_body_core_batch
+from batch.pose33_outputs import (
+    ERROR_JOINT_FIELDS,
+    ERROR_RULE_FIELDS,
+    joint_error_rows,
+    pose33_summary_row,
+    rule_error_rows,
+    write_pose33_jsonl,
+)
 from batch.raw_skeleton_staging import RawSkeletonStager, stage_student_raw
 from core.evaluation import (
     ACTIONS,
@@ -32,9 +40,9 @@ from core.evaluation import (
     STANCES,
     is_static_action,
 )
-from core.foundation import outputs_dir, to_jsonable, write_dict_csv
+from core.foundation import outputs_dir, write_dict_csv
 from core.media import iter_videos
-from core.pose import extract_pose_raw, pose_cache
+from core.pose import ParallelFlag, can_parallel_pose_pair, extract_pose_raw, pose_cache
 from core.services import compare_dual, create_template_pair
 
 
@@ -140,6 +148,8 @@ def _compare_pose33(
     args,
     enable_error_analysis: bool,
     *,
+    parallel: ParallelFlag | None = None,
+    decode_threads: int | None = None,
     stop_evt: Event | None = None,
 ):
     """一个学员的 pose33_v3 正侧比对：paired 用 ``DUAL_STREAM``（正、侧两段视频），否则 ``DUAL_TEMPLATE``（单视频切分）。"""
@@ -153,6 +163,8 @@ def _compare_pose33(
             front_student_video,
             side_student_video,
             workers=1,
+            decode_threads=decode_threads,
+            parallel=parallel,
             enable_rules=bool(args.rules),
             rule_action=str(args.rule_action),
             rule_stance=str(args.rule_stance),
@@ -175,6 +187,7 @@ def _compare_pose33(
             side_tpl,
             v,
             workers=1,
+            decode_threads=decode_threads,
             enable_rules=bool(args.rules),
             rule_action=str(args.rule_action),
             rule_stance=str(args.rule_stance),
@@ -186,30 +199,6 @@ def _compare_pose33(
         error_video_label = str(v.name)
         payload_extra = None
     return res, video_label, error_video_label, payload_extra
-
-
-_ERROR_RULE_FIELDS = [
-    "video",
-    "view",
-    "check_id",
-    "rule_name",
-    "state",
-    "skip_reason",
-    "violation_ratio",
-    "valid_frames",
-    "total_frames",
-    "detail",
-    "missing_landmarks",
-]
-_ERROR_JOINT_FIELDS = [
-    "video",
-    "view",
-    "joint",
-    "mean_dist",
-    "p90_dist",
-    "max_dist",
-    "valid_frames",
-]
 
 
 def _parse_args() -> argparse.Namespace:
@@ -270,8 +259,13 @@ def _parse_args() -> argparse.Namespace:
     ap.add_argument(
         "--workers",
         type=int,
-        default=1,
-        help="Number of videos to process concurrently (default: 1)",
+        default=None,
+        help="Max concurrent students/videos (default: auto by CPU/memory budget; 1 for single-student)",
+    )
+    ap.add_argument(
+        "--foreground-recording",
+        action="store_true",
+        help="Yield concurrency to active foreground recording (disable offline high-concurrency tier)",
     )
     ap.add_argument(
         "--paired",
@@ -306,76 +300,6 @@ def _prepare_out_dir(args) -> Path:
     return out_dir
 
 
-def _rule_error_rows(res, label: str) -> list[dict[str, Any]]:
-    """统一规则目录的逐视角结论，每个检查项一行；``unable`` 的原因写在 ``skip_reason``/``detail``，不当作合格或不合格。"""
-    rows = []
-    for view, checks in (("front", res.front_rule_checks), ("side", res.side_rule_checks)):
-        for rc in checks or ():
-            rows.append(
-                {
-                    "video": label,
-                    "view": str(view),
-                    "check_id": str(rc.check_id),
-                    "rule_name": str(rc.name),
-                    "state": str(rc.state),
-                    "skip_reason": str(rc.skip_reason or ""),
-                    "violation_ratio": float(rc.violation_ratio),
-                    "valid_frames": int(rc.valid_frames),
-                    "total_frames": int(rc.total_frames),
-                    "detail": str(rc.detail),
-                    "missing_landmarks": ",".join(rc.missing_landmarks),
-                }
-            )
-    return rows
-
-
-def _count_state(checks, state: str) -> int | str:
-    return "" if checks is None else sum(1 for rc in checks if rc.state == state)
-
-
-def _joint_error_rows(res, label: str) -> list[dict[str, Any]]:
-    rows = []
-    for view, joints in (("front", res.front_joint_errors), ("side", res.side_joint_errors)):
-        for je in joints or ():
-            rows.append(
-                {
-                    "video": label,
-                    "view": str(view),
-                    "joint": str(je.joint),
-                    "mean_dist": "" if je.mean_dist is None else float(je.mean_dist),
-                    "p90_dist": "" if je.p90_dist is None else float(je.p90_dist),
-                    "max_dist": "" if je.max_dist is None else float(je.max_dist),
-                    "valid_frames": int(je.valid_frames),
-                }
-            )
-    return rows
-
-
-def _pose33_row(res, label: str) -> dict[str, Any]:
-    """一个学员的汇总 CSV 行（分数口径：内部 0..1，综合列 ``combined_percent``；不可用时留空）。"""
-    return {
-        "video": label,
-        "front_score": "" if res.front_score is None else float(res.front_score),
-        "side_score": "" if res.side_score is None else float(res.side_score),
-        "combined_percent": "" if res.combined_percent is None else int(res.combined_percent),
-        # 规则只报告（D-3）：问题项数与证据不足项数，不折算分数。
-        "front_rule_issues": _count_state(res.front_rule_checks, "violation"),
-        "side_rule_issues": _count_state(res.side_rule_checks, "violation"),
-        "front_rule_unable": _count_state(res.front_rule_checks, "unable"),
-        "side_rule_unable": _count_state(res.side_rule_checks, "unable"),
-        "front_segment": ""
-        if res.front_segment is None
-        else f"{res.front_segment[0]}..{res.front_segment[1]}",
-        "side_segment": ""
-        if res.side_segment is None
-        else f"{res.side_segment[0]}..{res.side_segment[1]}",
-        "front_matches": int(len(res.front_matches)),
-        "side_matches": int(len(res.side_matches)),
-        "pose_variant": str(res.pose_variant),
-        "fps": float(res.fps),
-    }
-
-
 def _pose33_student(
     item,
     *,
@@ -383,6 +307,8 @@ def _pose33_student(
     templates: tuple[Path, Path],
     args,
     enable_error_analysis: bool,
+    parallel: ParallelFlag | None = None,
+    decode_threads: int | None = None,
     stager: RawSkeletonStager | None = None,
     stop_evt: Event | None = None,
 ):
@@ -398,6 +324,8 @@ def _pose33_student(
                 templates[1],
                 args,
                 enable_error_analysis,
+                parallel=parallel,
+                decode_threads=decode_threads,
                 stop_evt=stop_evt,
             )
             if stop_evt is not None and stop_evt.is_set():
@@ -412,10 +340,17 @@ def _pose33_student(
             stop_evt.set()
         raise
     rule_rows = (
-        _rule_error_rows(res, error_label) if enable_error_analysis and bool(args.rules) else []
+        rule_error_rows(res, error_label) if enable_error_analysis and bool(args.rules) else []
     )
-    joint_rows = _joint_error_rows(res, error_label) if enable_error_analysis else []
-    return res, _pose33_row(res, video_label), rule_rows, joint_rows, payload_extra, staged_raw
+    joint_rows = joint_error_rows(res, error_label) if enable_error_analysis else []
+    return (
+        res,
+        pose33_summary_row(res, video_label),
+        rule_rows,
+        joint_rows,
+        payload_extra,
+        staged_raw,
+    )
 
 
 def _work_items(student_dir: Path, paired_mode: bool) -> list:
@@ -438,6 +373,8 @@ def _build_standard_templates_and_raw(
     out_dir: Path,
     stager: RawSkeletonStager | None,
     stop_evt: Event | None,
+    parallel: ParallelFlag | None = None,
+    decode_threads: int | None = None,
 ) -> tuple[tuple[Path, Path], list[tuple[Path, Path]]]:
     """在标准对独立 ``pose_cache`` 内成对建库并按需暂存标准原始骨架，退出即释放序列。"""
     std_staged: list[tuple[Path, Path]] = []
@@ -451,6 +388,8 @@ def _build_standard_templates_and_raw(
             out_paths=out_paths,
             pose_variant=pose,
             auto_crop=True,
+            parallel=parallel,
+            decode_threads=decode_threads,
             stop_evt=stop_evt,
         )
         if stager is not None:
@@ -463,15 +402,14 @@ def _build_standard_templates_and_raw(
     return (by_view["front"], by_view["side"]), std_staged
 
 
-def write_pose33_jsonl(path: Path, results: list) -> None:
-    """将 pose33 批量比对结果按行写入 ``compare_results.jsonl``。"""
-    with path.open("w", encoding="utf-8") as jf:
-        for entry in results:
-            res, payload_extra = entry[0], entry[4]
-            payload = to_jsonable(res)
-            if payload_extra:
-                payload.update(payload_extra)
-            jf.write(json.dumps(payload, ensure_ascii=False) + "\n")
+def _parallel_flag(
+    allow_dual: bool, foreground_recording: bool | Callable[[], bool]
+) -> ParallelFlag:
+    if not allow_dual:
+        return False
+    if callable(foreground_recording):
+        return lambda: can_parallel_pose_pair(foreground_recording=bool(foreground_recording()))
+    return True
 
 
 def _run_pose33_batch(
@@ -482,10 +420,30 @@ def _run_pose33_batch(
     out_dir: Path,
     *,
     stop_evt: Event | None = None,
+    foreground_recording: bool | Callable[[], bool] | None = None,
 ) -> None:
     """默认 MediaPipe pose33_v3 路径：成对建库，单学员作用域内比对与暂存，按序汇总写盘。"""
     enable_error_analysis = bool(getattr(args, "error_analysis", False))
     paired_mode = bool(getattr(args, "paired", False))
+    fg_source: bool | Callable[[], bool] = (
+        bool(getattr(args, "foreground_recording", False))
+        if foreground_recording is None
+        else foreground_recording
+    )
+    recording_active = bool(fg_source()) if callable(fg_source) else bool(fg_source)
+    requested_workers = getattr(args, "workers", None)
+    std_budget = resolve_batch_budget(
+        paired_mode=True,
+        requested_workers=1,
+        foreground_recording=recording_active,
+        mode="interactive_single",
+    )
+    student_budget = resolve_batch_budget(
+        paired_mode=paired_mode,
+        requested_workers=requested_workers,
+        foreground_recording=recording_active,
+        mode="offline_batch",
+    )
     work_items = _work_items(student_dir, paired_mode)
     export_raw_enabled = bool(args.export_raw) and not paired_mode
     if paired_mode and bool(args.export_raw):
@@ -501,7 +459,11 @@ def _run_pose33_batch(
             out_dir=out_dir,
             stager=stager,
             stop_evt=run_stop,
+            parallel=_parallel_flag(std_budget.parallel_views >= 2, fg_source),
+            decode_threads=std_budget.decode_threads,
         )
+
+        student_parallel = _parallel_flag(student_budget.parallel_views >= 2, fg_source)
 
         def process(item):
             return _pose33_student(
@@ -510,11 +472,13 @@ def _run_pose33_batch(
                 templates=templates,
                 args=args,
                 enable_error_analysis=enable_error_analysis,
+                parallel=student_parallel,
+                decode_threads=student_budget.decode_threads,
                 stager=stager,
                 stop_evt=run_stop,
             )
 
-        results = run_in_order(work_items, process, max(1, int(args.workers)))
+        results = run_in_order(work_items, process, student_budget.max_tasks, stop_evt=run_stop)
         jsonl_path = out_dir / "compare_results.jsonl"
         write_pose33_jsonl(jsonl_path, results)
         if stager is not None:
@@ -524,16 +488,19 @@ def _run_pose33_batch(
         if stager is not None:
             stager.cleanup()
 
-    rows = [r[1] for r in results]
     csv_path = out_dir / "compare_results.csv"
-    write_dict_csv(csv_path, rows)
+    write_dict_csv(csv_path, [r[1] for r in results])
     if enable_error_analysis and bool(args.rules):
         write_dict_csv(
-            out_dir / "error_rules.csv", [x for r in results for x in r[2]], _ERROR_RULE_FIELDS
+            out_dir / "error_rules.csv",
+            [x for r in results for x in r[2]],
+            list(ERROR_RULE_FIELDS),
         )
     if enable_error_analysis:
         write_dict_csv(
-            out_dir / "error_joints.csv", [x for r in results for x in r[3]], _ERROR_JOINT_FIELDS
+            out_dir / "error_joints.csv",
+            [x for r in results for x in r[3]],
+            list(ERROR_JOINT_FIELDS),
         )
 
     print(f"Saved templates: {templates[0]} , {templates[1]}")

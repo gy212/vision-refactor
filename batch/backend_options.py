@@ -5,9 +5,11 @@ from __future__ import annotations
 
 import argparse
 from collections.abc import Callable, Sequence
-from concurrent.futures import ThreadPoolExecutor, as_completed
-from typing import Any, TypeVar
+from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
+from threading import Event
+from typing import Any, TypeVar, cast
 
+from core.foundation import BudgetMode, ConcurrencyBudget, resolve_concurrency_budget
 from core.pose.backends import (
     BACKEND_MEDIAPIPE,
     BACKEND_YOLO,
@@ -90,20 +92,114 @@ def csv_meta_fields(meta: dict[str, Any]) -> dict[str, Any]:
     return {field: meta.get(field, "") for field in BATCH_META_FIELDS}
 
 
-def run_in_order(items: Sequence[_T], process: Callable[[_T], _R], workers: int) -> list[_R]:
-    """逐个或用线程池处理输入项，结果严格按输入顺序返回；遇异常立即取消排队任务快速失败。"""
+def resolve_batch_budget(
+    *,
+    paired_mode: bool,
+    requested_workers: int | None = None,
+    foreground_recording: bool = False,
+    mode: BudgetMode = "offline_batch",
+    cpu_count: int | None = None,
+    available_gb: float | None = None,
+) -> ConcurrencyBudget:
+    """按单路/双路真实流数、前台录制状态与宿主机可用资源解析批处理统一并发预算。"""
+    return resolve_concurrency_budget(
+        foreground_recording=foreground_recording,
+        requested_workers=requested_workers,
+        streams_per_task=2 if paired_mode else 1,
+        mode=mode,
+        cpu_count=cpu_count,
+        available_gb=available_gb,
+    )
+
+
+def _prefer_root_error(current: BaseException | None, incoming: BaseException) -> BaseException:
+    if current is None:
+        return incoming
+    if isinstance(current, InterruptedError) and not isinstance(incoming, InterruptedError):
+        return incoming
+    return current
+
+
+def _drain_pending_after_cancel(
+    pending: dict[Future[_R], int],
+    first_error: BaseException | None,
+) -> BaseException | None:
+    for fut in list(pending):
+        fut.cancel()
+    while pending:
+        done_after, _ = wait(pending, return_when=FIRST_COMPLETED)
+        for fut in done_after:
+            pending.pop(fut)
+            if fut.cancelled():
+                continue
+            try:
+                fut.result()
+            except BaseException as exc:
+                first_error = _prefer_root_error(first_error, exc)
+    return first_error
+
+
+def run_in_order(
+    items: Sequence[_T],
+    process: Callable[[_T], _R],
+    workers: int,
+    *,
+    stop_evt: Event | None = None,
+) -> list[_R]:
+    """按有界在途上限执行任务并严格按输入顺序返回结果；遇异常或取消立即停止补交并快速失败。"""
+    total = len(items)
+    if total == 0:
+        return []
     max_workers = max(1, int(workers))
     if max_workers <= 1:
-        return [process(item) for item in items]
-    results: dict[int, _R] = {}
-    executor = ThreadPoolExecutor(max_workers=max_workers)
+        out: list[_R] = []
+        for item in items:
+            if stop_evt is not None and stop_evt.is_set():
+                raise InterruptedError("批处理任务已取消")
+            out.append(process(item))
+        return out
+
+    limit = min(max_workers, total)
+    results: list[_R | None] = [None] * total
+    todo = iter(enumerate(items))
+    pending: dict[Future[_R], int] = {}
+    executor = ThreadPoolExecutor(max_workers=limit)
+    first_error: BaseException | None = None
     try:
-        futures = {executor.submit(process, item): i for i, item in enumerate(items)}
-        for fut in as_completed(futures):
-            results[futures[fut]] = fut.result()
+        while True:
+            while len(pending) < limit:
+                if stop_evt is not None and stop_evt.is_set():
+                    break
+                entry = next(todo, None)
+                if entry is None:
+                    break
+                idx, item = entry
+                pending[executor.submit(process, item)] = idx
+            if not pending:
+                if stop_evt is not None and stop_evt.is_set():
+                    raise InterruptedError("批处理任务已取消")
+                break
+            done, _ = wait(pending, return_when=FIRST_COMPLETED)
+            for fut in done:
+                idx = pending.pop(fut)
+                try:
+                    results[idx] = fut.result()
+                except BaseException as exc:
+                    first_error = _prefer_root_error(first_error, exc)
+                    if stop_evt is not None:
+                        stop_evt.set()
+            if first_error is not None:
+                raise first_error
+            if stop_evt is not None and stop_evt.is_set():
+                first_error = _drain_pending_after_cancel(pending, first_error)
+                if first_error is not None:
+                    raise first_error
+                raise InterruptedError("批处理任务已取消")
     except BaseException:
+        for fut in pending:
+            fut.cancel()
         executor.shutdown(wait=True, cancel_futures=True)
         raise
     else:
         executor.shutdown(wait=True)
-    return [results[i] for i in range(len(items))]
+    return cast(list[_R], results)

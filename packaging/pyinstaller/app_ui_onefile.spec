@@ -86,6 +86,7 @@ for pkg in ("mediapipe",):
 hiddenimports += [
     "core.foundation",
     "core.foundation.paths",
+    "core.foundation.resources",
     "core.evaluation",
     "core.evaluation.techeval",
     "core.services",

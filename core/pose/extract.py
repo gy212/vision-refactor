@@ -49,6 +49,15 @@ class ExtractionProfile:
 FORMAL = ExtractionProfile("formal")
 
 
+def profile_with_decode_threads(
+    profile: ExtractionProfile, decode_threads: int | None
+) -> ExtractionProfile:
+    """返回附带文件解码线程预算的新预设；``decode_threads=None`` 时原样返回。"""
+    if decode_threads is None:
+        return profile
+    return replace(profile, decode=replace(profile.decode, decode_threads=decode_threads))
+
+
 def practice_v4_profile(*, sample_fps: float, max_edge: int) -> ExtractionProfile:
     """练习分析 v4：抽帧与长边上限取自 ``FeedbackConfig``（可被 ``feedback_config.json`` 覆盖）。"""
     return ExtractionProfile(
@@ -121,7 +130,7 @@ def file_cache_key(video: Path) -> tuple:
 def pose_cache_key(
     video: Path, engine: EngineSpec, profile: ExtractionProfile, workers: int
 ) -> tuple:
-    decode = replace(profile.decode, end=None)
+    decode = replace(profile.decode, end=None, decode_threads=None)
     tracking = ("segmented", workers) if workers > 1 else ("sequential",)
     return (file_cache_key(video), engine, profile.name, decode, profile.lazy_engine, tracking)
 
@@ -427,6 +436,7 @@ def extract_pose_sequence(
     profile: ExtractionProfile = FORMAL,
     *,
     workers: int = 1,
+    decode_threads: int | None = None,
     cancel: CancelToken | None = None,
     progress: ProgressFn | None = None,
     engine_factory: EngineFactory | None = None,
@@ -442,28 +452,31 @@ def extract_pose_sequence(
     避免多个分段线程各自解析、同时播种模型）。
     """
     video = Path(str(video))
+    effective_profile = profile_with_decode_threads(profile, decode_threads)
     workers = 1 if on_frame is not None else max(1, int(workers))
-    factory = resolve_engine_factory(engine, profile, engine_factory)
+    factory = resolve_engine_factory(engine, effective_profile, engine_factory)
     store = _CACHE.get() if engine_factory is None and on_frame is None else None
     source_meta = None
-    if workers > 1 and _segmentable(profile.decode):
+    if workers > 1 and _segmentable(effective_profile.decode):
         source_meta = probe_video(video)
         if source_meta.frame_count <= 0:
             workers = 1  # 帧数未知无法分段，退回顺序跟踪
     else:
         workers = 1  # start/end/sample_fps 非默认值，分段保不住语义，退回顺序跟踪
-    key = pose_cache_key(video, engine, profile, workers) if store is not None else None
+    key = pose_cache_key(video, engine, effective_profile, workers) if store is not None else None
     if store is not None:
-        hit = pose_cache_lookup(store, key, profile.decode.end)
+        hit = pose_cache_lookup(store, key, effective_profile.decode.end)
         if hit is not None:
             return hit
     if workers > 1:
-        seq = _segmented(video, engine, profile, factory, workers, source_meta, cancel, progress)
+        seq = _segmented(
+            video, engine, effective_profile, factory, workers, source_meta, cancel, progress
+        )
         reached_eof = True  # 分段方案要求容器给出帧数，覆盖全部帧即读到结尾
     else:
         seq, reached_eof = extract_sequential(
-            video, engine, profile, factory, cancel, progress, on_frame
+            video, engine, effective_profile, factory, cancel, progress, on_frame
         )
     if store is not None:
-        store.setdefault(key, []).append((profile.decode.end, reached_eof, seq))
+        store.setdefault(key, []).append((effective_profile.decode.end, reached_eof, seq))
     return seq
