@@ -7,12 +7,16 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
+import inspect
 import json
 from pathlib import Path
+from threading import Event
 from typing import Any
 
 from batch.backend_options import (
     BACKEND_YOLO,
+    BatchBudgetController,
     FEATURE_LAYOUT_BODY_CORE,
     csv_meta_fields,
     meta_for_backend,
@@ -95,48 +99,102 @@ def _body_core_yolo_model(backend: str) -> tuple[str | None, Path | None]:
     return DEFAULT_YOLO26L_MODEL_NAME, models_dir() / DEFAULT_YOLO26L_MODEL_NAME
 
 
+def _optional_kwargs(fn: Callable[..., Any], **kwargs: Any) -> dict[str, Any]:
+    """仅透传非 None 且目标函数签名可接受的可选关键字参数，兼容既有测试桩函数。"""
+    wanted = {k: v for k, v in kwargs.items() if v is not None}
+    if not wanted:
+        return {}
+    try:
+        params = tuple(inspect.signature(fn).parameters.values())
+    except (TypeError, ValueError):
+        return wanted
+    if any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params):
+        return wanted
+    names = {p.name for p in params}
+    return {k: v for k, v in wanted.items() if k in names}
+
+
 def _body_core_templates(
-    args, backend: str, front_video: Path, side_video: Path, out_dir: Path, yolo_model
+    args,
+    backend: str,
+    front_video: Path,
+    side_video: Path,
+    out_dir: Path,
+    yolo_model,
+    *,
+    decode_threads: int | Callable[[], int] | None = None,
+    stop_evt: Event | None = None,
 ):
     """从标准正、侧视频各生成一个 body_core_v1 模板，返回两条模板路径。"""
     from core.services import create_body_core_template
 
-    return tuple(
-        create_body_core_template(
-            video,
-            backend=backend,
-            pose_variant=args.pose,
-            out_path=(
-                out_dir / "templates" / f"standard_{view}_{backend}_{FEATURE_LAYOUT_BODY_CORE}.npz"
-            ),
-            yolo_model=yolo_model,
+    built: list[Path] = []
+    for view, video in (("front", front_video), ("side", side_video)):
+        if stop_evt is not None and stop_evt.is_set():
+            raise InterruptedError("批处理任务已取消")
+        dt = decode_threads() if callable(decode_threads) else decode_threads
+        extra = _optional_kwargs(create_body_core_template, decode_threads=dt)
+        built.append(
+            create_body_core_template(
+                video,
+                backend=backend,
+                pose_variant=args.pose,
+                out_path=(
+                    out_dir
+                    / "templates"
+                    / f"standard_{view}_{backend}_{FEATURE_LAYOUT_BODY_CORE}.npz"
+                ),
+                yolo_model=yolo_model,
+                **extra,
+            )
         )
-        for view, video in (("front", front_video), ("side", side_video))
-    )
+    return tuple(built)
 
 
 def _body_core_student(
-    v: Path, *, args, backend: str, templates, yolo_model, batch_meta: dict
+    v: Path,
+    *,
+    args,
+    backend: str,
+    templates,
+    yolo_model,
+    batch_meta: dict,
+    decode_threads: int | None = None,
+    stop_evt: Event | None = None,
 ) -> tuple[dict, dict]:
     """一个学员视频：提取一次 body_core 特征，分别匹配正、侧模板，返回 CSV 行与 JSONL 记录。"""
     from core.evaluation import match_body_core_template
     from core.pose.backends import extract_body_core_features
 
-    precomputed = extract_body_core_features(
-        v, backend=backend, pose_variant=args.pose, yolo_model=yolo_model
+    if stop_evt is not None and stop_evt.is_set():
+        raise InterruptedError("批处理任务已取消")
+    extra = _optional_kwargs(
+        extract_body_core_features,
+        decode_threads=decode_threads,
+        should_stop=stop_evt.is_set if stop_evt is not None else None,
     )
-    front_res, side_res = (
-        match_body_core_template(
-            tpl,
-            v,
-            backend=backend,
-            pose_variant=args.pose,
-            reject_multi_person=False,
-            yolo_model=yolo_model,
-            precomputed_features=precomputed,
+    try:
+        precomputed = extract_body_core_features(
+            v, backend=backend, pose_variant=args.pose, yolo_model=yolo_model, **extra
         )
-        for tpl in templates
-    )
+        if stop_evt is not None and stop_evt.is_set():
+            raise InterruptedError("批处理任务已取消")
+        front_res, side_res = (
+            match_body_core_template(
+                tpl,
+                v,
+                backend=backend,
+                pose_variant=args.pose,
+                reject_multi_person=False,
+                yolo_model=yolo_model,
+                precomputed_features=precomputed,
+            )
+            for tpl in templates
+        )
+    except BaseException:
+        if stop_evt is not None:
+            stop_evt.set()
+        raise
     row = body_core_row(v, front_res, side_res, meta=batch_meta)
     payload = {
         "video_path": str(v),
@@ -162,14 +220,43 @@ def _write_body_core_outputs(out_dir: Path, results: list[tuple[dict, dict]]) ->
 
 
 def run_body_core_batch(
-    *, args, backend: str, front_video: Path, side_video: Path, student_dir: Path, out_dir: Path
+    *,
+    args,
+    backend: str,
+    front_video: Path,
+    side_video: Path,
+    student_dir: Path,
+    out_dir: Path,
+    stop_evt: Event | None = None,
+    foreground_recording: bool | Callable[[], bool] | None = None,
 ) -> None:
     """运行 ``body_core_v1`` 调试/标定批处理路径，不输出对外成绩列。"""
     if backend == BACKEND_YOLO and args.rules:
         print("YOLO body_core_v1 不支持规则评分；本批次仅输出调试/标定分数。")
 
+    fg_source: bool | Callable[[], bool] = (
+        bool(getattr(args, "foreground_recording", False))
+        if foreground_recording is None
+        else foreground_recording
+    )
+    controller = BatchBudgetController(
+        paired_mode=False,
+        requested_workers=getattr(args, "workers", None),
+        fg_source=fg_source,
+    )
+    run_stop = stop_evt if stop_evt is not None else Event()
+
     yolo_model_name, yolo_model = _body_core_yolo_model(backend)
-    templates = _body_core_templates(args, backend, front_video, side_video, out_dir, yolo_model)
+    templates = _body_core_templates(
+        args,
+        backend,
+        front_video,
+        side_video,
+        out_dir,
+        yolo_model,
+        decode_threads=controller.current_decode_threads,
+        stop_evt=run_stop,
+    )
     template_meta = _load_npz_meta(templates[0])
     if yolo_model_name:
         template_meta.setdefault("model_name", yolo_model_name)
@@ -180,16 +267,27 @@ def run_body_core_batch(
         raise FileNotFoundError(f"No student videos found in: {student_dir}")
 
     def process(v: Path) -> tuple[dict, dict]:
-        return _body_core_student(
-            v,
-            args=args,
-            backend=backend,
-            templates=templates,
-            yolo_model=yolo_model,
-            batch_meta=batch_meta,
-        )
+        with controller.track_student():
+            return _body_core_student(
+                v,
+                args=args,
+                backend=backend,
+                templates=templates,
+                yolo_model=yolo_model,
+                batch_meta=batch_meta,
+                decode_threads=controller.current_decode_threads(),
+                stop_evt=run_stop,
+            )
 
-    results = run_in_order(student_videos, process, max(1, int(getattr(args, "workers", 1))))
+    results = run_in_order(
+        student_videos,
+        process,
+        controller.pool_workers,
+        stop_evt=run_stop,
+        max_in_flight=controller.max_in_flight,
+    )
+    if run_stop.is_set():
+        raise InterruptedError("批处理任务已取消")
     csv_path, jsonl_path = _write_body_core_outputs(out_dir, results)
     print(f"Saved templates: {templates[0]} , {templates[1]}")
     print(f"Saved debug/calibration results: {csv_path}")

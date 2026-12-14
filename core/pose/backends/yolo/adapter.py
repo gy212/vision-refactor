@@ -416,7 +416,12 @@ class _SeriesRows:
 
 
 def _read_series(
-    video_path, adapter, start_i: int, end_frame: int | None, should_stop
+    video_path,
+    adapter,
+    start_i: int,
+    end_frame: int | None,
+    should_stop,
+    decode_threads: int | None = None,
 ) -> _SeriesRows:
     """逐帧推理 ``[start_i, end]``；取消抛 ``InterruptedError``。"""
     from core.foundation.tasks import from_stopped
@@ -427,8 +432,9 @@ def _read_series(
             raise InterruptedError("YOLO landmark extraction cancelled")
 
     out = _SeriesRows()
+    decode_opts = DecodeOptions(start=start_i, decode_threads=decode_threads)
     check_stop()
-    source = open_video(video_path, DecodeOptions(start=start_i), from_stopped(should_stop))
+    source = open_video(video_path, decode_opts, from_stopped(should_stop))
     with source, _cancelled_as_interrupted():
         m = source.meta
         out.fps, out.frame_count, out.width, out.height = m.fps, m.frame_count, m.width, m.height
@@ -519,6 +525,7 @@ def extract_yolo_landmark_series(
     warmup_shape: tuple[int, int] | tuple[int, int, int] | None = None,
     running_mode: str = "video",
     should_stop=None,
+    decode_threads: int | None = None,
 ) -> tuple[np.ndarray, np.ndarray, dict]:
     """提取 YOLO body-only 关键点序列。
 
@@ -547,7 +554,14 @@ def extract_yolo_landmark_series(
     # 段边界：tracker 状态不跨任务/段复用，每段开始处显式重置。
     adapter.reset_tracker()
     start_i = max(0, int(start_frame) if start_frame is not None else 0)
-    data = _read_series(video_path, adapter, start_i, end_frame, should_stop)
+    data = _read_series(
+        video_path,
+        adapter,
+        start_i,
+        end_frame,
+        should_stop,
+        decode_threads=decode_threads,
+    )
     if data.rows:
         landmarks = np.stack(data.rows, axis=0).astype(np.float32)
         valid_mask = np.stack(data.masks, axis=0).astype(bool)

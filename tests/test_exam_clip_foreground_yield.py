@@ -364,7 +364,7 @@ def test_idle_overlap_and_mid_scan_recording_resume_still_work(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """空闲时动态/静态/纯计数仍真重叠；途中开录暂停后若录制提前结束可平滑恢复并发。"""
-    monkeypatch.setattr(pair_extract.os, "cpu_count", lambda: 8)
+    monkeypatch.setattr(pair_extract, "process_available_cpus", lambda: 8)
     monkeypatch.setattr(pair_extract, "available_memory_gb", lambda: 8.0)
 
     front_path = tmp_path / "front.avi"
@@ -457,7 +457,7 @@ def test_segment_finalizer_exam_clip_step_mid_scan_recording_yield_end_to_end(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, is_static: bool
 ) -> None:
     """端到端 SegmentFinalizer → ExamClipStep → Transcode：扫描第 5 帧开录，侧面让出并产出与串行逐帧一致的 H.264 MP4。"""
-    monkeypatch.setattr(pair_extract.os, "cpu_count", lambda: 8)
+    monkeypatch.setattr(pair_extract, "process_available_cpus", lambda: 8)
     monkeypatch.setattr(pair_extract, "available_memory_gb", lambda: 8.0)
 
     seg_dir = tmp_path / f"seg_{is_static}"

@@ -31,6 +31,21 @@ from core.foundation.host import (
 )
 from core.foundation.memory import PagingCounter, available_memory_gb, memory_snapshot
 from core.foundation.power import power_status
+from core.foundation.resources import (
+    BudgetMode,
+    ConcurrencyBudget,
+    MAX_DECODE_THREADS_PER_STREAM,
+    MEMORY_GB_PER_STREAM,
+    MIN_AVAILABLE_GB_FOR_PARALLEL,
+    MIN_CPUS_FOR_PARALLEL,
+    MIN_CPUS_FOR_RECORDING_PARALLEL,
+    OFFLINE_MAX_STREAMS,
+    cgroup_cpu_limit,
+    plan_concurrency_budget,
+    process_available_cpus,
+    resolve_concurrency_budget,
+    windows_process_affinity_cpus,
+)
 from core.foundation.paths import bundle_root, models_dir, outputs_dir, repo_root, templates_dir
 from core.foundation.prefs import (
     CAMERA_SELECTION,
@@ -91,11 +106,13 @@ from core.foundation.tasks import (
 )
 
 __all__ = [
+    "BudgetMode",
     "CAMERA_SELECTION",
     "CameraEndpointPref",
     "CameraSelectionPref",
     "CancelToken",
     "Cancelled",
+    "ConcurrencyBudget",
     "EXAM_ACTIONS",
     "EXAM_ACTION_TEMPLATES",
     "EXAM_DEFAULT_DEDUCTION",
@@ -115,6 +132,12 @@ __all__ = [
     "Epoch",
     "FRONT_TEMPLATES",
     "JsonUtf8Chunks",
+    "MAX_DECODE_THREADS_PER_STREAM",
+    "MEMORY_GB_PER_STREAM",
+    "MIN_AVAILABLE_GB_FOR_PARALLEL",
+    "MIN_CPUS_FOR_PARALLEL",
+    "MIN_CPUS_FOR_RECORDING_PARALLEL",
+    "OFFLINE_MAX_STREAMS",
     "PRACTICE_DISABLED_CHECKS",
     "PrefKey",
     "PreferenceStore",
@@ -132,6 +155,7 @@ __all__ = [
     "atomic_write_text",
     "available_memory_gb",
     "bundle_root",
+    "cgroup_cpu_limit",
     "contiguous_runs",
     "diag",
     "distance",
@@ -152,9 +176,12 @@ __all__ = [
     "normalize_camera_device_id",
     "npz_meta",
     "outputs_dir",
+    "plan_concurrency_budget",
     "prefs",
+    "process_available_cpus",
     "replace_file",
     "repo_root",
+    "resolve_concurrency_budget",
     "save_camera_selection",
     "save_practice_disabled_checks",
     "save_record_dir",
@@ -176,5 +203,6 @@ __all__ = [
     "volume_info",
     "UnbufferedReader",
     "system_cpu_times",
+    "windows_process_affinity_cpus",
     "write_dict_csv",
 ]

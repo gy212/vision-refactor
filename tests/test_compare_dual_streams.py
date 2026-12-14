@@ -621,7 +621,6 @@ def test_exam_pool_skips_parallel_warmup_when_raw_or_windows_injected(tmp_path, 
 
 def test_recording_service_exam_guard_switches_parallel_by_foreground_state(tmp_path, monkeypatch):
     """端到端验证 RecordingService + SegmentFinalizer + dual_segment_steps 自动感知前台录制态。"""
-    import os
     from types import SimpleNamespace
     from core.evaluation.scoring import exam_pool as exam_pool_mod
     from core.recording import (
@@ -641,7 +640,9 @@ def test_recording_service_exam_guard_switches_parallel_by_foreground_state(tmp_
         features=np.zeros((5, 22, 2), dtype=np.float32),
         meta=np.array({"pose_variant": "heavy", "feature_layout": "pose33_v3"}, dtype=object),
     )
-    monkeypatch.setattr(os, "cpu_count", lambda: 4)  # 弱 CPU 考场机（< 8 核）
+    monkeypatch.setattr(
+        "core.pose.pair_extract.process_available_cpus", lambda: 4
+    )  # 弱 CPU 考场机（< 8 核）
 
     parallel_seen: list[bool] = []
     transcode_gate = Event()
@@ -751,7 +752,6 @@ def test_recording_service_exam_guard_switches_parallel_by_foreground_state(tmp_
 
 def test_can_parallel_pose_pair_and_score_exam_pool_low_cpu_guard(tmp_path, monkeypatch):
     """考试后台资源守卫：前台录制且 CPU < 8 核退回串行；>= 8 核或未录制允许并行。"""
-    import os
     from types import SimpleNamespace
     from core.evaluation.scoring import exam_pool as exam_pool_mod
     from core.foundation.tasks import CancelToken
@@ -762,7 +762,7 @@ def test_can_parallel_pose_pair_and_score_exam_pool_low_cpu_guard(tmp_path, monk
     assert can_parallel_pose_pair(foreground_recording=True, cpu_count=4) is False
     assert can_parallel_pose_pair(foreground_recording=True, cpu_count=7) is False
     assert can_parallel_pose_pair(foreground_recording=True, cpu_count=8) is True
-    monkeypatch.setattr(os, "cpu_count", lambda: None)
+    monkeypatch.setattr("core.pose.pair_extract.process_available_cpus", lambda: None)
     assert can_parallel_pose_pair(foreground_recording=True) is False
     with pytest.raises(TypeError):
         can_parallel_pose_pair(foreground_recording=True, cpu_count=True)  # type: ignore[arg-type]
@@ -811,7 +811,7 @@ def test_can_parallel_pose_pair_and_score_exam_pool_low_cpu_guard(tmp_path, monk
         (8, True, True),
         (4, False, True),
     ):
-        monkeypatch.setattr(os, "cpu_count", lambda c=cpus: c)
+        monkeypatch.setattr("core.pose.pair_extract.process_available_cpus", lambda c=cpus: c)
         state = [recording]
         step = ScoreExamPool(
             (tpl,),
@@ -843,7 +843,6 @@ def test_score_exam_pool_midflight_recording_throttles_low_cpu_parallel_infer(
     tmp_path, monkeypatch
 ):
     """< 8 核考场 idle 空窗已并发拉起两路 infer 后，中途开录立即收口至 <= 1，恢复 idle 重新并发。"""
-    import os
     import time
     from core.foundation.tasks import CancelToken
     from core.pose import extract as extract_mod
@@ -858,7 +857,7 @@ def test_score_exam_pool_midflight_recording_throttles_low_cpu_parallel_infer(
     front_v = _write_tiny_avi(tmp_path / "front.avi", frames=10)
     side_v = _write_tiny_avi(tmp_path / "side.avi", frames=10)
 
-    monkeypatch.setattr(os, "cpu_count", lambda: 4)
+    monkeypatch.setattr("core.pose.pair_extract.process_available_cpus", lambda: 4)
     recording = [False]
     lock = threading.Lock()
     idle_barrier = threading.Barrier(2, timeout=3.0)
@@ -949,7 +948,7 @@ def test_score_exam_pool_midflight_recording_throttles_low_cpu_parallel_infer(
     assert phase_max["resumed"] == 2
 
     # 8 核下即使前台全程录制也保持并发
-    monkeypatch.setattr(os, "cpu_count", lambda: 8)
+    monkeypatch.setattr("core.pose.pair_extract.process_available_cpus", lambda: 8)
     recording[0] = True
     hi_barrier = threading.Barrier(2, timeout=3.0)
     hi_active = hi_max = 0

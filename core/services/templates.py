@@ -76,6 +76,7 @@ def _extract_pose_and_features(
     video_path: Path,
     *,
     pose_variant: str,
+    decode_threads: int | None = None,
     progress_cb: ProgressCb | None = None,
     stop_evt: Event | None = None,
 ) -> tuple[object | None, np.ndarray, np.ndarray | None, float]:
@@ -99,6 +100,7 @@ def _extract_pose_and_features(
             progress_cb("提取骨架特征", done, total)
 
     cancel = from_stopped(stop_evt.is_set) if stop_evt is not None else None
+    extra = {"decode_threads": decode_threads} if decode_threads is not None else {}
     try:
         pose_seq = extract_pose_sequence(
             video_path,
@@ -107,6 +109,7 @@ def _extract_pose_and_features(
             workers=1,
             cancel=cancel,
             progress=progress,
+            **extra,
         )
         if cancel is not None:
             cancel.raise_if_cancelled()
@@ -193,6 +196,7 @@ def _prepare_template_payload(
     end: int | None = None,
     auto_crop: bool = True,
     validate_quality: bool = True,
+    decode_threads: int | None = None,
     bounds_fn=None,
     progress_cb: ProgressCb | None = None,
     stop_evt: Event | None = None,
@@ -200,6 +204,7 @@ def _prepare_template_payload(
     pose_seq, features, valid_mask, fps = _extract_pose_and_features(
         video_path,
         pose_variant=pose_variant,
+        decode_threads=decode_threads,
         progress_cb=progress_cb,
         stop_evt=stop_evt,
     )
@@ -409,6 +414,7 @@ def _warm_template_pair(
     *,
     pose_variant: str,
     parallel: ParallelFlag | None,
+    decode_threads: int | None,
     progress_cb: ProgressCb | None,
     stop_evt: Event | None,
 ) -> None:
@@ -427,6 +433,7 @@ def _warm_template_pair(
     )
     cancel = from_stopped(stop_evt.is_set) if stop_evt is not None else None
     effective_parallel: ParallelFlag = can_parallel_pose_pair() if parallel is None else parallel
+    extra = {"decode_threads": decode_threads} if decode_threads is not None else {}
     try:
         extract_pose_pair(
             paths[0],
@@ -436,6 +443,7 @@ def _warm_template_pair(
             parallel=effective_parallel,
             cancel=cancel,
             progress=progress,
+            **extra,
         )
         if cancel is not None:
             cancel.raise_if_cancelled()
@@ -458,6 +466,7 @@ def create_template_pair(
     preview: bool = False,
     overwrite: bool = True,
     parallel: ParallelFlag | None = None,
+    decode_threads: int | None = None,
     progress_cb: ProgressCb | None = None,
     stop_evt: Event | None = None,
 ) -> list[TemplateCreateResult]:
@@ -485,6 +494,7 @@ def create_template_pair(
             videos,
             pose_variant=pose_variant,
             parallel=parallel,
+            decode_threads=decode_threads,
             progress_cb=progress_cb,
             stop_evt=stop_evt,
         )
@@ -508,6 +518,7 @@ def create_template_pair(
                 pose_variant=pose_variant,
                 auto_crop=use_auto_crop,
                 validate_quality=validate_quality,
+                decode_threads=decode_threads,
                 bounds_fn=None if use_auto_crop else _bounds,
                 progress_cb=progress_cb,
                 stop_evt=stop_evt,
