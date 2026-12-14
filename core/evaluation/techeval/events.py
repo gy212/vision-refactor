@@ -54,6 +54,10 @@ def _side_arm_series(
     return ang, dx
 
 
+def _missing_end_event(arm: str, start: int) -> dict[str, Any]:
+    return {"arm": arm, "start": int(start), "end": None, "duration_sec": None, "slow": True}
+
+
 def _arm_retract_events(
     ang: np.ndarray,
     dx: np.ndarray,
@@ -66,29 +70,27 @@ def _arm_retract_events(
     retract_sec_thr: float,
     max_window_frames: int,
 ) -> list[dict[str, Any]]:
-    """一侧手臂的伸展—回收状态机：相邻 2 帧有效伸直前伸记为出拳，相邻 2 帧有效弯回记为回收；超时或到片尾未完成有效回收按慢回收记。"""
+    """一侧手臂的伸展—回收状态机：相邻 2 帧有效伸直前伸记为出拳，相邻 2 帧有效弯回记为回收；明显屈臂后重新形成独立伸展对、超时或到片尾未完成有效回收均按慢回收记。"""
     events: list[dict[str, Any]] = []
     state = "idle"
     ext_start: int | None = None
     ext_prev: int | None = None
     ret_prev: int | None = None
+    saw_bend = False
+    bend_thr = float(ext_angle_thr) - 20.0
 
     for i in range(int(ang.size)):
         if state == "extended" and ext_start is not None and (i - ext_start) > max_window_frames:
-            events.append(
-                {
-                    "arm": arm,
-                    "start": int(ext_start),
-                    "end": None,
-                    "duration_sec": None,
-                    "slow": True,
-                }
-            )
-            state = "cooldown"
+            events.append(_missing_end_event(arm, ext_start))
             ext_start = None
-            ext_prev = None
             ret_prev = None
-            continue
+            if saw_bend:
+                state = "idle"
+                saw_bend = False
+            else:
+                state = "cooldown"
+                ext_prev = None
+                continue
 
         a = float(ang[i])
         if not np.isfinite(a):
@@ -107,12 +109,13 @@ def _arm_retract_events(
                 state = "extended"
                 ext_prev = None
                 ret_prev = None
+                saw_bend = False
             continue
 
         if state == "extended":
-            ret_prev, pair_start = _advance_consecutive_pair(ret_prev, i, ret_ok)
-            if pair_start is not None and ext_start is not None:
-                end = int(pair_start)
+            ret_prev, ret_pair_start = _advance_consecutive_pair(ret_prev, i, ret_ok)
+            if ret_pair_start is not None and ext_start is not None:
+                end = int(ret_pair_start)
                 dur = float((end - ext_start) / max(1e-6, float(fps)))
                 slow = bool(dur > float(retract_sec_thr))
                 events.append(
@@ -124,19 +127,31 @@ def _arm_retract_events(
                         "slow": slow,
                     }
                 )
-                state = "cooldown"
+                state = "idle" if a < bend_thr else "cooldown"
                 ext_start = None
                 ext_prev = None
                 ret_prev = None
+                saw_bend = False
+                continue
+
+            if a < bend_thr:
+                saw_bend = True
+
+            if saw_bend:
+                ext_prev, new_ext_start = _advance_consecutive_pair(ext_prev, i, ext_ok)
+                if new_ext_start is not None and ext_start is not None:
+                    events.append(_missing_end_event(arm, ext_start))
+                    ext_start = int(new_ext_start)
+                    ext_prev = None
+                    ret_prev = None
+                    saw_bend = False
             continue
 
-        if a < float(ext_angle_thr) - 20.0:
+        if a < bend_thr:
             state = "idle"
 
     if state == "extended" and ext_start is not None:
-        events.append(
-            {"arm": arm, "start": int(ext_start), "end": None, "duration_sec": None, "slow": True}
-        )
+        events.append(_missing_end_event(arm, ext_start))
 
     return events
 
@@ -260,7 +275,7 @@ def _arm_extension_events(
                     out.append(
                         {"arm": arm, "start": int(start_i), "peak": int(peak_i), "end": int(i)}
                     )
-                state = "cooldown"
+                state = "idle" if a < float(ext_angle_thr) - 30.0 else "cooldown"
                 ext_prev = None
                 start_i = None
                 peak_i = None

@@ -500,3 +500,184 @@ def test_downstream_consumers_cog_force_wrist_and_evaluate_arrays_parity():
     assert wrist_gap.status == "无法判定"
     assert v_gap.wrist_angle.status == "无法判定"
     assert v_gap.wrist_angle.detail["events_total"] == 0
+
+
+# --------------------------------------------------------------------------- #
+# 8) 同臂连拳回收中断后独立分拳（PR #108 P1-1 回归）
+# --------------------------------------------------------------------------- #
+def _make_combo_sequence(
+    cycles: list[tuple[int, int, int]],
+    *,
+    arm: str = "L",
+    facing: float = 1.0,
+    with_legs: bool = False,
+) -> np.ndarray:
+    """按 ``(伸展帧数, 回收帧数, 屈臂护位帧数)`` 列表拼接同臂多拳序列。"""
+    parts: list[np.ndarray] = []
+    sh, el, wr = _arm_indices(arm)
+    sh_x = 0.42 if facing > 0 else 0.58
+    for ext_len, ret_len, guard_len in cycles:
+        total = ext_len + ret_len + guard_len
+        c = _make_cycle(
+            arm=arm,
+            ext_frames=ext_len,
+            total_frames=total,
+            facing=facing,
+            with_legs=with_legs,
+        )
+        # 屈臂护位：腕在肘下方，肘角 90°（< ext_angle_thr - 20 且 > retract_angle_thr）。
+        c[ext_len + ret_len :, wr, :2] = (sh_x + 0.13 * facing, 0.43)
+        parts.append(c)
+    return np.concatenate(parts, axis=0)
+
+
+def test_interrupted_retract_does_not_steal_next_punch_end_across_consumers():
+    """同臂四快拳只遮首拳第 5 帧：首拳留缺失终点，第二拳独立保留 15→19，四下游全可见。"""
+    seq = _make_combo_sequence([(4, 3, 8)] * 4, arm="L", with_legs=True)
+    seq[5, L_ELBOW, 3] = 0.0
+
+    r = eval_retract_speed_side(seq, fps=FPS)
+    v = evaluate_arrays(
+        seq,
+        np.zeros(len(seq), dtype=np.float32),
+        {"fps": FPS},
+        pose_variant="heavy",
+        stance="left",
+        view_hint="side",
+        keep_detail=True,
+    )
+    events = r.detail["events"]
+    _assert_retract_event_invariants(events, seq)
+
+    assert r.status == "合格"
+    assert v.retract_speed.status == "合格"
+    assert [(e["start"], e["end"], e["slow"]) for e in events] == [
+        (0, None, True),
+        (15, 19, False),
+        (30, 34, False),
+        (45, 49, False),
+    ]
+    assert events[1]["duration_sec"] == pytest.approx(4 / FPS, abs=1e-6)
+
+    # 重心、发力顺序与腕角均独立定位全部 4 拳（包含第二拳起点 15）。
+    cog_res, _ = eval_cog_side_prefer_punch_windows(seq, fps=FPS, use_com=True)
+    assert cog_res.detail["eval_scope"] == "punch_windows"
+    assert cog_res.detail["punch_events"] == 4
+    assert v.cog_side.detail["punch_events"] == 4
+
+    force_events = v.force_sequence.detail["events"]
+    assert v.force_sequence.detail["events_total"] == 4
+    assert [e["t_punch"] for e in force_events] == [0, 15, 30, 45]
+
+    ext_events = detect_extension_events(seq, fps=FPS)
+    assert [e["start"] for e in ext_events] == [0, 15, 30, 45]
+    assert v.wrist_angle.detail["events_total"] == 4
+
+
+def test_five_punch_three_fast_two_slow_not_merged_into_false_fail():
+    """三快两慢五拳首拳第 5 帧被遮时维持 3/5 慢（合格），不得错合并成 3/4 慢判不合格。"""
+    seq = _make_combo_sequence([(4, 3, 8), (4, 3, 8), (4, 3, 8), (8, 3, 8), (8, 3, 8)], arm="L")
+    seq[5, L_ELBOW, 3] = 0.0
+
+    r = eval_retract_speed_side(seq, fps=FPS)
+    events = r.detail["events"]
+    _assert_retract_event_invariants(events, seq)
+
+    assert r.status == "合格"
+    assert r.detail["total_punches"] == 5
+    assert r.detail["slow_punches"] == 3
+    assert [(e["start"], e["end"], e["slow"]) for e in events] == [
+        (0, None, True),
+        (15, 19, False),
+        (30, 34, False),
+        (45, 53, True),
+        (64, 72, True),
+    ]
+
+
+@pytest.mark.parametrize("arm", ["L", "R"])
+@pytest.mark.parametrize("fps", [25.0, 30.0])
+def test_interrupted_retract_both_arms_fps_and_single_edge_frame_controls(arm, fps):
+    """左右臂在 25/30 fps 下遮第 5 帧不串拳，仅遮第 4 或第 6 帧仍正常分拳并记录有效终点。"""
+    elbow = L_ELBOW if arm == "L" else R_ELBOW
+    base = _make_combo_sequence([(4, 3, 8)] * 4, arm=arm)
+
+    # 遮第 5 帧：第 4、6 帧孤立，首拳缺失终点，第二拳仍为 15→19。
+    s5 = base.copy()
+    s5[5, elbow, 3] = 0.0
+    r5 = eval_retract_speed_side(s5, fps=fps)
+    _assert_retract_event_invariants(r5.detail["events"], s5, fps=fps)
+    assert r5.status == "合格"
+    assert [(e["arm"], e["start"], e["end"], e["slow"]) for e in r5.detail["events"]] == [
+        (arm, 0, None, True),
+        (arm, 15, 19, False),
+        (arm, 30, 34, False),
+        (arm, 45, 49, False),
+    ]
+
+    # 仅遮第 4 帧：第 5、6 帧构成有效回收对 → 首拳 0→5，第二拳 15→19。
+    s4 = base.copy()
+    s4[4, elbow, 3] = 0.0
+    r4 = eval_retract_speed_side(s4, fps=fps)
+    _assert_retract_event_invariants(r4.detail["events"], s4, fps=fps)
+    assert r4.status == "合格"
+    assert [(e["start"], e["end"], e["slow"]) for e in r4.detail["events"]] == [
+        (0, 5, False),
+        (15, 19, False),
+        (30, 34, False),
+        (45, 49, False),
+    ]
+
+    # 仅遮第 6 帧：第 4、5 帧构成有效回收对 → 首拳 0→4，第二拳 15→19。
+    s6 = base.copy()
+    s6[6, elbow, 3] = 0.0
+    r6 = eval_retract_speed_side(s6, fps=fps)
+    _assert_retract_event_invariants(r6.detail["events"], s6, fps=fps)
+    assert r6.status == "合格"
+    assert [(e["start"], e["end"], e["slow"]) for e in r6.detail["events"]] == [
+        (0, 4, False),
+        (15, 19, False),
+        (30, 34, False),
+        (45, 49, False),
+    ]
+
+
+def test_continuous_extension_with_gap_or_mild_jitter_never_double_counts():
+    """持续伸展期间偶发缺帧或未低于伸展滞回阈值（>=140°）的抖动不得重复计拳。"""
+    # 持续伸展 0–12 帧，仅遮挡第 5–6 帧肘点（期间未屈臂）→ 仅记 1 拳 0→13。
+    with_gap = _make_cycle(ext_frames=13, total_frames=20)
+    with_gap[5:7, L_ELBOW, 3] = 0.0
+    r_gap = eval_retract_speed_side(with_gap, fps=FPS, min_punches=1)
+    _assert_retract_event_invariants(r_gap.detail["events"], with_gap)
+    assert [(e["start"], e["end"], e["slow"]) for e in r_gap.detail["events"]] == [(0, 13, True)]
+
+    # 持续伸展 0–12 帧，第 5–6 帧轻微弯至约 150°（<160° 但 >=140°）再回到 180° → 仍仅记 1 拳 0→13。
+    with_jitter = _make_cycle(ext_frames=13, total_frames=20)
+    with_jitter[5:7, L_WRIST, :2] = (0.67, 0.37)  # 肘角约 150° >= 140°
+    r_jit = eval_retract_speed_side(with_jitter, fps=FPS, min_punches=1)
+    _assert_retract_event_invariants(r_jit.detail["events"], with_jitter)
+    assert [(e["start"], e["end"], e["slow"]) for e in r_jit.detail["events"]] == [(0, 13, True)]
+
+
+def test_reextension_across_timeout_boundary_and_post_retract_gap_keep_second_punch():
+    """屈臂后跨 max_window_frames 边界再伸展，及首拳回收后全程遮挡至第二拳，均不吞掉第二拳。"""
+    # 场景 A：首拳 0..3 伸展，4 回收，5 遮挡，6..29 屈臂护位，30..33 第二拳伸展（恰好跨 30 帧超时线）。
+    boundary = _make_combo_sequence([(4, 3, 23), (4, 3, 8)], arm="L")
+    boundary[5, L_ELBOW, 3] = 0.0
+    r_b = eval_retract_speed_side(boundary, fps=FPS, min_punches=2)
+    _assert_retract_event_invariants(r_b.detail["events"], boundary)
+    assert [(e["start"], e["end"], e["slow"]) for e in r_b.detail["events"]] == [
+        (0, None, True),
+        (30, 34, False),
+    ]
+
+    # 场景 B：首拳 0..3 伸展、4..5 正常回收，随后 6..14 全部遮挡，15..18 立即第二拳 → 回收与伸展事件均不吞第二拳。
+    post_gap = _make_combo_sequence([(4, 3, 8), (4, 3, 8)], arm="L")
+    post_gap[6:15, L_ELBOW, 3] = 0.0
+    r_p = eval_retract_speed_side(post_gap, fps=FPS, min_punches=2)
+    _assert_retract_event_invariants(r_p.detail["events"], post_gap)
+    assert [(e["start"], e["end"], e["slow"]) for e in r_p.detail["events"]] == [
+        (0, 4, False),
+        (15, 19, False),
+    ]
+    assert [e["start"] for e in detect_extension_events(post_gap, fps=FPS)] == [0, 15]
