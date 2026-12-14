@@ -4,7 +4,6 @@
 
 from __future__ import annotations
 
-import os
 import threading
 import time
 from pathlib import Path
@@ -42,7 +41,7 @@ ENGINE = skeleton_engine("lite", False)
 
 def _fix_abundant_resources(monkeypatch: pytest.MonkeyPatch) -> None:
     """并发测试固定充足 CPU/内存，避免受宿主机瞬时负载或 CI 容器配额影响。"""
-    monkeypatch.setattr(os, "cpu_count", lambda: 8)
+    monkeypatch.setattr(pair_extract, "process_available_cpus", lambda: 8)
     monkeypatch.setattr(pair_extract, "available_memory_gb", lambda: 8.0)
 
 
@@ -153,7 +152,7 @@ def test_low_resource_falls_back_to_sequential_render(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, cpus: int, mem_gb: float
 ) -> None:
     """CPU 不足或可用物理内存低于阈值时自动回退顺序执行，不并行拉起双引擎。"""
-    monkeypatch.setattr(os, "cpu_count", lambda: cpus)
+    monkeypatch.setattr(pair_extract, "process_available_cpus", lambda: cpus)
     monkeypatch.setattr(pair_extract, "available_memory_gb", lambda: mem_gb)
     ctx = _dual_ctx(tmp_path)
     caller_ident = threading.get_ident()

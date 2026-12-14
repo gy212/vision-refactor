@@ -6,7 +6,6 @@ from __future__ import annotations
 
 import hashlib
 import json
-import os
 import subprocess
 import threading
 import time
@@ -45,7 +44,7 @@ ENGINE = skeleton_engine("lite", False)
 
 
 def _fix_abundant_resources(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(os, "cpu_count", lambda: 8)
+    monkeypatch.setattr(pair_extract, "process_available_cpus", lambda: 8)
     monkeypatch.setattr(pair_extract, "available_memory_gb", lambda: 8.0)
 
 
@@ -379,6 +378,23 @@ def _h264_video_signature(path: Path) -> tuple[int, int, int, float, str, str]:
     return count, width, height, fps, hasher.hexdigest(), stream_sha
 
 
+def _assert_video_signatures_match(
+    actual: tuple[int, int, int, float, str, str],
+    expected: tuple[int, int, int, float, str, str],
+    *,
+    fps_tol: float = 0.0,
+) -> None:
+    """校验两份 H.264 成片签名一致：帧数/分辨率/全部解码 BGR 帧/裸 H.264 码流严格相等，帧率支持指定容差。"""
+    assert (actual[0], actual[1], actual[2], actual[4], actual[5]) == (
+        expected[0],
+        expected[1],
+        expected[2],
+        expected[4],
+        expected[5],
+    )
+    assert abs(actual[3] - expected[3]) <= fps_tol
+
+
 def _remux_with_creation_time(src: Path, dst: Path, creation_time: str) -> None:
     subprocess.run(
         [
@@ -478,7 +494,7 @@ def test_real_8frame_dual_pipeline_fsync_cancel_keeps_raw_and_normal_matches_h26
     for idx, (mode, cpus) in enumerate((("parallel", 8), ("sequential", 1))):
         if idx > 0:
             time.sleep(1.1)  # 刻意跨秒触发容器 mvhd/tkhd/mdhd 时间差异
-        monkeypatch.setattr(os, "cpu_count", lambda c=cpus: c)
+        monkeypatch.setattr(pair_extract, "process_available_cpus", lambda c=cpus: c)
         seg_ok = _write_test_recording_pair(tmp_path / f"ok_{mode}", "20261214_100000_000002", 8)
         plan_ok = build_segment_plan(seg_ok, PlanSettings(record_skeleton=True, auto_compare=False))
         ok_updates: list[SegmentUpdate] = []
@@ -516,15 +532,17 @@ def test_real_8frame_dual_pipeline_fsync_cancel_keeps_raw_and_normal_matches_h26
     assert hashlib.sha256(remux_a.read_bytes()).hexdigest() != (
         hashlib.sha256(remux_b.read_bytes()).hexdigest()
     )
-    assert _h264_video_signature(remux_a) == _h264_video_signature(remux_b)
-    assert _h264_video_signature(remux_a) == outputs["parallel"]["front"]
+    remux_a_sig = _h264_video_signature(remux_a)
+    remux_b_sig = _h264_video_signature(remux_b)
+    _assert_video_signatures_match(remux_a_sig, remux_b_sig, fps_tol=0.1)
+    _assert_video_signatures_match(remux_a_sig, outputs["parallel"]["front"], fps_tol=0.1)
 
     monkeypatch.setattr(
         annotate_mod,
         "create_engine",
         lambda _spec: _DeterministicMarkerEngine(color=(240, 20, 20)),
     )
-    monkeypatch.setattr(os, "cpu_count", lambda: 8)
+    monkeypatch.setattr(pair_extract, "process_available_cpus", lambda: 8)
     seg_alt = _write_test_recording_pair(tmp_path / "ok_alt", "20261214_100000_000003", 8)
     plan_alt = build_segment_plan(seg_alt, PlanSettings(record_skeleton=True, auto_compare=False))
     pool_alt = SegmentFinalizer()
@@ -534,6 +552,26 @@ def test_real_8frame_dual_pipeline_fsync_cancel_keeps_raw_and_normal_matches_h26
         pool_alt.close(5.0)
     assert seg_alt.directory is not None
     alt_sig = _h264_video_signature(seg_alt.directory / "front.mp4")
-    assert alt_sig[:4] == outputs["parallel"]["front"][:4]
-    assert alt_sig[4] != outputs["parallel"]["front"][4]
-    assert alt_sig[5] != outputs["parallel"]["front"][5]
+    front_sig = outputs["parallel"]["front"]
+    assert alt_sig[:4] == front_sig[:4]
+    assert alt_sig[4] != front_sig[4]
+    assert alt_sig[5] != front_sig[5]
+    with pytest.raises(AssertionError):
+        _assert_video_signatures_match(alt_sig, front_sig, fps_tol=0.1)
+
+    # 4. 容差边界自检：Windows 典型 30.000 vs 30.004 重封装平均帧率漂移仅在容差内放行，其余字段或超限必拒
+    drifted = (*front_sig[:3], round(front_sig[3] + 0.004, 3), front_sig[4], front_sig[5])
+    _assert_video_signatures_match(drifted, front_sig, fps_tol=0.1)
+    with pytest.raises(AssertionError):
+        _assert_video_signatures_match(drifted, front_sig, fps_tol=0.0)
+    for bad in (
+        (front_sig[0] - 1, *front_sig[1:]),
+        (front_sig[0], front_sig[1] + 16, *front_sig[2:]),
+        (*front_sig[:2], front_sig[2] - 16, *front_sig[3:]),
+        (*front_sig[:3], round(front_sig[3] - 0.2, 3), front_sig[4], front_sig[5]),
+        (*front_sig[:3], float("nan"), front_sig[4], front_sig[5]),
+        (*front_sig[:4], "0" * 64, front_sig[5]),
+        (*front_sig[:5], "0" * 64),
+    ):
+        with pytest.raises(AssertionError):
+            _assert_video_signatures_match(bad, front_sig, fps_tol=0.1)
