@@ -5,8 +5,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Iterable, Mapping
 from copy import deepcopy
-from dataclasses import dataclass, replace
-import inspect
+from dataclasses import replace
 from pathlib import Path
 from threading import Event
 from typing import Any
@@ -16,62 +15,23 @@ import numpy as np
 from core.evaluation.action_catalog import ACTIONS
 from core.evaluation.rule_checks import judge_views
 from core.evaluation.rules.sanda_v5 import DEFAULT_STANCE, FeedbackConfig
-from core.evaluation.scoring.exam_config import ExamScoringConfig
+from core.evaluation.scoring.exam_alignment_meta import rep_windows_for_clock
+from core.evaluation.scoring.exam_clock import match_is_available, resolve_view_clock, valid_fps
+from core.evaluation.scoring.exam_config import (
+    ExamPoolResult as ExamPoolResult,
+    ExamScoringConfig,
+    call_compare as call_compare,
+    per_rep_actions as per_rep_actions,
+    rep_windows as rep_windows,
+)
 from core.evaluation.scoring.exam_deductions import fuse_exam_view_checks
+from core.evaluation.scoring.exam_pool_alignment import check_unaligned_pair
 from core.evaluation.step_reps import EXPECTED_REPETITIONS
 from core.foundation.jsonable import to_jsonable
 
 POSE_VARIANT = "heavy"  # 黑盒检测统一走精度最高的 heavy + pose33_v3 链路
 RULE_MARGIN_SECONDS = 1.0  # 相位检测前后各放宽 1 秒看完整实战式
 REP_MARGIN_SECONDS = 0.5  # 逐次 DTW 前后各放宽 0.5 秒
-
-
-@dataclass(frozen=True)
-class ExamPoolResult:
-    """考试池与规则扣分/融合结果；保持既有兼容字段并携带结构化 ``exam_scoring``。"""
-
-    front_score: float | None
-    side_score: float | None
-    combined_score: float | None
-    combined_percent: int | None
-    front_matches: tuple = ()
-    side_matches: tuple = ()
-    front_segment: tuple[int, int] | None = None
-    side_segment: tuple[int, int] | None = None
-    action_scores: tuple[dict, ...] = ()
-    rule_checks: tuple[dict, ...] = ()
-    rule_error: str = ""
-    exam_scoring: dict[str, Any] | None = None
-
-
-def rep_windows(reps: list[tuple[float, float]], fps: float) -> list[tuple[int, int]]:
-    """各次时间 → 帧范围：前后最多放宽 0.5 s，在相邻两次之间的中点截断，避免重复匹配同一次动作。"""
-    windows = [
-        (
-            max(0, int(round((start - REP_MARGIN_SECONDS) * fps))),
-            int(round((end + REP_MARGIN_SECONDS) * fps)),
-        )
-        for start, end in reps
-    ]
-    for i in range(1, len(windows)):
-        boundary = int(round((reps[i - 1][1] + reps[i][0]) * fps / 2))
-        prev_start, prev_end = windows[i - 1]
-        start, end = windows[i]
-        windows[i - 1] = (prev_start, min(prev_end, boundary - 1))
-        windows[i] = (max(start, boundary), end)
-    return windows
-
-
-def _is_match_available(res: Any) -> bool:
-    return bool(getattr(res, "available", True)) and getattr(res, "score", None) is not None
-
-
-def _detail_has_score(detail: Mapping[str, Any] | None) -> bool:
-    return (
-        detail is not None
-        and bool(detail.get("available", True))
-        and detail.get("score") is not None
-    )
 
 
 def _build_detail(
@@ -85,6 +45,7 @@ def _build_detail(
     action: str | None = None,
     reason: str = "",
     repetitions: list[dict[str, Any]] | None = None,
+    fps: Any = None,
 ) -> dict[str, Any]:
     detail: dict[str, Any] = {
         "name": name,
@@ -103,11 +64,14 @@ def _build_detail(
         detail["repetitions"] = repetitions
     if action is not None:
         detail["action"] = action
+    fps_val = valid_fps(fps)
+    if fps_val is not None:
+        detail["fps"] = fps_val
     return detail
 
 
 def _rep_entry(res: Any) -> dict[str, Any]:
-    ok = _is_match_available(res)
+    ok = match_is_available(res)
     item: dict[str, Any] = {
         "start": int(res.start_frame),
         "end": int(res.end_frame),
@@ -120,8 +84,9 @@ def _rep_entry(res: Any) -> dict[str, Any]:
 
 def stepwise_detail(name: str, view: str, per_rep: list, *, action: str | None = None) -> dict:
     """一个逐次模板的逐次匹配 → 动作明细：仅对有效观测次取均值，全次不可用时标记不可用。"""
-    valid_reps = [r for r in per_rep if _is_match_available(r)]
+    valid_reps = [r for r in per_rep if match_is_available(r)]
     reps_payload = [_rep_entry(r) for r in per_rep]
+    rep_fps = getattr(per_rep[0], "fps", None) if per_rep else None
     if not valid_reps:
         reason = next(
             (
@@ -141,6 +106,7 @@ def stepwise_detail(name: str, view: str, per_rep: list, *, action: str | None =
             action=action,
             reason=reason,
             repetitions=reps_payload,
+            fps=rep_fps,
         )
 
     score = float(np.mean([float(r.score) for r in valid_reps]))
@@ -153,6 +119,7 @@ def stepwise_detail(name: str, view: str, per_rep: list, *, action: str | None =
         available=True,
         action=action,
         repetitions=reps_payload,
+        fps=rep_fps,
     )
     if len(valid_reps) < len(per_rep):
         detail["repetition_note"] = (
@@ -167,13 +134,22 @@ def stepwise_detail(name: str, view: str, per_rep: list, *, action: str | None =
 
 def plain_detail(name: str, view: str, res, *, action: str | None = None) -> dict:
     """单次匹配结果 → 动作明细字典（有效覆盖不足时显式标记不可用，不给伪分数）。"""
-    if not _is_match_available(res):
+    res_fps = getattr(res, "fps", None)
+    if not match_is_available(res):
         reason = (
             str(getattr(res, "unavailable_reason", "") or "").strip()
             or "有效姿态覆盖不足，无法计算模板相似度"
         )
         return _build_detail(
-            name, view, score=None, start=0, end=0, available=False, action=action, reason=reason
+            name,
+            view,
+            score=None,
+            start=0,
+            end=0,
+            available=False,
+            action=action,
+            reason=reason,
+            fps=res_fps,
         )
     return _build_detail(
         name,
@@ -183,6 +159,7 @@ def plain_detail(name: str, view: str, res, *, action: str | None = None) -> dic
         end=res.end_frame,
         available=True,
         action=action,
+        fps=res_fps,
     )
 
 
@@ -239,60 +216,6 @@ def rule_reports(
     return pack_rule_reports(front_targets + side_targets, judged, stance)
 
 
-def _accepts_kwarg(fn: Callable[..., Any], kwarg: str) -> bool:
-    try:
-        sig = inspect.signature(fn)
-    except (TypeError, ValueError):
-        return False
-    return any(
-        p.kind == inspect.Parameter.VAR_KEYWORD or p.name == kwarg for p in sig.parameters.values()
-    )
-
-
-def call_compare(
-    fn: Callable[..., Any],
-    *args: Any,
-    target_stance: str | None = None,
-    view: str | None = None,
-    builtin_fns: tuple[Callable[..., Any], ...] = (),
-    **kwargs: Any,
-) -> Any:
-    """仅当 ``target_stance`` 非空（考试 v2 路径）时透传 ``target_stance`` 与 ``view``。"""
-    if target_stance is not None:
-        if fn in builtin_fns or _accepts_kwarg(fn, "target_stance"):
-            kwargs["target_stance"] = target_stance
-        if view is not None and (fn in builtin_fns or _accepts_kwarg(fn, "view")):
-            kwargs["view"] = view
-    return fn(*args, **kwargs)
-
-
-def build_pool_details(
-    names: list[str],
-    catalog_actions: list[str | None],
-    view: str,
-    stepped: dict[int, list],
-    results: dict[int, Any],
-    timed: set[int],
-    compare_windows: Any,
-) -> list[dict]:
-    """合并逐次与整段模板比对明细，并补齐未切出次数时的提示。"""
-    details: list[dict] = []
-    for i, name in enumerate(names):
-        act = catalog_actions[i]
-        if i in stepped:
-            details.append(stepwise_detail(name, view, stepped[i], action=act))
-            continue
-        detail = plain_detail(name, view, results[i], action=act)
-        if i in timed:
-            detail["repetition_note"] = (
-                "未接入逐次比对，按整段匹配一次"
-                if compare_windows is None
-                else "未切出动作次数，按整段匹配一次"
-            )
-        details.append(detail)
-    return details
-
-
 def stepwise_pool_matches(
     templates: list[Path],
     video: Path,
@@ -323,13 +246,19 @@ def stepwise_pool_matches(
     if stop_evt.is_set():
         raise InterruptedError("后台比对已取消")
     fps = float(series.meta.get("fps") or 30.0)
+    view_clock = resolve_view_clock(series, video, fallback_fps=fps)
     stepped: dict[int, list] = {}
     for indices, act_reps in grouped.values():
+        wins = rep_windows_for_clock(act_reps, view_clock, margin_s=REP_MARGIN_SECONDS)
+        if wins is None:
+            wins = rep_windows(act_reps, fps, margin_s=REP_MARGIN_SECONDS)
+        if not wins:
+            continue
         per_template = call_compare(
             compare_windows,
             [templates[i] for i in indices],
             video,
-            rep_windows(act_reps, fps),
+            wins,
             target_stance=target_stance,
             view=view,
             builtin_fns=builtin_fns,
@@ -341,6 +270,33 @@ def stepwise_pool_matches(
             if per_rep:
                 stepped[indices[j]] = per_rep
     return series, stepped
+
+
+def build_pool_details(
+    names: list[str],
+    catalog_actions: list[str | None],
+    view: str,
+    stepped: dict[int, list],
+    results: dict[int, Any],
+    timed: set[int],
+    compare_windows: Any,
+) -> list[dict]:
+    """合并逐次与整段模板比对明细，并补齐未切出次数时的提示。"""
+    details: list[dict] = []
+    for i, name in enumerate(names):
+        act = catalog_actions[i]
+        if i in stepped:
+            details.append(stepwise_detail(name, view, stepped[i], action=act))
+            continue
+        detail = plain_detail(name, view, results[i], action=act)
+        if i in timed:
+            detail["repetition_note"] = (
+                "未接入逐次比对，按整段匹配一次"
+                if compare_windows is None
+                else "未切出动作次数，按整段匹配一次"
+            )
+        details.append(detail)
+    return details
 
 
 def project_partner_detail(
@@ -397,15 +353,53 @@ def _view_unavail_reason(detail: Mapping[str, Any]) -> str:
     return str(detail.get("unavailable_reason") or "有效姿态覆盖不足")
 
 
-def _combine_view_similarity(
-    f_detail: Mapping[str, Any] | None,
-    s_detail: Mapping[str, Any] | None,
-) -> tuple[float | None, bool, str, str]:
-    """合并正/侧视角模板相似度：单侧不可用时用有效侧并附注，双侧不可用时显式标注。"""
-    f_ok, s_ok = _detail_has_score(f_detail), _detail_has_score(s_detail)
+def _resolve_action_similarity(
+    action: str,
+    f_detail: dict | None,
+    s_detail: dict | None,
+    front_raw: Any,
+    side_raw: Any,
+) -> tuple[float | None, dict[str, Any] | None, str, bool, str, str]:
+    """融合同次对齐与单/双侧有效覆盖约束，返回 ``(score, align, align_note, unavail, reason, sim_note)``。"""
+    f_ok, s_ok = match_is_available(f_detail), match_is_available(s_detail)
+    raw_align = (f_detail or {}).get("dual_alignment") or (s_detail or {}).get("dual_alignment")
+    align_note = str(
+        (f_detail or {}).get("alignment_note") or (s_detail or {}).get("alignment_note") or ""
+    )
+    if isinstance(raw_align, Mapping) and raw_align.get("same_instance") is False:
+        reason = align_note or "双摄无法对齐至同一次动作，无法计算模板相似度"
+        return None, deepcopy(dict(raw_align)), align_note, True, reason, ""
     if f_ok and s_ok:
         assert f_detail is not None and s_detail is not None
-        return 0.5 * (float(f_detail["score"]) + float(s_detail["score"])), False, "", ""
+        if not isinstance(raw_align, Mapping):
+            checked = check_unaligned_pair(f_detail, s_detail, front_raw, side_raw, action=action)
+            if checked is None:
+                return (
+                    0.5 * (float(f_detail["score"]) + float(s_detail["score"])),
+                    None,
+                    "",
+                    False,
+                    "",
+                    "",
+                )
+            raw_align, align_note = checked.metadata, checked.conflict_reason
+        align_copy = deepcopy(dict(raw_align))
+        if raw_align.get("same_instance") is False:
+            return (
+                None,
+                align_copy,
+                align_note,
+                True,
+                align_note or "双摄无法对齐至同一次动作，无法计算模板相似度",
+                "",
+            )
+        paired_raw = raw_align.get("paired_dual_score")
+        dual_val = (
+            float(paired_raw)
+            if paired_raw is not None
+            else 0.5 * (float(f_detail["score"]) + float(s_detail["score"]))
+        )
+        return dual_val, align_copy, align_note, False, "", ""
     for ok, own, other, own_lbl, other_lbl in (
         (f_ok, f_detail, s_detail, "正面", "侧面"),
         (s_ok, s_detail, f_detail, "侧面", "正面"),
@@ -416,13 +410,16 @@ def _combine_view_similarity(
                 if other is not None
                 else ""
             )
-            return float(own["score"]), False, "", note
+            align_copy = deepcopy(dict(raw_align)) if isinstance(raw_align, Mapping) else None
+            return float(own["score"]), align_copy, align_note, False, "", note
     parts = [
         f"{lbl}：{_view_unavail_reason(d)}"
         for lbl, d in (("正面", f_detail), ("侧面", s_detail))
         if d is not None
     ]
-    return (None, True, "；".join(parts), "") if parts else (None, False, "", "")
+    return (
+        (None, None, "", True, "；".join(parts), "") if parts else (None, None, "", False, "", "")
+    )
 
 
 def _build_action_entry(
@@ -430,12 +427,14 @@ def _build_action_entry(
     stance: str,
     f_detail: dict | None,
     s_detail: dict | None,
+    front_raw: Any,
+    side_raw: Any,
     fused_checks: list[dict[str, Any]],
     extra: dict[str, Any],
 ) -> dict[str, Any]:
-    f_ok, s_ok = _detail_has_score(f_detail), _detail_has_score(s_detail)
-    sim_score, sim_unavail, sim_unavail_reason, sim_note = _combine_view_similarity(
-        f_detail, s_detail
+    f_ok, s_ok = match_is_available(f_detail), match_is_available(s_detail)
+    sim_score, dual_align, align_note, sim_unavail, sim_reason, sim_note = (
+        _resolve_action_similarity(act, f_detail, s_detail, front_raw, side_raw)
     )
     entry: dict[str, Any] = {
         "action": act,
@@ -445,9 +444,13 @@ def _build_action_entry(
         "checks": fused_checks,
         **extra,
     }
+    if dual_align is not None:
+        entry["dual_alignment"] = dual_align
+    if align_note:
+        entry["alignment_note"] = align_note
     if sim_unavail:
         entry["similarity_unavailable"] = True
-        entry["similarity_unavailable_reason"] = sim_unavail_reason
+        entry["similarity_unavailable_reason"] = sim_reason
     if sim_note:
         entry["similarity_note"] = sim_note
     for key, seg_key, ok, detail in (
@@ -485,8 +488,8 @@ def evaluate_exam_actions(
     action_inputs: list[dict[str, Any]] = []
     for act in exam_config.actions:
         f_detail, s_detail = front_by_action.get(act), side_by_action.get(act)
-        f_span = f_detail if _detail_has_score(f_detail) else None
-        s_span = s_detail if _detail_has_score(s_detail) else None
+        f_span = f_detail if match_is_available(f_detail) else None
+        s_span = s_detail if match_is_available(s_detail) else None
         fused_checks: list[dict[str, Any]] = []
         extra: dict[str, Any] = {}
         if rule_cfg is not None:
@@ -533,7 +536,9 @@ def evaluate_exam_actions(
                 next(iter(judged.values()))[1]["sharedActionRecord"]
             )
         action_inputs.append(
-            _build_action_entry(act, stance, f_detail, s_detail, fused_checks, extra)
+            _build_action_entry(
+                act, stance, f_detail, s_detail, front_raw, side_raw, fused_checks, extra
+            )
         )
     return action_inputs, all_reports
 
@@ -578,6 +583,8 @@ def build_action_score_rows(
             "side_segment",
             "repetitions",
             "repetition_note",
+            "dual_alignment",
+            "alignment_note",
             "similarity_unavailable",
             "similarity_unavailable_reason",
             "similarity_note",

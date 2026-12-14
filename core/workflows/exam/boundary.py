@@ -112,18 +112,6 @@ def parse_exam_score_pair(
     return comb, pct
 
 
-def collect_similarity_warnings(
-    scoring_dict: Mapping[str, Any],
-    existing: Iterable[str] = (),
-) -> list[str]:
-    """提取并去重合并 ``exam_scoring`` 中的缺观测说明与单视角备注。"""
-    extras = (
-        str(scoring_dict.get(k) or "").strip()
-        for k in ("similarity_unavailable_reason", "similarity_note")
-    )
-    return merge_unique_warnings(existing, extras)
-
-
 def merge_unique_warnings(existing: Iterable[str], extras: Iterable[str]) -> list[str]:
     """按出现顺序去重合并非空告警文本。"""
     out = list(existing)
@@ -132,6 +120,18 @@ def merge_unique_warnings(existing: Iterable[str], extras: Iterable[str]) -> lis
         if text and text not in out:
             out.append(text)
     return out
+
+
+def collect_similarity_warnings(
+    scoring_dict: Mapping[str, Any],
+    existing: Iterable[str] = (),
+) -> list[str]:
+    """提取并去重合并 ``exam_scoring`` 中的模板不可用说明、对齐冲突与单视角备注。"""
+    extras = (
+        str(scoring_dict.get(k) or "").strip()
+        for k in ("similarity_unavailable_reason", "similarity_note", "alignment_note")
+    )
+    return merge_unique_warnings(existing, extras)
 
 
 def resolve_exam_score_pair(
@@ -171,7 +171,11 @@ def is_explicit_unavailable_exam_scoring(scoring_dict: Mapping[str, Any]) -> boo
     actions = safe_seq(scoring_dict.get("actions"))
     if not actions:
         return False
-    top_reason = str(scoring_dict.get("similarity_unavailable_reason") or "").strip()
+    top_reason = str(
+        scoring_dict.get("similarity_unavailable_reason")
+        or scoring_dict.get("alignment_note")
+        or ""
+    ).strip()
     act_reasons: list[str] = []
     for item in actions:
         if not isinstance(item, Mapping):
@@ -183,7 +187,10 @@ def is_explicit_unavailable_exam_scoring(scoring_dict: Mapping[str, Any]) -> boo
         if item.get("similarity_unavailable") is not True and item.get("available") is not False:
             return False
         r = str(
-            item.get("similarity_unavailable_reason") or item.get("unavailable_reason") or ""
+            item.get("similarity_unavailable_reason")
+            or item.get("unavailable_reason")
+            or item.get("alignment_note")
+            or ""
         ).strip()
         if r:
             act_reasons.append(r)
@@ -219,14 +226,22 @@ def is_explicit_unavailable_actions(result: Mapping[str, Any]) -> tuple[bool, li
     for item in items:
         if not isinstance(item, Mapping):
             return False, []
-        if "score" not in item or item["score"] is not None:
+        align = item.get("dual_alignment")
+        align_unres = isinstance(align, Mapping) and align.get("same_instance") is False
+        if "score" not in item or (item["score"] is not None and not align_unres):
             return False, []
-        if item.get("available") is not False and item.get("similarity_unavailable") is not True:
-            return False, []
+        explicit = (
+            item.get("available") is False
+            or item.get("similarity_unavailable") is True
+            or align_unres
+        )
         reason = str(
-            item.get("unavailable_reason") or item.get("similarity_unavailable_reason") or ""
+            item.get("unavailable_reason")
+            or item.get("similarity_unavailable_reason")
+            or (item.get("alignment_note") if align_unres else "")
+            or ""
         ).strip()
-        if not reason:
+        if not explicit or not reason:
             return False, []
         if reason not in reasons:
             reasons.append(reason)

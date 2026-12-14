@@ -28,7 +28,15 @@ from core.evaluation.view_weights import fuse_weighted_support
 from core.foundation.jsonable import to_jsonable
 from core.media.segment_layout import VIEW_LABELS
 
-_MISSING = object()
+
+def _base_fusion(method: str, weights: Mapping[str, float], cfg: FeedbackConfig) -> dict[str, Any]:
+    return {
+        "method": method,
+        "baseWeights": dict(weights),
+        "effectiveWeights": {},
+        "support": None,
+        "threshold": float(cfg.fusion_support),
+    }
 
 
 def _extract_view_checks(view_reports: Mapping[str, Any]) -> dict[str, dict[str, RuleCheck]]:
@@ -108,13 +116,7 @@ def _fuse_single_view(
     cfg: FeedbackConfig,
     measurements: Sequence[Mapping[str, Any]],
 ) -> tuple[str, str | None, str, dict[str, Any]]:
-    fusion = {
-        "method": "primary_view",
-        "baseWeights": dict(weights),
-        "effectiveWeights": {},
-        "support": None,
-        "threshold": float(cfg.fusion_support),
-    }
+    fusion = _base_fusion("primary_view", weights, cfg)
     rc = by_view.get(view, {}).get(cid)
     if view not in by_view or rc is None:
         return "unable", "phase_not_found", f"缺少{VIEW_LABELS[view]}视频，无法检查这一项", fusion
@@ -132,13 +134,7 @@ def _fuse_multi_view(
     cfg: FeedbackConfig,
     measurements: Sequence[Mapping[str, Any]],
 ) -> tuple[str, str | None, str, dict[str, Any]]:
-    fusion: dict[str, Any] = {
-        "method": "weighted_support",
-        "baseWeights": dict(weights),
-        "effectiveWeights": {},
-        "support": None,
-        "threshold": float(cfg.fusion_support),
-    }
+    fusion = _base_fusion("weighted_support", weights, cfg)
     missing_views = [v for v in required_views if v not in by_view or cid not in by_view[v]]
     if missing_views:
         labels = "、".join(VIEW_LABELS[v] for v in missing_views)
@@ -362,6 +358,22 @@ def _lookup_review(
     return existing
 
 
+_ACTION_OPT_KEYS = (
+    "timing_diagnostics",
+    "shared_action_record",
+    "front_score",
+    "side_score",
+    "front_segment",
+    "side_segment",
+    "repetitions",
+    "repetition_note",
+    "dual_alignment",
+    "alignment_note",
+    "similarity_note",
+    "rule_error",
+)
+
+
 def _resolve_action_final_score(
     action: str,
     *,
@@ -423,10 +435,6 @@ def _recalculate_action(
         review_val = _lookup_review(reviews, action, cid, chk.get("review"))
         recalc_checks.append(apply_review_override(chk, review_val))
 
-    violation_count = sum(1 for c in recalc_checks if c["effective_status"] == "violation")
-    pass_count = sum(1 for c in recalc_checks if c["effective_status"] == "pass")
-    unable_count = sum(1 for c in recalc_checks if c["effective_status"] == "unable")
-    needs_review_count = sum(1 for c in recalc_checks if c["needs_review"])
     deduction_total = float(sum(float(c["applied_deduction"]) for c in recalc_checks))
 
     rule_score: float | None = (
@@ -434,7 +442,11 @@ def _recalculate_action(
         if (recalc_checks or scoring_mode != "template_only")
         else None
     )
-    sim_unavailable = act_res.get("similarity_unavailable") is True
+    raw_align = act_res.get("dual_alignment")
+    align_unresolved = isinstance(raw_align, Mapping) and raw_align.get("same_instance") is False
+    sim_unavailable = (act_res.get("similarity_unavailable") is True) or (
+        sim_score is None and align_unresolved
+    )
     final_score = _resolve_action_final_score(
         action,
         scoring_mode=scoring_mode,
@@ -452,31 +464,23 @@ def _recalculate_action(
         "rule_score": rule_score,
         "final_score": final_score,
         "total_deduction_points": deduction_total,
-        "violation_count": violation_count,
-        "pass_count": pass_count,
-        "unable_count": unable_count,
-        "needs_review_count": needs_review_count,
+        "violation_count": sum(1 for c in recalc_checks if c["effective_status"] == "violation"),
+        "pass_count": sum(1 for c in recalc_checks if c["effective_status"] == "pass"),
+        "unable_count": sum(1 for c in recalc_checks if c["effective_status"] == "unable"),
+        "needs_review_count": sum(1 for c in recalc_checks if c["needs_review"]),
         "checks": recalc_checks,
     }
     if sim_unavailable and sim_score is None:
         out["similarity_unavailable"] = True
-        out["similarity_unavailable_reason"] = (
-            str(act_res.get("similarity_unavailable_reason") or "").strip()
-            or "有效姿态覆盖不足，无法计算模板相似度"
+        out["similarity_unavailable_reason"] = str(
+            act_res.get("similarity_unavailable_reason") or act_res.get("alignment_note") or ""
+        ).strip() or (
+            "双摄无法对齐至同一次动作，无法计算模板相似度"
+            if align_unresolved
+            else "有效姿态覆盖不足，无法计算模板相似度"
         )
         out["template_needs_review"] = True
-    for opt_key in (
-        "timing_diagnostics",
-        "shared_action_record",
-        "front_score",
-        "side_score",
-        "front_segment",
-        "side_segment",
-        "repetitions",
-        "repetition_note",
-        "similarity_note",
-        "rule_error",
-    ):
+    for opt_key in _ACTION_OPT_KEYS:
         if opt_key in act_res:
             out[opt_key] = deepcopy(act_res[opt_key])
     return out
@@ -503,13 +507,6 @@ def summarize_exam_action_scores(actions: Sequence[Mapping[str, Any]]) -> dict[s
     ]
     rule_vals = [float(a["rule_score"]) for a in action_list if a.get("rule_score") is not None]
     sim_unavail_actions = [a for a in action_list if a.get("similarity_unavailable") is True]
-    sim_notes = list(
-        dict.fromkeys(
-            str(a.get("similarity_note") or "").strip()
-            for a in action_list
-            if str(a.get("similarity_note") or "").strip()
-        )
-    )
     out: dict[str, Any] = {
         "similarity_score": float(sum(sim_vals) / len(sim_vals)) if sim_vals else None,
         "rule_score": float(sum(rule_vals) / len(rule_vals)) if rule_vals else None,
@@ -537,11 +534,17 @@ def summarize_exam_action_scores(actions: Sequence[Mapping[str, Any]]) -> dict[s
             entry = f"{lbl}：{reason}" if (multi and lbl) else reason
             if entry not in reasons:
                 reasons.append(entry)
-        out["similarity_unavailable"] = True
-        out["similarity_unavailable_reason"] = "；".join(reasons)
-        out["template_needs_review"] = True
-    if sim_notes:
-        out["similarity_note"] = "；".join(sim_notes)
+        out.update(
+            similarity_unavailable=True,
+            similarity_unavailable_reason="；".join(reasons),
+            template_needs_review=True,
+        )
+    for note_key in ("similarity_note", "alignment_note"):
+        joined = "；".join(
+            dict.fromkeys(v for a in action_list if (v := str(a.get(note_key) or "").strip()))
+        )
+        if joined:
+            out[note_key] = joined
     return out
 
 

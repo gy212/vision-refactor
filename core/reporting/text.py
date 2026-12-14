@@ -273,7 +273,7 @@ def _fmt_opt_score(score: float | None, *, fallback: str) -> str:
 
 
 def _append_exam_action_lines(lines: list[str], index: int, sec: ActionReportSection) -> None:
-    sim_fallback = "不可用（有效姿态不足）" if sec.similarity_unavailable else "免模板"
+    sim_fallback = "不可用（无法判定）" if sec.similarity_unavailable else "免模板"
     sim_str = _fmt_opt_score(sec.similarity_percent, fallback=sim_fallback)
     rule_str = _fmt_opt_score(sec.rule_percent, fallback="—")
     final_str = _fmt_opt_score(sec.final_percent, fallback="暂无法评定")
@@ -373,9 +373,7 @@ def _format_exam_model_text(model: NormalizedReportModel) -> str:
     _append_custom_threshold_lines(lines, h.custom_threshold_note, h.custom_threshold_items)
     summary = model.exam_score_summary
     if summary is not None:
-        sim_fallback = (
-            "不可用（有效姿态不足）" if summary.similarity_unavailable else "免模板（不计）"
-        )
+        sim_fallback = "不可用（无法判定）" if summary.similarity_unavailable else "免模板（不计）"
         sim_str = _fmt_opt_score(summary.similarity_percent, fallback=sim_fallback)
         rule_str = _fmt_opt_score(summary.rule_percent, fallback="—")
         combined_str = (

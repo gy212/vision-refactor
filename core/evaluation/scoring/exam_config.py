@@ -5,13 +5,14 @@ from __future__ import annotations
 
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import asdict, dataclass, field, replace
+import inspect
 import math
 from pathlib import Path
 from typing import Any, Literal
 
 import numpy as np
 
-from core.evaluation.action_catalog import ACTIONS, STANCES
+from core.evaluation.action_catalog import ACTIONS, STANCES, action_definition
 from core.evaluation.rule_checks import ACTION_BY_NAME
 from core.evaluation.rules.sanda_v5 import (
     FeedbackConfig,
@@ -484,3 +485,76 @@ def normalized_exam_weights(
     if total <= 0.0:
         raise ValueError("hybrid 模式下 similarity_weight 与 rule_weight 不能同时为 0")
     return sim_w / total, rul_w / total
+
+
+def per_rep_actions(actions: Sequence[str | None]) -> list[str]:
+    """筛选并保序去重属于 ``per_repetition`` 逐次评分策略的动作列表。"""
+    return list(
+        dict.fromkeys(
+            act
+            for act in actions
+            if act is not None and action_definition(act).scoring == "per_repetition"
+        )
+    )
+
+
+def rep_windows(
+    reps: list[tuple[float, float]], fps: float, *, margin_s: float = 0.5
+) -> list[tuple[int, int]]:
+    """各次时间 → 帧范围：前后最多放宽 ``margin_s``，在相邻两次之间的中点截断，避免重复匹配同一次动作。"""
+    windows = [
+        (max(0, int(round((start - margin_s) * fps))), int(round((end + margin_s) * fps)))
+        for start, end in reps
+    ]
+    for i in range(1, len(windows)):
+        boundary = int(round((reps[i - 1][1] + reps[i][0]) * fps / 2))
+        prev_start, prev_end = windows[i - 1]
+        start, end = windows[i]
+        windows[i - 1] = (prev_start, min(prev_end, boundary - 1))
+        windows[i] = (max(start, boundary), end)
+    return windows
+
+
+@dataclass(frozen=True)
+class ExamPoolResult:
+    """考试池与规则扣分/融合结果；保持既有兼容字段并携带结构化 ``exam_scoring``。"""
+
+    front_score: float | None
+    side_score: float | None
+    combined_score: float | None
+    combined_percent: int | None
+    front_matches: tuple = ()
+    side_matches: tuple = ()
+    front_segment: tuple[int, int] | None = None
+    side_segment: tuple[int, int] | None = None
+    action_scores: tuple[dict, ...] = ()
+    rule_checks: tuple[dict, ...] = ()
+    rule_error: str = ""
+    exam_scoring: dict[str, Any] | None = None
+
+
+def _accepts_kwarg(fn: Callable[..., Any], kwarg: str) -> bool:
+    try:
+        sig = inspect.signature(fn)
+    except (TypeError, ValueError):
+        return False
+    return any(
+        p.kind == inspect.Parameter.VAR_KEYWORD or p.name == kwarg for p in sig.parameters.values()
+    )
+
+
+def call_compare(
+    fn: Callable[..., Any],
+    *args: Any,
+    target_stance: str | None = None,
+    view: str | None = None,
+    builtin_fns: tuple[Callable[..., Any], ...] = (),
+    **kwargs: Any,
+) -> Any:
+    """仅当 ``target_stance`` 非空（考试 v2 路径）时透传 ``target_stance`` 与 ``view``。"""
+    if target_stance is not None:
+        if fn in builtin_fns or _accepts_kwarg(fn, "target_stance"):
+            kwargs["target_stance"] = target_stance
+        if view is not None and (fn in builtin_fns or _accepts_kwarg(fn, "view")):
+            kwargs["view"] = view
+    return fn(*args, **kwargs)

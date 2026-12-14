@@ -241,6 +241,126 @@ def normalize_exam_check(
     )
 
 
+def merge_note_texts(*items: str) -> str:
+    """按出现顺序去重拼接非空说明文本（若后续项包含已收录的前缀说明，以信息更完整者替代）。"""
+    seen: list[str] = []
+    for raw in items:
+        text = str(raw or "").strip()
+        if not text:
+            continue
+        if any(text == prev or text in prev for prev in seen):
+            continue
+        replaced = False
+        for i, prev in enumerate(seen):
+            if prev in text:
+                seen[i] = text
+                replaced = True
+                break
+        if not replaced:
+            seen.append(text)
+    return "；".join(seen)
+
+
+def format_dual_alignment_spans(dual_align: Any) -> str:
+    """将 ``dual_alignment`` 中正侧实际物理时段格式化为可读文本。"""
+    if not isinstance(dual_align, Mapping):
+        return ""
+    parts: list[str] = []
+    for key in ("front", "side"):
+        label = VIEW_LABELS[key]
+        view_m = dual_align.get(key)
+        if not isinstance(view_m, Mapping):
+            continue
+        sec = view_m.get("independent_seconds") or view_m.get("seconds")
+        if isinstance(sec, Sequence) and not isinstance(sec, (str, bytes)) and len(sec) >= 2:
+            lo = finite_float(sec[0], allow_str=True)
+            hi = finite_float(sec[1], allow_str=True)
+            if lo is not None and hi is not None:
+                parts.append(f"{label} {lo:.2f}–{hi:.2f} 秒")
+    return "，".join(parts)
+
+
+def extract_action_similarity_meta(
+    item: Mapping[str, Any], sim_pct: float | None
+) -> tuple[bool, str, str]:
+    """提取单动作的模板相似度不可用标记、不可用原因与对齐备注（含双侧时段）。"""
+    dual_align = item.get("dual_alignment")
+    align_unres = isinstance(dual_align, Mapping) and dual_align.get("same_instance") is False
+    sim_unavail = (item.get("similarity_unavailable") is True) or (sim_pct is None and align_unres)
+    span_txt = format_dual_alignment_spans(dual_align)
+    unavail_reason = str(
+        item.get("similarity_unavailable_reason")
+        or (item.get("alignment_note") if sim_unavail else "")
+        or ""
+    ).strip()
+    if sim_unavail and span_txt and span_txt not in unavail_reason:
+        unavail_reason = (
+            f"{unavail_reason}（{span_txt}）" if unavail_reason else f"双摄无法对齐（{span_txt}）"
+        )
+    sim_note = merge_note_texts(
+        str(item.get("similarity_note") or ""),
+        "" if sim_unavail else str(item.get("alignment_note") or ""),
+    )
+    if sim_note and span_txt and span_txt not in sim_note:
+        sim_note = f"{sim_note}（{span_txt}）"
+    return sim_unavail, unavail_reason, sim_note
+
+
+def summarize_template_review_status(
+    exam_scoring: Any,
+) -> tuple[bool, tuple[str, ...], str]:
+    """统一提取考试模板待复核状态、缺分动作展示名与暂定复核提示，供工作台与 Excel 导出共用。"""
+    if not isinstance(exam_scoring, Mapping):
+        return False, (), ""
+    missing: list[str] = []
+    action_reasons: list[str] = []
+    raw_actions = exam_scoring.get("actions")
+    if isinstance(raw_actions, Sequence) and not isinstance(raw_actions, (str, bytes)):
+        for act in raw_actions:
+            if not isinstance(act, Mapping):
+                continue
+            sim_pct = None if act.get("similarity_score") is None else 0.0
+            act_unavail, act_reason, _ = extract_action_similarity_meta(act, sim_pct)
+            if not act_unavail:
+                continue
+            act_id = str(act.get("action") or "")
+            label = str(act.get("action_label") or ACTIONS.get(act_id, act_id)).strip()
+            if label and label not in missing:
+                missing.append(label)
+            if act_reason:
+                action_reasons.append(act_reason)
+    needs_review = (
+        exam_scoring.get("template_needs_review") is True
+        or exam_scoring.get("similarity_unavailable") is True
+        or bool(missing)
+    )
+    if not needs_review:
+        return False, (), ""
+    has_score = (
+        exam_scoring.get("combined_percent") is not None
+        or exam_scoring.get("combined_score") is not None
+    )
+    reason = merge_note_texts(
+        str(exam_scoring.get("similarity_unavailable_reason") or ""),
+        *action_reasons,
+    )
+    if missing:
+        miss_txt = "、".join(missing)
+        prefix = (
+            f"暂定分（待考官复核：{miss_txt}模板相似度无法判定）"
+            if has_score
+            else f"待考官复核（{miss_txt}模板相似度无法判定）"
+        )
+    else:
+        prefix = (
+            "暂定分（待考官复核：模板相似度无法判定）"
+            if has_score
+            else "待考官复核（模板相似度无法判定）"
+        )
+    note = f"{prefix}：{reason}" if reason else prefix
+    return True, tuple(missing), note
+
+
 def raw_check_id_counts(raw_actions: Sequence[Any]) -> tuple[Counter[str], Counter[str]]:
     """统计多动作考试中各 ``check_id`` 与动作 ID 的出现次数，供构造作用域唯一 ID。"""
     id_counts: Counter[str] = Counter()

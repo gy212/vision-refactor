@@ -17,6 +17,8 @@ from core.evaluation.rules.sanda_v5 import RULE_VERSION
 from core.reporting.saved_results import custom_threshold_summary
 from core.reporting.exam_checks import (
     collect_evidence_catalog,
+    extract_action_similarity_meta,
+    merge_note_texts,
     normalize_exam_check,
     raw_check_id_counts,
     scoped_check_id,
@@ -45,9 +47,7 @@ from core.reporting.timing_diagnostics import (
 
 
 def _percent_from_unit(value: Any) -> float | None:
-    if value is None:
-        return None
-    numeric = finite_float(value, allow_str=True)
+    numeric = None if value is None else finite_float(value, allow_str=True)
     return None if numeric is None else round(numeric * 100.0, 1)
 
 
@@ -66,14 +66,7 @@ def _points_text(points: float) -> str:
 
 
 def _mk_headline(title: str, subtitle: str, tone: str, level: str, reason: str) -> HeadlineSummary:
-    return HeadlineSummary(
-        title=title,
-        subtitle=subtitle,
-        needs_rerecord=False,
-        status_tone=tone,
-        level=level,
-        reason=reason,
-    )
+    return HeadlineSummary(title, subtitle, False, tone, level, reason)
 
 
 def _template_only_headline(
@@ -84,14 +77,14 @@ def _template_only_headline(
     if summary.similarity_unavailable or missing_actions:
         if summary.combined_percent is None:
             return _mk_headline(
-                "有效姿态不足，暂无法计算模板相似度（请复核或重录）",
+                "暂无法计算模板相似度，无法评定（请考官复核）",
                 summary.similarity_unavailable_reason
-                or "双视角均缺少足够的有效姿态观测，未产出模板相似度分。",
+                or "双摄无法对齐至同一次动作或有效姿态覆盖不足，未产出模板相似度分。",
                 "unable",
                 "warning",
-                "模板相似度有效姿态覆盖不足",
+                "模板相似度无法判定",
             )
-        unavail_reason = summary.similarity_unavailable_reason or "有效姿态覆盖不足"
+        unavail_reason = summary.similarity_unavailable_reason or "双摄未对齐或有效姿态覆盖不足"
         if missing_actions and not all(m in unavail_reason for m in missing_actions):
             detail = f"缺分动作：{'、'.join(missing_actions)}；{unavail_reason}"
         else:
@@ -103,11 +96,12 @@ def _template_only_headline(
             "warning",
             "部分动作模板相似度无法判定",
         )
+    note_tail = f" {summary.similarity_note}" if summary.similarity_note else ""
     return _mk_headline(
         f"纯模板相似度评定完成（综合得分 {score_txt}）",
-        "本次采用纯模板相似度计分模式，未启用规则扣分检查。",
-        "info",
-        "info",
+        f"本次采用纯模板相似度计分模式，未启用规则扣分检查。{note_tail}",
+        "notice" if summary.similarity_note else "info",
+        "warning" if summary.similarity_note else "info",
         "纯模板计分模式无规则检查项",
     )
 
@@ -120,7 +114,7 @@ def _hybrid_unavail_note(
     """区分混合模式部分动作缺分与全缺，返回 ``(副标题补充说明, 是否部分缺分)``。"""
     if summary.scoring_mode != "hybrid" or not (summary.similarity_unavailable or missing_actions):
         return "", False
-    reason = summary.similarity_unavailable_reason or "有效姿态覆盖不足"
+    reason = summary.similarity_unavailable_reason or "双摄未对齐或有效姿态覆盖不足"
     is_partial = bool(scored_sim_actions) or (
         not missing_actions and summary.similarity_percent is not None
     )
@@ -200,20 +194,22 @@ def _exam_headline(
             f"无违规但有 {summary.needs_review_count} 项待复核",
         )
     if has_unavail:
+        t_head = (
+            f"规则检查全部通过，部分动作模板相似度不可用（暂定得分 {score_txt}）"
+            if hybrid_partial
+            else f"规则检查全部通过，但模板相似度不可用（暂定得分 {score_txt}）"
+        )
+        t_reason = (
+            "部分动作模板相似度不可用，仅缺分动作暂按规则计分"
+            if hybrid_partial
+            else "模板相似度不可用，暂按规则分评定"
+        )
         return _mk_headline(
-            (
-                f"规则检查全部通过，部分动作模板相似度不可用（暂定得分 {score_txt}）"
-                if hybrid_partial
-                else f"规则检查全部通过，但模板相似度不可用（暂定得分 {score_txt}）"
-            ),
+            t_head,
             f"通过 {summary.pass_count} 项，规则扣分 0 分。{unavail_suffix.strip()}",
             "notice",
             "warning",
-            (
-                "部分动作模板相似度不可用，仅缺分动作暂按规则计分"
-                if hybrid_partial
-                else "模板相似度不可用，暂按规则分评定"
-            ),
+            t_reason,
         )
     return _mk_headline(
         f"规则检查全部通过（综合得分 {score_txt}）",
@@ -316,7 +312,7 @@ def _build_action_section(
     sim_pct = _percent_from_unit(item.get("similarity_score"))
     rule_pct = _percent_from_unit(item.get("rule_score"))
     final_pct = _percent_from_unit(item.get("final_score"))
-    sim_unavail = bool(item.get("similarity_unavailable"))
+    sim_unavail, raw_unavail_reason, raw_sim_note = extract_action_similarity_meta(item, sim_pct)
     if final_pct is None and not sim_unavail:
         final_pct = rule_pct if rule_pct is not None else (sim_pct or 0.0)
 
@@ -331,8 +327,8 @@ def _build_action_section(
         timing_diagnostics=resolve_exam_timing_lines(item, shared_record),
         shared_action_record=shared_record,
         similarity_unavailable=sim_unavail,
-        similarity_unavailable_reason=str(item.get("similarity_unavailable_reason") or "").strip(),
-        similarity_note=str(item.get("similarity_note") or "").strip(),
+        similarity_unavailable_reason=raw_unavail_reason,
+        similarity_note=raw_sim_note,
     )
     timeline = build_phase_timeline(
         action or "stance",
@@ -369,11 +365,14 @@ def _resolve_exam_weights(
 def _build_exam_summary(
     exam_scoring: Mapping[str, Any],
     all_checks: Sequence[NormalizedCheck],
+    sections: Sequence[ActionReportSection],
 ) -> ExamScoreSummary:
     scoring_mode = str(exam_scoring.get("scoring_mode") or "hybrid")
     scoring_mode_label = SCORING_MODE_LABELS.get(scoring_mode, scoring_mode)
 
-    sim_unavail = bool(exam_scoring.get("similarity_unavailable"))
+    sim_unavail = (exam_scoring.get("similarity_unavailable") is True) or any(
+        s.similarity_unavailable for s in sections
+    )
     combined_raw = finite_float(exam_scoring.get("combined_percent"), allow_str=True)
     if combined_raw is not None:
         combined_percent: int | None = int(round(combined_raw))
@@ -384,6 +383,17 @@ def _build_exam_summary(
         else:
             combined_percent = None if sim_unavail else 0
     sim_weight, rule_weight = _resolve_exam_weights(exam_scoring, scoring_mode)
+    unavail_reason = merge_note_texts(
+        str(exam_scoring.get("similarity_unavailable_reason") or ""),
+        *(s.similarity_unavailable_reason for s in sections if s.similarity_unavailable_reason),
+    )
+    sim_note = merge_note_texts(
+        str(exam_scoring.get("similarity_note") or ""),
+        "" if sim_unavail else str(exam_scoring.get("alignment_note") or ""),
+        *(s.similarity_note for s in sections if s.similarity_note),
+    )
+    if sim_note == unavail_reason:
+        sim_note = ""
 
     return ExamScoreSummary(
         scoring_mode=scoring_mode,
@@ -395,10 +405,8 @@ def _build_exam_summary(
         similarity_weight=sim_weight,
         rule_weight=rule_weight,
         similarity_unavailable=sim_unavail,
-        similarity_unavailable_reason=str(
-            exam_scoring.get("similarity_unavailable_reason") or ""
-        ).strip(),
-        similarity_note=str(exam_scoring.get("similarity_note") or "").strip(),
+        similarity_unavailable_reason=unavail_reason,
+        similarity_note=sim_note,
     )
 
 
@@ -533,7 +541,7 @@ def build_exam_report_model(
         )
 
     counts, violations, revoked, passed, unable = _compute_status_counts(all_checks)
-    summary = _build_exam_summary(exam_scoring, all_checks)
+    summary = _build_exam_summary(exam_scoring, all_checks, sections)
     header = _build_exam_header(
         exam_scoring,
         sections,

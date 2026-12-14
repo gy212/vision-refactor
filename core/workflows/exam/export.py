@@ -4,29 +4,25 @@
 from __future__ import annotations
 
 from collections.abc import Iterable, Mapping
-import logging
 from pathlib import Path
-import re
-from typing import TYPE_CHECKING, Any
+from typing import Any
 
-from core.evaluation import ACTIONS, PHASES, unit_score_to_percent
+from core.evaluation import ACTIONS, PHASES
 from core.foundation.atomic_io import atomic_target
 from core.reporting import (
     REVIEW_LABELS,
     SCORING_MODE_LABELS,
     STATUS_LABELS,
-    NormalizedReportModel,
-    build_exam_report_model,
-    export_exam_html,
+    summarize_template_review_status,
 )
-from core.workflows.exam.boundary import relocate_exam_video_path
+from core.workflows.exam.html_export import (
+    build_row_report_model as build_row_report_model,
+    export_exam_batch_html as export_exam_batch_html,
+    export_row_html as export_row_html,
+)
 from core.workflows.exam.records import ExamResultRow, resolve_row_combined_percent
 
-_logger = logging.getLogger(__name__)
 _FORMULA_PREFIXES = ("=", "+", "-", "@")
-
-if TYPE_CHECKING:
-    from core.workflows.exam.scorebook import ExamScorebook
 
 EXPORT_HEADERS = (
     "序号",
@@ -90,10 +86,20 @@ def _format_front_side_export(score: float | None) -> str | float:
 
 
 def collect_action_names(rows: Iterable[ExamResultRow]) -> list[str]:
-    """按各行首次出现顺序收集所有动作名（去重保序）→ 宽表动作列顺序。"""
+    """按各行首次出现顺序收集所有动作名（含模板不可用缺分动作，去重保序）→ 宽表动作列顺序。"""
     names: list[str] = []
     seen: set[str] = set()
     for row in rows:
+        es = row.exam_scoring
+        if isinstance(es, Mapping):
+            for act in es.get("actions") or ():
+                if not isinstance(act, Mapping):
+                    continue
+                act_id = str(act.get("action") or "")
+                label = str(act.get("action_label") or ACTIONS.get(act_id, act_id)).strip()
+                if label and label not in seen:
+                    seen.add(label)
+                    names.append(label)
         for name in row.action_scores:
             if name not in seen:
                 seen.add(name)
@@ -131,9 +137,13 @@ def _rule_summary_values(row: ExamResultRow) -> list[Any]:
         if es is None
         else int(es.get("needs_review_count", row.needs_review_count) or 0)
     )
+    needs_review, _, _ = summarize_template_review_status(es)
+    sim_cell = (
+        "无法判定" if sim_score is None and needs_review else _format_front_side_export(sim_score)
+    )
     return [
         SCORING_MODE_LABELS.get(mode, mode),
-        _format_front_side_export(sim_score),
+        sim_cell,
         _format_front_side_export(rule_score),
         round(float(ded_points), 1),
         int(viol_n),
@@ -156,6 +166,15 @@ def row_to_export_values(
         else str(row.error_code or row.error_message or "")
     )
     export_pct = resolve_row_combined_percent(row)
+    _, missing_actions, review_note = summarize_template_review_status(row.exam_scoring)
+    missing_set = set(missing_actions)
+    raw_note = row.candidate.note
+    if not review_note:
+        export_note = raw_note
+    elif str(raw_note or "").strip():
+        export_note = f"{raw_note} · {review_note}"
+    else:
+        export_note = review_note
     values: list[Any] = [
         row.candidate.order,
         row.candidate.student_id,
@@ -171,13 +190,18 @@ def row_to_export_values(
         row.called_at or "",
         row.record_started_at or "",
         row.record_ended_at or "",
-        row.candidate.note,
+        export_note,
         row.attempt_index,
         "是" if row.is_scoring_row else "否",
     ]
-    # 动作分列追加表尾：×100 一位小数，缺失动作留空
+    # 动作分列追加表尾：×100 一位小数，模板无法判定动作标“无法判定”，未测动作留空
     for name in action_names or []:
-        values.append(_format_front_side_export(row.action_scores.get(name)))
+        if name in row.action_scores:
+            values.append(_format_front_side_export(row.action_scores.get(name)))
+        elif name in missing_set:
+            values.append("无法判定")
+        else:
+            values.append("")
     if include_rule_summary:
         values.extend(_rule_summary_values(row))
     return values
@@ -199,6 +223,47 @@ def _write_xlsx_row(ws: Any, row_idx: int, values: Iterable[Any], illegal_re: An
             cell.quotePrefix = True
 
 
+def _template_unavailable_detail_row(
+    row: ExamResultRow,
+    es: Mapping[str, Any],
+    act: Mapping[str, Any],
+    *,
+    action_label: str,
+    scoring_mark: str,
+) -> list[Any] | None:
+    dual_align = act.get("dual_alignment")
+    align_unres = isinstance(dual_align, Mapping) and dual_align.get("same_instance") is False
+    if act.get("similarity_unavailable") is not True and not (
+        act.get("similarity_score") is None and align_unres
+    ):
+        return None
+    tpl_reason = (
+        str(
+            act.get("similarity_unavailable_reason")
+            or act.get("alignment_note")
+            or es.get("similarity_unavailable_reason")
+            or ""
+        ).strip()
+        or "双摄无法对齐至同一次动作，无法计算模板相似度"
+    )
+    return [
+        row.candidate.order,
+        row.candidate.student_id,
+        row.candidate.name,
+        row.attempt_index,
+        scoring_mark,
+        action_label,
+        "整段模板",
+        "模板相似度",
+        STATUS_LABELS["unable"],
+        STATUS_LABELS["unable"],
+        0.0,
+        "待复核",
+        "",
+        tpl_reason,
+    ]
+
+
 def _collect_deduction_detail_rows(rows: Iterable[ExamResultRow]) -> list[list[Any]]:
     detail_rows: list[list[Any]] = []
     for row in rows:
@@ -211,6 +276,11 @@ def _collect_deduction_detail_rows(rows: Iterable[ExamResultRow]) -> list[list[A
                 continue
             action_id = str(act.get("action") or "")
             action_label = str(act.get("action_label") or ACTIONS.get(action_id, action_id))
+            tpl_row = _template_unavailable_detail_row(
+                row, es, act, action_label=action_label, scoring_mark=scoring_mark
+            )
+            if tpl_row is not None:
+                detail_rows.append(tpl_row)
             for chk in act.get("checks") or ():
                 if not isinstance(chk, Mapping):
                     continue
@@ -273,6 +343,8 @@ def _collect_deduction_detail_rows(rows: Iterable[ExamResultRow]) -> list[list[A
 
 _XLSX_SCORING_KEYS = (
     "scoring_mode",
+    "combined_score",
+    "combined_percent",
     "similarity_score",
     "rule_score",
     "total_deduction_points",
@@ -280,7 +352,24 @@ _XLSX_SCORING_KEYS = (
     "pass_count",
     "unable_count",
     "needs_review_count",
+    "similarity_unavailable",
+    "similarity_unavailable_reason",
+    "template_needs_review",
+    "alignment_note",
+    "similarity_note",
 )
+_XLSX_ACTION_KEYS = (
+    "action",
+    "action_label",
+    "similarity_score",
+    "final_score",
+    "similarity_unavailable",
+    "similarity_unavailable_reason",
+    "template_needs_review",
+    "alignment_note",
+    "similarity_note",
+)
+_XLSX_DUAL_ALIGN_KEYS = ("same_instance", "status", "conflict", "conflict_reason")
 _XLSX_CHECK_KEYS = (
     "machine_status",
     "effective_status",
@@ -297,6 +386,24 @@ _XLSX_CHECK_KEYS = (
     "description",
     "standard",
 )
+
+
+def _snapshot_dual_alignment_for_xlsx(raw: Any) -> dict[str, Any] | None:
+    if not isinstance(raw, Mapping):
+        return None
+    snap: dict[str, Any] = {k: raw[k] for k in _XLSX_DUAL_ALIGN_KEYS if k in raw}
+    for view_key in ("front", "side"):
+        vm = raw.get(view_key)
+        if not isinstance(vm, Mapping):
+            continue
+        view_snap: dict[str, Any] = {}
+        for sec_key in ("independent_seconds", "seconds"):
+            sec = vm.get(sec_key)
+            if isinstance(sec, (list, tuple)) and len(sec) >= 2:
+                view_snap[sec_key] = [sec[0], sec[1]]
+        if view_snap:
+            snap[view_key] = view_snap
+    return snap
 
 
 def _snapshot_exam_scoring_for_xlsx(raw: Any) -> dict[str, Any] | None:
@@ -317,13 +424,15 @@ def _snapshot_exam_scoring_for_xlsx(raw: Any) -> dict[str, Any] | None:
                 rev = chk.get("review")
                 copied["review"] = dict(rev) if isinstance(rev, Mapping) else rev
                 checks.append(copied)
-            actions.append(
-                {
-                    "action": act.get("action"),
-                    "action_label": act.get("action_label"),
-                    "checks": checks,
-                }
-            )
+            act_snap: dict[str, Any] = {k: act[k] for k in _XLSX_ACTION_KEYS if k in act}
+            act_snap.setdefault("action", act.get("action"))
+            act_snap.setdefault("action_label", act.get("action_label"))
+            if "dual_alignment" in act:
+                act_snap["dual_alignment"] = _snapshot_dual_alignment_for_xlsx(
+                    act.get("dual_alignment")
+                )
+            act_snap["checks"] = checks
+            actions.append(act_snap)
         out["actions"] = actions
     return out
 
@@ -408,186 +517,3 @@ def write_scorebook_xlsx(path: Path | str, rows: Iterable[ExamResultRow]) -> Non
     finally:
         if not closed:
             wb.close()
-
-
-def _fallback_exam_scoring(row: ExamResultRow) -> dict[str, Any]:
-    if (
-        row.status not in {"completed", "superseded"}
-        and row.combined_percent is None
-        and row.combined_score is None
-    ):
-        raise ValueError(f"考生「{row.candidate.name}」尚未完成评定，无法生成报告")
-    if row.combined_score is not None:
-        combined: float | None = float(row.combined_score)
-    elif row.combined_percent is not None:
-        combined = float(row.combined_percent) / 100.0
-    else:
-        combined = None
-    if row.combined_percent is not None:
-        combined_pct: int | None = int(row.combined_percent)
-    elif combined is not None:
-        combined_pct = unit_score_to_percent(combined)
-    else:
-        combined_pct = None
-    mode = row.scoring_mode or "template_only"
-    actions_payload = [
-        {
-            "action": name,
-            "action_label": name,
-            "similarity_score": score if mode != "rules_only" else None,
-            "rule_score": score if mode == "rules_only" else None,
-            "final_score": score,
-            "total_deduction_points": 0.0,
-            "violation_count": 0,
-            "pass_count": 0,
-            "unable_count": 0,
-            "needs_review_count": 0,
-            "checks": [],
-        }
-        for name, score in row.action_scores.items()
-    ]
-    out: dict[str, Any] = {
-        "scoring_mode": mode,
-        "stance": "left",
-        "similarity_weight": 1.0 if mode == "template_only" else 0.0,
-        "rule_weight": 1.0 if mode == "rules_only" else 0.0,
-        "similarity_score": row.similarity_score if row.similarity_score is not None else combined,
-        "rule_score": row.rule_score,
-        "combined_score": combined,
-        "combined_percent": combined_pct,
-        "violation_count": int(row.violation_count),
-        "pass_count": int(row.pass_count),
-        "unable_count": int(row.unable_count),
-        "needs_review_count": int(row.needs_review_count),
-        "total_deduction_points": float(row.total_deduction_points),
-        "actions": actions_payload,
-    }
-    if combined is None and mode != "rules_only":
-        out["similarity_unavailable"] = True
-        out["similarity_unavailable_reason"] = "有效姿态覆盖不足，无法计算模板相似度"
-    return out
-
-
-def _resolve_exam_run_id(scorebook: ExamScorebook | None) -> str:
-    if scorebook is None:
-        return ""
-    run_id = str(scorebook.run_id or "")
-    if not run_id and scorebook.run_dir is not None:
-        run_id = Path(scorebook.run_dir).name.removeprefix("exam_")
-    return run_id
-
-
-def build_row_report_model(
-    row: ExamResultRow, *, scorebook: ExamScorebook | None = None
-) -> NormalizedReportModel:
-    """将台账行及其 ``exam_scoring`` 结果转为共享只读考试报告模型。"""
-    exam_scoring = (
-        row.exam_scoring if isinstance(row.exam_scoring, Mapping) else _fallback_exam_scoring(row)
-    )
-    return build_exam_report_model(
-        exam_scoring,
-        student_id=row.candidate.student_id,
-        student_name=row.candidate.name,
-        student_class=row.candidate.class_name,
-        exam_run_id=_resolve_exam_run_id(scorebook),
-        attempt_index=row.attempt_index,
-        created_at_utc=row.record_ended_at or row.record_started_at or row.called_at or "",
-        exam_config=getattr(scorebook, "exam_config", None) if scorebook is not None else None,
-    )
-
-
-def export_row_html(
-    row: ExamResultRow,
-    out_path: Path | str,
-    *,
-    scorebook: ExamScorebook | None = None,
-    max_image_edge: int = 480,
-    max_images: int | None = None,
-) -> Path:
-    """导出单名考生的离线 HTML 图文报告（显式传入正侧视频路径用于取帧）。"""
-    model = build_row_report_model(row, scorebook=scorebook)
-    run_dir = getattr(scorebook, "run_dir", None) if scorebook is not None else None
-    front_vp = relocate_exam_video_path(
-        row.front_video_path,
-        run_dir=run_dir,
-        segment_dir=row.segment_dir,
-        segment_id=row.segment_id,
-    )
-    side_vp = relocate_exam_video_path(
-        row.side_video_path,
-        run_dir=run_dir,
-        segment_dir=row.segment_dir,
-        segment_id=row.segment_id,
-    )
-    return export_exam_html(
-        model,
-        Path(out_path),
-        video_paths={"front": front_vp, "side": side_vp},
-        max_image_edge=max_image_edge,
-        max_images=max_images,
-    )
-
-
-def _safe_filename_part(text: str, fallback: str) -> str:
-    cleaned = re.sub(r'[<>:"/\\|?*\x00-\x1f\x7f]+', "_", str(text or ""))
-    cleaned = re.sub(r"\.{2,}", "_", cleaned).strip(" ._")
-    return cleaned or fallback
-
-
-def export_exam_batch_html(
-    scorebook: ExamScorebook | Iterable[ExamResultRow],
-    out_dir: Path | str,
-    *,
-    max_image_edge: int = 480,
-    max_images: int | None = None,
-    errors: list[tuple[str, str]] | None = None,
-) -> list[Path]:
-    """为所有已计分/含规则结果的考生批量导出离线 HTML 报告，单人失败隔离继续导出其余考生。"""
-    target_dir = Path(out_dir)
-    target_dir.mkdir(parents=True, exist_ok=True)
-    if hasattr(scorebook, "scoring_rows"):
-        candidates = scorebook.scoring_rows()  # type: ignore[union-attr]
-        book_arg: ExamScorebook | None = scorebook  # type: ignore[assignment]
-    elif hasattr(scorebook, "rows"):
-        candidates = list(scorebook.rows)  # type: ignore[union-attr]
-        book_arg = scorebook  # type: ignore[assignment]
-    else:
-        candidates = list(scorebook)
-        book_arg = None
-
-    exported: list[Path] = []
-    used_names: set[str] = set()
-    for row in candidates:
-        has_result = row.exam_scoring is not None or (
-            row.status == "completed"
-            and (row.combined_percent is not None or row.combined_score is not None)
-        )
-        if not has_result:
-            continue
-        try:
-            sid = _safe_filename_part(row.candidate.student_id, "student")
-            name = _safe_filename_part(row.candidate.name, "candidate")
-            stem = f"{int(row.candidate.order):03d}_{sid}_{name}"
-            if row.attempt_index > 1:
-                stem = f"{stem}_第{row.attempt_index}次"
-            candidate_name = f"{stem}.html"
-            suffix = 2
-            while candidate_name.lower() in used_names:
-                candidate_name = f"{stem}_{suffix}.html"
-                suffix += 1
-            used_names.add(candidate_name.lower())
-            exported.append(
-                export_row_html(
-                    row,
-                    target_dir / candidate_name,
-                    scorebook=book_arg,
-                    max_image_edge=max_image_edge,
-                    max_images=max_images,
-                )
-            )
-        except (ValueError, TypeError, OSError) as exc:
-            label = f"{row.candidate.student_id} {row.candidate.name}".strip() or row.row_id
-            _logger.warning("批量导出考生 %s HTML 失败：%s", label, exc, exc_info=True)
-            if errors is not None:
-                errors.append((label, str(exc)))
-    return exported

@@ -71,7 +71,7 @@ def _opt_score(score: float | None, *, fallback: str) -> str:
 
 def render_exam_score_card(summary: ExamScoreSummary) -> str:
     """渲染考试顶部成绩摘要卡。"""
-    sim_fallback = "不可用（有效姿态不足）" if summary.similarity_unavailable else "免模板（不计）"
+    sim_fallback = "不可用（无法判定）" if summary.similarity_unavailable else "免模板（不计）"
     sim_str = _opt_score(summary.similarity_percent, fallback=sim_fallback)
     rule_str = _opt_score(summary.rule_percent, fallback="—")
     combined_str = (
@@ -418,7 +418,7 @@ def render_exam_sections(
 
     blocks: list[str] = []
     for idx, sec in enumerate(model.action_sections, 1):
-        sim_fallback = "不可用（有效姿态不足）" if sec.similarity_unavailable else "免模板"
+        sim_fallback = "不可用（无法判定）" if sec.similarity_unavailable else "免模板"
         sim_str = _opt_score(sec.similarity_percent, fallback=sim_fallback)
         rule_str = _opt_score(sec.rule_percent, fallback="—")
         final_str = _opt_score(sec.final_percent, fallback="暂无法评定")
@@ -428,6 +428,13 @@ def render_exam_sections(
             f'<span class="action-subscore-pill">规则分：{safe_clean(rule_str)}</span>'
             f'<span class="action-subscore-pill" style="color: {_V_STYLE["fg"]};">扣分：-{_pts(sec.total_deduction_points)} 分</span>'
             f'<span class="action-subscore-pill">违规 {sec.violation_count} / 通过 {sec.pass_count} / 待复核 {sec.needs_review_count}</span>'
+        )
+        sec_note = sec.similarity_unavailable_reason or sec.similarity_note
+        sec_note_html = (
+            f'      <div style="margin-bottom: 10px; font-size: 12px; color: #92400E;">'
+            f"模板相似度说明：{safe_clean(sec_note)}</div>\n"
+            if sec_note
+            else ""
         )
         inner_blocks = [
             _action_timeline_html(sec),
@@ -458,7 +465,8 @@ def render_exam_sections(
             f'      <div class="action-section-header">\n'
             f'        <div class="action-section-title">动作 {idx}：{safe_clean(sec.action_label)}</div>\n'
             f'        <div class="action-subscores">{subscores}</div>\n'
-            "      </div>\n" + "\n".join(inner_blocks) + "\n    </section>"
+            "      </div>\n"
+            f"{sec_note_html}" + "\n".join(inner_blocks) + "\n    </section>"
         )
     blocks.append(diagnostics_section_html)
     return blocks
