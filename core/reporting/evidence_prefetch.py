@@ -70,14 +70,28 @@ class _BatchContext:
 
 
 def _order_remaining_checks(
-    checks: Sequence[NormalizedCheck], current_check_id: str | None
+    checks: Sequence[NormalizedCheck],
+    current_check_id: str | None,
+    *,
+    wrap: bool = True,
 ) -> list[NormalizedCheck]:
     if not current_check_id:
-        return list(checks)
+        return list(checks) if wrap else []
     for idx, check in enumerate(checks):
         if check.id == current_check_id:
-            return [*checks[idx + 1 :], *checks[:idx]]
+            if wrap:
+                return [*checks[idx + 1 :], *checks[:idx]]
+            return list(checks[idx + 1 :])
+    if not wrap:
+        return []
     return [check for check in checks if check.id != current_check_id]
+
+
+def _freeze_decoded_frame(frame: np.ndarray) -> np.ndarray:
+    """将刚解码的独占帧就地置为只读，避免入缓存时额外拷贝。"""
+    if isinstance(frame, np.ndarray) and frame.flags.writeable and frame.base is None:
+        frame.setflags(write=False)
+    return frame
 
 
 class EvidenceFramePrefetcher:
@@ -91,6 +105,8 @@ class EvidenceFramePrefetcher:
         self._failed_keys: set[RawFrameKey] = set()
         self._known_frame_bytes: dict[Path, int] = {}
         self._active_record_identity: str | None = None
+        self._active_view_identities: dict[str, VideoIdentity] = {}
+        self._active_video_dir: Path | None = None
         self._current_check_keys: frozenset[RawFrameKey] = frozenset()
         self._batch_context: _BatchContext | None = None
         self._active_job: _PrefetchJob | None = None
@@ -134,6 +150,17 @@ class EvidenceFramePrefetcher:
         video_identity = resolve_video_identity(video_path)
         return video_path, (record_identity, video_identity, frame_idx)
 
+    def ensure_session(
+        self,
+        record_identity: str,
+        targets: Mapping[str, tuple[Path, RawFrameKey]],
+    ) -> None:
+        """同步当前记录/视频源会话；即便缩略图命中缓存，切到另一记录或视频目录也立即取消旧预取。"""
+        with self._cond:
+            if self._closed:
+                return
+            self._ensure_session_locked(record_identity, targets)
+
     def load_current_frames(
         self,
         targets: Mapping[str, tuple[Path, RawFrameKey]],
@@ -146,15 +173,11 @@ class EvidenceFramePrefetcher:
         with self._cond:
             if self._closed:
                 return {view: None for view in targets}, False
-            if (
-                self._active_record_identity is not None
-                and self._active_record_identity != record_identity
-            ):
-                self._switch_record_locked(record_identity)
-            else:
-                self._active_record_identity = record_identity
+            self._ensure_session_locked(record_identity, targets)
             epoch_stamp = self._epoch.current
-            self._current_check_keys = frozenset(raw_key for _, raw_key in targets.values())
+            new_current = frozenset(raw_key for _, raw_key in targets.values())
+            self._raw_cache.demote(self._current_check_keys - new_current)
+            self._current_check_keys = new_current
             for view, (video_path, raw_key) in targets.items():
                 while (
                     not self._closed
@@ -164,6 +187,8 @@ class EvidenceFramePrefetcher:
                     and self._is_key_in_flight_locked(raw_key)
                 ):
                     self._cond.wait(timeout=0.5)
+                if self._closed or not self._epoch.is_current(epoch_stamp):
+                    return {v: None for v in targets}, False
                 cached = self._raw_cache.get(raw_key)
                 if cached is not None:
                     results[view] = cached
@@ -175,7 +200,7 @@ class EvidenceFramePrefetcher:
             return results, False
         plan = plan_video_frame_reads([(path, raw_key[2]) for path, raw_key in missing.values()])
         decoded = {
-            (video_path, pos): raw_bgr
+            (video_path, pos): _freeze_decoded_frame(raw_bgr)
             for video_path, pos, raw_bgr in iter_planned_evidence_frames(plan)
         }
         with self._cond:
@@ -203,6 +228,8 @@ class EvidenceFramePrefetcher:
     def get_raw_for_zoom(self, video_path: Path, raw_key: RawFrameKey) -> np.ndarray | None:
         """高清放大优先复用只读原帧缓存；已被预算驱逐时仅按需单帧回读。"""
         with self._cond:
+            if self._closed:
+                return None
             cached = self._raw_cache.get(raw_key)
             if cached is not None:
                 return cached
@@ -226,16 +253,24 @@ class EvidenceFramePrefetcher:
     ) -> bool:
         """对当前记录其余可见检查项按字节预算分批规划，并在单后台线程升序预读原帧。"""
         record_identity = resolve_record_identity(record, cache_prefix)
+        view_identities: dict[str, VideoIdentity] = {}
+        for view in views:
+            resolved = resolve_view_video_path(record, view, video_dir, video_paths=video_paths)
+            if resolved is not None:
+                view_identities[view] = resolve_video_identity(resolved)
+        resolved_dir = (
+            video_dir.resolve(strict=False)
+            if video_dir is not None and video_paths is None
+            else None
+        )
         with self._cond:
             if self._closed:
                 return False
-            if (
-                self._active_record_identity is not None
-                and self._active_record_identity != record_identity
-            ):
-                self._switch_record_locked(record_identity)
-            else:
-                self._active_record_identity = record_identity
+            self._ensure_session_locked(
+                record_identity,
+                view_identities=view_identities,
+                video_dir=resolved_dir,
+            )
             epoch_stamp = self._epoch.current
             self._batch_context = _BatchContext(
                 epoch_stamp=epoch_stamp,
@@ -249,10 +284,12 @@ class EvidenceFramePrefetcher:
                 views=tuple(views),
                 select_views=select_views,
             )
-        return self._enqueue_next_chunk(current_check_id=current_check_id, epoch_stamp=epoch_stamp)
+        return self._enqueue_next_chunk(
+            current_check_id=current_check_id, epoch_stamp=epoch_stamp, wrap=True
+        )
 
     def maybe_continue_chunk(self, *, current_check_id: str | None) -> bool:
-        """当紧预算下的某次切项触发按需解码后，按当前浏览位置续排下一批预取。"""
+        """当紧预算下的某次切项触发按需解码后，仅沿当前浏览位置向前续排下一批预取。"""
         with self._cond:
             ctx = self._batch_context
             if (
@@ -264,36 +301,35 @@ class EvidenceFramePrefetcher:
             ):
                 return False
             epoch_stamp = ctx.epoch_stamp
-        return self._enqueue_next_chunk(current_check_id=current_check_id, epoch_stamp=epoch_stamp)
+        return self._enqueue_next_chunk(
+            current_check_id=current_check_id, epoch_stamp=epoch_stamp, wrap=False
+        )
 
     def reset(self) -> None:
         """切换记录或清空结果页时立即推进代次、取消旧任务并清空原帧缓存（非阻塞）。"""
         with self._cond:
-            self._epoch.advance()
-            self._cancel_jobs_locked("superseded")
-            self._raw_cache.clear()
-            self._failed_keys.clear()
-            self._known_frame_bytes.clear()
-            self._active_record_identity = None
-            self._current_check_keys = frozenset()
-            self._batch_context = None
-            self._cond.notify_all()
+            self._clear_state_locked("superseded")
 
     def close(self, *, timeout: float = 2.0) -> None:
         """关闭窗口时取消并等待后台预取线程退出，确保零线程与视频句柄泄漏。"""
         with self._cond:
             self._closed = True
-            self._epoch.advance()
-            self._cancel_jobs_locked("window_close")
-            self._raw_cache.clear()
-            self._failed_keys.clear()
-            self._known_frame_bytes.clear()
-            self._active_record_identity = None
-            self._current_check_keys = frozenset()
-            self._batch_context = None
-            self._cond.notify_all()
+            self._clear_state_locked("window_close")
         self._tasks.cancel(reason="window_close")
         self._tasks.join_until(time.monotonic() + max(0.0, float(timeout)))
+
+    def _clear_state_locked(self, reason: str) -> None:
+        self._epoch.advance()
+        self._cancel_jobs_locked(reason)
+        self._raw_cache.clear()
+        self._failed_keys.clear()
+        self._known_frame_bytes.clear()
+        self._active_record_identity = None
+        self._active_view_identities.clear()
+        self._active_video_dir = None
+        self._current_check_keys = frozenset()
+        self._batch_context = None
+        self._cond.notify_all()
 
     def wait_idle(self, timeout: float = 10.0) -> bool:
         """等待在途及排队预取任务完成（用于测试与基准观测）。"""
@@ -309,11 +345,50 @@ class EvidenceFramePrefetcher:
         return not self._tasks.join_until(deadline)
 
     # ------------------------------------------------------------------ 内部协调
+    def _ensure_session_locked(
+        self,
+        record_identity: str,
+        targets: Mapping[str, tuple[Path, RawFrameKey]] | None = None,
+        *,
+        view_identities: Mapping[str, VideoIdentity] | None = None,
+        video_dir: Path | None = None,
+    ) -> None:
+        incoming_views = (
+            {view: raw_key[1] for view, (_path, raw_key) in targets.items()}
+            if targets is not None
+            else dict(view_identities or {})
+        )
+        record_changed = (
+            self._active_record_identity is not None
+            and self._active_record_identity != record_identity
+        )
+        source_changed = any(
+            view in self._active_view_identities and self._active_view_identities[view] != vid
+            for view, vid in incoming_views.items()
+        )
+        if not source_changed and self._active_video_dir is not None:
+            if video_dir is not None and video_dir != self._active_video_dir:
+                source_changed = True
+            elif targets is not None and any(
+                path.resolve(strict=False).parent != self._active_video_dir
+                for path, _raw_key in targets.values()
+            ):
+                source_changed = True
+        if record_changed or source_changed:
+            self._switch_record_locked(record_identity)
+        else:
+            self._active_record_identity = record_identity
+        if video_dir is not None:
+            self._active_video_dir = video_dir
+        self._active_view_identities.update(incoming_views)
+
     def _switch_record_locked(self, new_record_identity: str) -> None:
         self._epoch.advance()
         self._cancel_jobs_locked("record_switch")
         self._failed_keys.clear()
         self._batch_context = None
+        self._active_view_identities.clear()
+        self._active_video_dir = None
         self._active_record_identity = new_record_identity
         self._cond.notify_all()
 
@@ -338,14 +413,18 @@ class EvidenceFramePrefetcher:
         return False
 
     def _collect_uncached_targets(
-        self, ctx: _BatchContext, current_check_id: str | None
-    ) -> tuple[list[tuple[Path, int]], dict[tuple[Path, int], RawFrameKey]]:
+        self,
+        ctx: _BatchContext,
+        current_check_id: str | None,
+        *,
+        wrap: bool,
+    ) -> tuple[list[tuple[Path, int]], dict[tuple[Path, int], RawFrameKey], set[RawFrameKey]]:
         resolved_paths: dict[str, Path | None] = {}
         identities: dict[Path, VideoIdentity] = {}
         ordered_pairs: list[tuple[Path, int]] = []
         key_by_target: dict[tuple[Path, int], RawFrameKey] = {}
         seen_pairs: set[tuple[Path, int]] = set()
-        remaining_checks = _order_remaining_checks(ctx.checks, current_check_id)
+        remaining_checks = _order_remaining_checks(ctx.checks, current_check_id, wrap=wrap)
         for check in remaining_checks:
             picked = ctx.select_views(check, ctx.catalog)
             for view in ctx.views:
@@ -373,31 +452,33 @@ class EvidenceFramePrefetcher:
                 ordered_pairs.append(pair)
                 key_by_target[pair] = raw_key
         with self._cond:
-            filtered_pairs = [
-                pair
-                for pair in ordered_pairs
-                if not self._raw_cache.contains(key_by_target[pair])
-                and key_by_target[pair] not in self._failed_keys
-            ]
-        return filtered_pairs, key_by_target
+            filtered_pairs: list[tuple[Path, int]] = []
+            cached_remaining: set[RawFrameKey] = set()
+            for pair in ordered_pairs:
+                key = key_by_target[pair]
+                if self._raw_cache.contains(key):
+                    cached_remaining.add(key)
+                elif key not in self._failed_keys:
+                    filtered_pairs.append(pair)
+        return filtered_pairs, key_by_target, cached_remaining
 
-    def _enqueue_next_chunk(self, *, current_check_id: str | None, epoch_stamp: int) -> bool:
+    def _enqueue_next_chunk(
+        self, *, current_check_id: str | None, epoch_stamp: int, wrap: bool
+    ) -> bool:
         with self._cond:
             ctx = self._batch_context
             if self._closed or ctx is None or not self._epoch.is_current(epoch_stamp):
                 return False
-        ordered_pairs, key_by_target = self._collect_uncached_targets(ctx, current_check_id)
+        ordered_pairs, key_by_target, cached_remaining = self._collect_uncached_targets(
+            ctx, current_check_id, wrap=wrap
+        )
         if not ordered_pairs:
             return False
         with self._cond:
             if self._closed or not self._epoch.is_current(epoch_stamp):
                 return False
-            protected_keys = self._current_check_keys
-            protected_bytes = 0
-            for key in protected_keys:
-                frame = self._raw_cache.get(key)
-                if frame is not None:
-                    protected_bytes += int(frame.nbytes)
+            protected_keys = self._current_check_keys | frozenset(cached_remaining)
+            protected_bytes = sum(self._raw_cache.peek_nbytes(key) for key in protected_keys)
             chunk_budget = max(0, self._raw_cache.max_bytes - protected_bytes)
             if chunk_budget <= 0:
                 return False
@@ -479,6 +560,7 @@ class EvidenceFramePrefetcher:
                 if raw_key is None:
                     continue
                 decoded_indices.add(pos)
+                raw_bgr = _freeze_decoded_frame(raw_bgr)
                 nbytes = int(raw_bgr.nbytes)
                 with self._cond:
                     if self._closed or not self._epoch.is_current(job.epoch_stamp):

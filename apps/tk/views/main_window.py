@@ -236,6 +236,7 @@ class MainWindow:
             self.result_panel.select_check(select_check_id)
 
     def show_preview_page(self) -> None:
+        self.result_panel.clear()
         self.result_panel.grid_remove()
         self.left_container.grid()
         self.preview.frame.grid()

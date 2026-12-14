@@ -20,6 +20,7 @@ from apps.tk.views.practice_result.exam_view_types import (
     EXAM_REVIEW_LABELS,
     ExamCheckViewInfo,
     format_points,
+    read_check_exam_info,
 )
 
 PhotoCacheKey = tuple[str, VideoIdentity, str, int, str, tuple[int, ...]]
@@ -63,12 +64,20 @@ class EvidenceZoomTarget:
 
 def prioritize_visible_prefetch_checks(
     checks: Sequence[NormalizedCheck],
+    *,
+    exam_mode: bool = False,
+    check_meta: Mapping[str, Mapping[str, Any]] | None = None,
 ) -> list[NormalizedCheck]:
-    """优先预读当前可见的疑似问题/违规与无法判断项；无此类项时预读当前可见列表。"""
-    priority = [
-        c for c in checks if c.status in {"candidate", "violation"} and c.review != "revoked"
-    ]
-    unable = [c for c in checks if c.status == "unable"]
+    """优先预读当前可见的疑似问题/违规与无法判断项；考试模式按改判后有效状态筛选。"""
+    if exam_mode:
+        infos = [(c, read_check_exam_info(c, check_meta)) for c in checks]
+        priority = [c for c, info in infos if info.effective_status == "violation"]
+        unable = [c for c, info in infos if info.effective_status == "unable"]
+    else:
+        priority = [
+            c for c in checks if c.status in {"candidate", "violation"} and c.review != "revoked"
+        ]
+        unable = [c for c in checks if c.status == "unable"]
     actionable = [*priority, *unable]
     return actionable if actionable else list(checks)
 

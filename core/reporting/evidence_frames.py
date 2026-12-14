@@ -80,7 +80,7 @@ def resolve_view_video_path(
     videos = record.get("videos")
     explicit_name = videos.get(view) if isinstance(videos, Mapping) else None
     if isinstance(explicit_name, str) and explicit_name:
-        return SegmentLayout.child(video_dir, explicit_name)
+        return SegmentLayout.resolve_contained(video_dir, explicit_name)
     for fallback in (f"{view}_exam.mp4", f"{view}.mp4", f"{view}.avi"):
         resolved = SegmentLayout.resolve_contained(video_dir, fallback)
         if resolved is not None:
@@ -196,6 +196,17 @@ class RawFrameCache:
         self._entries.move_to_end(key)
         return frame
 
+    def peek_nbytes(self, key: RawFrameKey) -> int:
+        """在不改变 LRU 顺序的前提下查询已缓存帧的字节数。"""
+        frame = self._entries.get(key)
+        return int(frame.nbytes) if frame is not None else 0
+
+    def demote(self, keys: Iterable[RawFrameKey]) -> None:
+        """将已浏览过的帧移至 LRU 淘汰端，避免紧预算下先驱逐尚未浏览的预取帧。"""
+        for key in keys:
+            if key in self._entries:
+                self._entries.move_to_end(key, last=False)
+
     def can_fit_without_eviction(self, nbytes: int) -> bool:
         return self._total_bytes + int(nbytes) <= self._max_bytes
 
@@ -233,9 +244,8 @@ class RawFrameCache:
                 self._total_bytes += int(existing.nbytes)
             return False
         stored = frame
-        if isinstance(stored, np.ndarray) and stored.flags.writeable:
-            if stored.base is not None:
-                stored = stored.copy()
+        if isinstance(stored, np.ndarray) and (stored.flags.writeable or stored.base is not None):
+            stored = stored.copy()
             stored.setflags(write=False)
         self._entries[key] = stored
         self._total_bytes += nbytes

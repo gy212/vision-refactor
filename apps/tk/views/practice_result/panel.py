@@ -504,12 +504,23 @@ class FeedbackResultPanel(ttk.Frame):
         self.select_check(target)
         self._prefetch_visible_checks(filtered, current_check_id=target)
 
+    def _exam_cache_prefix(self) -> str:
+        if not self._model:
+            return "exam"
+        header = self._model.header
+        return (
+            f"exam_{header.record_id}_{header.student_id}_"
+            f"{header.student_name}_{header.attempt_index}_{header.created_at_utc}"
+        )
+
     def _prefetch_visible_checks(
         self, checks: Sequence[NormalizedCheck], *, current_check_id: str | None
     ) -> None:
         if not self._model:
             return
-        targets = prioritize_visible_prefetch_checks(checks)
+        targets = prioritize_visible_prefetch_checks(
+            checks, exam_mode=self._mode == "exam", check_meta=self._check_meta
+        )
         if len(targets) <= 1:
             return
         if self._mode == "exam":
@@ -519,7 +530,7 @@ class FeedbackResultPanel(ttk.Frame):
                 self._model.evidence_catalog,
                 self._video_dir(),
                 video_paths=self._video_paths,
-                cache_prefix=f"exam_{self._model.header.record_id}",
+                cache_prefix=self._exam_cache_prefix(),
                 current_check_id=current_check_id,
             )
             return
@@ -549,7 +560,7 @@ class FeedbackResultPanel(ttk.Frame):
                 self._model.evidence_catalog,
                 self._video_dir(),
                 video_paths=self._video_paths,
-                cache_prefix=f"exam_{self._model.header.record_id}",
+                cache_prefix=self._exam_cache_prefix(),
             )
             return
         self.evidence.show_check(check)

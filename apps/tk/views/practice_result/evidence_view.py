@@ -446,11 +446,13 @@ class EvidenceView:
                 video_paths=video_paths,
                 cache_prefix=cache_prefix,
             )
+            record_identity = resolve_record_identity(record, cache_prefix)
             if uncached:
                 current_raw, had_demand_decode = self._prefetcher.load_current_frames(
-                    uncached,
-                    record_identity=resolve_record_identity(record, cache_prefix),
+                    uncached, record_identity=record_identity
                 )
+            elif resolved_targets:
+                self._prefetcher.ensure_session(record_identity, resolved_targets)
         for view, box in self.boxes.items():
             selected = picked.get(view)
             ev = catalog.get(selected.ref) if selected is not None else None
