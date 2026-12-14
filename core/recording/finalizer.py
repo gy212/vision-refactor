@@ -28,6 +28,7 @@ from core.media.segment_layout import SegmentLayout
 from core.recording.segment_types import FinishedSegment
 from core.recording.steps import (
     TERMINAL_STATUSES,
+    CompareGate,
     RecordingActiveFn,
     SegmentStatus,
     Step,
@@ -112,6 +113,16 @@ class _Job:
     ctx: StepContext | None = None
     index: int = 0
     started: bool = False
+    commit_protected: bool = False
+
+
+def _only_terminal_gate_remains(job: _Job) -> bool:
+    """当前步骤之后仅剩即时终结闸门或已到计划末尾（跨过不可回滚提交点后应立即落盘真实终态）。"""
+    remaining = job.plan.steps[job.index + 1 :]
+    if not remaining:
+        return True
+    first = remaining[0]
+    return isinstance(first, CompareGate) and (first.record_skeleton or not first.auto_compare)
 
 
 class _Lane:
@@ -232,7 +243,9 @@ class SegmentFinalizer:
             victims = [
                 job
                 for sid, job in self._jobs.items()
-                if sid not in self._terminal and not job.plan.finish_on_close
+                if sid not in self._terminal
+                and not job.plan.finish_on_close
+                and not job.commit_protected
             ]
             self._closing_cancelled.update(job.segment.segment_id for job in victims)
         for job in victims:
@@ -279,10 +292,10 @@ class SegmentFinalizer:
             steps = job.plan.steps
             while job.index < len(steps):
                 step = steps[job.index]
-                if step.lane != lane:
+                if step.lane != lane and not job.commit_protected:
                     self._lane_for(job, step.lane).put(job)
                     return
-                if job.token.cancelled or job.stop_evt.is_set():
+                if not job.commit_protected and (job.token.cancelled or job.stop_evt.is_set()):
                     raise Cancelled(job.token.reason)
                 outcome = step.run(job.ctx, job.token)
                 job.index += 1
@@ -325,7 +338,26 @@ class SegmentFinalizer:
             publish=lambda status, message: self._publish(job, status, message),
             foreground_recording=self._recording_active,
             transcode_gate=self._transcode_gate,
+            commit_point=lambda: self._commit_job_output(job),
         )
+
+    def _commit_job_output(self, job: _Job) -> None:
+        """与 ``cancel_all`` 共用 ``self._lock`` 线性化不可回滚提交临界点。
+
+        在锁内复核取消：若已取消则立即抛 ``Cancelled`` 由事务回滚原片；否则对仅余终结闸门或末尾步骤的任务
+        登记 ``commit_protected``，确保后续关窗不再将已提交产物误写为 ``cancelled/app_closing``。
+        """
+        with self._lock:
+            sid = job.segment.segment_id
+            if (
+                sid in self._closing_cancelled
+                or sid in self._terminal
+                or job.token.cancelled
+                or job.stop_evt.is_set()
+            ):
+                raise Cancelled(job.token.reason or "app_close")
+            if _only_terminal_gate_remains(job):
+                job.commit_protected = True
 
     def _finish(self, job: _Job, outcome: Terminal) -> None:
         if job.plan.result is None:

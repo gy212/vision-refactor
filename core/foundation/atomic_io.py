@@ -13,7 +13,7 @@ import os
 import shutil
 import time
 import uuid
-from collections.abc import Iterator, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
@@ -36,22 +36,34 @@ def _discard(path: Path) -> None:
         pass
 
 
+def _call_check(check_cancelled: Callable[[], None] | None) -> None:
+    if check_cancelled is not None:
+        check_cancelled()
+
+
 def _replace_with_retry(
     src: Path,
     dst: Path,
     *,
     retries: int = REPLACE_RETRIES,
     delay_s: float = REPLACE_RETRY_DELAY_S,
+    check_cancelled: Callable[[], None] | None = None,
+    wait_retry: Callable[[float], None] | None = None,
 ) -> None:
-    """用有界重试执行 ``os.replace(src, dst)``；仅在 ``PermissionError`` 时重试。"""
+    """用有界重试执行 ``os.replace(src, dst)``；仅在 ``PermissionError`` 时重试，重试前后可响应取消。"""
     for attempt in range(retries + 1):
+        _call_check(check_cancelled)
         try:
             os.replace(src, dst)
             return
         except PermissionError:
+            _call_check(check_cancelled)
             if attempt >= retries:
                 raise
-            time.sleep(delay_s)
+            if wait_retry is not None:
+                wait_retry(delay_s)
+            else:
+                time.sleep(delay_s)
 
 
 def replace_file(
@@ -151,15 +163,30 @@ def _rollback_replaced(committed: Sequence[tuple[Path, Path | None]]) -> None:
 
 
 def atomic_commit_staged(
-    pairs: Sequence[tuple[Path | str, Path | str]], *, durable: bool = True
+    pairs: Sequence[tuple[Path | str, Path | str]],
+    *,
+    durable: bool = True,
+    check_cancelled: Callable[[], None] | None = None,
+    wait_retry: Callable[[float], None] | None = None,
+    on_commit: Callable[[], None] | None = None,
 ) -> list[Path]:
-    """把多组已写好的 ``(staged_src, target)`` 统一事务性提交；任一失败保留原文件并回滚已提交目标。"""
+    """把多组已写好的 ``(staged_src, target)`` 统一事务性提交；任一失败或取消均保留原文件并回滚已提交目标。
+
+    ``check_cancelled`` 在每个文件同步、备份、替换（含 ``PermissionError`` 重试间隙）与提交临界点前检查取消；
+    ``on_commit`` 在全部目标就位、备份尚未删除的最后可回滚边界调用（与外层取消锁线性化提交生效点），
+    若抛出异常则完整回滚全部已替换目标，返回后方删除备份文件。
+    """
     pair_list = [(Path(src), Path(dst)) for src, dst in pairs]
     if not pair_list:
+        if on_commit is not None:
+            on_commit()
+        else:
+            _call_check(check_cancelled)
         return []
     _check_unique_targets([dst for _src, dst in pair_list])
 
     for src, dst in pair_list:
+        _call_check(check_cancelled)
         if dst.is_dir():
             raise IsADirectoryError(f"替换目标是目录：{dst}")
         if not src.is_file():
@@ -167,19 +194,42 @@ def atomic_commit_staged(
         dst.parent.mkdir(parents=True, exist_ok=True)
     if durable:
         for src, _dst in pair_list:
+            _call_check(check_cancelled)
             _fsync_file(src)
+            _call_check(check_cancelled)
 
     committed: list[tuple[Path, Path | None]] = []
     try:
         for src, dst in pair_list:
+            _call_check(check_cancelled)
             if dst.exists():
                 bak = dst.with_name(f"_bak_{uuid.uuid4().hex}.bak")
-                _replace_with_retry(dst, bak)
+                _replace_with_retry(
+                    dst,
+                    bak,
+                    check_cancelled=check_cancelled,
+                    wait_retry=wait_retry,
+                )
                 committed.append((dst, bak))
-                _replace_with_retry(src, dst)
+                _replace_with_retry(
+                    src,
+                    dst,
+                    check_cancelled=check_cancelled,
+                    wait_retry=wait_retry,
+                )
             else:
-                _replace_with_retry(src, dst)
+                _replace_with_retry(
+                    src,
+                    dst,
+                    check_cancelled=check_cancelled,
+                    wait_retry=wait_retry,
+                )
                 committed.append((dst, None))
+            _call_check(check_cancelled)
+        if on_commit is not None:
+            on_commit()
+        else:
+            _call_check(check_cancelled)
     except BaseException:
         _rollback_replaced(committed)
         raise

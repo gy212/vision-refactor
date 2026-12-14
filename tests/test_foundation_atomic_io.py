@@ -322,3 +322,81 @@ def test_atomic_write_json_chunks_matches_json_bytes_and_preserves_old_on_failur
         )
     assert protected.read_bytes() == before
     assert _leftovers(tmp_path, {"stream_lf.json", "stream_crlf.json", "protected.json"}) == []
+
+
+def test_atomic_commit_staged_cancellation_rolls_back_across_all_rollbackable_points(
+    tmp_path, monkeypatch
+):
+    """fsync、PermissionError 重试（备份前与替换中）、两路间以及 on_commit 临界点取消均可完整恢复双原件。"""
+    from core.foundation.tasks import Cancelled, CancelToken
+
+    # 1. 首次 fsync 期间取消：不移动任何目标，无 .bak 残留
+    t1, t2 = _write(tmp_path / "f1.mp4", b"raw1"), _write(tmp_path / "f2.mp4", b"raw2")
+    s1, s2 = _write(tmp_path / "s1.tmp", b"new1"), _write(tmp_path / "s2.tmp", b"new2")
+    tok = CancelToken()
+    real_fsync = atomic_io.os.fsync
+
+    def cancel_on_first_fsync(fd: int) -> None:
+        real_fsync(fd)
+        tok.cancel("app_close")
+
+    monkeypatch.setattr(atomic_io.os, "fsync", cancel_on_first_fsync)
+    with pytest.raises(Cancelled):
+        atomic_commit_staged([(s1, t1), (s2, t2)], check_cancelled=tok.raise_if_cancelled)
+    assert t1.read_bytes() == b"raw1" and t2.read_bytes() == b"raw2"
+    assert not list(tmp_path.glob("_bak_*.bak"))
+    monkeypatch.setattr(atomic_io.os, "fsync", real_fsync)
+
+    # 2. 首次 dst->bak 遇 PermissionError 重试间隙取消后再解锁：立即中止，绝不继续覆盖
+    tok = CancelToken()
+    locked = [True]
+    real_replace = atomic_io.os.replace
+
+    def locked_first_bak(src, dst) -> None:
+        if Path(src) == t1 and locked[0]:
+            raise PermissionError(13, "WinError 32", str(src), str(dst))
+        real_replace(src, dst)
+
+    def cancel_then_unlock(_delay: float) -> None:
+        tok.cancel("app_close")
+        locked[0] = False
+
+    monkeypatch.setattr(atomic_io.os, "replace", locked_first_bak)
+    with pytest.raises(Cancelled):
+        atomic_commit_staged(
+            [(s1, t1), (s2, t2)],
+            check_cancelled=tok.raise_if_cancelled,
+            wait_retry=cancel_then_unlock,
+        )
+    assert t1.read_bytes() == b"raw1" and t2.read_bytes() == b"raw2"
+    assert not list(tmp_path.glob("_bak_*.bak"))
+
+    # 3. dst->bak 完成后，src->dst 遇 PermissionError 重试间隙取消后再解锁：必须还原该路 bak
+    tok = CancelToken()
+    locked[0] = True
+
+    def locked_src_to_dst(src, dst) -> None:
+        if Path(src) == s1 and Path(dst) == t1 and locked[0]:
+            raise PermissionError(13, "WinError 32", str(src), str(dst))
+        real_replace(src, dst)
+
+    monkeypatch.setattr(atomic_io.os, "replace", locked_src_to_dst)
+    with pytest.raises(Cancelled):
+        atomic_commit_staged(
+            [(s1, t1), (s2, t2)],
+            check_cancelled=tok.raise_if_cancelled,
+            wait_retry=cancel_then_unlock,
+        )
+    assert t1.read_bytes() == b"raw1" and t2.read_bytes() == b"raw2"
+    assert not list(tmp_path.glob("_bak_*.bak"))
+    monkeypatch.setattr(atomic_io.os, "replace", real_replace)
+
+    # 4. 两路均已替换但备份尚未删除，在 on_commit 临界点拒绝提交：两路完整回滚且无 .bak 残留
+    def reject_commit() -> None:
+        assert t1.read_bytes() == b"new1" and t2.read_bytes() == b"new2"
+        raise Cancelled("app_close")
+
+    with pytest.raises(Cancelled):
+        atomic_commit_staged([(s1, t1), (s2, t2)], on_commit=reject_commit)
+    assert t1.read_bytes() == b"raw1" and t2.read_bytes() == b"raw2"
+    assert not list(tmp_path.glob("_bak_*.bak"))

@@ -49,6 +49,7 @@ VideoValidator = Callable[[Path], bool]
 ModelAvailable = Callable[[], bool]
 PoolCompare = Callable[..., Any]
 RecordingActiveFn = Callable[[], bool]
+CommitGuardFn = Callable[[], None]
 
 
 def _not_recording() -> bool:
@@ -150,6 +151,7 @@ class StepContext:
     notes: list[str] = field(default_factory=list)
     foreground_recording: RecordingActiveFn = _not_recording
     transcode_gate: TranscodeGate = field(default_factory=TranscodeGate)
+    commit_point: CommitGuardFn | None = None
 
     def video(self, view: str) -> Path:
         """该路当前最新的视频：转码后的产物，否则是录像源。"""

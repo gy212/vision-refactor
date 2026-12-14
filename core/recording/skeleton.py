@@ -116,6 +116,17 @@ def _allow_parallel(ctx: StepContext) -> bool:
     return can_parallel_pose_pair(foreground_recording=False)
 
 
+def _wait_for_cancel(cancel: CancelToken, stop_evt: threading.Event, delay_s: float) -> None:
+    """替换重试间隙的可中断等待：``cancel`` 置位立即唤醒，``stop_evt`` 置位至多 20 ms 唤醒。"""
+    deadline = time.monotonic() + max(0.0, float(delay_s))
+    while not (cancel.cancelled or stop_evt.is_set()):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return
+        if cancel.wait(min(0.02, remaining)):
+            return
+
+
 def _remove(paths: Iterable[Path], *, keep: set[Path]) -> None:
     keep_resolved = {p.resolve(strict=False) for p in keep}
     for path in dict.fromkeys(paths):
@@ -190,7 +201,7 @@ class RenderSkeleton:
             self._raise_if_cancelled(ctx, cancel, stopped)
             self._validate_all(ctx, staged, cancel, stopped)
             self._raise_if_cancelled(ctx, cancel, stopped)
-            targets = self._commit_all(ctx, staged)
+            targets = self._commit_all(ctx, staged, cancel, stopped)
         except BaseException:
             _cleanup_view_temps(view_temps, keep=keep_sources)
             raise
@@ -353,7 +364,13 @@ class RenderSkeleton:
             if not valid:
                 raise _stage_error(view, "校验", f"成片不存在、为空或无法读取：{final.name}")
 
-    def _commit_all(self, ctx: StepContext, staged: dict[str, _StagedView]) -> dict[str, Path]:
+    def _commit_all(
+        self,
+        ctx: StepContext,
+        staged: dict[str, _StagedView],
+        cancel: CancelToken,
+        stopped: CancelToken,
+    ) -> dict[str, Path]:
         targets = {
             view: staged[view].source.with_suffix(staged[view].final.suffix) for view in ctx.views
         }
@@ -362,8 +379,24 @@ class RenderSkeleton:
             for view in ctx.views
             if staged[view].final.resolve(strict=False) != targets[view].resolve(strict=False)
         ]
+
+        def check_cancel() -> None:
+            self._raise_if_cancelled(ctx, cancel, stopped)
+
+        def on_commit() -> None:
+            check_cancel()
+            if ctx.commit_point is not None:
+                ctx.commit_point()
+
         try:
-            atomic_commit_staged(pairs)
+            atomic_commit_staged(
+                pairs,
+                check_cancelled=check_cancel,
+                wait_retry=lambda delay_s: _wait_for_cancel(cancel, ctx.stop_evt, delay_s),
+                on_commit=on_commit,
+            )
+        except (Cancelled, InterruptedError):
+            raise
         except Exception as exc:
             label = _attribute_commit_view(exc, ctx.views, staged, targets)
             raise PostprocessError(

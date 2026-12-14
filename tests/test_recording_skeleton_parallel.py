@@ -602,6 +602,7 @@ def test_recording_service_end_to_end_skeleton_yields_during_second_recording(
     """端到端：RecordingService 首段骨架成片期间启动次段录像时退让转码，次段结束后立即完成。"""
     _fix_abundant_resources(monkeypatch)
     seg1_rendering = threading.Event()
+    both_rendering = threading.Barrier(2, timeout=3.0)
     release_seg1_render = threading.Event()
     seg1_transcode_started = threading.Event()
     seg1_done = threading.Event()
@@ -620,9 +621,9 @@ def test_recording_service_end_to_end_skeleton_yields_during_second_recording(
             pass
 
     def render(source: Path, target: Path, _engine: EngineSpec, _cancel: CancelToken) -> Path:
-        if source.stem == "front":
+        if both_rendering.wait() == 0:
             seg1_rendering.set()
-            assert release_seg1_render.wait(3.0)
+        assert release_seg1_render.wait(3.0)
         actual = target.with_suffix(".avi")
         actual.write_bytes(b"stub-skel")
         return actual
