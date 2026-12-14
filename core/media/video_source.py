@@ -310,22 +310,31 @@ def read_frame_at(path: Path | str, index: int) -> np.ndarray | None:
 
 
 def _iter_frames_from_path(
-    path: Path | str, targets: list[int]
+    path: Path | str,
+    targets: list[int],
+    cancel: CancelToken | None = None,
 ) -> Iterator[tuple[int, np.ndarray]]:
     if not targets:
         return
+    if cancel is not None:
+        cancel.raise_if_cancelled()
     try:
-        source = open_video(path)
+        source = open_video(path, cancel=cancel)
     except VideoOpenError:
         return
     with source:
         yield from source.iter_at(targets)
 
 
-def iter_frames_at(path: Path | str, indices: Iterable[int]) -> Iterator[tuple[int, np.ndarray]]:
+def iter_frames_at(
+    path: Path | str,
+    indices: Iterable[int],
+    *,
+    cancel: CancelToken | None = None,
+) -> Iterator[tuple[int, np.ndarray]]:
     """单次打开视频并按升序单趟产出目标帧号对应的 BGR 原帧，避免单 GOP 视频反复重开寻帧。"""
     targets = _parse_frame_indices(indices)
-    return _iter_frames_from_path(path, targets)
+    return _iter_frames_from_path(path, targets, cancel=cancel)
 
 
 def first_frame_ok(path: Path | str) -> bool:

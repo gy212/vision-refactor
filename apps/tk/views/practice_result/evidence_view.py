@@ -1,13 +1,14 @@
 # -*- coding: utf-8 -*-
 """结果页右栏的证据区：选中检查项的标题与元数据、正侧两路代表帧（含点击放大看图）、标准依据与分层测量数据。
 
-证据帧经 ``core.reporting.iter_evidence_raw_frames`` 顺序抽帧并由 ``annotate_evidence_frame`` 绘制；
-录像按显式路径或片段目录定位，PhotoImage 与高清放大底图均有界缓存 30 张。
+证据原帧经 ``core.reporting.EvidenceFramePrefetcher`` 按记录、视频身份与帧号复用并受字节预算约束；
+当前项优先立即解码显示，其余可见候选在后台仅预读只读原帧，``PhotoImage`` 绘制与放大严格在 Tk 主线程执行。
 """
 
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping
+from collections import OrderedDict
+from collections.abc import Callable, Mapping, Sequence
 import logging
 from pathlib import Path
 import tkinter as tk
@@ -17,20 +18,26 @@ from typing import Any
 import cv2
 from PIL import Image, ImageTk
 
-from core.media import VIEW_LABELS as _VIEW_LABELS, SegmentLayout
+from core.media import VIEW_LABELS as _VIEW_LABELS
 from core.reporting import (
+    DEFAULT_RAW_FRAME_BUDGET_BYTES,
+    EvidenceFramePrefetcher,
     EvidenceSelection,
     NormalizedCheck,
+    RawFrameKey,
     annotate_evidence_frame,
     evidence_caption,
-    iter_evidence_raw_frames,
     parse_nonneg_int,
+    resolve_record_identity,
     select_evidence,
 )
 
 from apps.tk.views.practice_result.evidence_formatting import (
     EvidenceDisplayContent,
+    EvidenceZoomTarget,
+    PhotoCacheKey,
     build_evidence_display_content,
+    build_photo_cache_key,
     format_exam_check_meta,
     format_practice_check_meta,
     pair_view_selections,
@@ -93,7 +100,12 @@ class _FrameBox:
 class EvidenceView:
     """右栏卡片；复核操作区由调用方放进 ``frame`` 的下方。"""
 
-    def __init__(self, parent: tk.Misc) -> None:
+    def __init__(
+        self,
+        parent: tk.Misc,
+        *,
+        raw_cache_budget_bytes: int = DEFAULT_RAW_FRAME_BUDGET_BYTES,
+    ) -> None:
         self.frame = card(parent)
         self.frame.rowconfigure(2, weight=1)
         self.frame.columnconfigure(0, weight=1)
@@ -121,10 +133,11 @@ class EvidenceView:
         basis = tk.Frame(self.frame, bg=STYLE_A["bg_card"])
         basis.pack(fill="x", pady=(0, 6))
         self._build_basis_section(basis)
-        self._photo_cache: dict[str, ImageTk.PhotoImage] = {}
-        self._raw_cache: dict[str, Any] = {}
-        self._active_zoom: dict[str, tuple[str, Any]] = {}
+        self._photo_cache: OrderedDict[PhotoCacheKey, ImageTk.PhotoImage] = OrderedDict()
+        self._prefetcher = EvidenceFramePrefetcher(max_bytes=raw_cache_budget_bytes)
+        self._active_zoom: dict[str, EvidenceZoomTarget] = {}
         self._zoom_windows: list[Any] = []
+        self.frame.bind("<Destroy>", self._on_destroy)
 
     def _build_basis_section(self, basis: tk.Frame) -> None:
         self.standard_var = StringVar(value="动作标准：-")
@@ -202,8 +215,24 @@ class EvidenceView:
     def photo_count(self) -> int:
         return len(self._photo_cache)
 
+    @property
+    def raw_cache_bytes(self) -> int:
+        return self._prefetcher.cache_bytes
+
+    @property
+    def raw_cache_budget_bytes(self) -> int:
+        return self._prefetcher.max_bytes
+
+    @property
+    def cached_raw_frame_count(self) -> int:
+        return self._prefetcher.cached_frame_count
+
     def has_zoomable_frames(self) -> bool:
         return bool(self._active_zoom)
+
+    def wait_prefetch_idle(self, timeout: float = 10.0) -> bool:
+        """等待后台原帧预取结束（供测试与基准观测）。"""
+        return self._prefetcher.wait_idle(timeout=timeout)
 
     def _collapse_details(self) -> None:
         self.detail_expanded = False
@@ -274,11 +303,22 @@ class EvidenceView:
             box.reset()
 
     def clear(self) -> None:
+        self._prefetcher.reset()
         self._photo_cache.clear()
-        self._raw_cache.clear()
         self._active_zoom.clear()
         self._close_zoom_windows()
         self.show_empty("请从左侧选择检查项目查看依据")
+
+    def close(self) -> None:
+        """关闭窗口时取消并回收后台预取线程，释放全部原帧与成图缓存。"""
+        self._prefetcher.close()
+        self._photo_cache.clear()
+        self._active_zoom.clear()
+        self._close_zoom_windows()
+
+    def _on_destroy(self, event: Any = None) -> None:
+        if event is None or getattr(event, "widget", self.frame) is self.frame:
+            self.close()
 
     def _close_zoom_windows(self) -> None:
         for win in list(self._zoom_windows):
@@ -290,13 +330,24 @@ class EvidenceView:
         self._zoom_windows.clear()
 
     def zoom_view(self, view: str | None = None) -> Any:
-        """放大显示当前检查项的指定视角证据帧（或任一可用视角）。"""
+        """放大显示当前检查项的指定视角证据帧（或任一可用视角），复绘隔离只读原帧。"""
         chosen_view = view if view in self._active_zoom else next(iter(self._active_zoom), None)
         if chosen_view is None:
             return None
-        title, frame_bgr = self._active_zoom[chosen_view]
+        target = self._active_zoom[chosen_view]
+        frame_bgr = target.fallback_bgr
+        if frame_bgr is None:
+            raw_bgr = self._prefetcher.get_raw_for_zoom(target.video_path, target.raw_key)
+            if raw_bgr is None:
+                return None
+            frame_bgr = annotate_evidence_frame(
+                raw_bgr,
+                landmarks=target.landmarks,
+                valid_mask=target.valid_mask,
+                highlight_joints=set(target.highlight_joints) if target.highlight_joints else None,
+            )
         win = Toplevel(self.frame)
-        win.title(f"证据帧放大查看 · {title}")
+        win.title(f"证据帧放大查看 · {target.caption}")
         rgb = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2RGB)
         pil_img = Image.fromarray(rgb)
         pil_img.thumbnail((900, 650), Image.Resampling.LANCZOS)
@@ -308,47 +359,65 @@ class EvidenceView:
         setattr(win, "zoom_photo", photo)
         return win
 
-    def _cache_key(
+    def prefetch_checks(
         self,
-        box: _FrameBox,
-        record: dict,
-        selected: EvidenceSelection,
-        frame_idx: int,
-        cache_prefix: str,
-    ) -> str:
-        prefix = cache_prefix or str(record.get("id") or "exam")
-        return f"{prefix}_{box.view}_{frame_idx}_{selected.highlight_joints}"
+        record: Mapping[str, Any],
+        checks: Sequence[NormalizedCheck],
+        catalog: Mapping[str, Mapping[str, Any]],
+        video_dir: Path | None,
+        *,
+        video_paths: Mapping[str, Path | str] | None = None,
+        cache_prefix: str = "",
+        current_check_id: str | None = None,
+    ) -> bool:
+        """在当前项显示后，后台按每路至多一趟（超预算自动分批）预读其余可见检查项原帧。"""
+        views = tuple(self.boxes)
+        return self._prefetcher.schedule_checks(
+            record,
+            checks,
+            catalog,
+            video_dir,
+            views=views,
+            select_views=lambda chk, cat: pair_view_selections(
+                select_evidence(chk, cat), cat, views
+            )[0],
+            video_paths=video_paths,
+            cache_prefix=cache_prefix,
+            current_check_id=current_check_id,
+        )
 
-    def _prefetch_raw_frames(
+    def _resolve_current_targets(
         self,
         picked: Mapping[str, EvidenceSelection],
         record: dict,
         catalog: Mapping[str, dict],
         video_dir: Path | None,
         *,
-        video_paths: Mapping[str, Path | str] | None = None,
-        cache_prefix: str = "",
-    ) -> dict[tuple[Path, int], Any]:
-        by_path: dict[Path, set[int]] = {}
+        video_paths: Mapping[str, Path | str] | None,
+        cache_prefix: str,
+    ) -> tuple[dict[str, tuple[Path, RawFrameKey]], dict[str, tuple[Path, RawFrameKey]]]:
+        resolved: dict[str, tuple[Path, RawFrameKey]] = {}
+        uncached: dict[str, tuple[Path, RawFrameKey]] = {}
         for view, selected in picked.items():
             box = self.boxes.get(view)
             ev = catalog.get(selected.ref)
-            if box is None or ev is None:
+            frame_idx = parse_nonneg_int(ev.get("frame", 0)) if ev is not None else None
+            if box is None or frame_idx is None:
                 continue
-            frame_idx = parse_nonneg_int(ev.get("frame", 0))
-            if frame_idx is None:
+            video_path, raw_key = self._prefetcher.resolve_target(
+                record,
+                box.view,
+                frame_idx,
+                video_dir,
+                video_paths=video_paths,
+                cache_prefix=cache_prefix,
+            )
+            if video_path is None or raw_key is None:
                 continue
-            cache_key = self._cache_key(box, record, selected, frame_idx, cache_prefix)
-            if cache_key in self._photo_cache:
-                continue
-            video_path = self._resolve_video_path(record, box.view, video_dir, video_paths)
-            if video_path is not None:
-                by_path.setdefault(video_path, set()).add(frame_idx)
-        raw_frames: dict[tuple[Path, int], Any] = {}
-        for video_path, indices in by_path.items():
-            for pos, raw_bgr in iter_evidence_raw_frames(video_path, sorted(indices)):
-                raw_frames[(video_path, pos)] = raw_bgr
-        return raw_frames
+            resolved[view] = (video_path, raw_key)
+            if build_photo_cache_key(box.view, raw_key, selected) not in self._photo_cache:
+                uncached[view] = (video_path, raw_key)
+        return resolved, uncached
 
     def load_frames(
         self,
@@ -365,8 +434,11 @@ class EvidenceView:
         selections = select_evidence(check, catalog)
         picked, view_counts = pair_view_selections(selections, catalog, tuple(self.boxes))
         is_self = isinstance(self, EvidenceView)
-        prefetched = (
-            self._prefetch_raw_frames(
+        resolved_targets: dict[str, tuple[Path, RawFrameKey]] = {}
+        current_raw: dict[str, Any] = {}
+        had_demand_decode = False
+        if is_self:
+            resolved_targets, uncached = self._resolve_current_targets(
                 picked,
                 record,
                 catalog,
@@ -374,9 +446,11 @@ class EvidenceView:
                 video_paths=video_paths,
                 cache_prefix=cache_prefix,
             )
-            if is_self
-            else None
-        )
+            if uncached:
+                current_raw, had_demand_decode = self._prefetcher.load_current_frames(
+                    uncached,
+                    record_identity=resolve_record_identity(record, cache_prefix),
+                )
         for view, box in self.boxes.items():
             selected = picked.get(view)
             ev = catalog.get(selected.ref) if selected is not None else None
@@ -400,7 +474,9 @@ class EvidenceView:
                     video_dir,
                     video_paths=video_paths,
                     cache_prefix=cache_prefix,
-                    prefetched_raw=prefetched,
+                    resolved_target=resolved_targets.get(view),
+                    prefetched_raw=current_raw.get(view),
+                    has_prefetched_raw=view in current_raw,
                 )
             elif video_paths is not None or cache_prefix:
                 self._show_evidence(
@@ -417,28 +493,28 @@ class EvidenceView:
             extra = view_counts.get(view, 0) - 1
             if extra > 0:
                 box.title_var.set(box.title_var.get() + f"（其余{extra}张代表画面见导出报告）")
+        if is_self and had_demand_decode:
+            self._prefetcher.maybe_continue_chunk(current_check_id=check.id)
 
-    def _resolve_video_path(
+    def _record_zoom_target(
         self,
-        record: dict,
         view: str,
-        video_dir: Path | None,
-        video_paths: Mapping[str, Path | str] | None,
-    ) -> Path | None:
-        if video_paths and view in video_paths and video_paths[view]:
-            candidate = Path(video_paths[view])
-            if candidate.is_file() and not candidate.is_symlink():
-                return candidate
-        if video_dir is None:
-            return None
-        explicit = record.get("videos", {}).get(view)
-        if explicit:
-            return SegmentLayout.child(video_dir, explicit)
-        for fallback in (f"{view}_exam.mp4", f"{view}.mp4", f"{view}.avi"):
-            resolved = SegmentLayout.child(video_dir, fallback)
-            if resolved is not None:
-                return resolved
-        return None
+        caption: str,
+        video_path: Path,
+        raw_key: RawFrameKey,
+        ev: Mapping[str, Any],
+        selected: EvidenceSelection,
+        fallback_bgr: Any = None,
+    ) -> None:
+        self._active_zoom[view] = EvidenceZoomTarget(
+            caption=caption,
+            video_path=video_path,
+            raw_key=raw_key,
+            landmarks=ev.get("landmarks"),
+            valid_mask=ev.get("validMask"),
+            highlight_joints=selected.highlight_joints,
+            fallback_bgr=fallback_bgr,
+        )
 
     def _show_evidence(
         self,
@@ -450,7 +526,9 @@ class EvidenceView:
         *,
         video_paths: Mapping[str, Path | str] | None = None,
         cache_prefix: str = "",
-        prefetched_raw: Mapping[tuple[Path, int], Any] | None = None,
+        resolved_target: tuple[Path, RawFrameKey] | None = None,
+        prefetched_raw: Any = None,
+        has_prefetched_raw: bool = False,
     ) -> None:
         frame_idx = parse_nonneg_int(ev.get("frame", 0))
         caption = evidence_caption(selected, ev)
@@ -458,23 +536,34 @@ class EvidenceView:
         if frame_idx is None:
             box.show_text("原视频不可用或无法解码")
             return
-        cache_key = self._cache_key(box, record, selected, frame_idx, cache_prefix)
-        if cache_key in self._photo_cache:
-            box.show_photo(self._photo_cache[cache_key])
-            if cache_key in self._raw_cache:
-                self._active_zoom[box.view] = (caption, self._raw_cache[cache_key])
-            return
-        video_path = self._resolve_video_path(record, box.view, video_dir, video_paths)
-        if video_path is None:
+        video_path, raw_key = (
+            resolved_target
+            if resolved_target is not None
+            else self._prefetcher.resolve_target(
+                record,
+                box.view,
+                frame_idx,
+                video_dir,
+                video_paths=video_paths,
+                cache_prefix=cache_prefix,
+            )
+        )
+        if video_path is None or raw_key is None:
             box.show_text("原视频不可用")
             return
-        if prefetched_raw is not None:
-            raw_bgr = prefetched_raw.get((video_path, frame_idx))
+        photo_key = build_photo_cache_key(box.view, raw_key, selected)
+        if photo_key in self._photo_cache:
+            self._photo_cache.move_to_end(photo_key)
+            box.show_photo(self._photo_cache[photo_key])
+            self._record_zoom_target(box.view, caption, video_path, raw_key, ev, selected)
+            return
+        if has_prefetched_raw:
+            raw_bgr = prefetched_raw
         else:
-            raw_bgr = next(
-                (bgr for _pos, bgr in iter_evidence_raw_frames(video_path, [frame_idx])),
-                None,
+            loaded, _ = self._prefetcher.load_current_frames(
+                {box.view: (video_path, raw_key)}, record_identity=raw_key[0]
             )
+            raw_bgr = loaded.get(box.view)
         if raw_bgr is None:
             box.show_text("原视频不可用或无法解码")
             return
@@ -489,12 +578,12 @@ class EvidenceView:
             pil_img.thumbnail((320, 240))
             photo = ImageTk.PhotoImage(pil_img, master=self.frame)
             if len(self._photo_cache) >= _PHOTO_CACHE_LIMIT:
-                oldest = next(iter(self._photo_cache))
-                del self._photo_cache[oldest]
-                self._raw_cache.pop(oldest, None)
-            self._photo_cache[cache_key] = photo
-            self._raw_cache[cache_key] = frame_bgr
-            self._active_zoom[box.view] = (caption, frame_bgr)
+                self._photo_cache.popitem(last=False)
+            self._photo_cache[photo_key] = photo
+            fallback = None if self._prefetcher.has_raw_frame(raw_key) else frame_bgr
+            self._record_zoom_target(
+                box.view, caption, video_path, raw_key, ev, selected, fallback_bgr=fallback
+            )
             box.show_photo(photo)
         except Exception as exc:
             logger.debug("Failed to render photo for %s: %s", box.view, exc)

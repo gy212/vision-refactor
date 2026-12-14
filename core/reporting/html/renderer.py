@@ -20,9 +20,12 @@ from core.reporting.evidence import (
     annotate_evidence_frame,
     extract_evidence_frame,
     frame_to_data_uri,
-    iter_evidence_raw_frames,
     resolve_explicit_video_path,
     resolve_record_video_path,
+)
+from core.reporting.evidence_frames import (
+    iter_planned_evidence_frames,
+    plan_video_frame_reads,
 )
 from core.reporting.evidence_selection import (
     EvidenceSelection,
@@ -155,48 +158,44 @@ class _EvidenceEmbedder:
         return batch
 
     def _prefetch_batch(self, batch: list[tuple[EvidenceSelection, dict, str, int, Path]]) -> None:
-        grouped: dict[Path, dict[int, list[tuple[EvidenceSelection, dict, str, int]]]] = {}
+        by_target: dict[tuple[Path, int], list[tuple[EvidenceSelection, dict, str, int]]] = {}
         for selected, ev_data, view, frame_idx, video_path in batch:
-            grouped.setdefault(video_path, {}).setdefault(frame_idx, []).append(
+            by_target.setdefault((video_path, frame_idx), []).append(
                 (selected, ev_data, view, frame_idx)
             )
-        for video_path, by_pos in grouped.items():
-            decoded_positions: set[int] = set()
-            for pos, raw_bgr in iter_evidence_raw_frames(video_path, sorted(by_pos)):
-                decoded_positions.add(pos)
-                for selected, ev_data, view, frame_idx in by_pos[pos]:
-                    cache_key = (view, frame_idx, selected.highlight_joints)
-                    if cache_key in self._cache:
-                        continue
-                    if self.max_images is not None and self._embedded >= self.max_images:
-                        continue
-                    try:
-                        annotated = annotate_evidence_frame(
-                            raw_bgr,
-                            landmarks=ev_data.get("landmarks"),
-                            valid_mask=ev_data.get("validMask"),
-                            highlight_joints=(
-                                set(selected.highlight_joints)
-                                if selected.highlight_joints
-                                else None
-                            ),
-                        )
-                        self._cache[cache_key] = frame_to_data_uri(
-                            annotated, max_edge=self._max_edge
-                        )
-                        self._embedded += 1
-                    except Exception:
-                        _logger.debug(
-                            "绘制或编码证据帧失败：%s frame=%s",
-                            video_path,
-                            frame_idx,
-                            exc_info=True,
-                        )
-                        self._failed_keys.add(cache_key)
-            for pos, entries in by_pos.items():
-                if pos not in decoded_positions:
-                    for _, _, view, frame_idx in entries:
-                        self._failed_frames.add((view, frame_idx))
+        plan = plan_video_frame_reads(by_target.keys())
+        decoded_targets: set[tuple[Path, int]] = set()
+        for video_path, pos, raw_bgr in iter_planned_evidence_frames(plan):
+            decoded_targets.add((video_path, pos))
+            for selected, ev_data, view, frame_idx in by_target[(video_path, pos)]:
+                cache_key = (view, frame_idx, selected.highlight_joints)
+                if cache_key in self._cache:
+                    continue
+                if self.max_images is not None and self._embedded >= self.max_images:
+                    continue
+                try:
+                    annotated = annotate_evidence_frame(
+                        raw_bgr,
+                        landmarks=ev_data.get("landmarks"),
+                        valid_mask=ev_data.get("validMask"),
+                        highlight_joints=(
+                            set(selected.highlight_joints) if selected.highlight_joints else None
+                        ),
+                    )
+                    self._cache[cache_key] = frame_to_data_uri(annotated, max_edge=self._max_edge)
+                    self._embedded += 1
+                except Exception:
+                    _logger.debug(
+                        "绘制或编码证据帧失败：%s frame=%s",
+                        video_path,
+                        frame_idx,
+                        exc_info=True,
+                    )
+                    self._failed_keys.add(cache_key)
+        for target, entries in by_target.items():
+            if target not in decoded_targets:
+                for _, _, view, frame_idx in entries:
+                    self._failed_frames.add((view, frame_idx))
 
     def data_uri(self, selected: EvidenceSelection) -> tuple[str | None, str]:
         """证据帧的 data URI 与图注；截不到时 URI 为 None，图注说明原因。"""

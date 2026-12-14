@@ -5,9 +5,16 @@ from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
-from core.reporting import EvidenceSelection, NormalizedCheck, build_check_measurement_view
+from core.reporting import (
+    EvidenceSelection,
+    NormalizedCheck,
+    RawFrameKey,
+    VideoIdentity,
+    build_check_measurement_view,
+)
 
 from apps.tk.views.practice_result.exam_view_types import (
     EXAM_REVIEW_LABELS,
@@ -15,12 +22,55 @@ from apps.tk.views.practice_result.exam_view_types import (
     format_points,
 )
 
+PhotoCacheKey = tuple[str, VideoIdentity, str, int, str, tuple[int, ...]]
+
+
+def build_photo_cache_key(
+    view: str, raw_key: RawFrameKey, selected: EvidenceSelection
+) -> PhotoCacheKey:
+    """生成带记录、视频身份、视角、帧号、引用与高亮部位的缩略图缓存键。"""
+    record_identity, video_identity, frame_idx = raw_key
+    return (
+        record_identity,
+        video_identity,
+        view,
+        frame_idx,
+        selected.ref,
+        selected.highlight_joints,
+    )
+
+
 _UNIT_LEGEND = "注：报告中“1 倍上身长”指肩到胯的躯干长度。"
 _STATUS_TEXT = {
     "violation": "违规扣分",
     "pass": "通过",
     "unable": "暂无法判断",
 }
+
+
+@dataclass(frozen=True)
+class EvidenceZoomTarget:
+    """当前展示画面的高清放大描述符：按需复用只读原帧现绘，不跨项囤积全分辨率标注图。"""
+
+    caption: str
+    video_path: Path
+    raw_key: RawFrameKey
+    landmarks: Any
+    valid_mask: list | None
+    highlight_joints: tuple[int, ...]
+    fallback_bgr: Any = None
+
+
+def prioritize_visible_prefetch_checks(
+    checks: Sequence[NormalizedCheck],
+) -> list[NormalizedCheck]:
+    """优先预读当前可见的疑似问题/违规与无法判断项；无此类项时预读当前可见列表。"""
+    priority = [
+        c for c in checks if c.status in {"candidate", "violation"} and c.review != "revoked"
+    ]
+    unable = [c for c in checks if c.status == "unable"]
+    actionable = [*priority, *unable]
+    return actionable if actionable else list(checks)
 
 
 @dataclass(frozen=True)

@@ -131,6 +131,8 @@ hiddenimports += [
     "core.live.preview",
     "core.live.runner",
     "core.live.stages",
+    "core.reporting.evidence_frames",
+    "core.reporting.evidence_prefetch",
     "core.reporting.practice_types",
     "core.reporting.html",
     "core.reporting.html.renderer",

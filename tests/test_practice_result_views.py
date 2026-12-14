@@ -461,10 +461,13 @@ def test_evidence_view_uses_sequential_iter_frames_and_rejects_bad_frame(
         assert sorted(calls) == [("front.avi", [3]), ("side.avi", [2])]
         assert len(rendered_imgs) == 2
         assert view.has_zoomable_frames()
-        # 检验取到第 3 帧底色（B=95）与第 2 帧底色（B=70）及高亮关节绘制（并非全黑/错帧）
-        assert view._raw_cache["seq_test_front_3_(13,)"][0, 0, 0] in range(90, 102)
-        assert view._raw_cache["seq_test_side_2_(13,)"][0, 0, 0] in range(65, 77)
+        # 检验取到第 3 帧底色（BGR B=95 -> RGB[2]）与第 2 帧底色（B=70）及高清放大复用原帧零重开
+        assert rendered_imgs[0][0, 0, 2] in range(90, 102)
+        assert rendered_imgs[1][0, 0, 2] in range(65, 77)
+        calls_before_zoom = len(calls)
         assert view.zoom_view("front") is not None
+        assert len(calls) == calls_before_zoom
+        assert rendered_imgs[-1][0, 0, 2] in range(90, 102)
 
         # 帧号解析边界：复用 parse_nonneg_int，接收 "5"/5.0 并拒绝 -1/True/False
         f_chk = SimpleNamespace(
@@ -485,7 +488,7 @@ def test_evidence_view_uses_sequential_iter_frames_and_rejects_bad_frame(
                 video_paths={"front": front_vid},
                 cache_prefix=f"f{idx}",
             )
-            assert view._raw_cache[f"f{idx}_front_5_(13,)"][0, 0, 0] in range(140, 152)
+            assert rendered_imgs[-1][0, 0, 2] in range(140, 152)
         calls_before_bad = len(calls)
         for bad_frame in (-1, True, False):
             view.boxes["front"].show_text("待刷新")
