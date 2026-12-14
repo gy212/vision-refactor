@@ -84,17 +84,20 @@ def has_empty_checks_score_conflict(
     final_score = parse_unit_score(act.get("final_score"))
     if scoring_mode == "rules_only" and final_score is not None and final_score < 1.0 - 1e-9:
         return True
-    if (
-        scoring_mode == "hybrid"
-        and rule_score is None
-        and final_score is not None
-        and similarity_weight is not None
-        and rule_weight is not None
-    ):
+    if scoring_mode == "hybrid" and rule_score is None and final_score is not None:
         sim_score = parse_unit_score(act.get("similarity_score"))
-        total_w = similarity_weight + rule_weight
-        if sim_score is not None and total_w > 0.0:
-            return final_score < ((similarity_weight * sim_score + rule_weight) / total_w) - 1e-6
+        if sim_score is not None and similarity_weight is not None and rule_weight is not None:
+            total_w = similarity_weight + rule_weight
+            if total_w > 0.0:
+                return (
+                    final_score < ((similarity_weight * sim_score + rule_weight) / total_w) - 1e-6
+                )
+        elif (
+            sim_score is None
+            and act.get("similarity_unavailable") is True
+            and final_score < 1.0 - 1e-9
+        ):
+            return True
     return False
 
 

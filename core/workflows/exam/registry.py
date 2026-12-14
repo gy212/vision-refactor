@@ -10,6 +10,7 @@ from pathlib import Path
 import threading
 from typing import Any
 
+from core.evaluation import unit_score_to_percent
 from core.workflows.exam.boundary import collect_similarity_warnings
 from core.workflows.exam.records import ExamResultRow
 from core.workflows.exam.scorebook import ExamScorebook
@@ -61,7 +62,7 @@ def apply_segment_update(scorebook: ExamScorebook, update: Any) -> ExamResultRow
             if raw_pct is not None:
                 combined_percent: int | None = int(raw_pct)
             elif combined_score is not None:
-                combined_percent = int(round(combined_score * 100.0))
+                combined_percent = unit_score_to_percent(combined_score)
             else:
                 combined_percent = None
             extra_warnings = collect_similarity_warnings(scoring_dict, row.warnings)

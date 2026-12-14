@@ -526,16 +526,17 @@ def summarize_exam_action_scores(actions: Sequence[Mapping[str, Any]]) -> dict[s
     }
     if sim_unavail_actions:
         multi = len(action_list) > 1
-        reasons = list(
-            dict.fromkeys(
-                (f"{a['action_label']}：{r}" if multi else r)
-                for a in sim_unavail_actions
-                for r in (
-                    str(a.get("similarity_unavailable_reason") or "").strip()
-                    or "有效姿态覆盖不足，无法计算模板相似度",
-                )
+        reasons: list[str] = []
+        for a in sim_unavail_actions:
+            act_id = str(a.get("action") or "").strip()
+            lbl = str(a.get("action_label") or "").strip() or ACTIONS.get(act_id, act_id)
+            reason = (
+                str(a.get("similarity_unavailable_reason") or "").strip()
+                or "有效姿态覆盖不足，无法计算模板相似度"
             )
-        )
+            entry = f"{lbl}：{reason}" if (multi and lbl) else reason
+            if entry not in reasons:
+                reasons.append(entry)
         out["similarity_unavailable"] = True
         out["similarity_unavailable_reason"] = "；".join(reasons)
         out["template_needs_review"] = True
