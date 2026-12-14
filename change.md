@@ -1,3 +1,12 @@
+## 2026-12-14: [fix] 统一双摄测量同源时钟容差配对消除浮点求交丢帧（Issue #100）
+
+- 问题：正侧视频在同一时钟、同一帧序列下，`core/evaluation/paired_torso.py::paired_torso_measurements` 直接对两个浮点时间数组调用 `np.intersect1d` 做精确相等求交；只要侧面帧率存在 1 ULP 浮点末位差（如 `nextafter(30.0, 31.0)`）或微秒级同源时钟表示误差（如 `1e-9`、`5e-7`），两路同步帧会大面积或全部丢失，导致实战式朝向（`stance_torso`）、站宽（`stance_width`）与上步并脚（`step_feet_together`）由确定违规/通过退化为 `unable` 并扭曲考试暂计分（70 → 80）。
+- 修改：严格恪守兼容边界（不改任何检查规则、点位有效性 `derive_valid_mask`、几何阈值、扣分与视角权重，不将附图宽松近邻条件搬入测量），在 L3 公共时间与双摄测量层统一收口：
+  1. **L3 同源时钟唯一配对原语（`core/evaluation/phase_alignment.py`）**：复用既有单一事实来源 `TIME_BOUNDARY_TOLERANCE_SECONDS`（`1e-6` 秒），新增 `match_synchronized_timestamps`，在 `±1 µs` 内建立严格对称、唯一且双向唯一的 1 对 1 帧下标对应，保留正侧原始数组索引，拒绝精确重复及容差内多候选歧义（不贪心强配），安全忽略非有限时间戳（`NaN`/`±inf`）并支持无序与空序列输入。
+  2. **L3 双摄测量与参照附图源头复用（`core/evaluation/paired_torso.py`、`core/evaluation/rules/evidence.py`）**：`paired_torso_measurements` 移除裸浮点 `np.intersect1d` 并改为调用 `match_synchronized_timestamps`，使全部 12 个目录动作的 `stance_torso`、`stance_rules.py`（站宽）与 `step_rules.py`（上步并脚）在练习、考试、双流 batch 中共享同一配对关系（单路输入保持原样不受牵连）；`evidence.py::_paired_references` 优先复用 `match_synchronized_timestamps` 配对表确保双面测量附图与实际计算源帧一一可互查，并在容差内存在多候选歧义时拒绝强造 `reference` 帧（同时保留既有亚帧微帧率差诊断参照与异步拒配行为）。
+  3. **回归与契约测试（`tests/test_paired_torso.py`）**：覆盖精确相等、`nextafter(30.0, 31.0)`/`nextafter(30.0, 29.0)` 末位漂移、`1e-9`/`5e-7` 偏移、超容差（`2e-6`/`1 ms`/`0.05 s`/`50 s`/`100 s`）拒配、单/双侧重复与非对称近邻多候选拒配、无序/缺帧/非有限值/大时间戳与空序列、肩点缺失、单路测量隔离、全部 12 个目录动作及 `step_feet_together` 在练习/考试/双流 batch 的状态、暂计分（70/80）、复核标记与附图来源互查。
+- 验证：在隔离 worktree（分支 `fix/issue-100-paired-torso-clock-tol`）复现 Issue #100 反例并验证修复后 `nextafter(30., 31.)`、`1e-9`、`5e-7` 均恢复 7/7 帧与暂计分 70，正常 `w=0.17` 维持通过（80），`2e-6`/`0.05 s`/`50 s`/`100 s` 保持 `unable` 不强配；全量通过整仓活跃 pytest 套件（`pytest tests/ --ignore=tests/test_p3_eval_differential.py -q`）、`scripts/sim_exam_flow.py`、`scripts/check_format.py origin/main`、`ruff check core apps batch analysis scripts packaging`、`square check .`（0 违规、零新增告警）及 `git -c core.whitespace=cr-at-eol diff --check origin/main HEAD`。
+
 ## 2026-12-14: [chore] 同步升级 Square 审查契约至上游最新提交
 
 - 问题：本项目 `specs/review_contract.md` 与 `AGENTS.md` 索引仍停留在 `gy212/square@2d30214`（2026-12-10），落后于上游 `main` 最新提交 `376238b`（PR `#10`–`#11`：拆分初审/复审流程、引入五项准入标尺与规模分流门槛、补充 `审查未完成` 状态并统一裁决总表）。

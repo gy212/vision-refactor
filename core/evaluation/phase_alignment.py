@@ -25,6 +25,60 @@ _PHASE_LABELS = {
 TIME_BOUNDARY_TOLERANCE_SECONDS = 1e-6
 
 
+def _unique_match_in_sorted(src: np.ndarray, dst: np.ndarray, tol: float) -> np.ndarray:
+    """在升序有限数组 dst 中查找距 src 各元素 ≤ tol 的唯一目标下标；无或有多候选时返回 -1。"""
+    n_src = len(src)
+    n_dst = len(dst)
+    pos = np.searchsorted(dst, src, side="left")
+    match = np.full(n_src, -1, dtype=int)
+    count = np.zeros(n_src, dtype=int)
+    with np.errstate(over="ignore"):
+        for offset in (-2, -1, 0, 1):
+            cand = pos + offset
+            in_bounds = (cand >= 0) & (cand < n_dst)
+            if not in_bounds.any():
+                continue
+            safe_cand = np.where(in_bounds, cand, 0)
+            hit = in_bounds & (np.abs(src - dst[safe_cand]) <= tol)
+            count += hit
+            match = np.where(hit, safe_cand, match)
+    return np.where(count == 1, match, -1)
+
+
+def match_synchronized_timestamps(
+    left_times,
+    right_times,
+    *,
+    tolerance: float = TIME_BOUNDARY_TOLERANCE_SECONDS,
+) -> tuple[np.ndarray, np.ndarray]:
+    """在同源时钟容差内建立唯一且双向唯一的 1 对 1 帧下标对应，保留原始索引并拒绝多候选歧义。"""
+    tol = float(tolerance)
+    if not math.isfinite(tol) or tol < 0.0:
+        raise ValueError(f"tolerance 必须为有限非负数，收到 {tolerance!r}")
+    left = np.asarray(left_times, dtype=float)
+    right = np.asarray(right_times, dtype=float)
+    if left.ndim != 1 or right.ndim != 1:
+        raise ValueError("时间戳序列必须为一维数组")
+    left_valid = np.flatnonzero(np.isfinite(left))
+    right_valid = np.flatnonzero(np.isfinite(right))
+    if left_valid.size == 0 or right_valid.size == 0:
+        empty = np.empty(0, dtype=int)
+        return empty, empty.copy()
+    left_orig = left_valid[np.argsort(left[left_valid], kind="mergesort")]
+    right_orig = right_valid[np.argsort(right[right_valid], kind="mergesort")]
+    left_sorted = left[left_orig]
+    right_sorted = right[right_orig]
+    l_to_r = _unique_match_in_sorted(left_sorted, right_sorted, tol)
+    r_to_l = _unique_match_in_sorted(right_sorted, left_sorted, tol)
+    matched_l = np.flatnonzero(l_to_r >= 0)
+    if matched_l.size == 0:
+        empty = np.empty(0, dtype=int)
+        return empty, empty.copy()
+    matched_r = l_to_r[matched_l]
+    mutual = r_to_l[matched_r] == matched_l
+    return left_orig[matched_l[mutual]], right_orig[matched_r[mutual]]
+
+
 def indices_in_time_range(times, start: float, end: float) -> np.ndarray:
     """按统一边界容差返回落入 ``[start, end]`` 时段内的帧下标，确保投影与实例切片一致。"""
     arr = np.asarray(times, dtype=float)
