@@ -8,6 +8,20 @@
   4. **回归与对抗测试（`tests/test_result_frame_batching.py`、`tests/test_evidence_frame_cache.py`、`tests/test_video_source_iter_at.py`、`tests/test_practice_result_views.py`）**：补齐 `iter_frames_at` 取消、L4 规划去重/分批、`RawFrameCache` 只读防外部视图篡改/零拷贝热路径与 LRU 驱逐、练习/考试当前项优先与每路至多一趟打开计数、考试 `check_meta` 改判过滤与同场同 `exam_run_id` 跨生隔离、同帧多高亮与高清放大零污染及 30 张成图上限、紧预算混分辨率仅向前续批防颠簸与被驱逐帧回读放大、等待在途预取被 `close`/`reset` 唤醒零重开、快速切换考生及匿名记录直切取消旧任务零跨生串图、`MainWindow.show_preview_page` 取消预取并释放缓存、主线程专属 `PhotoImage` 创建断言、单侧缺失/损坏/符号链接/越界局部降级与单趟预算无损、关窗零泄漏线程与 HTML 共用规划一致性测试；并同步将 `test_practice_result_views.py` 中依赖已移除私有 `_raw_cache` 的 3 处断言更新为公共渲染像素与高清放大零重开断言。
 - 验证：在隔离 worktree（分支 `perf/issue-91-result-frame-batching`，基于 `origin/main@1d87541`）基于只读 `vido/第二批整理/C_对照/对照_上步直拳组合_P{1,2}` 生成真实 `step_straight_combo` 练习记录，开展 5 轮独立进程交替 A/B 无头结果页真解码基准对照：P1（14 项）含准备首次累计耗时中位数在零停顿连续点选下由 `2335.5 ms → 600.2 ms`（下降 `74.3%`，首项 `217.1 → 215.2 ms` `-0.9%`，后续 P95 `290.3 → 120.6 ms`），在首项预取完成后点选下由 `2657.8 ms → 708.5 ms`（下降 `73.3%`，首项 `234.1 → 236.2 ms` `+0.9%`，后续 P95 `333.5 → 12.6 ms`，主线程最长阻塞 `340.6 → 236.2 ms`），视频打开次数 `20 → 4`（正侧各 `2` 次），原帧缓存 `94.92 MiB / 128 MiB`，峰值 RSS `494.7 → 496.5 MiB`；P2（8 项）零停顿由 `1269.8 ms → 566.0 ms`（下降 `55.4%`，首项 `220.3 → 223.4 ms` `+1.4%`，后续 P95 `285.5 → 207.0 ms`），预取完成后点选由 `1396.0 ms → 645.4 ms`（下降 `53.8%`，首项 `236.8 → 240.4 ms` `+1.5%`，后续 P95 `317.3 → 12.9 ms`，主线程最长阻塞 `327.4 → 240.4 ms`），视频打开次数 `10 → 4`，原帧缓存 `59.33 MiB / 128 MiB`，峰值 RSS `438.0 → 459.8 MiB`；两例首轮、复看缩略图、标题、无法判定说明与高清放大图像素散列逐项与基线完全一致。全量通过整仓 170 份活跃测试套件（`814 + 707 + 623 = 2144 passed, 63 skipped, 0 failed`，含 `test_pose33_v3_golden.py`、`test_report_html_golden.py` 等黄金与契约零漂移）、`scripts/sim_exam_flow.py`（`41 passed`）、`scripts/check_format.py origin/main`、`ruff check core apps batch analysis scripts packaging`、`square check .`（0 违规、112 既有基线告警零新增）及 `git -c core.whitespace=cr-at-eol diff --check origin/main HEAD`；Windows 本地盘可见 Tk 窗口快速切换与冻结 EXE `--offline-self-check` 待 Windows 侧复验。
 
+## 2026-12-14: [chore] 同步升级 Square 审查契约至上游最新提交
+
+- 问题：本项目 `specs/review_contract.md` 与 `AGENTS.md` 索引仍停留在 `gy212/square@2d30214`（2026-12-10），落后于上游 `main` 最新提交 `376238b`（PR `#10`–`#11`：拆分初审/复审流程、引入五项准入标尺与规模分流门槛、补充 `审查未完成` 状态并统一裁决总表）。
+- 修改：以上游 `gy212/square@376238b` 为同步依据：
+  1. 同步更新 `specs/review_contract.md` 为上游最新版本；经核对，其余 5 份契约文档（`engineering_contract.md`、`communication_contract.md`、`issue_contract.md`、`pr_contract.md`、`packs/python_cli.md`）以及 `new/.venv/wsl` 中已安装的 `square-harness` 运行包、托管区块与钩子均与 `376238b` 一致，无需改动。
+  2. 更新 `AGENTS.md` 规范索引中 `specs/review_contract.md` 的描述为“独立代码审查（初审/复审、五项准入标尺与五维手术刀）”。
+- 验证：运行 `square check .`（0 违规通过）、`square review --emit-prompt`（动态挂载新审查契约）、`square contract-check --type review`（以无 `审查阶段` 字段的初审示例校验通过）及 `git -c core.whitespace=cr-at-eol diff --check` 均通过。
+
+## 2026-12-14: [review] 三审 PR #104 至 #107 并发布复核结论
+
+- 问题：#103 已合并，需在新主线基线下复验二审提出的 12 个问题及同级场景。
+- 修改：四名代理先分别重读仓库规范和附属契约。主审独立复验、筛选后将报告发到 [#104](https://github.com/gy212/vision-refactor/pull/104#issuecomment-7675777418)、[#105](https://github.com/gy212/vision-refactor/pull/105#issuecomment-7675777788)、[#106](https://github.com/gy212/vision-refactor/pull/106#issuecomment-7675778218)、[#107](https://github.com/gy212/vision-refactor/pull/107#issuecomment-7675778558)。原例已通过，仍有 4 个 P0、6 个 P1，四份均建议暂缓。证据保存在 `outputs/review-20261214-r3/`。
+- 验证：四份报告均通过 Square 契约检查，GitHub 评论逐条回读一致。各提交通过通用门禁，#105 定向尾窗测试在 WSL 和 Windows 均失败，主线同项通过。#104 冻结包自检通过，#106 与 #107 仍有 15 个源码文件冲突，未合并运行。
+
 ## 2026-12-13: [fix] 考试双摄整段模板强制同次最佳成对并统一多动作物理时序（Issue #97）
 
 - 问题：同步双摄考试中，正面与侧面走整段模板搜索（含单动作、多动作连打以及逐次定位未切出次数回落整段搜索）时各自独立寻优，`evaluate_exam_actions` 与 `score_exam_pools` 仅按动作名把两路最优分直接求算术平均，导致正面命中第 1 轮、侧面命中第 2 轮（两区间完全不相交或仅起始护位重叠/互补遮挡）时仍合成 100 分；多动作连打下 `compute_multi_action_subwindows` 两路各自优先采用自身锚点，正侧对前直/后直排序相反时也不判冲突；单侧有可靠逐次窗而对侧截断回落时整段重配覆盖已测侧逐次均分与区间；双摄无共同有效覆盖时误记为正式 0 分且报告未展示双侧实际时段与冲突原因。
@@ -58,6 +72,51 @@
   3. **刷新黄金基准与随仓在线模板（`tests/fixtures/pose33_v3/{front_template.npz,side_template.npz,golden.json}`、`templates/online/直拳_{左手,右手}.npz`）**：重跑 `tests/fixtures/regen_pose33_v3_golden.py` 并由 `origin/main` 旋正刷新 `templates/online/直拳_{左手,右手}.npz`（旧文件经 `load_template(..., ONLINE)` 读取与新文件 `0.00e+00` 逐点一致）；`golden.json` 核对：`tech_eval`、`front_segment`/`side_segment`、`front_rule_checks`/`side_rule_checks` 零漂移，`front_template` 裁剪 `60..89→61..89`、`side_template` 消除帧 28/42/76 翻转伪尖峰后裁剪 `14..43→15..53`（`rep_cycle=39`），`single_template.score` `0.885165→0.884721`、`front_score` `0.723485→0.731762`、`side_score` `0.281509→0.279634`、`combined_score` `0.458299→0.460485`（`combined_percent` 维持 `46`），侧面肩部平均误差由 `1.170` 降至 `0.566`。
   4. **回归与契约测试（`tests/test_pose_normalize.py`、`tests/test_template_metadata.py`、`tests/test_parallel_pose_engine.py`、`tests/test_body_core_layout.py`）**：移除 `test_pose_normalize.py` 强制斜肩跳变下限断言，新增固定 ±8° 斜肩下逐步缩小肩宽扰动（`0.3499→0.3501` 与 `0.34999→0.35001`）双肩序/双布局连续性测试、肩线过 90°（`89.99°→90.01°`）无翻转测试及固定肩宽下真实 15° 肩倾角/抬臂/左右差异可区分测试；`test_template_metadata.py` 改用真实 `origin/main` 旧规则（含斜肩旋转）验证 `load_template` 精确还原（误差 `<= 1e-5`）；更新 `test_parallel_pose_engine.py` 0 ULP 标量参考实现。
 - 验证：实跑 Issue #99 反例（`0.3499→0.3501` 恢复 `99.99529`）、PR #103 初审反例（8° 斜肩 `0.3499→0.3501` 为 `99.99529`、`0.34999→0.35001` 为 `99.99953` 且非肩点零跳变；`wr=0.40` 下 `89.99°→90.01°` 为 `99.99671`）及 `origin/main` 旧模板加载对照（旧正面模板单模 `0.885203` vs 新 `0.884721`，旧在线模板与新文件 `0.00e+00` 一致）；实跑 19 份核心/门禁套件与 8 份直接下游套件、`scripts/check_format.py origin/main`、`ruff check core apps batch analysis scripts packaging`、`square check .`（0 违规、零新增警告）与 `git -c core.whitespace=cr-at-eol diff --check origin/main HEAD` 全部通过。
+
+## 2026-12-13: [review] 二审 PR #103 至 #107 并回读核验评论
+
+- 问题：首轮修复完成后，需要回放原例并检查修补逻辑对同级场景的影响。
+- 修改：五名代理先分别重读仓库规范及附属契约，主审独立复现并筛选。二审评论已发布至 [#103](https://github.com/gy212/vision-refactor/pull/103#issuecomment-7674210113)、[#104](https://github.com/gy212/vision-refactor/pull/104#issuecomment-7674210710)、[#105](https://github.com/gy212/vision-refactor/pull/105#issuecomment-7674211028)、[#106](https://github.com/gy212/vision-refactor/pull/106#issuecomment-7674211527)、[#107](https://github.com/gy212/vision-refactor/pull/107#issuecomment-7674211882)。#103 准予合并，其余四份暂缓，共保留 4 个 P0、8 个 P1。报告与证据保存在 `outputs/review-20261213-r2/`。
+- 验证：各提交的 GitHub gates、本地门禁及五份审查契约通过。另做 Windows 定向回放、#104 三轮性能对照与冻结包离线自检。#106 一项 Tk 测试在主线同样失败。#106 与 #107 有 14 个源码文件冲突，#104 与两者均有恢复逻辑冲突，未合并运行。回读确认每个 PR 各一条本轮评论，正文与受审提交一致。
+
+## 2026-12-13: [review] 发布五份复核后的审查报告
+
+- 问题：上轮筛选后的结果只保存在本地，需要同步到各 PR 的讨论区。
+- 修改：将最终报告分别发到 [#103](https://github.com/gy212/vision-refactor/pull/103#issuecomment-7672542343)、[#104](https://github.com/gy212/vision-refactor/pull/104#issuecomment-7672542667)、[#105](https://github.com/gy212/vision-refactor/pull/105#issuecomment-7672542987)、[#106](https://github.com/gy212/vision-refactor/pull/106#issuecomment-7672543403)、[#107](https://github.com/gy212/vision-refactor/pull/107#issuecomment-7672543766) 的普通评论区。
+- 验证：发布前五份报告均通过 Square 审查契约校验。发布后回读 GitHub，每个 PR 对应一条完整评论，基线与分支提交均与报告一致，五个 PR 保持开放。
+
+## 2026-12-13: [review] 复核开放 PR #103 至 #107 的评分、续考与报告行为
+
+- 问题：五份 PR 的 CI 均通过，仍需按关联 Issue 逐项检查数值、缺测证据、历史恢复和同次计分。
+- 修改：五名审查代理分别阅读当前工作区的仓库规范与附属契约，逐份审查后由主代理复现和筛选。报告、复现脚本与日志保存在 `outputs/review-20261213/`。#107 按 #103 为基线单独评审。未改动业务、规则、测试、基准或远端 PR。
+- 验证：各提交通过增量格式、Ruff、架构、golden、规则契约、Square 与空白检查。另做 Windows 定向复验、#104 三轮 50 行快照对照及冻结包离线自检。#106 与 #107 在四个计分文件存在合并冲突，未合并运行。五份审查报告均经 Square 契约校验。
+
+## 2026-12-12: [chore] 为开放 Issue 标注优先级并说明暂不排期原因
+
+- 问题：上轮分诊结果尚未标到 GitHub，#93 和 #96 缺少暂不排期的依据。
+- 修改：按上轮分诊为 #89 至 #102 追加四档优先级标签，保留原有分类。分别在 [#93](https://github.com/gy212/vision-refactor/issues/93#issuecomment-7652785990) 和 [#96](https://github.com/gy212/vision-refactor/issues/96#issuecomment-7652786038) 说明实测收益、适用条件和维护成本。
+- 验证：回读 GitHub，确认 14 条各有一个优先级，P1 至 P4 分别为 5、4、3、2 条。两条评论各发布一次，正文一致。所有 Issue 保持开放，#74 未改动。
+
+## 2026-12-12: [docs] 逐项分诊开放缺陷和性能建议
+
+- 问题：需要区分影响评分、练考操作的问题和仅在特定条件下值得做的优化。
+- 修改：依据 GitHub 开放列表及 `main@ef77d0f8`，按要求排除新动作需求，逐项评估 #89 至 #102。结论与验证依据保存在本地 `outputs/issue-triage-20261212/triage.md`。未改动业务代码或线上 Issue。
+- 验证：复现 6 个缺陷的合成反例，核对 8 个性能建议的实验记录，另测 0、3、10 条成绩的阶段保存，21 个定向测试通过。
+
+## 2026-12-12: [chore] 补齐开放 Issue 标签并关闭 #82
+
+- 问题：16 个开放 Issue 中有 15 个缺少标签，#82 的修复已随 #84 合入，Issue 仍处于开放状态。
+- 修改：依据 Issue 标题、摘要与仓库现有标签，为 #82、#97–#102 添加 `bug`，为 #89–#96 添加 `enhancement`，保留 #74 原有标签，按要求将 #82 标为已完成并关闭。
+- 验证：使用 Windows 端 `gh` 回查 GitHub，确认 #82 已按完成关闭，剩余 15 个开放 Issue 均有标签，其中 6 个为 `bug`，9 个为 `enhancement`。
+
+## 2026-12-10: [chore] 同步升级 Square 约束门禁框架与契约文档
+
+- 问题：本仓库安装的 `square-harness` 及 `specs/` 契约文档停留在 `gy212/square@7b9ef75`（2026-11-21），落后于上游 `main` 最新提交 `2d30214`（PR `#6`–`#9`：词法与命令拦截边界重构、四态审查契约与提示包加固、工程契约净化与 `AGENTS.md` 托管块分流、沟通契约重构）。
+- 修改：以上游 `gy212/square@2d30214` 为同步依据：
+  1. 在 WSL 虚拟环境 `new/.venv/wsl` 重新安装最新 `square-harness`（`~/.local/bin/{square,harness}` 与 `~/.gemini/antigravity/bin/{square,harness}` 软链接及工作区根/子仓钩子同步生效）。
+  2. 同步更新 `specs/engineering_contract.md`、`specs/communication_contract.md`、`specs/review_contract.md` 与 `specs/packs/python_cli.md` 4 份契约文档。
+  3. 在 `new/` 执行 `square init` 更新 `AGENTS.md` 文末托管区块为精简门禁入口（保留 `.harness.json`、`CLAUDE.md` 与各类钩子的既有定制），并同步 `AGENTS.md` 规范索引中沟通契约标题。
+- 验证：核验站点包 `harness/` 与 `specs/` 均与上游 `2d30214` 一致；运行 `square check .`（PASS，0 违规）、Antigravity / Claude `hook` 放行与拦截双场景、`square review --help` 新参数核验及 `git -c core.whitespace=cr-at-eol diff --check` 全部通过。
 
 ## 2026-12-06: [docs] 结合仓库最新状况更新 AGENTS.md 过时条目
 
