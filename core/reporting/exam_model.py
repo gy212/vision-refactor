@@ -281,6 +281,11 @@ def _build_action_section(
     action_label = str(item.get("action_label") or ACTIONS.get(action, action or "未指定动作"))
     collect_evidence_catalog(item.get("evidence_catalog") or item.get("evidence"), evidence_catalog)
 
+    raw_sar = item.get("shared_action_record")
+    shared_record = dict(raw_sar) if isinstance(raw_sar, Mapping) else None
+    raw_shared_phases = shared_record.get("phaseInstances") if shared_record else None
+    shared_phases = raw_shared_phases if isinstance(raw_shared_phases, (list, tuple)) else None
+
     checks: list[NormalizedCheck] = []
     seen_scoped: set[str] = set()
     for chk_idx, raw_chk in enumerate(item.get("checks") or ()):
@@ -304,11 +309,10 @@ def _build_action_section(
                 action=chk_action,
                 action_label=chk_label,
                 evidence_catalog=evidence_catalog,
+                shared_phase_instances=shared_phases,
             )
         )
 
-    raw_sar = item.get("shared_action_record")
-    shared_record = dict(raw_sar) if isinstance(raw_sar, Mapping) else None
     sim_pct = _percent_from_unit(item.get("similarity_score"))
     rule_pct = _percent_from_unit(item.get("rule_score"))
     final_pct = _percent_from_unit(item.get("final_score"))

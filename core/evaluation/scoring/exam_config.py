@@ -461,3 +461,26 @@ def exam_scoring_config_from_prefs(store: PreferenceStore | None = None) -> Exam
         disabled_checks=PRACTICE_DISABLED_CHECKS.read(raw),
         templates=bindings,
     )
+
+
+def unit_score_to_percent(score: float) -> int:
+    """将 ``[0.0, 1.0]`` 单位制综合分按统一取整规则换算为 ``[0, 100]`` 百分制整数分。"""
+    return max(0, min(100, int(round(float(score) * 100.0))))
+
+
+def normalized_exam_weights(
+    scoring_mode: ExamScoringMode, similarity_weight: float, rule_weight: float
+) -> tuple[float, float]:
+    """按计分模式校验并归一化 ``(similarity_weight, rule_weight)``。"""
+    if scoring_mode not in VALID_EXAM_SCORING_MODES:
+        raise ValueError(f"不支持的计分模式：{scoring_mode!r}")
+    sim_w = validate_finite_number(similarity_weight, "similarity_weight", min_value=0.0)
+    rul_w = validate_finite_number(rule_weight, "rule_weight", min_value=0.0)
+    if scoring_mode == "rules_only":
+        return 0.0, 1.0
+    if scoring_mode == "template_only":
+        return 1.0, 0.0
+    total = sim_w + rul_w
+    if total <= 0.0:
+        raise ValueError("hybrid 模式下 similarity_weight 与 rule_weight 不能同时为 0")
+    return sim_w / total, rul_w / total

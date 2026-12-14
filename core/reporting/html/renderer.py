@@ -14,6 +14,7 @@ from functools import lru_cache
 from pathlib import Path
 from string import Template
 
+from core.evaluation.rules.instance_coverage import has_unmeasured_instances
 from core.media import VIEW_LABELS
 from core.reporting.evidence import (
     annotate_evidence_frame,
@@ -38,6 +39,7 @@ from core.reporting.html.measurement_tabs import (
     render_incomplete_row,
     render_issue_details,
     render_revoked_row,
+    render_unmeasured_pass_row,
 )
 from core.reporting.html.sanitize import safe_clean, safe_float
 from core.reporting.html.timeline import generate_phase_timeline_svg
@@ -393,7 +395,14 @@ def _status_sections(
         )
     if model.not_observed_checks:
         rows = [
-            _fill(
+            render_unmeasured_pass_row(
+                c,
+                evidence_grid_fn=lambda chk: _evidence_grid(chk, embedder),
+                next_tab_id=next_tab_id,
+                exam_mode=False,
+            )
+            if has_unmeasured_instances(c.measurements)
+            else _fill(
                 "not_observed_row",
                 icon=status_icon("not_observed", 14),
                 **_row_names(c),
@@ -472,9 +481,12 @@ def _prepare_embedder(model: NormalizedReportModel, embedder: _EvidenceEmbedder)
         ]
     else:
         issues = group_action_issues(model.candidate_checks, model.header.action)
+    unmeasured_passed = [
+        c for c in model.not_observed_checks if has_unmeasured_instances(c.measurements)
+    ]
     selections = [
         selected
-        for check in [*issues, *model.unable_checks]
+        for check in [*issues, *model.unable_checks, *unmeasured_passed]
         for selected in select_evidence(check, embedder.catalog)
     ]
     if embedder.max_images is not None:

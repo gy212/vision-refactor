@@ -18,7 +18,8 @@ from core.evaluation.rules.sanda_v5 import (
 from core.evaluation.scoring.exam_config import (
     DEFAULT_EXAM_DEDUCTION,
     ExamScoringMode,
-    VALID_EXAM_SCORING_MODES,
+    normalized_exam_weights,
+    unit_score_to_percent as unit_score_to_percent,
     validate_deduction_map,
     validate_deduction_value,
     validate_finite_number,
@@ -346,23 +347,6 @@ def apply_review_override(
     return updated
 
 
-def _normalized_weights(
-    scoring_mode: ExamScoringMode, similarity_weight: float, rule_weight: float
-) -> tuple[float, float]:
-    if scoring_mode not in VALID_EXAM_SCORING_MODES:
-        raise ValueError(f"不支持的计分模式：{scoring_mode!r}")
-    sim_w = validate_finite_number(similarity_weight, "similarity_weight", min_value=0.0)
-    rul_w = validate_finite_number(rule_weight, "rule_weight", min_value=0.0)
-    if scoring_mode == "rules_only":
-        return 0.0, 1.0
-    if scoring_mode == "template_only":
-        return 1.0, 0.0
-    total = sim_w + rul_w
-    if total <= 0.0:
-        raise ValueError("hybrid 模式下 similarity_weight 与 rule_weight 不能同时为 0")
-    return sim_w / total, rul_w / total
-
-
 def _lookup_review(
     reviews: Mapping[Any, Any] | None, action: str, check_id: str, existing: Any
 ) -> Any:
@@ -498,6 +482,68 @@ def _recalculate_action(
     return out
 
 
+def summarize_exam_action_scores(actions: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
+    """汇总动作评分列表为统一综合分、百分制分、相似度/规则均分与扣分统计（SSOT）。"""
+    action_list = [a if isinstance(a, dict) else dict(a) for a in actions]
+    if action_list:
+        final_vals = [
+            float(a["final_score"]) for a in action_list if a.get("final_score") is not None
+        ]
+        if final_vals:
+            combined_score: float | None = float(sum(final_vals) / len(final_vals))
+            combined_percent: int | None = unit_score_to_percent(combined_score)
+        else:
+            combined_score = None
+            combined_percent = None
+    else:
+        combined_score = 0.0
+        combined_percent = 0
+    sim_vals = [
+        float(a["similarity_score"]) for a in action_list if a.get("similarity_score") is not None
+    ]
+    rule_vals = [float(a["rule_score"]) for a in action_list if a.get("rule_score") is not None]
+    sim_unavail_actions = [a for a in action_list if a.get("similarity_unavailable") is True]
+    sim_notes = list(
+        dict.fromkeys(
+            str(a.get("similarity_note") or "").strip()
+            for a in action_list
+            if str(a.get("similarity_note") or "").strip()
+        )
+    )
+    out: dict[str, Any] = {
+        "similarity_score": float(sum(sim_vals) / len(sim_vals)) if sim_vals else None,
+        "rule_score": float(sum(rule_vals) / len(rule_vals)) if rule_vals else None,
+        "combined_score": combined_score,
+        "combined_percent": combined_percent,
+        "violation_count": sum(int(a["violation_count"]) for a in action_list),
+        "pass_count": sum(int(a["pass_count"]) for a in action_list),
+        "unable_count": sum(int(a["unable_count"]) for a in action_list),
+        "needs_review_count": sum(int(a["needs_review_count"]) for a in action_list),
+        "total_deduction_points": float(
+            sum(float(a["total_deduction_points"]) for a in action_list)
+        ),
+        "actions": action_list,
+    }
+    if sim_unavail_actions:
+        multi = len(action_list) > 1
+        reasons = list(
+            dict.fromkeys(
+                (f"{a['action_label']}：{r}" if multi else r)
+                for a in sim_unavail_actions
+                for r in (
+                    str(a.get("similarity_unavailable_reason") or "").strip()
+                    or "有效姿态覆盖不足，无法计算模板相似度",
+                )
+            )
+        )
+        out["similarity_unavailable"] = True
+        out["similarity_unavailable_reason"] = "；".join(reasons)
+        out["template_needs_review"] = True
+    if sim_notes:
+        out["similarity_note"] = "；".join(sim_notes)
+    return out
+
+
 def recalculate_exam_scores(
     action_results: Sequence[Mapping[str, Any]],
     *,
@@ -518,7 +564,7 @@ def recalculate_exam_scores(
         resolved_stance = "left"
     if resolved_stance not in STANCES:
         raise ValueError(f"左右式仅支持 left 或 right，当前为 {resolved_stance!r}")
-    norm_sim_w, norm_rule_w = _normalized_weights(scoring_mode, similarity_weight, rule_weight)
+    norm_sim_w, norm_rule_w = normalized_exam_weights(scoring_mode, similarity_weight, rule_weight)
     default_ded = validate_deduction_value(default_deduction, "default_deduction")
     deduction_map = validate_deduction_map(rule_deductions)
 
@@ -536,30 +582,7 @@ def recalculate_exam_scores(
         )
         for act_res in action_results
     ]
-    if recalc_actions:
-        final_vals = [
-            float(a["final_score"]) for a in recalc_actions if a["final_score"] is not None
-        ]
-        if final_vals:
-            combined_score: float | None = float(sum(final_vals) / len(final_vals))
-            combined_percent: int | None = max(0, min(100, int(round(combined_score * 100.0))))
-        else:
-            combined_score = None
-            combined_percent = None
-    else:
-        combined_score = 0.0
-        combined_percent = 0
-    sim_vals = [a["similarity_score"] for a in recalc_actions if a["similarity_score"] is not None]
-    rule_vals = [a["rule_score"] for a in recalc_actions if a["rule_score"] is not None]
-    sim_unavail_actions = [a for a in recalc_actions if a.get("similarity_unavailable") is True]
-    sim_notes = list(
-        dict.fromkeys(
-            str(a.get("similarity_note") or "").strip()
-            for a in recalc_actions
-            if str(a.get("similarity_note") or "").strip()
-        )
-    )
-    payload: dict[str, Any] = {
+    return {
         "scoring_mode": scoring_mode,
         "stance": resolved_stance,
         "similarity_weight": float(similarity_weight),
@@ -568,32 +591,5 @@ def recalculate_exam_scores(
         "effective_rule_weight": norm_rule_w,
         "default_deduction": default_ded,
         "rule_deductions": deduction_map,
-        "similarity_score": float(sum(sim_vals) / len(sim_vals)) if sim_vals else None,
-        "rule_score": float(sum(rule_vals) / len(rule_vals)) if rule_vals else None,
-        "combined_score": combined_score,
-        "combined_percent": combined_percent,
-        "violation_count": sum(a["violation_count"] for a in recalc_actions),
-        "pass_count": sum(a["pass_count"] for a in recalc_actions),
-        "unable_count": sum(a["unable_count"] for a in recalc_actions),
-        "needs_review_count": sum(a["needs_review_count"] for a in recalc_actions),
-        "total_deduction_points": float(sum(a["total_deduction_points"] for a in recalc_actions)),
-        "actions": recalc_actions,
+        **summarize_exam_action_scores(recalc_actions),
     }
-    if sim_unavail_actions:
-        multi = len(recalc_actions) > 1
-        reasons = list(
-            dict.fromkeys(
-                (f"{a['action_label']}：{r}" if multi else r)
-                for a in sim_unavail_actions
-                for r in (
-                    str(a.get("similarity_unavailable_reason") or "").strip()
-                    or "有效姿态覆盖不足，无法计算模板相似度",
-                )
-            )
-        )
-        payload["similarity_unavailable"] = True
-        payload["similarity_unavailable_reason"] = "；".join(reasons)
-        payload["template_needs_review"] = True
-    if sim_notes:
-        payload["similarity_note"] = "；".join(sim_notes)
-    return payload

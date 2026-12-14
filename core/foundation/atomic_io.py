@@ -15,6 +15,7 @@ import time
 import uuid
 from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -133,9 +134,7 @@ def atomic_target(path: Path | str, *, durable: bool = True) -> Iterator[Path]:
 
 
 def _check_unique_targets(target_paths: Sequence[Path]) -> None:
-    resolved_keys = [
-        os.path.normcase(str(t.resolve(strict=False))) for t in target_paths
-    ]
+    resolved_keys = [os.path.normcase(str(t.resolve(strict=False))) for t in target_paths]
     if len(set(resolved_keys)) != len(resolved_keys):
         raise ValueError(f"多文件原子提交不允许重复目标路径：{target_paths}")
 
@@ -228,6 +227,30 @@ def atomic_write_text(path: Path | str, text: str, *, encoding: str = "utf-8") -
         tmp.write_text(text, encoding=encoding)
 
 
+@dataclass(frozen=True)
+class JsonUtf8Chunks:
+    """已按目标换行符编码的 UTF-8 JSON 分片，供 ``atomic_write_json`` 流式原子落盘。"""
+
+    chunks: tuple[bytes, ...]
+    linesep: str = "\n"
+
+
+def _atomic_write_json_chunks(
+    path: Path | str,
+    payload: JsonUtf8Chunks,
+    *,
+    trailing_newline: bool,
+) -> None:
+    nl = (payload.linesep or os.linesep).encode("ascii")
+    with atomic_target(path) as tmp:
+        with open(tmp, "wb") as fh:
+            for chunk in payload.chunks:
+                if chunk:
+                    fh.write(chunk)
+            if trailing_newline:
+                fh.write(nl)
+
+
 def atomic_write_json(
     path: Path | str,
     data: Any,
@@ -235,6 +258,9 @@ def atomic_write_json(
     indent: int | None = 2,
     trailing_newline: bool = False,
 ) -> None:
-    """``json.dumps(ensure_ascii=False)`` 后原子写入，UTF-8。"""
+    """``json.dumps(ensure_ascii=False)`` 后原子写入，UTF-8；支持 ``JsonUtf8Chunks`` 流式写出。"""
+    if isinstance(data, JsonUtf8Chunks):
+        _atomic_write_json_chunks(path, data, trailing_newline=trailing_newline)
+        return
     text = json.dumps(data, ensure_ascii=False, indent=indent)
     atomic_write_text(path, text + ("\n" if trailing_newline else ""))

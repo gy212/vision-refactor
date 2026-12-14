@@ -8,6 +8,7 @@ import math
 from pathlib import Path
 from typing import Any
 
+from core.evaluation import unit_score_to_percent
 from core.media.segment_layout import SegmentLayout
 
 _SESSION_CONFIG_KEYS: tuple[str, ...] = (
@@ -153,7 +154,7 @@ def resolve_exam_score_pair(
     if comb is None and pct is not None:
         comb = float(pct) / 100.0
     elif derive_percent and pct is None and comb is not None:
-        pct = int(round(comb * 100.0))
+        pct = unit_score_to_percent(comb)
     return comb, pct, True
 
 

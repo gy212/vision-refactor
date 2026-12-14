@@ -8,6 +8,10 @@ from dataclasses import dataclass
 import re
 from typing import Any
 
+from core.evaluation.rules.instance_coverage import (
+    format_unmeasured_essential_line,
+    is_unmeasured_instance,
+)
 from core.media import VIEW_LABELS
 from core.reporting.practice_types import (
     NormalizedCheck,
@@ -275,8 +279,11 @@ def _build_essential_lines(
         view_suffix = f"（{view_label}）" if multi_view and view_label else ""
         values = _extract_value_dicts(m)
         instances = _mapping_seq(m.get("instances"))
+        unmeasured_line = format_unmeasured_essential_line(instances, view_suffix=view_suffix)
         if not values and instances:
             lines.extend(_format_fallback_failing_reps(instances, view_suffix))
+            if unmeasured_line:
+                lines.append(unmeasured_line)
             continue
         any_exceeded = any(v.get("exceeded") is True for v in values)
         for val in values:
@@ -307,6 +314,8 @@ def _build_essential_lines(
                 )
             if line:
                 lines.append(line)
+        if unmeasured_line:
+            lines.append(unmeasured_line)
     return tuple(lines), structured_any
 
 
@@ -403,6 +412,8 @@ def _format_instance_line(inst: Mapping[str, Any], index: int, *, view_prefix: s
         status_tag = "（达标）"
     elif passed is False:
         status_tag = "（未达标）"
+    elif is_unmeasured_instance(inst):
+        status_tag = "（未测到）"
     else:
         status_tag = "（暂无法判断）"
 
@@ -415,7 +426,12 @@ def _format_instance_line(inst: Mapping[str, Any], index: int, *, view_prefix: s
         text = _fmt_val_unit(num, str(item.get("unit") or ""))
         name = str(item.get("name") or "").strip()
         rendered_vals.append(f"{name} {text}" if len(val_items) > 1 and name else text)
-    body = "、".join(rendered_vals) if rendered_vals else str(inst.get("reason") or "有效帧不足")
+    inst_reason = str(inst.get("reason") or "").strip()
+    if rendered_vals:
+        val_text = "、".join(rendered_vals)
+        body = f"{val_text}；{inst_reason}" if passed is None and inst_reason else val_text
+    else:
+        body = inst_reason or "有效帧不足"
     return f"{view_prefix}第 {rep_num} 次{span}：{body}{status_tag}"
 
 

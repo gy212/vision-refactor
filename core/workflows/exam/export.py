@@ -9,7 +9,7 @@ from pathlib import Path
 import re
 from typing import TYPE_CHECKING, Any
 
-from core.evaluation import ACTIONS, PHASES
+from core.evaluation import ACTIONS, PHASES, unit_score_to_percent
 from core.foundation.atomic_io import atomic_target
 from core.reporting import (
     REVIEW_LABELS,
@@ -20,7 +20,7 @@ from core.reporting import (
     export_exam_html,
 )
 from core.workflows.exam.boundary import relocate_exam_video_path
-from core.workflows.exam.records import ExamResultRow
+from core.workflows.exam.records import ExamResultRow, resolve_row_combined_percent
 
 _logger = logging.getLogger(__name__)
 _FORMULA_PREFIXES = ("=", "+", "-", "@")
@@ -155,12 +155,13 @@ def row_to_export_values(
         if row.error_code and row.error_message
         else str(row.error_code or row.error_message or "")
     )
+    export_pct = resolve_row_combined_percent(row)
     values: list[Any] = [
         row.candidate.order,
         row.candidate.student_id,
         row.candidate.name,
         row.candidate.class_name,
-        row.combined_percent if row.combined_percent is not None else "",
+        export_pct if export_pct is not None else "",
         _format_front_side_export(row.front_score),
         _format_front_side_export(row.side_score),
         row.status,
@@ -270,6 +271,101 @@ def _collect_deduction_detail_rows(rows: Iterable[ExamResultRow]) -> list[list[A
     return detail_rows
 
 
+_XLSX_SCORING_KEYS = (
+    "scoring_mode",
+    "similarity_score",
+    "rule_score",
+    "total_deduction_points",
+    "violation_count",
+    "pass_count",
+    "unable_count",
+    "needs_review_count",
+)
+_XLSX_CHECK_KEYS = (
+    "machine_status",
+    "effective_status",
+    "phase",
+    "phase_label",
+    "phaseLabel",
+    "name",
+    "check_id",
+    "applied_deduction",
+    "needs_review",
+    "skip_reason",
+    "reason",
+    "detail",
+    "description",
+    "standard",
+)
+
+
+def _snapshot_exam_scoring_for_xlsx(raw: Any) -> dict[str, Any] | None:
+    if not isinstance(raw, Mapping):
+        return None
+    out: dict[str, Any] = {k: raw[k] for k in _XLSX_SCORING_KEYS if k in raw}
+    raw_actions = raw.get("actions")
+    if raw_actions is not None:
+        actions: list[dict[str, Any]] = []
+        for act in raw_actions or ():
+            if not isinstance(act, Mapping):
+                continue
+            checks: list[dict[str, Any]] = []
+            for chk in act.get("checks") or ():
+                if not isinstance(chk, Mapping):
+                    continue
+                copied = {k: chk[k] for k in _XLSX_CHECK_KEYS if k in chk}
+                rev = chk.get("review")
+                copied["review"] = dict(rev) if isinstance(rev, Mapping) else rev
+                checks.append(copied)
+            actions.append(
+                {
+                    "action": act.get("action"),
+                    "action_label": act.get("action_label"),
+                    "checks": checks,
+                }
+            )
+        out["actions"] = actions
+    return out
+
+
+def snapshot_rows_for_xlsx(rows: Iterable[ExamResultRow]) -> list[ExamResultRow]:
+    """复制写出 Excel 所需的轻量行快照，避免锁内深拷贝多兆规则明细。"""
+    return [
+        ExamResultRow(
+            candidate=r.candidate,
+            status=r.status,
+            segment_id=r.segment_id,
+            segment_dir=r.segment_dir,
+            front_score=r.front_score,
+            side_score=r.side_score,
+            combined_score=r.combined_score,
+            combined_percent=r.combined_percent,
+            error_code=r.error_code,
+            error_message=r.error_message,
+            warnings=list(r.warnings),
+            action_scores=dict(r.action_scores),
+            called_at=r.called_at,
+            record_started_at=r.record_started_at,
+            record_ended_at=r.record_ended_at,
+            attempt_index=r.attempt_index,
+            is_scoring_row=r.is_scoring_row,
+            row_id=r.row_id,
+            scoring_mode=r.scoring_mode,
+            similarity_score=r.similarity_score,
+            rule_score=r.rule_score,
+            violation_count=r.violation_count,
+            pass_count=r.pass_count,
+            unable_count=r.unable_count,
+            needs_review_count=r.needs_review_count,
+            total_deduction_points=r.total_deduction_points,
+            exam_scoring=_snapshot_exam_scoring_for_xlsx(r.exam_scoring),
+            front_video_path=r.front_video_path,
+            side_video_path=r.side_video_path,
+        )
+        for r in rows
+    ]
+
+
 def write_scorebook_xlsx(path: Path | str, rows: Iterable[ExamResultRow]) -> None:
     """同步写出考试成绩 Excel（Sheet 1 ``成绩汇总`` 向下兼容原 17 列 + 规则汇总列；Sheet 2 ``扣分明细``）。"""
     from openpyxl import Workbook
@@ -315,7 +411,11 @@ def write_scorebook_xlsx(path: Path | str, rows: Iterable[ExamResultRow]) -> Non
 
 
 def _fallback_exam_scoring(row: ExamResultRow) -> dict[str, Any]:
-    if row.status not in {"completed", "superseded"} and row.combined_percent is None:
+    if (
+        row.status not in {"completed", "superseded"}
+        and row.combined_percent is None
+        and row.combined_score is None
+    ):
         raise ValueError(f"考生「{row.candidate.name}」尚未完成评定，无法生成报告")
     if row.combined_score is not None:
         combined: float | None = float(row.combined_score)
@@ -326,7 +426,7 @@ def _fallback_exam_scoring(row: ExamResultRow) -> dict[str, Any]:
     if row.combined_percent is not None:
         combined_pct: int | None = int(row.combined_percent)
     elif combined is not None:
-        combined_pct = int(round(combined * 100.0))
+        combined_pct = unit_score_to_percent(combined)
     else:
         combined_pct = None
     mode = row.scoring_mode or "template_only"

@@ -188,107 +188,87 @@ def test_excursion_onset_lookback_and_settled_returns_and_recovery_window():
 # ---------------------------------------------------------------- Layer 2: 相位绑定与尾窗收敛聚合
 def test_settled_tail_aggregation_prevents_early_transition_false_violation():
     # 10 帧窗口：前 5 帧 55° 过渡违规、尾 5 帧 95° 已收敛达标 -> 判 pass 且摘要严格反映尾窗 95°
-    lm = np.zeros((10, 33, 4), dtype=float)
-    mask = np.ones((10, 33), dtype=bool)
-    pass_vals = np.array([55.0] * 5 + [95.0] * 5, dtype=float)
-    bad_vals = np.array([105.0] * 5 + [75.0] * 5, dtype=float)
+    lm, mask = np.zeros((10, 33, 4), dtype=float), np.ones((10, 33), dtype=bool)
+    lm12, mask12 = np.zeros((12, 33, 4), dtype=float), np.ones((12, 33), dtype=bool)
+    sc = "rear_straight:recovered"
+    ctx = RuleContext(
+        "front", "stance", phase_windows={"stance:start": np.arange(10)}, baseline=np.arange(3)
+    )
+    ctx_inst = RuleContext(
+        "front",
+        "rear_straight",
+        phase_windows={sc: np.arange(12)},
+        phase_instances={sc: ((1, np.arange(6)), (2, np.arange(6, 12)))},
+        baseline=np.arange(3),
+    )
 
-    def _tail_spec(
+    def _run(
         code: str,
-        title: str,
         bad: np.ndarray,
         vals: np.ndarray,
         *,
         valid: np.ndarray | None = None,
-        metric: str = "前手肘角",
-        unit: str = "度",
-        scope: str = "stance:start",
-    ) -> RuleSpec:
+        multi: bool = False,
+    ):
         v_mask = np.ones(len(vals), dtype=bool) if valid is None else valid.copy()
-        return RuleSpec(
+        metric, unit, scope = (
+            ("距口部", "躯干长度", sc) if multi else ("前手肘角", "度", "stance:start")
+        )
+        spec = RuleSpec(
             code,
-            title,
+            "收回护颚" if multi else "尾窗",
             lambda *_a, b=bad.copy(), m=v_mask, a=vals: (b, m, {metric: (a, unit)}),
-            (11 if scope == "stance:start" else 16,),
+            (16 if multi else 11,),
             "front",
             scope,
             PhaseVerdict(3, 0.6, 0.3, settled_tail=0.5),
         )
+        return evaluate_rules(
+            lm12 if multi else lm,
+            mask12 if multi else mask,
+            RuleProfile("p", (spec,)),
+            context=ctx_inst if multi else ctx,
+        )[0]
 
-    ctx = RuleContext(
-        "front", "stance", phase_windows={"stance:start": np.arange(10)}, baseline=np.arange(3)
-    )
-    out_pass = evaluate_rules(
-        lm,
-        mask,
-        RuleProfile("p", (_tail_spec("tail_ok", "尾窗收敛", pass_vals < 80.0, pass_vals),)),
-        context=ctx,
-    )[0]
+    def _stats(out) -> list[float]:
+        return [out.measurements[0][s] for s in ("median", "min", "max")]
+
+    pass_vals = np.array([55.0] * 5 + [95.0] * 5, dtype=float)
+    bad_vals = np.array([105.0] * 5 + [75.0] * 5, dtype=float)
+    out_pass = _run("tail_ok", pass_vals < 80.0, pass_vals)
     assert out_pass.state == "pass" and out_pass.violation_ratio == 0.0
-    assert [out_pass.measurements[0][s] for s in ("median", "min", "max")] == pytest.approx(
-        [95.0] * 3
-    )
+    assert _stats(out_pass) == pytest.approx([95.0] * 3)
 
     # 前 5 帧 105° 达标、尾 5 帧 75° 违规 -> 判 violation，证据帧与摘要均严格落在尾窗 [5..9]
-    out_bad = evaluate_rules(
-        lm,
-        mask,
-        RuleProfile("p", (_tail_spec("tail_bad", "尾窗未收敛", bad_vals < 80.0, bad_vals),)),
-        context=ctx,
-    )[0]
+    out_bad = _run("tail_bad", bad_vals < 80.0, bad_vals)
     assert out_bad.state == "violation" and out_bad.violation_ratio == 1.0
     assert all(frame >= 5 for frame in out_bad.evidence_frames)
-    assert [out_bad.measurements[0][s] for s in ("median", "min", "max")] == pytest.approx(
-        [75.0] * 3
-    )
+    assert _stats(out_bad) == pytest.approx([75.0] * 3)
 
-    # 多实例尾窗（2 次各 6 帧）：第 1 次 6/6 违规 + 第 2 次 0/6 遮挡（总有效 50% < 60%）
-    # 不得被外层总有效率短路，须保留第 1 次已确认违规且证据与摘要仅取第 1 次尾窗 [3..5]
-    lm12, mask12 = np.zeros((12, 33, 4), dtype=float), np.ones((12, 33), dtype=bool)
-    ctx_inst = RuleContext(
-        "front",
-        "rear_straight",
-        phase_windows={"rear_straight:recovered": np.arange(12)},
-        phase_instances={"rear_straight:recovered": ((1, np.arange(6)), (2, np.arange(6, 12)))},
-        baseline=np.arange(3),
-    )
-    vals_inst, sc = np.arange(12, dtype=float), "rear_straight:recovered"
-    occ_spec = _tail_spec(
-        "rear_straight:recovered:rear:punch_recover",
-        "收回护颚",
-        np.array([True] * 6 + [False] * 6),
-        vals_inst,
-        valid=np.array([True] * 6 + [False] * 6),
-        metric="距口部",
-        unit="躯干长度",
-        scope=sc,
-    )
-    out_viol_occ = evaluate_rules(lm12, mask12, RuleProfile("p", (occ_spec,)), context=ctx_inst)[0]
+    # 多实例尾窗（2 次各 6 帧）：第 1 次 6/6 违规 + 第 2 次 0/6 遮挡 -> 违规取第 1 次尾窗 [3..5]，诊断取第 2 次 [6..11]
+    cid_rec, vals_inst = "rear_straight:recovered:rear:punch_recover", np.arange(12, dtype=float)
+    half_true = np.array([True] * 6 + [False] * 6)
+    out_viol_occ = _run(cid_rec, half_true, vals_inst, valid=half_true, multi=True)
     assert out_viol_occ.state == "violation"
-    assert out_viol_occ.evidence_frames and all(3 <= f <= 5 for f in out_viol_occ.evidence_frames)
-    assert [out_viol_occ.measurements[0][s] for s in ("median", "min", "max")] == pytest.approx(
-        [4.0, 3.0, 5.0]
-    )
+    viol_ev = [e for e in out_viol_occ.evidence_instances if e.purpose == "violation"]
+    diag_ev = [e for e in out_viol_occ.evidence_instances if e.purpose == "diagnostic"]
+    assert viol_ev and all(e.repetition == 1 and 3 <= e.frame <= 5 for e in viol_ev)
+    assert diag_ev and all(e.repetition == 2 and 6 <= e.frame <= 11 for e in diag_ev)
+    assert len(viol_ev) + len(diag_ev) == len(out_viol_occ.evidence_instances)
+    assert _stats(out_viol_occ) == pytest.approx([4.0, 3.0, 5.0])
 
-    # 第 1 次 6/6 通过 + 第 2 次有效帧不足（2/6 与 0/6）-> 真正进入 _resolve_settled_tail 返回 unable
+    # 第 1 次 6/6 通过 + 第 2 次有效帧不足（2/6 与 0/6）-> 整体 unable，第 1 次沿用尾窗 [3..5]（中位 4.0、最小 3.0）
     for valid_rep2 in (2, 0):
         valid_vec = np.array([True] * 6 + [True] * valid_rep2 + [False] * (6 - valid_rep2))
-        inst_spec = _tail_spec(
-            "rear_straight:recovered:rear:punch_recover",
-            "收回护颚",
-            np.zeros(12, dtype=bool),
-            vals_inst,
-            valid=valid_vec,
-            metric="距口部",
-            unit="躯干长度",
-            scope=sc,
-        )
-        out_unable = evaluate_rules(lm12, mask12, RuleProfile("p", (inst_spec,)), context=ctx_inst)[
-            0
-        ]
-        assert out_unable.state == "unable"
-        assert "存在有效帧不足的动作次" in out_unable.detail
-        assert out_unable.measurements[0]["min"] == pytest.approx(0.0)
+        out_u = _run(cid_rec, np.zeros(12, dtype=bool), vals_inst, valid=valid_vec, multi=True)
+        assert out_u.state == "unable" and out_u.settled_frames == 3
+        assert "存在有效帧不足的动作次" in out_u.detail
+        assert all(e.purpose == "diagnostic" for e in out_u.evidence_instances)
+        assert _stats(out_u) == pytest.approx([4.0, 3.0, 5.0])
+        r1, r2 = out_u.instances
+        assert r1["repetition"] == 1 and r1["measured"] is True and r1["passed"] is None
+        assert r1["values"][0]["value"] == pytest.approx(4.0)
+        assert r2["repetition"] == 2 and r2["measured"] is False and r2["passed"] is None
 
 
 def test_punch_unrecovered_e2e_short_truncation_nan_and_mid_hover():
