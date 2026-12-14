@@ -3,11 +3,14 @@
 
 from __future__ import annotations
 
+import base64
 from pathlib import Path
+import re
 import threading
 from types import SimpleNamespace
 from typing import Any
 
+import cv2
 import numpy as np
 import pytest
 
@@ -18,10 +21,12 @@ from core.reporting import (
     RawFrameCache,
     build_report_model,
     evidence as report_ev_mod,
+    render_exam_html,
     resolve_record_identity,
     resolve_view_video_path,
     select_evidence,
 )
+from core.workflows.exam import prepare_exam_pair
 from tests.test_exam_result_panel import _exam_check, _exam_model
 from tests.test_practice_result_views import _ev_item, _fake_tk_namespace
 from tests.test_result_frame_batching import (
@@ -530,3 +535,188 @@ def test_raw_frame_cache_blocks_preexisting_view_mutation_and_keeps_readonly_zer
     owned_ro.setflags(write=False)
     assert cache.put(key3, owned_ro)
     assert cache.get(key3) is owned_ro
+
+
+def _write_two_phase_video(
+    path: Path,
+    *,
+    fourcc: str,
+    head_bgr: tuple[int, int, int],
+    body_bgr: tuple[int, int, int],
+    head_frames: int = 15,
+    total_frames: int = 90,
+    fps: float = 30.0,
+) -> Path:
+    writer = cv2.VideoWriter(str(path), cv2.VideoWriter_fourcc(*fourcc), fps, (120, 100))
+    assert writer.isOpened()
+    for idx in range(total_frames):
+        bgr = head_bgr if idx < head_frames else body_bgr
+        writer.write(np.full((100, 120, 3), bgr, dtype=np.uint8))
+    writer.release()
+    return path
+
+
+def _decode_html_images_rgb(html_text: str) -> list[np.ndarray]:
+    imgs: list[np.ndarray] = []
+    for raw_b64 in re.findall(r"data:image/[a-zA-Z0-9.+-]+;base64,([A-Za-z0-9+/=]+)", html_text):
+        buf = np.frombuffer(base64.b64decode(raw_b64), dtype=np.uint8)
+        bgr = cv2.imdecode(buf, cv2.IMREAD_COLOR)
+        assert bgr is not None
+        imgs.append(cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB))
+    return imgs
+
+
+def _is_blue_rgb(rgb: np.ndarray) -> bool:
+    r, g, b = (int(v) for v in rgb[2, 2])
+    return b >= 165 and r <= 75 and g <= 90
+
+
+def _is_green_rgb(rgb: np.ndarray) -> bool:
+    r, g, b = (int(v) for v in rgb[2, 2])
+    return g >= 165 and r <= 75 and b <= 90
+
+
+def _is_red_rgb(rgb: np.ndarray) -> bool:
+    r, g, b = (int(v) for v in rgb[2, 2])
+    return r >= 165 and g <= 75 and b <= 75
+
+
+def test_missing_exam_clip_never_falls_back_to_unclipped_original_video(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+):
+    """P1-1：考试裁片缺失时，首项/预取/放大与 HTML 均不得退回时间起点不同的未裁原片。"""
+    seg_dir = tmp_path / "seg_exam"
+    seg_dir.mkdir()
+    red_head = (15, 15, 235)  # 前 15 帧（0.5s）：亮红，代表被裁掉的未裁原片开头
+    blue_front = (235, 25, 15)  # 裁后正面：亮蓝
+    green_side = (25, 225, 15)  # 裁后侧面：亮绿
+    orig_front = _write_two_phase_video(
+        seg_dir / "front.mp4", fourcc="mp4v", head_bgr=red_head, body_bgr=blue_front
+    )
+    orig_side = _write_two_phase_video(
+        seg_dir / "side.avi", fourcc="MJPG", head_bgr=red_head, body_bgr=green_side
+    )
+    clip = prepare_exam_pair(
+        orig_front,
+        orig_side,
+        front_frames=90,
+        side_frames=90,
+        out_dir=seg_dir,
+        trim_head_s=0.5,
+        trim_tail_s=0.0,
+        use_pixel_energy=False,
+    )
+    assert clip.trim_start == 15
+    assert clip.front_path.is_file() and clip.side_path.is_file()
+
+    # 3 个检查项均引用裁片第 2/5/8 帧（对应原片第 17/20/23 帧，绝非原片亮红的 2/5/8 帧）
+    lms = _landmarks_two_arms()
+    checks = [
+        _exam_check(
+            f"stance:motion:front:k{idx}",
+            action="stance",
+            action_label="实战式",
+            evidence_refs=[f"front:{f_idx}", f"side:{f_idx}"],
+        )
+        for idx, f_idx in enumerate((2, 5, 8))
+    ]
+    catalog = {
+        f"{view}:{f_idx}": _ev_item(view, f_idx, lms)
+        for f_idx in (2, 5, 8)
+        for view in ("front", "side")
+    }
+    model = _exam_model(checks, evidence_catalog=catalog)
+    model.candidate_checks = list(checks)
+    vpaths = {"front": str(clip.front_path), "side": str(clip.side_path)}
+    calls = _spy_opens(monkeypatch)
+
+    with _headless_panel_env(monkeypatch) as (_ev_mod, panel_mod, root, _rendered, _threads):
+        panel = panel_mod.FeedbackResultPanel(root)
+
+        # 1) 双侧裁片完整：正蓝侧绿，批量每路 2 次打开（首项 + 其余单趟），不触碰原片
+        panel.set_exam_result(model, video_paths=vpaths, video_dir=seg_dir)
+        assert panel.evidence.wait_prefetch_idle(timeout=5.0)
+        base_front_title = panel.evidence.boxes["front"].title_var.get()
+        base_front_rgb = panel.evidence.boxes["front"].photo.rgb.copy()
+        base_side_title = panel.evidence.boxes["side"].title_var.get()
+        base_side_rgb = panel.evidence.boxes["side"].photo.rgb.copy()
+        assert _is_blue_rgb(base_front_rgb) and _is_green_rgb(base_side_rgb)
+        for chk in checks[1:]:
+            panel.select_check(chk.id)
+            assert _is_blue_rgb(panel.evidence.boxes["front"].photo.rgb)
+            assert _is_green_rgb(panel.evidence.boxes["side"].photo.rgb)
+        assert [c for c in calls if c[0] in {"front.mp4", "side.avi"}] == []
+        assert sum(1 for c in calls if c[0] == clip.front_path.name) == 2
+        assert sum(1 for c in calls if c[0] == clip.side_path.name) == 2
+
+        # 2) 仅移走侧面裁片（保留 side.avi 与 front.mp4）：侧面必须降级，绝不误读亮红原片
+        side_backup = tmp_path / "side_exam_backup"
+        clip.side_path.rename(side_backup)
+        calls.clear()
+        panel.set_exam_result(model, video_paths=vpaths, video_dir=seg_dir)
+        assert panel.evidence.wait_prefetch_idle(timeout=5.0)
+        assert panel.evidence.boxes["front"].title_var.get() == base_front_title
+        assert np.array_equal(panel.evidence.boxes["front"].photo.rgb, base_front_rgb)
+        assert panel.evidence.boxes["side"].photo is None
+        assert panel.evidence.boxes["side"].image_label.cget("text") == "原视频不可用"
+        for chk in checks[1:]:
+            panel.select_check(chk.id)
+            assert _is_blue_rgb(panel.evidence.boxes["front"].photo.rgb)
+            assert panel.evidence.boxes["side"].photo is None
+            assert panel.evidence.boxes["side"].image_label.cget("text") == "原视频不可用"
+        zoom_f = panel.evidence.zoom_view("front")
+        zoom_s = panel.evidence.zoom_view("side")
+        assert zoom_f is not None and _is_blue_rgb(zoom_f.zoom_photo.rgb)
+        assert zoom_s is not None and not _is_red_rgb(zoom_s.zoom_photo.rgb)
+        assert [c for c in calls if c[0] == "side.avi"] == []
+        # 重载后 side_video_path 被置空或两路均置空但同目录仍有正面裁片，也绝不退回 side.avi
+        assert (
+            resolve_view_video_path(
+                {}, "side", seg_dir, video_paths={"front": str(clip.front_path), "side": ""}
+            )
+            is None
+        )
+        assert (
+            resolve_view_video_path({}, "side", seg_dir, video_paths={"front": "", "side": ""})
+            is None
+        )
+        html_no_side = render_exam_html(model, video_paths=vpaths)
+        html_imgs_no_side = _decode_html_images_rgb(html_no_side)
+        assert html_imgs_no_side and all(_is_blue_rgb(img) for img in html_imgs_no_side)
+        assert "原录像文件不可用" in html_no_side
+
+        # 3) 恢复侧面裁片，移走正面裁片（保留 front.mp4）：正面必须降级，侧面保持亮绿裁片
+        side_backup.rename(clip.side_path)
+        front_backup = tmp_path / "front_exam_backup"
+        clip.front_path.rename(front_backup)
+        calls.clear()
+        panel.set_exam_result(model, video_paths=vpaths, video_dir=seg_dir)
+        assert panel.evidence.wait_prefetch_idle(timeout=5.0)
+        assert panel.evidence.boxes["front"].photo is None
+        assert panel.evidence.boxes["front"].image_label.cget("text") == "原视频不可用"
+        assert panel.evidence.boxes["side"].title_var.get() == base_side_title
+        assert np.array_equal(panel.evidence.boxes["side"].photo.rgb, base_side_rgb)
+        for chk in checks[1:]:
+            panel.select_check(chk.id)
+            assert panel.evidence.boxes["front"].photo is None
+            assert _is_green_rgb(panel.evidence.boxes["side"].photo.rgb)
+        zoom_only_side = panel.evidence.zoom_view("front")
+        assert zoom_only_side is not None and _is_green_rgb(zoom_only_side.zoom_photo.rgb)
+        assert [c for c in calls if c[0] == "front.mp4"] == []
+        assert sum(1 for c in calls if c[0] == clip.side_path.name) == 2
+        html_no_front = render_exam_html(model, video_paths=vpaths)
+        html_imgs_no_front = _decode_html_images_rgb(html_no_front)
+        assert html_imgs_no_front and all(_is_green_rgb(img) for img in html_imgs_no_front)
+        assert "原录像文件不可用" in html_no_front
+        panel.destroy()
+
+    # 4) 未指定显式来源且无任何裁片的历史兼容目录仍可沿用目录原片
+    legacy_dir = tmp_path / "legacy_unclipped"
+    legacy_dir.mkdir()
+    leg_f = _write_colored_avi(legacy_dir / "front.avi", frames=4)
+    leg_s = _write_colored_avi(legacy_dir / "side.avi", frames=4)
+    assert (
+        resolve_view_video_path({}, "front", legacy_dir, video_paths={"front": "", "side": ""})
+        == leg_f.resolve()
+    )
+    assert resolve_view_video_path({}, "side", legacy_dir, video_paths=None) == leg_s.resolve()

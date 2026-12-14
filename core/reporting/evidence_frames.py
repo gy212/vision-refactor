@@ -64,6 +64,17 @@ def resolve_record_identity(record: Mapping[str, Any], cache_prefix: str = "") -
     return "exam"
 
 
+def _has_explicit_path_entry(video_paths: Mapping[str, Path | str] | None, view: str) -> bool:
+    if not isinstance(video_paths, Mapping) or view not in video_paths:
+        return False
+    raw = video_paths.get(view)
+    if isinstance(raw, Path):
+        return bool(str(raw).strip())
+    if isinstance(raw, str):
+        return bool(raw.strip())
+    return raw is not None
+
+
 def resolve_view_video_path(
     record: Mapping[str, Any],
     view: str,
@@ -71,17 +82,35 @@ def resolve_view_video_path(
     *,
     video_paths: Mapping[str, Path | str] | None = None,
 ) -> Path | None:
-    """解析结果页某一视角的本地视频路径，保留显式路径校验与目录边界约束。"""
-    explicit_path = resolve_explicit_video_path(video_paths, view)
-    if explicit_path is not None:
-        return explicit_path
+    """解析结果页某一视角的本地视频路径，区分显式评分来源与未指定来源的兼容目录查找。
+
+    一旦 ``video_paths`` 提供了显式评分来源，或 ``record["videos"]`` 为当前视角声明显式文件名，
+    对应文件缺失、越界或为符号链接时立即返回 ``None`` 仅降级该侧，绝不回退读取时间起点不同的原片。
+    仅对未指定来源的兼容记录才按 ``video_dir`` 查找；若同目录已存在 ``*_exam`` 裁片则绝不退回未裁原片。
+    """
+    if isinstance(video_paths, Mapping):
+        if _has_explicit_path_entry(video_paths, view):
+            return resolve_explicit_video_path(video_paths, view)
+        if any(_has_explicit_path_entry(video_paths, key) for key in video_paths):
+            return None
     if video_dir is None:
         return None
     videos = record.get("videos")
     explicit_name = videos.get(view) if isinstance(videos, Mapping) else None
-    if isinstance(explicit_name, str) and explicit_name:
+    if isinstance(explicit_name, str) and explicit_name.strip():
         return SegmentLayout.resolve_contained(video_dir, explicit_name)
-    for fallback in (f"{view}_exam.mp4", f"{view}.mp4", f"{view}.avi"):
+    for exam_name in (f"{view}_exam.mp4", f"{view}_exam.avi"):
+        resolved = SegmentLayout.resolve_contained(video_dir, exam_name)
+        if resolved is not None:
+            return resolved
+    if any(
+        SegmentLayout.resolve_contained(video_dir, f"{other}_exam{ext}") is not None
+        for other in ("front", "side")
+        if other != view
+        for ext in (".mp4", ".avi")
+    ):
+        return None
+    for fallback in (f"{view}.mp4", f"{view}.avi"):
         resolved = SegmentLayout.resolve_contained(video_dir, fallback)
         if resolved is not None:
             return resolved
