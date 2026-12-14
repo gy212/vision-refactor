@@ -8,12 +8,16 @@ import math
 
 import numpy as np
 
-from core.evaluation.phase_alignment import TIME_BOUNDARY_TOLERANCE_SECONDS
+from core.evaluation.phase_alignment import (
+    TIME_BOUNDARY_TOLERANCE_SECONDS,
+    match_synchronized_timestamps,
+)
 from core.evaluation.rules.spec import (
     RULE_STATE_UNABLE,
     RULE_STATE_VIOLATION,
     RuleEvidence,
     RuleOutcome,
+    RuleSpec,
 )
 
 
@@ -95,10 +99,32 @@ def _nearest_frame_index(raw_times, target_time: float, *, tolerance_factor: flo
     return index
 
 
+def _paired_index_maps(
+    src_view: str, spec: RuleSpec, views: Mapping[str, dict]
+) -> dict[str, dict[int, int]]:
+    """复用同源时钟唯一配对表，使双面测量附图与实际参与计算的帧索引一致可互查。"""
+    if src_view not in views or len(spec.required_views) <= 1:
+        return {}
+    src_times = views[src_view]["times"]
+    maps: dict[str, dict[int, int]] = {}
+    for view in spec.required_views:
+        if view == src_view or view not in views:
+            continue
+        src_idx, dst_idx = match_synchronized_timestamps(src_times, views[view]["times"])
+        maps[view] = dict(zip(src_idx.tolist(), dst_idx.tolist()))
+    return maps
+
+
 def _paired_references(
-    detail: dict, outcome: RuleOutcome, views: Mapping[str, dict], diagnostics: Mapping[str, dict]
+    detail: dict,
+    source_index: int,
+    outcome: RuleOutcome,
+    views: Mapping[str, dict],
+    diagnostics: Mapping[str, dict],
+    *,
+    paired_maps: Mapping[str, Mapping[int, int]],
 ) -> list[tuple[dict, dict]]:
-    """按公式使用的同采集时刻补充参照；允许亚帧微帧率差就近匹配，无对应画面或所需点时不补造。"""
+    """按公式使用的同采集时刻补充参照；优先复用测量层唯一配对，无对应画面或所需点时不补造。"""
     result = []
     spec = outcome.spec
     target_time = float(detail["timeSeconds"])
@@ -106,9 +132,18 @@ def _paired_references(
         if view == detail["view"] or view not in views:
             continue
         series = views[view]
-        index = _nearest_frame_index(series["times"], target_time, tolerance_factor=0.45)
+        index = paired_maps.get(view, {}).get(source_index)
         if index is None:
-            continue
+            candidate = _nearest_frame_index(series["times"], target_time, tolerance_factor=0.45)
+            if candidate is None:
+                continue
+            # 落入同源时钟容差内却未被唯一配对命中，说明存在多候选歧义，不得强造参照帧。
+            if (
+                abs(float(series["times"][candidate]) - target_time)
+                <= TIME_BOUNDARY_TOLERANCE_SECONDS
+            ):
+                continue
+            index = candidate
         joints = spec.evidence_joints_by_view.get(view, spec.highlight_joints)
         if not series["valid_mask"][index, list(joints)].all():
             continue
@@ -185,6 +220,7 @@ def build_rule_evidence(
     if not instances:
         purpose = "violation" if outcome.state == RULE_STATE_VIOLATION else "observation"
         instances = tuple(RuleEvidence(i, purpose=purpose) for i in outcome.evidence_frames)
+    paired_maps = _paired_index_maps(view, outcome.spec, views)
     details, frames = [], {}
     for instance in instances:
         frame = _frame(view, views[view], instance.frame)
@@ -198,7 +234,14 @@ def build_rule_evidence(
         )
         details.append(detail)
         frames[frame["id"]] = frame
-        paired = _paired_references(detail, outcome, views, diagnostics)
+        paired = _paired_references(
+            detail,
+            instance.frame,
+            outcome,
+            views,
+            diagnostics,
+            paired_maps=paired_maps,
+        )
         for reference, paired_frame in paired:
             details.append(reference)
             frames[paired_frame["id"]] = paired_frame
