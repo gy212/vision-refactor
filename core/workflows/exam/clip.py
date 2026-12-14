@@ -5,12 +5,15 @@
 裁剪失败不中断片段：记一条 ``exam_clip_failed`` 说明，后续步骤继续用原始录像（与迁移前一致）。
 
 内存约束：禁止把整段双路帧装进 list（1080p×30fps×60s 双路可达数十 GiB）。
-一律流式：先扫 front 估能量/区间，再二次流式写出裁剪结果。P4 从 ``core/exam_clip.py`` 迁入。
+一律流式：在非前台录制且资源充足时（复用 ``can_parallel_pose_pair``）允许至多 1 个侧面计数任务
+与 1 帧正面预读重叠执行，其余情况退回串行；每个 reader 严格单线程顺序读取并在关闭前收回任务。
+P4 从 ``core/exam_clip.py`` 迁入。
 取消：逐帧检查 ``cancel``，取消时抛 ``Cancelled`` 并删除写了一半的裁剪产物（关窗不再等裁剪做完，issue #10）。
 """
 
 from __future__ import annotations
 
+import inspect
 import logging
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -24,7 +27,13 @@ from core.evaluation.segmentation import estimate_action_range
 from core.foundation.tasks import Cancelled, CancelToken, translate_interrupted
 from core.media.video_source import DecodeOptions, open_video
 from core.media.writer import is_mjpeg_avi, open_video_writer, trim_mjpeg_avi
+from core.pose.pair_extract import can_parallel_pose_pair
 from core.recording import StepContext
+from core.workflows.exam.clip_scan import (
+    RecordingActiveFlag,
+    is_foreground_recording,
+    scan_exam_streams,
+)
 
 _logger = logging.getLogger(__name__)
 
@@ -77,50 +86,39 @@ def _check_cancel(cancel: CancelToken | None) -> None:
         cancel.raise_if_cancelled()
 
 
-def _stream_energy_first_n(
-    path: Path, n: int, cancel: CancelToken | None = None
-) -> tuple[np.ndarray, int, float, tuple[int, int]]:
-    """流式读取前 n 帧，只保留上一灰度帧算能量；返回 energy、实际帧数、fps、尺寸。"""
-    diffs: list[float] = []
-    prev: np.ndarray | None = None
-    count = 0
-    size = (0, 0)
-    with open_video(path, DecodeOptions(end=n - 1)) as source:
-        fps = source.meta.fps
-        for frame in source:
-            _check_cancel(cancel)
-            fr = frame.bgr
-            if fr is None:
-                break
-            if count == 0:
-                h, w = fr.shape[:2]
-                size = (int(w), int(h))
-            g = cv2.cvtColor(fr, cv2.COLOR_BGR2GRAY).astype(np.float32)
-            if prev is not None:
-                diffs.append(float(np.mean((g - prev) ** 2) ** 0.5))
-            prev = g
-            count += 1
-            del fr
-    return np.asarray(diffs, dtype=np.float32), count, fps, size
+def _allow_clip_overlap(foreground_recording: RecordingActiveFlag | None = False) -> bool:
+    """复用双摄容量守卫决策是否允许重叠扫描与单帧预读；前台录制中一律退回串行。"""
+    if is_foreground_recording(foreground_recording):
+        return False
+    return can_parallel_pose_pair(foreground_recording=False)
 
 
-def _count_frames_up_to(
-    path: Path, n: int, cancel: CancelToken | None = None
-) -> tuple[int, float, tuple[int, int]]:
-    """流式计数，不保留像素。"""
-    count = 0
-    size = (0, 0)
-    with open_video(path, DecodeOptions(end=n - 1)) as source:
-        fps = source.meta.fps
-        for frame in source:
-            _check_cancel(cancel)
-            if frame.bgr is None:
-                break
-            if count == 0:
-                h, w = frame.bgr.shape[:2]
-                size = (int(w), int(h))
-            count += 1
-    return count, fps, size
+def _clip_overlap_kwargs(
+    clip: Callable[..., ClipResult],
+    *,
+    allow_overlap: bool,
+    foreground_recording: RecordingActiveFlag,
+) -> dict[str, Any]:
+    """仅向默认 ``prepare_exam_pair`` 或声明支持相应参数的自定义 ``clip`` 透传重叠开关。"""
+    extras: dict[str, Any] = {
+        "parallel_scan": allow_overlap,
+        "read_ahead": allow_overlap,
+        "foreground_recording": foreground_recording,
+    }
+    if clip is prepare_exam_pair:
+        return extras
+    try:
+        params = tuple(inspect.signature(clip).parameters.values())
+    except (TypeError, ValueError):
+        return {}
+    if any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params):
+        return extras
+    accepted = {
+        p.name
+        for p in params
+        if p.kind in (inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY)
+    }
+    return {k: v for k, v in extras.items() if k in accepted}
 
 
 def _cancel_predicate(cancel: CancelToken | None) -> Callable[[], bool] | None:
@@ -207,14 +205,22 @@ def _aligned_range(
     use_pixel_energy: bool,
     is_static: bool = False,
     cancel: CancelToken | None = None,
+    parallel_scan: bool = False,
+    read_ahead: bool = False,
+    foreground_recording: RecordingActiveFlag | None = False,
 ) -> tuple[int, int, int, float, tuple[int, int], tuple[int, int]]:
     """读出两路实际可读帧数并估计动作区间；返回 (start, end, 截齐帧数, fps, 正面尺寸, 侧面尺寸)。"""
-    if use_pixel_energy and not is_static:
-        energy, front_n, fps_f, size_f = _stream_energy_first_n(front_source, n, cancel)
-    else:
-        front_n, fps_f, size_f = _count_frames_up_to(front_source, n, cancel)
-        energy = None
-    side_n, fps_s, size_s = _count_frames_up_to(side_source, n, cancel)
+    energy, front_n, fps_f, size_f, side_n, fps_s, size_s = scan_exam_streams(
+        front_source,
+        side_source,
+        n,
+        use_pixel_energy=use_pixel_energy,
+        is_static=is_static,
+        cancel=cancel,
+        parallel_scan=parallel_scan,
+        read_ahead=read_ahead,
+        foreground_recording=foreground_recording,
+    )
     if front_n <= 0 or side_n <= 0:
         raise RuntimeError("无法读取录制帧")
 
@@ -381,6 +387,9 @@ def prepare_exam_pair(
     use_pixel_energy: bool = True,
     is_static: bool = False,
     cancel: CancelToken | None = None,
+    parallel_scan: bool = False,
+    read_ahead: bool = False,
+    foreground_recording: RecordingActiveFlag | None = False,
 ) -> ClipResult:
     """截齐 + 裁剪，写出 front_exam / side_exam（MJPG AVI 走无损流拷贝，其余流式写出，峰值内存 O(1 帧)）。``cancel`` 取消时抛 ``Cancelled``。"""
     front_source = Path(front_source)
@@ -401,6 +410,9 @@ def prepare_exam_pair(
         use_pixel_energy=use_pixel_energy,
         is_static=is_static,
         cancel=cancel,
+        parallel_scan=parallel_scan,
+        read_ahead=read_ahead,
+        foreground_recording=foreground_recording,
     )
     front_out, side_out, written, stream_copied = _write_aligned_pair(
         (front_source, side_source),
@@ -447,11 +459,17 @@ class ExamClipStep:
         if ctx.segment_dir is None:
             return None
         try:
+            allow_overlap = _allow_clip_overlap(ctx.foreground_recording)
             kwargs: dict[str, Any] = {
                 "front_frames": ctx.frames.get("front", 0),
                 "side_frames": ctx.frames.get("side", 0),
                 "out_dir": ctx.segment_dir,
                 "cancel": cancel,
+                **_clip_overlap_kwargs(
+                    self.clip,
+                    allow_overlap=allow_overlap,
+                    foreground_recording=ctx.foreground_recording,
+                ),
             }
             if self.is_static:
                 kwargs["is_static"] = True
