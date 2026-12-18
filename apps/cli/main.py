@@ -2,8 +2,8 @@
 
 - 默认：顺序 VIDEO 推理；``--workers`` > 1 时并行推理（摄像头满则丢帧，视频保序）。
 - ``--realtime-latest-frame``：采集与推理分线程、推理只取最新帧，结束时打印延迟与吞吐指标（冒烟用）。
-- 导出用 mp4v 编码写到 ``--out``：视频文件逐帧写叠加帧；摄像头先按真实时间录原始画面，会话结束后
-  再画骨架写成 ``--out``（D-26）。按 ``q`` 退出预览窗口。
+- 导出经媒体层统一输出为 H.264 MP4 到 ``--out``：视频文件逐帧写叠加帧；摄像头先按真实时间录原始画面，
+  会话结束后再画骨架写成 ``--out``（D-26）。按 ``q`` 退出预览窗口。
 
 Run (camera):  .venv\\Scripts\\python.exe apps/main.py
 Run (video):   .venv\\Scripts\\python.exe apps/main.py --source demo.mp4 --out out.mp4
@@ -38,9 +38,12 @@ from core.media import (
     PRIMARY,
     CameraService,
     CaptureSpec,
+    H264VideoWriter,
+    VideoExportError,
     capture_clock_ns,
-    first_frame_ok,
+    finalize_h264_video,
     open_recording_writer,
+    staged_video_path,
 )
 from core.pose import EngineSpec, annotate_video
 from core.recording import SegmentMeta, SegmentRecorder, skeleton_engine
@@ -83,30 +86,22 @@ def open_input(source: str) -> FrameInput:
     return VideoFileInput(source)
 
 
-def _open_mp4v(
-    path: Path, *, fps: float, size: tuple[int, int]
-) -> tuple[cv2.VideoWriter, Path, str]:
-    writer = cv2.VideoWriter(str(path), cv2.VideoWriter_fourcc(*"mp4v"), float(fps), tuple(size))
-    if not writer.isOpened():
-        writer.release()
-        raise RuntimeError(f"无法写出视频：{path}")
-    return writer, Path(path), "mp4v"
-
-
 class CliExport:
     """CLI 的 ``--out`` 导出；``path`` 为空时什么都不做。
 
-    - 视频文件：会话线程逐帧写主路叠加帧（mp4v）。
+    - 视频文件：会话线程经 ``H264VideoWriter`` 逐帧写主路叠加帧，会话结束后 ``finish`` 按需转码校验并
+      原子交付 H.264 MP4。
     - 摄像头：录制层的录像线程按真实时间把原始画面录到 ``--out`` 旁的临时文件；会话结束后 ``finish``
-      再画骨架写成 ``--out``，成片校验可读后才删除临时文件，失败时保留它（D-26）。
+      再画骨架并经 ``finalize_h264_video`` 交付 H.264 MP4，校验通过后才删除临时文件，失败时保留它（D-26）。
     """
 
     def __init__(self, path: str | None, engine: EngineSpec) -> None:
         self._path = Path(path) if path else None
         self._engine = engine
-        self._writer: cv2.VideoWriter | None = None
+        self._writer: H264VideoWriter | None = None
         self._recorder: SegmentRecorder | None = None
         self._raw: Path | None = None
+        self.delivered_path: Path | None = None
         self.error: str | None = None
 
     def begin_session(
@@ -120,9 +115,7 @@ class CliExport:
         if self._path is None:
             return
         if feed is None:
-            self._writer, _path, _codec = _open_mp4v(
-                self._path, fps=fps, size=tuple(sizes["front"])
-            )
+            self._writer = H264VideoWriter(self._path, fps=fps, size=tuple(sizes["front"]))
             return
         temporary = self._path.with_name(f".{self._path.stem}.raw.avi")
         self._recorder = SegmentRecorder(
@@ -132,6 +125,8 @@ class CliExport:
         )
         self._recorder.begin_session(sizes, fps, feed=feed, rotation_of=rotation_of)
         if not self._recorder.start_segment(SegmentMeta(self._path.parent), self._confirmed):
+            self._recorder.close_session()
+            self._recorder = None
             raise RuntimeError("无法开始录制摄像头画面")
 
     def _confirmed(self, _segment, error: str | None) -> None:
@@ -145,8 +140,10 @@ class CliExport:
 
     def close_session(self) -> None:
         if self._writer is not None:
-            self._writer.release()
-            self._writer = None
+            try:
+                self._writer.stop_writing()
+            except Exception as exc:
+                self.error = f"视频导出失败：{exc}"
         if self._recorder is not None:
             finished = self._recorder.close_session()
             self._recorder = None
@@ -160,29 +157,53 @@ class CliExport:
             else:
                 self._raw = view.path
 
+    def discard(self) -> None:
+        """幂等清理未交付的逐帧导出暂存件；绝不删除摄像头原始录像。"""
+        writer, self._writer = self._writer, None
+        if writer is not None:
+            writer.abort()
+
     def finish(self, progress: bool = True) -> None:
-        """摄像头导出：会话结束后把原始录像画上骨架写成 ``--out``。"""
+        """会话结束后交付最终 H.264 MP4（视频文件转码提交，摄像头画骨架后转码提交）。"""
+        writer, self._writer = self._writer, None
+        if writer is not None:
+            self._finish_file(writer)
+            return
         raw, self._raw = self._raw, None
         if raw is None or self._path is None:
             return
+        self._finish_camera(raw, progress=progress)
+
+    def _finish_file(self, writer: H264VideoWriter) -> None:
+        if self.error is not None:
+            writer.abort()
+            return
+        try:
+            exported = writer.close()
+        except (VideoExportError, OSError) as exc:
+            self.error = f"视频导出失败：{exc}"
+            return
+        self.delivered_path = exported.path
+
+    def _finish_camera(self, raw: Path, *, progress: bool) -> None:
+        assert self._path is not None
 
         def report(done: int, total: int) -> None:
             if progress:
                 print(f"\r骨架成片 {done}/{total}", end="", flush=True)
 
         try:
-            path, _codec, frames = annotate_video(
-                raw, self._path, self._engine, open_writer=_open_mp4v, progress=report
-            )
+            with staged_video_path(self._path) as work:
+                try:
+                    actual, codec, frames = annotate_video(raw, work, self._engine, progress=report)
+                finally:
+                    if progress:
+                        print()
+                exported = finalize_h264_video(actual, self._path, codec=codec, frames=frames)
         except Exception as exc:
             self.error = f"骨架成片失败（原始录像保留在 {raw}）：{exc}"
             return
-        finally:
-            if progress:
-                print()
-        if frames <= 0 or not first_frame_ok(path):
-            self.error = f"骨架成片不可读：{path}（原始录像保留在 {raw}）"
-            return
+        self.delivered_path = exported.path
         raw.unlink(missing_ok=True)
 
 
@@ -284,11 +305,14 @@ def _run_session(
         display=display,
     )
     try:
-        outcome = runner.run()
+        try:
+            outcome = runner.run()
+        finally:
+            cv2.destroyAllWindows()
+        if not outcome.failed:
+            export.finish()
     finally:
-        cv2.destroyAllWindows()
-    if not outcome.failed:
-        export.finish()
+        export.discard()
     if export.error is not None and not outcome.failed:
         outcome = replace(
             outcome, outcome="failed", status=export.error, error=RuntimeError(export.error)

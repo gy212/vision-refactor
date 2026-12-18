@@ -460,3 +460,65 @@ def test_transcode_to_h264_logs_warning_on_cleanup_oserror(
         for rec in caplog.records
     )
     created[0].unlink(missing_ok=True)
+
+
+@pytest.mark.parametrize("use_stop_evt", [False, True])
+def test_transcode_to_h264_keyboard_interrupt_cleans_temp_and_keeps_avi(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, use_stop_evt: bool
+) -> None:
+    src = tmp_path / "recording.avi"
+    src.write_bytes(b"avi")
+    existing_dst = tmp_path / "recording.mp4"
+    existing_dst.write_bytes(b"existing")
+    created_tmp: list[Path] = []
+
+    if not use_stop_evt:
+
+        def interrupt_run(command, **_kwargs):
+            tmp = Path(command[-1])
+            tmp.write_bytes(b"partial")
+            created_tmp.append(tmp)
+            raise KeyboardInterrupt("ctrl-c")
+
+        monkeypatch.setattr(video_writer.subprocess, "run", interrupt_run)
+        with pytest.raises(KeyboardInterrupt, match="ctrl-c"):
+            video_writer.transcode_to_h264(src)
+    else:
+
+        class _InterruptingProcess:
+            def __init__(self) -> None:
+                self.terminated = False
+                self._polls = 0
+                self._rc: int | None = None
+
+            def poll(self):
+                self._polls += 1
+                if self._polls == 1:
+                    raise KeyboardInterrupt("ctrl-c")
+                return self._rc
+
+            def terminate(self) -> None:
+                self.terminated = True
+                self._rc = -15
+
+            def wait(self, timeout=None):
+                return self._rc
+
+        proc = _InterruptingProcess()
+
+        def fake_popen(command, **_kwargs):
+            tmp = Path(command[-1])
+            tmp.write_bytes(b"partial")
+            created_tmp.append(tmp)
+            return proc
+
+        monkeypatch.setattr(video_writer.subprocess, "Popen", fake_popen)
+        with pytest.raises(KeyboardInterrupt, match="ctrl-c"):
+            video_writer.transcode_to_h264(src, stop_evt=threading.Event())
+        assert proc.terminated
+
+    assert len(created_tmp) == 1 and created_tmp[0].name.endswith(".tmp.mp4")
+    assert not created_tmp[0].exists()
+    assert src.read_bytes() == b"avi"
+    assert existing_dst.read_bytes() == b"existing"
+    assert list(tmp_path.glob(".recording.*.tmp.mp4")) == []

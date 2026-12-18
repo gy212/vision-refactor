@@ -325,22 +325,22 @@ def transcode_to_h264(
     except OSError:
         return src
 
-    command = [
-        ffmpeg_executable(),
-        "-y",
-        "-i",
-        str(src),
-        "-c:v",
-        "libx264",
-        "-preset",
-        "medium",
-        "-crf",
-        "20",
-        "-pix_fmt",
-        "yuv420p",
-        str(temporary_dst),
-    ]
     try:
+        command = [
+            ffmpeg_executable(),
+            "-y",
+            "-i",
+            str(src),
+            "-c:v",
+            "libx264",
+            "-preset",
+            "medium",
+            "-crf",
+            "20",
+            "-pix_fmt",
+            "yuv420p",
+            str(temporary_dst),
+        ]
         if stop_evt is None:
             subprocess.run(
                 command,
@@ -363,6 +363,9 @@ def transcode_to_h264(
     except (OSError, subprocess.CalledProcessError, subprocess.TimeoutExpired):
         _discard_temp(temporary_dst)
         return src
+    except BaseException:
+        _discard_temp(temporary_dst)
+        raise
 
     try:
         src.unlink()

@@ -9,7 +9,6 @@ from datetime import datetime
 from pathlib import Path
 import sys
 
-import cv2
 import numpy as np
 
 # 允许以 ``python apps/xxx.py``、``python batch/xxx.py`` 方式运行（AGENTS.md 记载的命令）。
@@ -17,7 +16,7 @@ _REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
-from core.media import iter_videos, probe_video
+from core.media import ExportedVideo, H264VideoWriter, iter_videos, probe_video
 from core.foundation import load_npz, npz_meta, outputs_dir, write_dict_csv
 from core.pose import FORMAL, GapPolicy, draw_skeleton, extract_pose_sequence, formal_engine
 from batch.backend_options import (
@@ -52,15 +51,12 @@ def _unique_name(base: str, used: set[str]) -> str:
 
 
 class _SkeletonVideoWriter:
-    """边提取边写骨架视频（mp4v）：每帧推理后在原帧上画骨架，未检出帧不画；只解码一遍。"""
+    """边提取边写骨架视频（统一经 L1 H.264 导出）：每帧推理后在原帧上画骨架，未检出帧不画；只解码一遍。"""
 
     def __init__(self, video_path: Path, out_video: Path, *, draw_face: bool) -> None:
         meta = probe_video(video_path)
-        out_video.parent.mkdir(parents=True, exist_ok=True)
         self._draw_face = draw_face
-        self._writer = cv2.VideoWriter(
-            str(out_video), cv2.VideoWriter_fourcc(*"mp4v"), meta.fps, (meta.width, meta.height)
-        )
+        self._writer = H264VideoWriter(out_video, fps=meta.fps, size=(meta.width, meta.height))
 
     def __call__(self, frame, pose_landmarks) -> None:
         annotated = frame.bgr.copy()
@@ -68,8 +64,11 @@ class _SkeletonVideoWriter:
             draw_skeleton(annotated, pose_landmarks, draw_face=self._draw_face)
         self._writer.write(annotated)
 
-    def release(self) -> None:
-        self._writer.release()
+    def close(self) -> ExportedVideo:
+        return self._writer.close()
+
+    def abort(self) -> None:
+        self._writer.abort()
 
 
 def _extract_pose_and_video(
@@ -85,15 +84,19 @@ def _extract_pose_and_video(
         if out_video is None
         else _SkeletonVideoWriter(video_path, out_video, draw_face=draw_face)
     )
+    delivered_video: Path | None = None
     try:
         seq = extract_pose_sequence(
             video_path, formal_engine(pose_variant), FORMAL, on_frame=writer
         )
-    finally:
+        if len(seq) == 0:
+            raise RuntimeError(f"未能从视频提取姿态：{video_path}")
         if writer is not None:
-            writer.release()
-    if len(seq) == 0:
-        raise RuntimeError(f"未能从视频提取姿态：{video_path}")
+            delivered_video = writer.close().path
+    except BaseException:
+        if writer is not None:
+            writer.abort()
+        raise
 
     m = seq.meta
     meta = {
@@ -105,7 +108,7 @@ def _extract_pose_and_video(
         "height": int(m.height),
         "pose_variant": str(pose_variant),
         "landmark_layout": "pose33_normalized_xyzw(visibility)",
-        "skeleton_video": None if out_video is None else str(out_video),
+        "skeleton_video": None if delivered_video is None else str(delivered_video),
     }
     return seq.raw(GapPolicy.HOLD_LAST_INVALID).copy(), meta
 
@@ -257,12 +260,12 @@ def _export_items(
 def _export_one(item: _ExportItem, args, *, pose33: bool, backend: str, total: int) -> dict:
     """导出一个视频的 npz（及骨架视频），返回清单行；已存在且未要求覆盖时只读回元数据。"""
 
-    def row(meta: dict) -> dict:
+    def row(meta: dict, skel_video_path: Path | None = item.skel_video_path) -> dict:
         return _manifest_row(
             rel_parent=item.rel_parent,
             video_path=item.video_path,
             npz_path=item.npz_path,
-            skel_video_path=item.skel_video_path,
+            skel_video_path=skel_video_path,
             pose_variant=str(args.pose),
             meta=meta,
         )
@@ -293,7 +296,9 @@ def _export_one(item: _ExportItem, args, *, pose33: bool, backend: str, total: i
     meta["output_npz"] = str(item.npz_path)
     meta["action"] = str(item.rel_parent)
     np.savez_compressed(item.npz_path, **{key: arrays}, meta=np.array(meta, dtype=object))
-    return row(meta)
+    delivered_raw = meta.get("skeleton_video")
+    delivered_video = Path(delivered_raw) if delivered_raw else None
+    return row(meta, delivered_video)
 
 
 def main() -> None:
