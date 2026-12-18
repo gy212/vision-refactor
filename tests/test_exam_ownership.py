@@ -182,9 +182,15 @@ def test_resolve_exam_session_target_handles_is_file_oserror(
     ],
 )
 def test_windows_extended_path_prefixes_match_via_l1_directory_keys(
-    extended: str, normal: str
+    extended: str, normal: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Windows 扩展路径前缀（\\\\?\\ 与 \\\\?\\UNC\\）经 L1 directory_keys 判定等价。"""
+    """Windows 扩展路径前缀（\\\\?\\ 与 \\\\?\\UNC\\）经 L1 directory_keys 判定等价（隔离网络 UNC 解析）。"""
+    monkeypatch.setattr(Path, "resolve", lambda self, strict=False: self)
+
+    def offline_stat(_self: Path, *_args: Any, **_kwargs: Any) -> Any:
+        raise OSError("offline path")
+
+    monkeypatch.setattr(Path, "stat", offline_stat)
     assert same_path_identity(extended, normal) is True
     assert bool(session_dir_keys(extended) & session_dir_keys(normal)) is True
 
@@ -229,20 +235,26 @@ def test_inode_alias_and_trailing_space_directory_identity(
     finally:
         reg.close_all()
 
-    # 尾随空格目录名不可被 strip 误合并到无空格目录
+    # 跨平台前导空格目录名（NTFS 与 POSIX 均合法）及 POSIX 尾随空格目录名不可被 strip 误合并
     monkeypatch.undo()
-    dir_plain = tmp_path / "exam_space"
-    dir_spaced = tmp_path / "exam_space "
+    monkeypatch.chdir(tmp_path)
+    dir_plain = Path("exam_space")
+    dir_leading = Path(" exam_space")
     dir_plain.mkdir()
-    dir_spaced.mkdir()
-    assert same_path_identity(dir_plain, dir_spaced) is False
+    dir_leading.mkdir()
+    assert same_path_identity(dir_plain, dir_leading) is False
     assert session_dir_keys("   ") == frozenset()
 
     book_plain = ExamScorebook(path=dir_plain / "成绩汇总.xlsx", run_dir=dir_plain, run_id="sp1")
     try:
         reg.register("sp1", book_plain)
-        assert reg.inspect_owner("sp1", dir_spaced).status == "run_id_conflict"
+        assert reg.inspect_owner("sp1", dir_leading).status == "run_id_conflict"
         assert reg.inspect_owner("sp1", dir_plain).status == "same_session_idle"
+        if os.name != "nt":
+            dir_trailing = Path("exam_space ")
+            dir_trailing.mkdir()
+            assert same_path_identity(dir_plain, dir_trailing) is False
+            assert reg.inspect_owner("sp1", dir_trailing).status == "run_id_conflict"
     finally:
         reg.close_all()
 

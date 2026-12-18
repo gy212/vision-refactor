@@ -620,3 +620,55 @@ def test_by_run_uses_matches_session_dir_and_apply_strips_exam_run_id(
     assert reg.has_run_id("trim_1") is False
     assert reg.has_detached is False
     assert _writer_thread_idents() - before_writers == set()
+
+
+def test_release_idle_owner_does_not_resurrect_book_released_concurrently_after_detach(
+    tmp_path: Path, tracked_books: Callable[[Any], Any]
+) -> None:
+    """[P2-2] detach 返回 True 后若并发流程已释放关闭该台账，release_idle_owner 绝不将其复活回注册表。"""
+    before_writers = _writer_thread_idents()
+    locked = [True]
+
+    def gated_xlsx(path: Path, rows: list[ExamResultRow]) -> None:
+        if locked[0]:
+            raise PermissionError("locked")
+        write_scorebook_xlsx(path, rows)
+
+    run_dir = tmp_path / "exam_race_idle"
+    book = tracked_books(
+        ExamScorebook(
+            path=run_dir / "成绩汇总.xlsx",
+            run_dir=run_dir,
+            run_id="race_idle",
+            write_fn=gated_xlsx,
+            throttle_s=60.0,
+        )
+    )
+    book.load_candidates([_cand(1, "RI1", "并发空闲生")])
+    book.update_row(book.rows[0], status="completed", combined_percent=95)
+
+    reg = ScorebookRegistry()
+    orig_detach = reg.detach
+
+    def racing_detach(target: ExamScorebook) -> bool:
+        retained = orig_detach(target)
+        assert retained is True
+        # 模拟 detach 返回 True 后、release_idle_owner 重取锁前的并发释放与关闭
+        locked[0] = False
+        assert reg.flush_detached(run_id="race_idle") == 0
+        return retained
+
+    reg.detach = racing_detach  # type: ignore[method-assign]
+    try:
+        reg.register("race_idle", book)
+        res = reg.release_idle_owner("race_idle", run_dir, keep_mounted_on_failure=book)
+        assert res.released is True
+        assert res.released_books == (book,)
+        assert res.blocked_ownership is None
+        assert reg.has_run_id("race_idle") is False
+        assert reg.has_detached is False
+        assert reg.inspect_owner("race_idle", run_dir).status == "free"
+    finally:
+        reg.detach = orig_detach  # type: ignore[method-assign]
+        reg.close_all()
+    assert _writer_thread_idents() - before_writers == set()

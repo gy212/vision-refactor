@@ -375,6 +375,18 @@ class ScorebookRegistry:
                 released_books.append(book)
                 continue
             with self._lock:
+                if not self._is_detached_unlocked(book):
+                    still_registered = any(item is book for item in self._books) or any(
+                        item is book for item in self._by_run.values()
+                    )
+                    if not still_registered:
+                        released_books.append(book)
+                        continue
+                    return IdleReleaseResult(
+                        False,
+                        tuple(released_books),
+                        self._inspect_owner_unlocked(key, target_dir),
+                    )
                 if keep_mounted_on_failure is not None and book is keep_mounted_on_failure:
                     self._detached = [item for item in self._detached if item is not book]
                     if not any(item is book for item in self._books):
