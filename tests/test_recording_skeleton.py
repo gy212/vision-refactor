@@ -1,6 +1,7 @@
 # -*- coding: utf-8 -*-
 """D-26：录像只存原始画面，带骨架的成片在录后生成——``RenderSkeleton`` 步骤、处理计划、单摄失败上报、
 ``annotate_video`` 与 CLI 摄像头 ``--out``。"""
+
 from __future__ import annotations
 
 import threading
@@ -15,7 +16,7 @@ import pytest
 import apps.cli.main as cli_main
 import core.pose.annotate as annotate_mod
 from core.foundation.tasks import Cancelled, CancelToken
-from core.media import PRIMARY, open_video_writer
+from core.media import PRIMARY, is_h264_mp4, open_video_writer
 from core.pose import EngineSpec, annotate_video
 from core.recording import (
     PostprocessError,
@@ -39,8 +40,16 @@ def _ctx(tmp_path: Path, views=("front",)) -> StepContext:
     for view in views:
         sources[view] = tmp_path / f"{view}.mp4"
         sources[view].write_bytes(b"raw")
-    return StepContext("record_x", tmp_path, tuple(views), sources, {v: 3 for v in views}, {},
-                       threading.Event(), lambda *_a: None)
+    return StepContext(
+        "record_x",
+        tmp_path,
+        tuple(views),
+        sources,
+        {v: 3 for v in views},
+        {},
+        threading.Event(),
+        lambda *_a: None,
+    )
 
 
 def _render_to(content: bytes, *, fail: Exception | None = None):
@@ -48,7 +57,7 @@ def _render_to(content: bytes, *, fail: Exception | None = None):
 
     def render(source: Path, target: Path, engine: EngineSpec, cancel: CancelToken) -> Path:
         calls.append((source, engine))
-        actual = target.with_suffix(".avi")       # 模拟 H.264 不可用时 writer 回退 AVI
+        actual = target.with_suffix(".avi")  # 模拟 H.264 不可用时 writer 回退 AVI
         actual.write_bytes(content)
         if fail is not None:
             raise fail
@@ -68,7 +77,9 @@ def _transcode(path: Path, _stop) -> Path:
 def test_render_replaces_raw_recording_with_skeleton_video_under_the_same_name(tmp_path):
     ctx = _ctx(tmp_path, ("front", "side"))
     render = _render_to(b"skeleton")
-    step = RenderSkeleton(ENGINE, render=render, transcode=_transcode, validator=lambda p: p.is_file())
+    step = RenderSkeleton(
+        ENGINE, render=render, transcode=_transcode, validator=lambda p: p.is_file()
+    )
 
     assert step.run(ctx, CancelToken()) is None
     for view in ("front", "side"):
@@ -93,7 +104,9 @@ def test_render_failure_keeps_raw_recording_and_removes_temporaries(tmp_path, ca
 
 def test_render_cancel_keeps_raw_recording(tmp_path):
     ctx = _ctx(tmp_path)
-    step = RenderSkeleton(ENGINE, render=_render_to(b"half", fail=Cancelled("app_close")), transcode=_transcode)
+    step = RenderSkeleton(
+        ENGINE, render=_render_to(b"half", fail=Cancelled("app_close")), transcode=_transcode
+    )
     with pytest.raises(Cancelled):
         step.run(ctx, CancelToken())
     assert sorted(p.name for p in tmp_path.iterdir()) == ["front.mp4"]
@@ -106,22 +119,32 @@ def _segment(multi: bool):
 
 
 def test_plans_render_skeleton_only_when_recording_skeleton():
-    plain = build_segment_plan(_segment(False), PlanSettings(record_skeleton=False, auto_compare=False))
+    plain = build_segment_plan(
+        _segment(False), PlanSettings(record_skeleton=False, auto_compare=False)
+    )
     assert [type(s) for s in plain.steps] == [Transcode] and plain.finish_on_close
 
-    single = build_segment_plan(_segment(False), PlanSettings(record_skeleton=True, auto_compare=False,
-                                                              pose_variant="heavy", enable_hands=False))
+    single = build_segment_plan(
+        _segment(False),
+        PlanSettings(
+            record_skeleton=True, auto_compare=False, pose_variant="heavy", enable_hands=False
+        ),
+    )
     assert [type(s) for s in single.steps] == [Transcode, RenderSkeleton]
     assert single.steps[1].engine == skeleton_engine("heavy", False)
-    assert not single.finish_on_close      # 成片可能很久：关窗时取消，保留原始录像
+    assert not single.finish_on_close  # 成片可能很久：关窗时取消，保留原始录像
 
     dual = build_segment_plan(_segment(True), PlanSettings(record_skeleton=True, auto_compare=True))
     kinds = [type(s).__name__ for s in dual.steps]
     assert kinds.index("RenderSkeleton") == kinds.index("ValidateVideos") + 1
     assert kinds.index("CompareGate") == kinds.index("RenderSkeleton") + 1
     assert dual.steps[kinds.index("RenderSkeleton")].engine.enable_hands is False
-    assert "RenderSkeleton" not in [type(s).__name__ for s in build_segment_plan(
-        _segment(True), PlanSettings(record_skeleton=False, auto_compare=True)).steps]
+    assert "RenderSkeleton" not in [
+        type(s).__name__
+        for s in build_segment_plan(
+            _segment(True), PlanSettings(record_skeleton=False, auto_compare=True)
+        ).steps
+    ]
 
 
 def test_single_segment_failure_is_reported_without_result_json(tmp_path):
@@ -132,7 +155,9 @@ def test_single_segment_failure_is_reported_without_result_json(tmp_path):
         lane = "analysis"
 
         def run(self, ctx, cancel):
-            raise PostprocessError("skeleton_render_failed", "正面骨架成片失败（已保留原始录像）：x")
+            raise PostprocessError(
+                "skeleton_render_failed", "正面骨架成片失败（已保留原始录像）：x"
+            )
 
     class Passing:
         lane = "io"
@@ -140,11 +165,16 @@ def test_single_segment_failure_is_reported_without_result_json(tmp_path):
         def run(self, ctx, cancel):
             return None
 
-    assert finalizer.submit(single_segment("record_ok", tmp_path / "a.mp4"), ProcessingPlan((Passing(),)))
-    assert finalizer.submit(single_segment("record_bad", tmp_path / "b.mp4"), ProcessingPlan((Failing(),)))
+    assert finalizer.submit(
+        single_segment("record_ok", tmp_path / "a.mp4"), ProcessingPlan((Passing(),))
+    )
+    assert finalizer.submit(
+        single_segment("record_bad", tmp_path / "b.mp4"), ProcessingPlan((Failing(),))
+    )
     assert finalizer.wait_idle(2.0)
     assert [(u.segment_id, u.status, u.error_code) for u in updates] == [
-        ("record_bad", "failed", "skeleton_render_failed")]
+        ("record_bad", "failed", "skeleton_render_failed")
+    ]
     assert not list(tmp_path.glob("*.json"))
 
 
@@ -187,7 +217,9 @@ def test_annotate_video_draws_every_frame_with_increasing_timestamps(tmp_path, m
     assert count == 6
 
 
-def _recorded_cli_export(tmp_path: Path, monkeypatch, fake_annotate) -> tuple[cli_main.CliExport, Path]:
+def _recorded_cli_export(
+    tmp_path: Path, monkeypatch, fake_annotate
+) -> tuple[cli_main.CliExport, Path]:
     """录 0.4 s 原始画面后停在 ``finish`` 之前的 CLI 摄像头导出（``annotate_video`` 换成替身）。"""
     monkeypatch.setattr(cli_main, "annotate_video", fake_annotate)
     out = tmp_path / "out.mp4"
@@ -203,34 +235,42 @@ def _recorded_cli_export(tmp_path: Path, monkeypatch, fake_annotate) -> tuple[cl
 
 
 def test_cli_camera_out_records_raw_then_renders_skeleton_video(tmp_path, monkeypatch):
-    """CLI 摄像头 ``--out``：会话期间按真实时间录原始画面到临时文件，会话后画骨架写成 ``--out``，
-    成片可读后才删掉临时文件。"""
+    """CLI 摄像头 ``--out``：会话期间按真实时间录原始画面到临时文件，会话后画骨架并交付 H.264 MP4，
+    校验通过后才删掉临时文件。"""
     rendered: list[tuple[Path, Path]] = []
 
-    def fake_annotate(raw, out, engine, *, open_writer, progress):
+    def fake_annotate(raw, out, engine, *, progress):
         rendered.append((Path(raw), Path(out)))
-        writer, path, codec = open_writer(Path(out), fps=30.0, size=(32, 24))
-        writer.write(np.full((24, 32, 3), 80, np.uint8))
+        writer, path, codec = open_video_writer(Path(out), fps=30.0, size=(32, 24))
+        for val in (80, 120):
+            writer.write(np.full((24, 32, 3), val, np.uint8))
         writer.release()
-        return path, codec, 1
+        return path, codec, 2
 
     export, out = _recorded_cli_export(tmp_path, monkeypatch, fake_annotate)
-    assert export.error is None and not rendered      # 成片在会话之后才生成
+    assert export.error is None and not rendered  # 成片在会话之后才生成
     export.finish(progress=False)
-    raw = rendered[0][0]
-    assert rendered[0][1] == out and raw.name == ".out.raw.avi" and not raw.exists()
-    assert out.stat().st_size > 0 and export.error is None
+    raw, staged = rendered[0]
+    assert raw.name == ".out.raw.avi" and not raw.exists()
+    assert staged.parent == out.parent and staged != out
+    assert not staged.exists() and not staged.with_suffix(".avi").exists()
+    assert export.error is None and export.delivered_path == out
+    assert out.is_file() and out.stat().st_size > 0 and is_h264_mp4(out)
 
 
 def test_cli_camera_out_keeps_raw_when_rendered_video_is_unreadable(tmp_path, monkeypatch):
     """成片返回正常但写出的文件读不出画面（静默写失败）时，保留原始录像并报错，不报成功（D-26）。"""
-    def fake_annotate(raw, out, engine, *, open_writer, progress):
+
+    def fake_annotate(raw, out, engine, *, progress):
         Path(out).write_bytes(b"")
-        return Path(out), "mp4v", 12
+        return Path(out), "H264", 12
 
     export, out = _recorded_cli_export(tmp_path, monkeypatch, fake_annotate)
     raw = out.with_name(".out.raw.avi")
     assert export.error is None and raw.exists()
     export.finish(progress=False)
     assert raw.exists() and raw.stat().st_size > 0
-    assert export.error is not None and "不可读" in export.error and str(raw) in export.error
+    assert not out.exists() and not list(tmp_path.glob("_tmp_*"))
+    assert export.delivered_path is None
+    assert export.error is not None and str(raw) in export.error
+    assert "不存在或为空" in export.error or "不可解码" in export.error
