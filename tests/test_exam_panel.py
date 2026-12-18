@@ -201,37 +201,44 @@ class _Book:
 
 def test_replacing_roster_hands_processing_scorebook_to_registry() -> None:
     book = _Book("processing")
-    registered = []
+    book.run_id = "run_proc"
+    registry = ScorebookRegistry()
+    registry.register("run_proc", book)
     lifecycle: list = []
-    controller = _controller(
-        lifecycle=lifecycle,
-        exam_scorebooks=SimpleNamespace(detach=registered.append, has_run_id=lambda _rid: False),
-    )
-    controller.scorebook = book
-    controller.run_dir = Path("old-run")
+    controller = _controller(lifecycle=lifecycle, exam_scorebooks=registry)
+    controller.scorebook, controller.run_dir = book, Path("old-run")
 
     controller.replace_roster([ExamCandidate(1, "NEW", "新考生")])
 
-    assert book.flush_calls == 1
-    assert book.close_calls == 0
-    assert registered == [book]
-    assert controller.scorebook is None
-    assert controller.run_dir is None
+    assert book.flush_calls == 1 and book.close_calls == 0
+    assert registry.has_detached and registry.has_processing and registry.has_run_id("run_proc")
+    assert controller.scorebook is None and controller.run_dir is None
     assert controller.session.phase == "ready"
     assert lifecycle == [("armed", False), ("active", False), ("locked", False)]
+    registry.close_all()
 
 
-def test_replacing_roster_closes_terminal_scorebook() -> None:
+def test_replacing_roster_closes_terminal_scorebook(tmp_path: Path) -> None:
     book = _Book("completed")
     controller = _controller()
     controller.scorebook = book
-
     controller.replace_roster([ExamCandidate(1, "NEW", "新考生")])
+    assert book.flush_calls == 0 and book.close_calls == 1
+    assert controller.scorebook is None and controller.session.phase == "ready"
 
-    assert book.flush_calls == 1
-    assert book.close_calls == 1
-    assert controller.scorebook is None
-    assert controller.session.phase == "ready"
+    run_dir = tmp_path / "exam_term_dirty"
+    run_dir.mkdir()
+    dirty = ExamScorebook(
+        path=run_dir / "成绩汇总.xlsx", run_dir=run_dir, run_id="term_dirty", throttle_s=60.0
+    )
+    dirty.load_candidates([ExamCandidate(1, "S1", "甲")])
+    dirty.update_row(dirty.rows[0], status="completed", combined_percent=88)
+    controller.host.exam_scorebooks.register("term_dirty", dirty)
+    controller.scorebook, controller.run_dir = dirty, run_dir
+    controller.replace_roster([ExamCandidate(1, "NEW2", "新乙")])
+    assert controller.scorebook is None and not controller.host.exam_scorebooks.has_detached
+    assert not controller.host.exam_scorebooks.has_run_id("term_dirty")
+    assert (run_dir / "成绩汇总.xlsx").is_file() and (run_dir / "exam_session.json").is_file()
 
 
 def test_tree_refresh_preserves_selected_candidate() -> None:

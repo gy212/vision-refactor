@@ -76,10 +76,15 @@ def run_cleanup(step_name: str, fn: Callable[[], Any]) -> None:
         _logger.warning("考试控制器清理步骤失败：%s", step_name, exc_info=True)
 
 
+def set_host_scoring_config(host: Any, cfg: Any) -> None:
+    """同步更新或清空宿主录制侧冻结的考试评分配置。"""
+    if hasattr(host, "set_exam_scoring_config"):
+        host.set_exam_scoring_config(cfg)
+
+
 def release_exam_locks(host: Any, occupancy: Any) -> None:
     """统一解除冻结考试配置、站位门控、考试模式与手动录制锁。"""
-    if hasattr(host, "set_exam_scoring_config"):
-        host.set_exam_scoring_config(None)
+    set_host_scoring_config(host, None)
     for label, release in (
         ("disarm_occupancy", lambda: occupancy.arm(False)),
         ("exit_exam_mode", lambda: host.set_exam_mode(False)),
@@ -182,33 +187,9 @@ def ensure_exam_scorebook(
     return scorebook, run_dir, resolved_id
 
 
-def _scorebook_run_id(scorebook: Any) -> str:
-    rid = str(getattr(scorebook, "run_id", "") or "")
-    if not rid and getattr(scorebook, "run_dir", None) is not None:
-        rid = Path(scorebook.run_dir).name.removeprefix("exam_")
-    return rid
-
-
-def _close_scorebook(scorebook: Any) -> None:
-    try:
-        scorebook.close(flush=True)
-    except TypeError:
-        run_cleanup("scorebook_flush", scorebook.flush)
-        run_cleanup("scorebook_close", scorebook.close)
-    except Exception:
-        _logger.warning("考试控制器清理步骤失败：scorebook_close", exc_info=True)
-
-
-def hand_over_scorebook(host: Any, scorebook: Any) -> None:
-    """有后台评分行时冲刷并移交托管；否则由 ``close(flush=True)`` 按脏终刷并注销。"""
-    rid = _scorebook_run_id(scorebook)
-    if any(row.status == "processing" for row in scorebook.rows):
-        run_cleanup("scorebook_flush", scorebook.flush)
-        host.exam_scorebooks.detach(scorebook)
-        return
-    if rid and hasattr(host.exam_scorebooks, "unregister"):
-        host.exam_scorebooks.unregister(rid, close=False)
-    _close_scorebook(scorebook)
+def hand_over_scorebook(host: Any, scorebook: Any) -> bool:
+    """统一委托台账登记表执行移交落盘、保留或注销关闭；返回是否仍由登记表托管。"""
+    return bool(host.exam_scorebooks.detach(scorebook))
 
 
 def load_workspace_roi(host: Any, setup: Any) -> tuple[float, float, float, float]:

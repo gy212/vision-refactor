@@ -395,5 +395,5 @@ def test_app_close_registers_open_panel_scorebook_for_flush_close(tmp_path):
     assert closes == []
     registry.close_all()
     assert closes == ["close"]
-    # 面板 flush、移交登记表时 flush、最后关闭前 flush
-    assert flushes == ["flush", "flush", "flush"]
+    # 移交登记表时统一由登记表 flush 一次、最后关窗 close_all 前 flush 一次（控制器不再重复 flush）
+    assert flushes == ["flush", "flush"]
