@@ -7,7 +7,7 @@ import csv
 import shutil
 import subprocess
 import sys
-import time
+import threading
 from contextlib import contextmanager
 from pathlib import Path
 from types import SimpleNamespace
@@ -60,16 +60,26 @@ def _write_synthetic_avi(
 class _DeterministicPoseEngine:
     """确定性假姿态引擎：第 2 帧模拟未检出，其余帧回放 fixture 关键点。"""
 
-    def __init__(self, *, delay_s: float = 0.0, fail_on_frame: int | None = None) -> None:
+    def __init__(
+        self,
+        *,
+        fail_on_frame: int | None = None,
+        wait_before_frame: tuple[int, threading.Event, float] | None = None,
+        on_wait_result: list[bool] | None = None,
+    ) -> None:
         self._raw = np.load(_FIXTURE_NPZ, allow_pickle=True)["landmarks"]
-        self._delay_s = delay_s
         self._fail_on_frame = fail_on_frame
+        self._wait_before_frame = wait_before_frame
+        self._on_wait_result = on_wait_result
         self._index = 0
 
     def infer(self, _frame, *, timestamp_ms):
-        if self._delay_s > 0:
-            time.sleep(self._delay_s)
         idx = self._index
+        if self._wait_before_frame is not None and idx == self._wait_before_frame[0]:
+            _, gate_evt, timeout_s = self._wait_before_frame
+            reached = gate_evt.wait(timeout=timeout_s)
+            if self._on_wait_result is not None:
+                self._on_wait_result.append(reached)
         self._index += 1
         if self._fail_on_frame is not None and idx == self._fail_on_frame:
             raise RuntimeError(f"pose inference boom at frame {idx}")
@@ -124,6 +134,39 @@ def _temp_artifacts_under(root: Path) -> list[Path]:
     ]
 
 
+def _assert_exported_item(
+    video_path: Path,
+    expected_frames: int,
+    row: dict[str, str],
+    *,
+    src_dir: Path,
+    out_dir: Path,
+) -> None:
+    rel_dir = video_path.parent.relative_to(src_dir)
+    expected_npz = out_dir / rel_dir / f"{video_path.stem}_pose33_full.npz"
+    expected_mp4 = out_dir / rel_dir / f"{video_path.stem}_skeleton_full.mp4"
+
+    assert Path(row["skeleton_npz"]) == expected_npz
+    assert Path(row["skeleton_video"]) == expected_mp4
+    assert expected_npz.is_file()
+    assert expected_mp4.is_file() and expected_mp4.stat().st_size > 0
+
+    codecs = mp4_video_codecs(expected_mp4)
+    assert any(tag in {"avc1", "avc3"} for tag in codecs), codecs
+    assert "mp4v" not in codecs
+    assert is_h264_mp4(expected_mp4)
+
+    with open_video(expected_mp4) as decoded_source:
+        decoded_frames = [frame.bgr for frame in decoded_source]
+    assert len(decoded_frames) == expected_frames
+    assert all(img.shape == (48, 64, 3) for img in decoded_frames)
+
+    npz_data = load_npz(expected_npz)
+    meta = npz_meta(npz_data)
+    assert npz_data["landmarks"].shape == (expected_frames, 33, 4)
+    assert meta["skeleton_video"] == str(expected_mp4)
+
+
 @pytest.mark.skipif(not _has_real_ffmpeg(), reason="本机缺少可用 ffmpeg")
 @pytest.mark.parametrize("workers", [1, 2])
 def test_batch_export_skeleton_delivers_h264_mp4_preserves_order_and_single_pass(
@@ -140,19 +183,49 @@ def test_batch_export_skeleton_delivers_h264_mp4_preserves_order_and_single_pass
         _write_synthetic_avi(video_path, count)
 
     opened_counts: dict[Path, int] = {}
+    active_video: dict[int, str] = {}
+    completed_order: list[str] = []
+    slow_gate_results: list[bool] = []
+    fast_done = threading.Event()
+    state_lock = threading.Lock()
     real_open = extract_mod.open_video
+    real_run_in_order = bes.run_in_order
 
     def counting_open(video, *args, **kwargs):
         resolved = Path(video).resolve()
-        opened_counts[resolved] = opened_counts.get(resolved, 0) + 1
+        with state_lock:
+            opened_counts[resolved] = opened_counts.get(resolved, 0) + 1
+            active_video[threading.get_ident()] = resolved.name
         return real_open(video, *args, **kwargs)
 
     def make_engine(_spec, **_kwargs):
-        # 并发模式下让先入队任务稍慢，校验 manifest 仍严格保持输入顺序。
-        return _DeterministicPoseEngine(delay_s=0.015 if workers > 1 else 0.0)
+        # 并发模式下让 01_slow 等 02_fast 完成后再继续，确定性验证乱序完成但 manifest 严格保序。
+        with state_lock:
+            current_name = active_video.get(threading.get_ident())
+        if workers > 1 and current_name == "01_slow.avi":
+            return _DeterministicPoseEngine(
+                wait_before_frame=(1, fast_done, 15.0),
+                on_wait_result=slow_gate_results,
+            )
+        return _DeterministicPoseEngine()
+
+    def tracking_run_in_order(items, process, max_workers, **kwargs):
+        def tracked_process(item):
+            name = item.video_path.name
+            try:
+                row = process(item)
+                with state_lock:
+                    completed_order.append(name)
+                return row
+            finally:
+                if name == "02_fast.avi":
+                    fast_done.set()
+
+        return real_run_in_order(items, tracked_process, max_workers, **kwargs)
 
     monkeypatch.setattr(extract_mod, "open_video", counting_open)
     monkeypatch.setattr(extract_mod, "create_engine", make_engine)
+    monkeypatch.setattr(bes, "run_in_order", tracking_run_in_order)
     monkeypatch.setattr(
         sys,
         "argv",
@@ -171,6 +244,13 @@ def test_batch_export_skeleton_delivers_h264_mp4_preserves_order_and_single_pass
 
     bes.main()
 
+    if workers > 1:
+        assert slow_gate_results == [True]
+        assert completed_order[0] == "02_fast.avi"
+        assert completed_order.index("02_fast.avi") < completed_order.index("01_slow.avi")
+    else:
+        assert completed_order == ["01_slow.avi", "02_fast.avi", "中文 样本.avi"]
+
     manifest = out_dir / "manifest.csv"
     assert manifest.is_file()
     rows = list(csv.DictReader(manifest.open(encoding="utf-8-sig")))
@@ -178,29 +258,7 @@ def test_batch_export_skeleton_delivers_h264_mp4_preserves_order_and_single_pass
 
     for (video_path, expected_frames), row in zip(videos, rows):
         assert opened_counts[video_path.resolve()] == 1
-        rel_dir = video_path.parent.relative_to(src_dir)
-        expected_npz = out_dir / rel_dir / f"{video_path.stem}_pose33_full.npz"
-        expected_mp4 = out_dir / rel_dir / f"{video_path.stem}_skeleton_full.mp4"
-
-        assert Path(row["skeleton_npz"]) == expected_npz
-        assert Path(row["skeleton_video"]) == expected_mp4
-        assert expected_npz.is_file()
-        assert expected_mp4.is_file() and expected_mp4.stat().st_size > 0
-
-        codecs = mp4_video_codecs(expected_mp4)
-        assert any(tag in {"avc1", "avc3"} for tag in codecs), codecs
-        assert "mp4v" not in codecs
-        assert is_h264_mp4(expected_mp4)
-
-        with open_video(expected_mp4) as decoded_source:
-            decoded_frames = [frame.bgr for frame in decoded_source]
-        assert len(decoded_frames) == expected_frames
-        assert all(img.shape == (48, 64, 3) for img in decoded_frames)
-
-        npz_data = load_npz(expected_npz)
-        meta = npz_meta(npz_data)
-        assert npz_data["landmarks"].shape == (expected_frames, 33, 4)
-        assert meta["skeleton_video"] == str(expected_mp4)
+        _assert_exported_item(video_path, expected_frames, row, src_dir=src_dir, out_dir=out_dir)
 
     assert _temp_artifacts_under(out_dir) == []
 

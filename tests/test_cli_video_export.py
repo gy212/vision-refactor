@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import threading
 import time
 from pathlib import Path
 
@@ -18,6 +19,7 @@ import core.pose.parallel as pose_parallel
 from core.live import InputFrames
 from core.media import (
     PRIMARY,
+    FrameQueue,
     is_h264_mp4,
     mp4_video_codecs,
     open_video,
@@ -152,17 +154,84 @@ class _ZeroFrameFileInput:
         return None
 
 
+class _ClosedVideoWriter:
+    def isOpened(self) -> bool:
+        return False
+
+    def release(self) -> None:
+        pass
+
+
+def _force_avi_fallback(monkeypatch: pytest.MonkeyPatch) -> None:
+    """强制 OpenCV 对 ``.mp4`` 返回未打开句柄，确保各平台稳定走 AVI 回退与 ffmpeg 转码链路。"""
+    real_vw = media_writer.cv2.VideoWriter
+
+    def fake_vw(path: str, *args, **kwargs):
+        if Path(path).suffix.lower() == ".mp4":
+            return _ClosedVideoWriter()
+        return real_vw(path, *args, **kwargs)
+
+    monkeypatch.setattr(media_writer.cv2, "VideoWriter", fake_vw)
+
+
+class _ObservedFeed:
+    """包装 ``FakeFeed``，通过公开 ``FrameQueue.accepted`` 观测录制订阅端已收到的帧数。"""
+
+    def __init__(self, inner: FakeFeed) -> None:
+        self._inner = inner
+        self._lock = threading.Lock()
+        self._taps: list[FrameQueue] = []
+
+    def subscribe(self, role, capacity, *, watermark=None) -> FrameQueue:
+        tap = self._inner.subscribe(role, capacity, watermark=watermark)
+        with self._lock:
+            self._taps.append(tap)
+        return tap
+
+    def unsubscribe(self, role, tap: FrameQueue) -> None:
+        self._inner.unsubscribe(role, tap)
+
+    def failure(self, role):
+        return self._inner.failure(role)
+
+    def has_subscribers(self) -> bool:
+        with self._lock:
+            return bool(self._taps)
+
+    def accepted_frames(self) -> int:
+        with self._lock:
+            taps = tuple(self._taps)
+        return sum(tap.accepted for tap in taps)
+
+    def close(self) -> None:
+        self._inner.close()
+
+
 class _FakeCameraInput:
-    """摄像头输入替身：内置 ``FakeFeed`` 供录制线程实时录屏，同时向会话主循环交付指定帧数后自然结束。"""
+    """摄像头输入替身：内置 ``FakeFeed`` 供录制线程实时录屏，首次 ``read()`` 后才计停并确认录制已收帧。"""
 
     is_file = False
     roles = (PRIMARY,)
 
-    def __init__(self, *, shape: tuple[int, int, int] = (48, 64, 3), duration_s: float = 0.45):
+    def __init__(
+        self,
+        *,
+        shape: tuple[int, int, int] = (48, 64, 3),
+        duration_s: float = 0.3,
+        min_frames: int = 8,
+        min_feed_frames: int = 8,
+        max_wait_s: float = 5.0,
+    ):
         self._shape = shape
         self._duration_s = duration_s
-        self._feed = FakeFeed(roles=(PRIMARY,), fps=30.0, shape=shape)
-        self._deadline: float | None = None
+        self._min_frames = min_frames
+        self._min_feed_frames = min_feed_frames
+        self._max_wait_s = max_wait_s
+        self._feed = _ObservedFeed(FakeFeed(roles=(PRIMARY,), fps=30.0, shape=shape))
+        self._started = False
+        self._first_read_at: float | None = None
+        self._baseline_feed_frames = 0
+        self._reads = 0
         self.closed = False
 
     def wait_ready(self, cancel):
@@ -175,7 +244,12 @@ class _FakeCameraInput:
         return None
 
     def start(self, cancel):
-        self._deadline = time.monotonic() + self._duration_s
+        # 不在 start() 开启倒计时：SessionRunner 随后才执行 begin_session()（含录制线程首帧预热），
+        # 倒计时与收帧确认推迟到首次 read()，避免高负载环境下启动偏慢导致 0 帧退出。
+        self._started = True
+        self._first_read_at = None
+        self._baseline_feed_frames = 0
+        self._reads = 0
 
     def actual_sizes(self):
         return {PRIMARY: (self._shape[1], self._shape[0])}
@@ -187,10 +261,24 @@ class _FakeCameraInput:
         return 0
 
     def read(self, cancel):
-        assert self._deadline is not None
-        if time.monotonic() >= self._deadline:
+        assert self._started
+        if cancel.cancelled:
+            return None
+        now = time.monotonic()
+        if self._first_read_at is None:
+            self._first_read_at = now
+            self._baseline_feed_frames = self._feed.accepted_frames()
+        elapsed = now - self._first_read_at
+        feed_ready = (
+            not self._feed.has_subscribers()
+            or (self._feed.accepted_frames() - self._baseline_feed_frames) >= self._min_feed_frames
+        )
+        if (
+            self._reads >= self._min_frames and elapsed >= self._duration_s and feed_ready
+        ) or elapsed >= self._max_wait_s:
             return None
         time.sleep(0.03)
+        self._reads += 1
         return InputFrames({PRIMARY: np.full(self._shape, 60, dtype=np.uint8)})
 
     def capture_feed(self):
@@ -224,10 +312,16 @@ def _record_camera_raw(tmp_path: Path) -> tuple[cli_main.CliExport, Path, Path, 
     """用摄像头替身跑完实时原始录像阶段，返回 ``(export, target_mp4, raw_avi, raw_frames)``。"""
     out = tmp_path / "cam_out.mp4"
     export = cli_main.CliExport(str(out), _ENGINE)
-    feed = FakeFeed(roles=(PRIMARY,), fps=30.0, shape=(48, 64, 3))
+    feed = _ObservedFeed(FakeFeed(roles=(PRIMARY,), fps=30.0, shape=(48, 64, 3)))
     try:
         export.begin_session({"front": (64, 48)}, 30.0, feed=feed)
-        time.sleep(0.4)
+        baseline = feed.accepted_frames()
+        started_at = time.monotonic()
+        deadline = started_at + 5.0
+        while time.monotonic() < deadline and export.error is None:
+            if feed.accepted_frames() - baseline >= 8 and time.monotonic() - started_at >= 0.25:
+                break
+            time.sleep(0.02)
         export.close_session()
     finally:
         feed.close()
@@ -281,14 +375,17 @@ def test_cli_file_export_transcode_failure_preserves_existing_target_and_cleans_
     existing = out_dir / "keep.mp4"
     existing.write_bytes(b"KEEP_EXISTING_MP4")
 
+    _force_avi_fallback(monkeypatch)
     monkeypatch.setattr(
         media_writer, "ffmpeg_executable", lambda: str(tmp_path / "missing-ffmpeg-bin")
     )
 
-    with pytest.raises(RuntimeError, match="视频导出失败"):
+    with pytest.raises(RuntimeError, match="视频导出失败") as exc_info:
         cli_main.run(str(src), show=False, out_path=str(existing))
 
+    assert "转码失败" in str(exc_info.value)
     assert existing.read_bytes() == b"KEEP_EXISTING_MP4"
+    assert not existing.with_suffix(".avi").exists()
     assert _temp_artifacts_in(out_dir) == []
 
 
@@ -369,7 +466,7 @@ def test_cli_camera_run_end_to_end_delivers_h264_mp4_and_removes_raw(
 ) -> None:
     """经 ``cli_main.run("0", out_path=...)`` 完整跑通摄像头先录后绘、H.264 转码交付与临时件清理。"""
     _patch_fake_engines(monkeypatch)
-    cam = _FakeCameraInput(shape=(48, 64, 3), duration_s=0.45)
+    cam = _FakeCameraInput(shape=(48, 64, 3), duration_s=0.3)
     monkeypatch.setattr(cli_main, "open_input", lambda _source: cam)
     out = tmp_path / "live_out.mp4"
 
@@ -426,7 +523,8 @@ def test_cli_camera_export_transcode_failure_preserves_raw_and_blocks_avi_delive
     export, out, raw, raw_frames = _record_camera_raw(tmp_path)
     out.write_bytes(b"PREVIOUS_DELIVERED_MP4")
 
-    # 原始录像已落盘，再将转码期 ffmpeg 置为不可用
+    # 原始录像已落盘，再强制 OpenCV 回退 AVI 并将转码期 ffmpeg 置为不可用
+    _force_avi_fallback(monkeypatch)
     monkeypatch.setattr(
         media_writer, "ffmpeg_executable", lambda: str(tmp_path / "missing-ffmpeg-bin")
     )
