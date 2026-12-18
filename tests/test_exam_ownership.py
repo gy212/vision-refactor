@@ -53,9 +53,14 @@ def _cand(order: int, sid: str, name: str) -> ExamCandidate:
     return ExamCandidate(order=order, student_id=sid, name=name)
 
 
+def _writer_thread_idents() -> set[int | None]:
+    return {t.ident for t in threading.enumerate() if "exam-scorebook-writer" in t.name}
+
+
 @pytest.fixture
 def tracked_books() -> Generator[Callable[[Any], Any], None, None]:
-    """追踪用例创建的所有台账并在结束后无写盘兜底关闭，杜绝后台 writer 线程泄漏。"""
+    """追踪用例创建的所有台账并在结束后无写盘兜底关闭，并校验本用例零新增 writer 线程泄漏。"""
+    before = _writer_thread_idents()
     books: list[Any] = []
 
     def track(book: Any) -> Any:
@@ -67,6 +72,7 @@ def tracked_books() -> Generator[Callable[[Any], Any], None, None]:
     finally:
         for book in books:
             top_close_no_flush(book)
+        assert _writer_thread_idents() - before == set()
 
 
 def test_identity_and_ownership_exports_and_zero_scorebook_creation(
@@ -372,6 +378,7 @@ def test_release_idle_owner_handles_matching_ids_aliases_clean_dirty_and_failure
     tmp_path: Path, tracked_books: Callable[[Any], Any]
 ) -> None:
     """[P1-1/P2-5] release_idle_owner 覆盖 free/在途/冲突/同号异号空号/软链接别名/干净零写/脏成功/失败保活。"""
+    before_writers = _writer_thread_idents()
     reg = ScorebookRegistry()
     try:
         dir_free = tmp_path / "exam_free"
@@ -489,4 +496,4 @@ def test_release_idle_owner_handles_matching_ids_aliases_clean_dirty_and_failure
             reloaded.scorebook.close(flush=False)
     finally:
         reg.close_all()
-    assert [t.name for t in threading.enumerate() if "exam-scorebook-writer" in t.name] == []
+    assert _writer_thread_idents() - before_writers == set()

@@ -30,9 +30,14 @@ def _cand(order: int, sid: str, name: str) -> ExamCandidate:
     return ExamCandidate(order=order, student_id=sid, name=name)
 
 
+def _writer_thread_idents() -> set[int | None]:
+    return {t.ident for t in threading.enumerate() if "exam-scorebook-writer" in t.name}
+
+
 @pytest.fixture
 def tracked_books() -> Generator[Callable[[Any], Any], None, None]:
-    """追踪用例创建的所有台账并在结束后无写盘兜底关闭，杜绝后台 writer 线程泄漏。"""
+    """追踪用例创建的所有台账并在结束后无写盘兜底关闭，并校验本用例零新增 writer 线程泄漏。"""
+    before = _writer_thread_idents()
     books: list[Any] = []
 
     def track(book: Any) -> Any:
@@ -44,6 +49,7 @@ def tracked_books() -> Generator[Callable[[Any], Any], None, None]:
     finally:
         for book in books:
             close_scorebook_no_flush(book)
+        assert _writer_thread_idents() - before == set()
 
 
 def test_detach_clean_readonly_zero_writes_and_dirty_finished_success_and_retry(
@@ -579,6 +585,7 @@ def test_by_run_uses_matches_session_dir_and_apply_strips_exam_run_id(
     tmp_path: Path, tracked_books: Callable[[Any], Any]
 ) -> None:
     """[P2] 同父目录不同独立 xlsx 同号注册报冲突；apply 对带首尾空白的 exam_run_id 正常命中路由并释放。"""
+    before_writers = _writer_thread_idents()
     reg = ScorebookRegistry()
     try:
         a_book = tracked_books(ExamScorebook(path=tmp_path / "a.xlsx", run_id="same_id"))
@@ -612,5 +619,4 @@ def test_by_run_uses_matches_session_dir_and_apply_strips_exam_run_id(
     assert trim_book.rows[0].status == "completed"
     assert reg.has_run_id("trim_1") is False
     assert reg.has_detached is False
-    leaked = [t.name for t in threading.enumerate() if "exam-scorebook-writer" in t.name]
-    assert leaked == []
+    assert _writer_thread_idents() - before_writers == set()
