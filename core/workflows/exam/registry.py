@@ -282,8 +282,11 @@ class ScorebookRegistry:
 
         by_run = self._by_run.get(key) if key else None
         if by_run is not None and by_run is not ignore_book:
-            norm_owner = normalize_session_dir(scorebook_session_dir(by_run))
-            if norm_owner != norm_target:
+            if norm_target is None:
+                same_dir = normalize_session_dir(scorebook_session_dir(by_run)) is None
+            else:
+                same_dir = matches_session_dir(by_run, norm_target, target_book)
+            if not same_dir:
                 return self._build_ownership_unlocked(
                     "run_id_conflict", run_id=key, target_dir=target_dir, owner=by_run
                 )
@@ -323,11 +326,33 @@ class ScorebookRegistry:
         with self._lock:
             return self._inspect_owner_unlocked(run_id, session_dir)
 
+    def _collect_replaced_idle_unlocked(
+        self,
+        key: str,
+        target_dir: Path | None,
+        scorebook: ExamScorebook,
+    ) -> list[ExamScorebook]:
+        replaced: list[ExamScorebook] = []
+        existing = self._by_run.get(key) if key else None
+        if existing is not None and existing is not scorebook:
+            replaced.append(existing)
+        norm_target = normalize_session_dir(target_dir)
+        if norm_target is not None:
+            for book in self._books:
+                if (
+                    book is not scorebook
+                    and not any(item is book for item in replaced)
+                    and matches_session_dir(book, norm_target, scorebook)
+                ):
+                    replaced.append(book)
+        for old in replaced:
+            self._release_book_unlocked(old)
+        return replaced
+
     def register(self, run_id: str, scorebook: ExamScorebook) -> None:
         """纯内存登记台账；拒绝覆盖在途回填或跨目录同号冲突，空闲同场替换时关闭旧台账（不写盘）。"""
         key = str(run_id).strip()
         target_dir = scorebook_session_dir(scorebook)
-        replaced: ExamScorebook | None = None
         with self._lock:
             ownership = self._inspect_owner_unlocked(
                 key,
@@ -337,10 +362,7 @@ class ScorebookRegistry:
             )
             if not ownership.can_mount:
                 raise ScorebookOwnershipError(ownership)
-            existing = self._by_run.get(key) if key else None
-            if existing is not None and existing is not scorebook:
-                replaced = existing
-                self._remove_book_unlocked(existing, ignore_run_id=key)
+            replaced = self._collect_replaced_idle_unlocked(key, target_dir, scorebook)
             if key:
                 self._by_run[key] = scorebook
             if not any(book is scorebook for book in self._books):
@@ -348,27 +370,13 @@ class ScorebookRegistry:
             self._detached = [book for book in self._detached if book is not scorebook]
         if hasattr(scorebook, "run_id") and key and not scorebook.run_id:
             scorebook.run_id = key
-        _close_book(replaced, flush=False)
+        for old in replaced:
+            _close_book(old, flush=False)
 
     def mount(self, scorebook: ExamScorebook, *, run_id: str = "") -> ExamScorebook:
         """纯内存挂载已加载的 ``ExamScorebook``（不触发隐式落盘，受在途与冲突守卫约束）。"""
         resolved_run_id = scorebook_run_id(scorebook, fallback=run_id)
-        if resolved_run_id:
-            self.register(resolved_run_id, scorebook)
-            return scorebook
-        target_dir = scorebook_session_dir(scorebook)
-        with self._lock:
-            ownership = self._inspect_owner_unlocked(
-                "",
-                target_dir,
-                ignore_book=scorebook,
-                target_book=scorebook,
-            )
-            if not ownership.can_mount:
-                raise ScorebookOwnershipError(ownership)
-            if not any(book is scorebook for book in self._books):
-                self._books.append(scorebook)
-            self._detached = [book for book in self._detached if book is not scorebook]
+        self.register(resolved_run_id, scorebook)
         return scorebook
 
     def unregister(self, run_id: str, *, close: bool = True) -> ExamScorebook | None:
@@ -419,7 +427,7 @@ class ScorebookRegistry:
             _close_book(scorebook, flush=False)
             return False
         if needs_followup:
-            return not self._try_finalize_detached(scorebook, skip_flush_if_clean=False)
+            self._try_finalize_detached(scorebook, skip_flush_if_clean=False)
         with self._lock:
             return self._is_detached_unlocked(scorebook)
 
@@ -454,9 +462,10 @@ class ScorebookRegistry:
 
     def apply(self, update: Any) -> tuple[ExamScorebook, ExamResultRow] | None:
         """回填一条片段更新；已移交台账末条更新仅在落盘成功后注销关闭，返回 ``(台账, 行)`` 或 ``None``。"""
-        run_id = getattr(update, "exam_run_id", None)
+        raw_run_id = getattr(update, "exam_run_id", None)
+        key = str(raw_run_id).strip() if raw_run_id else ""
         with self._lock:
-            book = self._by_run.get(str(run_id)) if run_id else None
+            book = self._by_run.get(key) if key else None
             books = [book] if book is not None else list(self._books)
         for candidate in books:
             row = apply_segment_update(candidate, update)

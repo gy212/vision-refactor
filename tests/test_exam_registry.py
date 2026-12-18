@@ -497,3 +497,133 @@ def test_flush_detached_reaps_already_clean_book_without_extra_write_and_blocks_
     assert reg.flush_detached(run_id="deg_fail") == 0
     assert reg.has_run_id("deg_fail") is False
     assert reg.has_detached is False
+
+
+def test_same_dir_idle_replacement_closes_old_book_across_different_or_empty_run_id(
+    tmp_path: Path,
+) -> None:
+    """[P1-1] 同目录空闲台账在不同 run_id 或空 run_id 重挂载替换时必须移除并关闭旧台账，杜绝双写手。"""
+    dir_a = tmp_path / "exam_same_a"
+    dir_a.mkdir()
+    closed: list[str] = []
+
+    b1 = ExamScorebook(path=dir_a / "成绩汇总.xlsx", run_dir=dir_a, run_id="r1")
+    b1.restore_rows(
+        [ExamResultRow(candidate=_cand(1, "S1", "甲"), status="completed", segment_id="seg_old")],
+        run_id="r1",
+    )
+    orig_b1_close = b1.close
+    b1.close = lambda *, flush=True: (
+        closed.append(f"b1:{flush}"),
+        orig_b1_close(flush=flush),
+    )  # type: ignore[method-assign]
+
+    b2 = ExamScorebook(path=dir_a / "成绩汇总.xlsx", run_dir=dir_a, run_id="r2")
+    b2.restore_rows(
+        [ExamResultRow(candidate=_cand(1, "S1", "甲"), status="completed", segment_id="seg_new")],
+        run_id="r2",
+    )
+
+    reg = ScorebookRegistry()
+    reg.register("r1", b1)
+    reg.register("r2", b2)
+    assert closed == ["b1:False"]
+    assert reg.has_run_id("r1") is False
+    assert reg.has_run_id("r2") is True
+    assert reg.inspect_owner("r2", dir_a).owner_run_id == "r2"
+    assert reg.apply(SegmentUpdate("seg_old", "completed", "late", combined_percent=70)) is None
+
+    # 空 run_id 挂载同一非场次 xlsx 文件时，旧空闲台账同样被移除并关闭
+    dir_b = tmp_path / "empty_id_dir"
+    dir_b.mkdir()
+    b3 = ExamScorebook(path=dir_b / "s.xlsx")
+    b3.restore_rows(
+        [ExamResultRow(candidate=_cand(1, "E1", "空一"), status="completed", segment_id="seg_e1")]
+    )
+    orig_b3_close = b3.close
+    b3.close = lambda *, flush=True: (
+        closed.append(f"b3:{flush}"),
+        orig_b3_close(flush=flush),
+    )  # type: ignore[method-assign]
+
+    b4 = ExamScorebook(path=dir_b / "s.xlsx")
+    b4.restore_rows(
+        [ExamResultRow(candidate=_cand(1, "E1", "空一"), status="completed", segment_id="seg_e2")]
+    )
+
+    reg.mount(b3)
+    reg.mount(b4)
+    assert closed == ["b1:False", "b3:False"]
+    assert reg.apply(SegmentUpdate("seg_e1", "completed", "late", combined_percent=60)) is None
+    assert reg.apply(SegmentUpdate("seg_e2", "completed", "ok", combined_percent=95)) == (
+        b4,
+        b4.rows[0],
+    )
+    reg.close_all()
+
+
+def test_detach_returns_ground_truth_false_when_concurrent_release_wins_followup(
+    tmp_path: Path,
+) -> None:
+    """[P1-2] detach 追刷期间若并发流程已释放该台账，detach 必须按实态返回 False 而非反转成 True。"""
+    reg = ScorebookRegistry()
+    calls = [0]
+
+    class _RaceBook(ExamScorebook):
+        def flush(self, *, timeout: float = 5.0) -> None:  # type: ignore[override]
+            _ = timeout
+            calls[0] += 1
+            if calls[0] == 1:
+                # 首次移交落盘期间并发完成末行并触发落盘失败，进入 needs_followup 追刷
+                self.update_row(self.rows[0], status="completed", combined_percent=93)
+                raise OSError("transient error on initial detach flush")
+            # 追刷期间并发收尾流程已先一步注销释放该台账
+            reg.unregister("race_run", close=False)
+
+        def close(self) -> None:  # type: ignore[override]
+            pass
+
+    book = _RaceBook(path=tmp_path / "race" / "scores.xlsx", run_id="race_run")
+    book.load_candidates([_cand(1, "R1", "竞态生")])
+    book.bind_segment(book.rows[0], segment_id="seg_r", segment_dir=None)
+    book.update_row(book.rows[0], status="processing")
+
+    reg.register("race_run", book)
+    retained = reg.detach(book)
+    assert calls[0] == 2
+    assert retained is False
+    assert reg.has_detached is False
+    assert reg.has_run_id("race_run") is False
+
+
+def test_by_run_uses_matches_session_dir_and_apply_strips_exam_run_id(tmp_path: Path) -> None:
+    """[P2] 同父目录不同独立 xlsx 同号注册报冲突；apply 对带首尾空白的 exam_run_id 正常命中路由并释放。"""
+    reg = ScorebookRegistry()
+    a_book = ExamScorebook(path=tmp_path / "a.xlsx", run_id="same_id")
+    b_book = ExamScorebook(path=tmp_path / "b.xlsx", run_id="same_id")
+    reg.register("same_id", a_book)
+    with pytest.raises(ScorebookOwnershipError) as exc_info:
+        reg.register("same_id", b_book)
+    assert exc_info.value.ownership.status == "run_id_conflict"
+    b_book.close(flush=False)
+    reg.close_all()
+
+    run_dir = tmp_path / "exam_trim"
+    trim_book = ExamScorebook(path=run_dir / "成绩汇总.xlsx", run_dir=run_dir, run_id="trim_1")
+    trim_book.restore_rows(
+        [
+            ExamResultRow(
+                candidate=_cand(1, "T1", "空格生"), status="processing", segment_id="seg_t"
+            )
+        ],
+        run_id="trim_1",
+    )
+    reg.register("  trim_1  ", trim_book)
+    assert reg.detach(trim_book) is True
+    applied = reg.apply(
+        SegmentUpdate("seg_t", "completed", "ok", combined_percent=89, exam_run_id="  trim_1  ")
+    )
+    assert applied == (trim_book, trim_book.rows[0])
+    assert trim_book.rows[0].status == "completed"
+    assert reg.has_run_id("trim_1") is False
+    assert reg.has_detached is False
