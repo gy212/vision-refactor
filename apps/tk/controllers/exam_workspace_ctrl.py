@@ -13,6 +13,7 @@ from core.foundation import EXAM_ROSTER_PATH, PreferenceStore
 
 from apps.tk.controllers import exam_rules as rules
 from apps.tk.controllers.exam import ExamController
+from apps.tk.controllers.exam_history_mount import open_history_session
 from apps.tk.controllers.exam_review import ExamReviewController
 from apps.tk.controllers.exam_setup import ExamSetupController
 from apps.tk.controllers.exam_snapshot import load_workspace_roi
@@ -280,33 +281,32 @@ class ExamWorkspaceController:
             return False
         return True
 
-    def _mount_loaded_for_review(self, loaded: wf.LoadedExamSession) -> None:
-        self.panel.close_dialogs()
-        self.review.close_detail()
-        self.exam.load_loaded_session(loaded, timing=None)
-        if loaded.exam_config is not None:
-            self.panel.set_config(loaded.exam_config)
-        self.panel.set_timing(self.exam.session.config)
-        self.panel.switch_tab("run")
-        self.sync_workspace()
-        msg = "；".join(loaded.warnings) if loaded.warnings else f"已打开历史场次：{loaded.run_id}"
-        self.panel.set_status(msg)
-
-    def open_history_for_review(self, run_dir: Path) -> None:
+    def _open_history_session(self, run_dir: Path) -> wf.LoadedExamSession | None:
         if not self._can_switch_history():
-            return
-        self._mount_loaded_for_review(wf.load_exam_session(run_dir))
+            return None
+        return open_history_session(
+            self.exam,
+            self.panel,
+            self.review,
+            run_dir,
+            on_sync=self.sync_workspace,
+            on_info=self.info,
+            on_error=self.error,
+        )
 
-    def resume_history_session(self, run_dir: Path) -> None:
-        if not self._can_switch_history():
-            return
-        loaded = wf.load_exam_session(run_dir)
-        self._mount_loaded_for_review(loaded)
+    def open_history_for_review(self, run_dir: Path) -> bool:
+        return self._open_history_session(run_dir) is not None
+
+    def resume_history_session(self, run_dir: Path) -> bool:
+        loaded = self._open_history_session(run_dir)
+        if loaded is None:
+            return False
         if not loaded.can_resume or not loaded.scorebook.pending_candidates():
             self.info("断点续考", "该场次暂无待考考生，已切换为历史复核模式。")
-            return
+            return True
         cfg = loaded.exam_config if loaded.exam_config is not None else self.setup.load_config()
         self.on_start(override_config=cfg)
+        return True
 
     def sync_workspace(self) -> None:
         if not self.is_open():

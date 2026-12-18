@@ -25,6 +25,7 @@ from core.workflows import (
     ExamScorebook,
     ExamSession,
     ExamSessionConfig,
+    ScorebookOwnershipError,
     ScorebookRegistry,
     load_exam_session,
     save_exam_session,
@@ -479,11 +480,13 @@ def test_p0_7_review_override_transactional_rollback_and_write_error(tmp_path, m
     assert saved["session_config"]["empty_hold_s"] == 4.0
 
 
-def test_p1_19_registry_replaces_and_unregisters_old_detached_book(tmp_path) -> None:
-    """同 run_id 重新注册/挂载应注销并关闭旧 detached 台账，且提供公共 unregister。"""
+def test_registry_protects_detached_book_until_final_persist_and_unregisters(tmp_path) -> None:
+    """在途 detached 台账受冲突保护不可被跨目录同号替换；末条更新落盘后自动注销关闭，空闲台账支持 unregister。"""
     c1 = ExamCandidate(order=1, student_id="S001", name="甲")
     c2 = ExamCandidate(order=2, student_id="S002", name="乙")
-    b1 = ExamScorebook(path=tmp_path / "b1" / "成绩汇总.xlsx")
+    b1_dir = tmp_path / "b1"
+    b2_dir = tmp_path / "b2"
+    b1 = ExamScorebook(path=b1_dir / "成绩汇总.xlsx")
     b1.restore_rows(
         [ExamResultRow(candidate=c1, status="processing", segment_id="s1")], run_id="r1"
     )
@@ -499,12 +502,12 @@ def test_p1_19_registry_replaces_and_unregisters_old_detached_book(tmp_path) -> 
     reg.mount(b1, run_id="r1")
     assert reg.has_run_id("r1") is True
     assert reg.has_run_id("missing") is False
-    reg.detach(b1)
+    assert reg.detach(b1) is True
     assert reg.has_detached is True
     assert reg.has_processing is True
     assert reg.has_run_id("r1") is True
 
-    b2 = ExamScorebook(path=tmp_path / "b2" / "成绩汇总.xlsx")
+    b2 = ExamScorebook(path=b2_dir / "成绩汇总.xlsx")
     b2.restore_rows([ExamResultRow(candidate=c2, status="completed", segment_id="s2")], run_id="r1")
     orig_b2_close = b2.close
     b2.close = lambda *, flush=True: (
@@ -512,18 +515,29 @@ def test_p1_19_registry_replaces_and_unregisters_old_detached_book(tmp_path) -> 
         orig_b2_close(flush=flush),
     )  # type: ignore[method-assign]
 
-    reg.register("r1", b2)
-    assert reg.has_run_id("r1") is True
+    # b1 在途时同 run_id 跨目录注册必须拒绝并保留 b1 回填能力
+    with pytest.raises(ScorebookOwnershipError) as exc_info:
+        reg.register("r1", b2)
+    assert exc_info.value.ownership.status == "run_id_conflict"
+    assert closed_books == []
+    assert reg.has_detached is True
+    assert reg.has_processing is True
+
+    # b1 末条结果回填并落盘成功后自动注销并关闭，之后 b2 可正常登记并经 unregister 关闭
+    applied = reg.apply(
+        SegmentUpdate(
+            segment_id="s1", status="completed", message="ok", combined_percent=88, exam_run_id="r1"
+        )
+    )
+    assert applied == (b1, b1.rows[0])
+    assert b1.rows[0].status == "completed"
     assert closed_books == ["b1:False"]
+    assert reg.has_run_id("r1") is False
     assert reg.has_detached is False
     assert reg.has_processing is False
-    assert (
-        reg.apply(
-            SegmentUpdate(segment_id="s1", status="completed", message="ok", exam_run_id="r1")
-        )
-        is None
-    )
 
+    reg.register("r1", b2)
+    assert reg.has_run_id("r1") is True
     removed = reg.unregister("r1")
     assert removed is b2
     assert reg.has_run_id("r1") is False

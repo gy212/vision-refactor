@@ -28,6 +28,7 @@ from core.workflows import (
     import_roster_xlsx,
 )
 
+from apps.tk.controllers import exam_history_mount as hist_mount
 from apps.tk.controllers import exam_rules as rules
 from apps.tk.controllers import exam_snapshot as snap
 
@@ -102,10 +103,6 @@ class ExamController:
         if self.on_sync is not None:
             self.on_sync()
 
-    def _set_host_scoring_config(self, cfg: Any) -> None:
-        if hasattr(self.host, "set_exam_scoring_config"):
-            self.host.set_exam_scoring_config(cfg)
-
     def apply_timing_config(self, timing: ExamSessionConfig) -> None:
         """更新考试节拍参数；空闲阶段同步更新进退场检测门控。"""
         self.session.config = timing
@@ -156,13 +153,17 @@ class ExamController:
             return
         self.view.set_status(f"已恢复上次名单：{count} 人")
 
+    def clear_scorebook_state(self) -> None:
+        """清空控制器对已释放台账的引用及快照签名。"""
+        self.scorebook = None
+        self.run_dir = self.exam_config = self._last_saved_sig = None
+
     def replace_roster(self, candidates: list[ExamCandidate]) -> None:
         """导入新名单等同新场次：移交旧台账、清零旧场次编号并释放模式与录制锁。"""
         had_scorebook = self.scorebook is not None
         if self.scorebook is not None:
             snap.hand_over_scorebook(self.host, self.scorebook)
-            self.scorebook = None
-        self.run_dir = self.exam_config = self._last_saved_sig = None
+        self.clear_scorebook_state()
         snap.release_exam_locks(self.host, self.executor.ports.occupancy)
         self.session.load_roster(candidates)
         self.session.run_id = ""
@@ -174,11 +175,10 @@ class ExamController:
 
     def load_loaded_session(
         self, loaded: LoadedExamSession, *, timing: ExamSessionConfig | None = None
-    ) -> None:
-        """挂载历史场次用于只读复核或断点续考（零隐式写盘）。"""
-        if self.scorebook is not None and self.scorebook is not loaded.scorebook:
-            snap.hand_over_scorebook(self.host, self.scorebook)
-        snap.mount_loaded_scorebook(self.host, loaded)
+    ) -> bool:
+        """挂载历史场次用于只读复核或断点续考（零隐式写盘）；受在途/冲突守卫拦截时返回 False。"""
+        if not hist_mount.commit_loaded_scorebook(self, loaded):
+            return False
         self.scorebook = loaded.scorebook
         self.run_dir = loaded.run_dir
         self.exam_config = loaded.exam_config
@@ -188,6 +188,7 @@ class ExamController:
         self._index_rows()
         self.refresh_rows()
         self.refresh()
+        return True
 
     # ------------------------------------------------------------------ ROI 与开考
     def save_roi(self, values: Callable[[], Sequence[float]]) -> bool:
@@ -245,7 +246,7 @@ class ExamController:
         if self.can_resume_session() and self.session.phase == "aborted":
             self.session.phase = "ready"
         self.exam_config = exam_config
-        self._set_host_scoring_config(exam_config)
+        snap.set_host_scoring_config(self.host, exam_config)
         self.scorebook, self.run_dir, resolved_id = snap.ensure_exam_scorebook(
             self.host,
             self.session,
@@ -361,7 +362,7 @@ class ExamController:
         if self._dual.poll():
             return
         if self.session.phase in {"completed", "aborted"} and not self._dual.awaiting:
-            self._set_host_scoring_config(None)
+            snap.set_host_scoring_config(self.host, None)
         self.view.set_phase(f"阶段：{self.session.phase}")
         if self.session.present is not None:
             self.view.set_present("占用：有人" if self.session.present else "占用：无人")

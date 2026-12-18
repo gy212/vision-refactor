@@ -29,6 +29,7 @@ from core.workflows.exam.boundary import (
     safe_seq_checked,
     sanitize_session_config,
 )
+from core.workflows.exam.ownership import resolve_exam_run_id, resolve_exam_session_target
 from core.workflows.exam.records import (
     EXAM_SESSION_FILENAME,
     ExamCandidate,
@@ -298,17 +299,6 @@ def _recover_rows_from_xlsx(xlsx_path: Path, warnings: list[str]) -> list[ExamRe
     return recover_rows_from_xlsx(xlsx_path, warnings)
 
 
-def _resolve_session_target(run_dir_or_file: Path | str) -> tuple[Path, Path]:
-    target = Path(run_dir_or_file)
-    if target.is_file() or target.suffix.lower() in {".json", ".xlsx"}:
-        run_dir = target.parent
-        session_file = (
-            target if target.suffix.lower() == ".json" else run_dir / EXAM_SESSION_FILENAME
-        )
-        return run_dir, session_file
-    return target, target / EXAM_SESSION_FILENAME
-
-
 def _parse_exam_config_safe(
     raw: Any, warnings: list[str]
 ) -> tuple[ExamScoringConfig | None, dict[str, Any] | None]:
@@ -356,7 +346,11 @@ def _infer_phase(has_pending: bool, has_rows: bool) -> str:
 
 
 def _read_session_file(session_file: Path, warnings: list[str]) -> Mapping[str, Any] | None:
-    if not session_file.is_file():
+    try:
+        has_file = session_file.is_file()
+    except OSError:
+        has_file = False
+    if not has_file:
         warnings.append(f"缺少场次快照文件 {session_file.name}，已尝试降级加载")
         return None
     try:
@@ -375,11 +369,11 @@ def _read_session_file(session_file: Path, warnings: list[str]) -> Mapping[str, 
 
 def load_exam_session(run_dir_or_file: Path | str) -> LoadedExamSession:
     """加载场次目录或 ``exam_session.json``，回填缺失证据，缺文件或损坏时清晰降级不崩。"""
-    run_dir, session_file = _resolve_session_target(run_dir_or_file)
+    run_dir, session_file = resolve_exam_session_target(run_dir_or_file)
     warnings: list[str] = []
     data = _read_session_file(session_file, warnings)
 
-    run_id = run_dir.name.removeprefix("exam_")
+    run_id = resolve_exam_run_id(data.get("run_id") if data is not None else None, run_dir=run_dir)
     phase = ""
     created_at = ""
     updated_at = ""
@@ -392,7 +386,6 @@ def load_exam_session(run_dir_or_file: Path | str) -> LoadedExamSession:
     rows_degraded = False
 
     if data is not None:
-        run_id = str(data.get("run_id") or run_id)
         phase = str(data.get("phase") or "")
         created_at = str(data.get("created_at") or "")
         updated_at = str(data.get("updated_at") or "")
@@ -466,7 +459,8 @@ def _summary_from_json(
     mtime: float,
     mtime_ns: int,
 ) -> tuple[tuple[int, str, str], ExamSessionSummary]:
-    run_id = str(data.get("run_id") or run_id)
+    _ = run_id
+    run_id = resolve_exam_run_id(data.get("run_id"), run_dir=entry)
     updated_at = str(data.get("updated_at") or data.get("created_at") or "")
     created_at = str(data.get("created_at") or "")
     phase = str(data.get("phase") or "")
