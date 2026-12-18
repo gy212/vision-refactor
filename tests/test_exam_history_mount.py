@@ -15,6 +15,8 @@ from core.workflows import (
     EXAM_SESSION_FILENAME,
     ExamCandidate,
     ExamScorebook,
+    ScorebookOwnership,
+    ScorebookOwnershipError,
     load_exam_session,
     save_exam_session,
 )
@@ -269,6 +271,8 @@ def test_p2_2_commit_loaded_scorebook_closes_temp_book_on_non_ownership_exceptio
         assert env.tracker.flush_count(loaded_b1.scorebook) == 0
         assert env.tracker.live_count == 0
         assert ep.scorebook is None
+        assert ep.session.rows == []
+        assert ep.session.run_id == ""
 
     # 场景 B：旧台账有在途 processing 行，移交后挂载 B 抛非所有权异常 -> 关闭临时 B 并恢复旧台账为挂载态
     with reopen_stack(monkeypatch, headless_tk, tmp_path / "inflight_prev") as env:
@@ -298,3 +302,86 @@ def test_p2_2_commit_loaded_scorebook_closes_temp_book_on_non_ownership_exceptio
         assert ep.scorebook is prev_book
         assert env.scorebooks.has_detached is False
         assert env.tracker.live_count == 1
+
+
+def test_p2_1_cross_session_idle_handoff_mount_failure_resets_session_detail_and_dialogs(
+    monkeypatch: pytest.MonkeyPatch, headless_tk: Any, tmp_path: Path
+) -> None:
+    """[P2-1] 跨场 A(空闲)->B 移交关闭 A 后挂载 B 失败（异常与冲突返回 False），均复位陈旧行、详情页、弹窗与草稿。"""
+    from apps.tk.controllers.exam_setup import ExamSetupController
+
+    global_cfg = ExamScoringConfig(
+        actions=("front_straight",), scoring_mode="rules_only", default_deduction=5.0
+    )
+    hist_cfg = ExamScoringConfig(
+        actions=("stance",), scoring_mode="rules_only", default_deduction=12.0
+    )
+    ExamSetupController().save_config(global_cfg)
+
+    with reopen_stack(monkeypatch, headless_tk, tmp_path) as env:
+        dir_a = _seed_completed_session(env.record_dir / "exam_cross_a", hist_cfg, run_id="cross_a")
+        dir_b = _seed_completed_session(env.record_dir / "exam_cross_b", hist_cfg, run_id="cross_b")
+
+        env.host.open()
+        ep = env.host.exam_panel
+        ws_ctrl = ep.view
+
+        # 路径 1：跨场移交关闭 A 后，mount_loaded_scorebook 抛非所有权异常
+        assert ws_ctrl.open_history_for_review(dir_a) is True
+        assert env.ws_panel.setup.selected_actions() == ("stance",)
+        ws_ctrl.review.open_detail(0)
+        ws_ctrl.on_open_history()
+        hdlg1 = env.ws_panel.history_dialog
+        assert ws_ctrl.review.detail_open is True
+        assert hdlg1 is not None and hdlg1.is_open() is True
+
+        with monkeypatch.context() as mp:
+            mp.setattr(
+                "apps.tk.controllers.exam_snapshot.mount_loaded_scorebook",
+                lambda *_a, **_k: (_ for _ in ()).throw(RuntimeError("cross mount boom")),
+            )
+            with pytest.raises(RuntimeError, match="cross mount boom"):
+                ws_ctrl.open_history_for_review(dir_b)
+
+        assert ep.scorebook is None
+        assert ep.run_dir is None
+        assert ep.exam_config is None
+        assert ep.session.rows == []
+        assert ep.session.run_id == ""
+        assert ws_ctrl.review.detail_open is False
+        assert hdlg1.is_open() is False
+        assert env.ws_panel.setup.selected_actions() == ("front_straight",)
+        assert env.tracker.live_count == 0
+
+        # 路径 2：跨场移交关闭 A 后，mount_loaded_scorebook 触发并发所有权冲突（返回 False）
+        assert ws_ctrl.open_history_for_review(dir_a) is True
+        ws_ctrl.review.open_detail(0)
+        ws_ctrl.on_open_history()
+        hdlg2 = env.ws_panel.history_dialog
+        assert ws_ctrl.review.detail_open is True
+        assert hdlg2 is not None and hdlg2.is_open() is True
+
+        conflict_err = ScorebookOwnershipError(
+            ScorebookOwnership(
+                status="run_id_conflict",
+                run_id="cross_b",
+                target_dir=dir_b,
+                owner_run_id="cross_b",
+                owner_dir=tmp_path / "raced_other",
+            )
+        )
+        with monkeypatch.context() as mp:
+            mp.setattr(
+                "apps.tk.controllers.exam_snapshot.mount_loaded_scorebook",
+                lambda *_a, **_k: (_ for _ in ()).throw(conflict_err),
+            )
+            assert ws_ctrl.open_history_for_review(dir_b) is False
+
+        assert ep.scorebook is None
+        assert ep.run_dir is None
+        assert ep.session.rows == []
+        assert ep.session.run_id == ""
+        assert ws_ctrl.review.detail_open is False
+        assert hdlg2.is_open() is False
+        assert env.ws_panel.setup.selected_actions() == ("front_straight",)
+        assert env.tracker.live_count == 0

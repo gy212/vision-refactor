@@ -76,6 +76,16 @@ def query_mount_ownership(
     return scorebooks.inspect_owner(run_id, session_dir)
 
 
+def _reset_exam_session_to_draft(exam: Any) -> None:
+    """清空已释放台账遗留的陈旧会话行与场次号并恢复全局草稿配置。"""
+    exam.clear_scorebook_state()
+    exam.session.load_roster([])
+    exam.session.run_id = ""
+    if exam.on_roster_replaced is not None:
+        exam.on_roster_replaced()
+    exam.refresh_rows()
+
+
 def _reset_after_released_mount_failure(
     exam: Any,
     panel: Any,
@@ -83,14 +93,10 @@ def _reset_after_released_mount_failure(
     *,
     on_sync: Callable[[], None],
 ) -> None:
-    """旧在屏台账已释放但后续装载失败时，清理详情页、清空陈旧行并恢复全局草稿。"""
+    """旧在屏台账已释放但后续装载失败时，清理弹窗/详情页、清空陈旧行并恢复全局草稿。"""
     panel.close_dialogs()
     review.close_detail()
-    exam.session.load_roster([])
-    exam.session.run_id = ""
-    if exam.on_roster_replaced is not None:
-        exam.on_roster_replaced()
-    exam.refresh_rows()
+    _reset_exam_session_to_draft(exam)
     on_sync()
 
 
@@ -108,8 +114,7 @@ def _restore_prev_after_mount_failure(
         scorebooks.mount(prev_book, run_id=prev_run_id)
         exam.scorebook = prev_book
     else:
-        exam.clear_scorebook_state()
-        exam.refresh_rows()
+        _reset_exam_session_to_draft(exam)
 
 
 def commit_loaded_scorebook(exam: Any, loaded: LoadedExamSession) -> bool:
@@ -207,12 +212,12 @@ def open_history_session(
         loaded = load_exam_session(run_dir)
         mounted = exam.load_loaded_session(loaded, timing=None)
     except Exception:
-        if released_mounted:
+        if released_mounted or (current_book is not None and exam.scorebook is None):
             _reset_after_released_mount_failure(exam, panel, review, on_sync=on_sync)
         raise
 
     if not mounted:
-        if released_mounted:
+        if released_mounted or (current_book is not None and exam.scorebook is None):
             _reset_after_released_mount_failure(exam, panel, review, on_sync=on_sync)
         return None
     panel.close_dialogs()
