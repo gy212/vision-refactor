@@ -272,12 +272,19 @@ def finalize_h264_video(
         suf = written.suffix.lower()
         if suf == ".avi":
             transcode_src = written
-            if written.is_file() and _same_path(written.with_suffix(".mp4"), final_target):
-                final_target.parent.mkdir(parents=True, exist_ok=True)
-                isolated_avi = _new_staging_mp4(final_target).with_suffix(".avi")
-                replace_file(written, isolated_avi, durable=False)
-                temps.append(isolated_avi)
-                transcode_src = isolated_avi
+            sibling_mp4 = written.with_suffix(".mp4")
+            if written.is_file():
+                if (
+                    _same_path(sibling_mp4, final_target)
+                    or sibling_mp4.exists()
+                    or sibling_mp4.is_symlink()
+                ):
+                    isolated_avi = _new_staging_mp4(written).with_suffix(".avi")
+                    temps.extend((isolated_avi, isolated_avi.with_suffix(".mp4")))
+                    replace_file(written, isolated_avi, durable=False)
+                    transcode_src = isolated_avi
+                else:
+                    temps.append(sibling_mp4)
             transcoded_path = _writer.transcode_to_h264(transcode_src, stop_evt=stop_evt)
             if transcoded_path is not None:
                 temps.append(Path(transcoded_path))

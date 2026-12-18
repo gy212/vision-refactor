@@ -74,6 +74,25 @@ def _write_mp4v_video(path: Path, frames: int = 4) -> Path:
     return path
 
 
+def _write_avi(path: Path, frames: int = 3) -> Path:
+    vw, actual, _codec = media_writer.open_video_writer(path, fps=25.0, size=(64, 48))
+    try:
+        for idx in range(frames):
+            vw.write(_synthetic_frame(40 + idx * 60))
+    finally:
+        vw.release()
+    assert actual == path
+    return actual
+
+
+def _try_symlink(link: Path, target: Path) -> bool:
+    try:
+        link.symlink_to(target)
+    except (OSError, NotImplementedError):
+        return False
+    return True
+
+
 class _RecordingStubWriter:
     def __init__(self, on_release=None) -> None:
         self.frames: list[np.ndarray] = []
@@ -495,22 +514,12 @@ def test_finalize_probes_frames_when_omitted_and_rejects_bad_artifacts(tmp_path:
 def test_finalize_same_stem_avi_isolates_staging_before_validation(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    def make_avi(path: Path) -> Path:
-        vw, actual, _codec = media_writer.open_video_writer(path, fps=25.0, size=(64, 48))
-        try:
-            for val in (40, 120, 200):
-                vw.write(_synthetic_frame(val))
-        finally:
-            vw.release()
-        assert actual == path
-        return actual
-
     # 1) 同名目标 MP4 已存在且校验失败：必须先隔离暂存再转码，绝不覆盖原目标
     existing_dir = tmp_path / "existing"
     existing_dir.mkdir()
     existing_mp4 = existing_dir / "out.mp4"
     existing_mp4.write_bytes(b"PRE_EXISTING_GOOD_MP4")
-    same_stem_avi = make_avi(existing_dir / "out.avi")
+    same_stem_avi = _write_avi(existing_dir / "out.avi")
     with pytest.raises(VideoExportError, match="校验失败"):
         finalize_h264_video(
             same_stem_avi,
@@ -525,7 +534,7 @@ def test_finalize_same_stem_avi_isolates_staging_before_validation(
     # 2) 同名目标 MP4 原先不存在且校验失败：不得残留未校验通过的 out.mp4 或临时件
     absent_dir = tmp_path / "absent"
     absent_dir.mkdir()
-    absent_avi = make_avi(absent_dir / "out.avi")
+    absent_avi = _write_avi(absent_dir / "out.avi")
     with pytest.raises(VideoExportError, match="校验失败"):
         finalize_h264_video(
             absent_avi,
@@ -540,7 +549,7 @@ def test_finalize_same_stem_avi_isolates_staging_before_validation(
     # 3) 同名回退 AVI 校验通过时正常交付合法 H.264 MP4 且无残留
     ok_dir = tmp_path / "ok"
     ok_dir.mkdir()
-    ok_avi = make_avi(ok_dir / "out.avi")
+    ok_avi = _write_avi(ok_dir / "out.avi")
     ok_mp4 = ok_dir / "out.mp4"
     delivered = finalize_h264_video(ok_avi, ok_mp4, codec="MJPG", frames=3)
     assert delivered == ExportedVideo(path=ok_mp4, codec="H264", frames=3, transcoded=True)
@@ -552,7 +561,7 @@ def test_finalize_same_stem_avi_isolates_staging_before_validation(
     ci_dir.mkdir()
     upper_mp4 = ci_dir / "out.MP4"
     upper_mp4.write_bytes(b"UPPER_TARGET")
-    ci_avi = make_avi(ci_dir / "out.avi")
+    ci_avi = _write_avi(ci_dir / "out.avi")
     monkeypatch.setattr("core.media.h264_export.os.path.normcase", str.lower)
     with pytest.raises(VideoExportError, match="校验失败"):
         finalize_h264_video(
@@ -635,3 +644,145 @@ def test_stop_evt_cancels_direct_mp4_and_pre_commit_without_clobbering_target(
         )
     assert target2.read_bytes() == b"KEEP_PRE_COMMIT"
     assert [p.name for p in d2.iterdir()] == ["out.mp4"]
+
+
+@pytest.mark.skipif(not _has_real_ffmpeg(), reason="本机缺少可用 ffmpeg")
+@pytest.mark.parametrize("sibling_kind", ["regular", "symlink", "dangling_symlink"])
+def test_finalize_preserves_unrelated_sibling_mp4_across_delivery_validation_and_cancel(
+    tmp_path: Path, sibling_kind: str
+) -> None:
+    def prepare(case_name: str):
+        case_dir = tmp_path / case_name
+        case_dir.mkdir()
+        sibling = case_dir / "clip.mp4"
+        if sibling_kind == "regular":
+            sibling.write_bytes(b"UNRELATED_CLIP_MP4")
+
+            def verify() -> None:
+                assert not sibling.is_symlink() and sibling.read_bytes() == b"UNRELATED_CLIP_MP4"
+
+        elif sibling_kind == "symlink":
+            external = tmp_path / f"{case_name}_external.mp4"
+            external.write_bytes(b"LINKED_CLIP_MP4")
+            if not _try_symlink(sibling, external):
+                pytest.skip("当前环境不支持创建符号链接")
+
+            def verify() -> None:
+                assert sibling.is_symlink() and sibling.resolve() == external.resolve()
+                assert external.read_bytes() == b"LINKED_CLIP_MP4"
+
+        else:
+            dangling_target = tmp_path / f"{case_name}_missing.mp4"
+            if not _try_symlink(sibling, dangling_target):
+                pytest.skip("当前环境不支持创建符号链接")
+
+            def verify() -> None:
+                assert sibling.is_symlink() and not sibling.exists()
+
+        return case_dir, _write_avi(case_dir / "clip.avi"), case_dir / "out.mp4", verify
+
+    # 1) 成功交付：out.mp4 为合法 H.264，unrelated clip.mp4 毫发无损，无暂存残留
+    ok_dir, ok_avi, ok_out, check_ok = prepare("deliver")
+    res = finalize_h264_video(ok_avi, ok_out, codec="MJPG", frames=3)
+    assert res == ExportedVideo(path=ok_out, codec="H264", frames=3, transcoded=True)
+    assert any(tag in {"avc1", "avc3"} for tag in mp4_video_codecs(ok_out)) and is_h264_mp4(ok_out)
+    check_ok()
+    assert sorted(p.name for p in ok_dir.iterdir()) == ["clip.mp4", "out.mp4"]
+
+    # 2) 校验失败（目标不存在 / 目标已存在）：抛 VideoExportError，clip.mp4 与目标均不受影响
+    fail_dir, fail_avi, fail_out, check_fail = prepare("validate_absent")
+    with pytest.raises(VideoExportError, match="校验失败"):
+        finalize_h264_video(fail_avi, fail_out, codec="MJPG", frames=3, validator=lambda _p: False)
+    assert not fail_out.exists()
+    check_fail()
+    assert [p.name for p in fail_dir.iterdir()] == ["clip.mp4"]
+
+    keep_dir, keep_avi, keep_out, check_keep = prepare("validate_existing")
+    keep_out.write_bytes(b"EXISTING_OUT_MP4")
+    with pytest.raises(VideoExportError, match="校验失败"):
+        finalize_h264_video(keep_avi, keep_out, codec="MJPG", frames=3, validator=lambda _p: False)
+    assert keep_out.read_bytes() == b"EXISTING_OUT_MP4"
+    check_keep()
+    assert sorted(p.name for p in keep_dir.iterdir()) == ["clip.mp4", "out.mp4"]
+
+    # 3) 取消（入口已置位 + 隔离转码后校验期置位）：抛 InterruptedError，clip.mp4 不受损且零残留
+    pre_dir, pre_avi, pre_out, check_pre = prepare("cancel_pre")
+    pre_stop = threading.Event()
+    pre_stop.set()
+    with pytest.raises(InterruptedError, match="取消"):
+        finalize_h264_video(pre_avi, pre_out, codec="MJPG", frames=3, stop_evt=pre_stop)
+    assert not pre_out.exists()
+    check_pre()
+    assert [p.name for p in pre_dir.iterdir()] == ["clip.mp4"]
+
+    mid_dir, mid_avi, mid_out, check_mid = prepare("cancel_mid")
+    mid_out.write_bytes(b"KEEP_MID_CANCEL")
+    mid_stop = threading.Event()
+    with pytest.raises(InterruptedError, match="取消"):
+        finalize_h264_video(
+            mid_avi,
+            mid_out,
+            codec="MJPG",
+            frames=3,
+            stop_evt=mid_stop,
+            validator=lambda _p: (mid_stop.set() or True),
+        )
+    assert mid_out.read_bytes() == b"KEEP_MID_CANCEL"
+    check_mid()
+    assert sorted(p.name for p in mid_dir.iterdir()) == ["clip.mp4", "out.mp4"]
+
+
+def test_finalize_isolation_uses_source_dir_cleans_on_interrupt_and_skips_extra_move(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    seen_sources: list[Path] = []
+
+    def fake_transcode(src: Path, *, stop_evt=None) -> Path:
+        seen_sources.append(Path(src))
+        out = Path(src).with_suffix(".mp4")
+        out.write_bytes(b"h264-bytes")
+        Path(src).unlink()
+        return out
+
+    monkeypatch.setattr(media_writer, "transcode_to_h264", fake_transcode)
+    monkeypatch.setattr("core.media.h264_export.is_h264_mp4", lambda _p: True)
+    monkeypatch.setattr("core.media.h264_export.first_frame_ok", lambda _p: True)
+
+    # 1) H264VideoWriter 与 staged_video_path 均使用唯一 UUID 暂存名，无同名 .mp4 时不触发额外改名
+    direct_dir = tmp_path / "no_extra_move"
+    direct_dir.mkdir()
+    created_avi: list[Path] = []
+
+    def open_avi(staged: Path, *, fps: float, size: tuple[int, int]):
+        avi = staged.with_suffix(".avi")
+        avi.write_bytes(b"avi-data")
+        created_avi.append(avi)
+        return _RecordingStubWriter(), avi, "MJPG"
+
+    with H264VideoWriter(direct_dir / "a.mp4", fps=25.0, size=(64, 48), open_writer=open_avi) as w:
+        w.write(_synthetic_frame(60))
+    with staged_video_path(direct_dir / "b.mp4") as work:
+        staged_avi = work.with_suffix(".avi")
+        staged_avi.write_bytes(b"avi-data")
+        finalize_h264_video(staged_avi, direct_dir / "b.mp4", codec="MJPG", frames=1)
+    assert seen_sources == [created_avi[0], staged_avi]
+    assert sorted(p.name for p in direct_dir.iterdir()) == ["a.mp4", "b.mp4"]
+
+    # 2) 跨目录隔离留在源目录，且转码中断（KeyboardInterrupt）时完整清理隔离 .avi/.mp4 并保护 clip.mp4
+    src_dir, dst_dir = tmp_path / "src_dir", tmp_path / "dst_dir"
+    src_dir.mkdir()
+    clip_avi, clip_mp4, out_mp4 = src_dir / "clip.avi", src_dir / "clip.mp4", dst_dir / "out.mp4"
+    clip_avi.write_bytes(b"avi-data")
+    clip_mp4.write_bytes(b"KEEP_SIBLING")
+
+    def interrupt_transcode(src: Path, *, stop_evt=None) -> Path:
+        assert src.parent == src_dir and src != clip_avi and src.suffix == ".avi"
+        src.with_suffix(".mp4").write_bytes(b"partial-isolated-mp4")
+        raise KeyboardInterrupt("ctrl-c")
+
+    monkeypatch.setattr(media_writer, "transcode_to_h264", interrupt_transcode)
+    with pytest.raises(KeyboardInterrupt, match="ctrl-c"):
+        finalize_h264_video(clip_avi, out_mp4, codec="MJPG", frames=2)
+    assert clip_mp4.read_bytes() == b"KEEP_SIBLING"
+    assert [p.name for p in src_dir.iterdir()] == ["clip.mp4"]
+    assert not out_mp4.exists()
