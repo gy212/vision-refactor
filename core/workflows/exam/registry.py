@@ -3,32 +3,31 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
-from copy import deepcopy
+from collections.abc import Callable
 import logging
 from pathlib import Path
 import threading
 from typing import Any
 
-from core.evaluation import unit_score_to_percent
-from core.workflows.exam.boundary import collect_similarity_warnings
 from core.workflows.exam.ownership import (
     ExamSessionIdentity,
+    IdleReleaseResult,
     OwnershipStatus,
     ScorebookOwnership,
     ScorebookOwnershipError,
+    close_scorebook_no_flush,
     has_processing_rows,
     inspect_exam_session_identity,
     matches_session_dir,
-    normalize_session_dir,
     scorebook_run_id,
     scorebook_session_dir,
+    session_dir_keys,
 )
 from core.workflows.exam.records import ExamResultRow
 from core.workflows.exam.scorebook import ExamScorebook
+from core.workflows.exam.segment_backfill import apply_segment_update
 
 _logger = logging.getLogger(__name__)
-_PROCESSING_STATUSES = frozenset({"queued", "transcoding", "validating", "comparing"})
 
 
 def _has_persistence_target(scorebook: Any) -> bool:
@@ -38,21 +37,27 @@ def _has_persistence_target(scorebook: Any) -> bool:
     )
 
 
-def _uses_native_flush(scorebook: Any) -> bool:
-    return isinstance(scorebook, ExamScorebook) and type(scorebook).flush is ExamScorebook.flush
+def _tracks_dirty_state(scorebook: Any) -> bool:
+    return hasattr(scorebook, "is_dirty")
 
 
 def _is_cleanly_persisted(scorebook: Any) -> bool:
     if getattr(scorebook, "write_error", None):
         return False
-    if _uses_native_flush(scorebook) and _has_persistence_target(scorebook):
+    if _tracks_dirty_state(scorebook) and _has_persistence_target(scorebook):
         return not bool(scorebook.is_dirty)
     return True
 
 
+def _is_clean_before_flush(scorebook: Any) -> bool:
+    return _is_cleanly_persisted(scorebook) and (
+        _tracks_dirty_state(scorebook) or not _has_persistence_target(scorebook)
+    )
+
+
 def _persist_scorebook(scorebook: Any) -> bool:
-    """统一执行一次落盘（实盘台账单次 flush 同步落盘快照与 Excel），返回是否落盘成功。"""
-    if not _uses_native_flush(scorebook):
+    """统一执行一次落盘；``ExamScorebook``（含子类）单次 ``flush()`` 已同步落盘快照与 Excel。"""
+    if not isinstance(scorebook, ExamScorebook):
         run_dir = getattr(scorebook, "run_dir", None)
         save_fn = getattr(scorebook, "save_session", None)
         if run_dir is not None and callable(save_fn):
@@ -67,132 +72,6 @@ def _persist_scorebook(scorebook: Any) -> bool:
         _logger.warning("台账落盘失败", exc_info=True)
         return False
     return _is_cleanly_persisted(scorebook)
-
-
-def _close_book(book: ExamScorebook | None, *, flush: bool = False) -> None:
-    if book is None:
-        return
-    try:
-        book.close(flush=flush)
-    except TypeError:
-        try:
-            book.close()
-        except Exception:
-            _logger.warning("关闭台账失败", exc_info=True)
-    except Exception:
-        _logger.warning("关闭台账失败", exc_info=True)
-
-
-def _action_scores_from_update(
-    update: Any, scoring_dict: Mapping[str, Any] | None
-) -> dict[str, float]:
-    action_scores = {
-        str(d.get("name")): float(d["score"])
-        for d in getattr(update, "action_scores", ()) or ()
-        if d.get("name") and d.get("score") is not None
-    }
-    if not action_scores and scoring_dict is not None:
-        for act in scoring_dict.get("actions") or ():
-            if not isinstance(act, Mapping):
-                continue
-            key = str(act.get("action_label") or act.get("action") or "")
-            if key and act.get("final_score") is not None:
-                action_scores[key] = float(act["final_score"])
-    return action_scores
-
-
-def apply_segment_update(scorebook: ExamScorebook, update: Any) -> ExamResultRow | None:
-    """把一条片段更新写进台账；台账里没有该片段时返回 None。"""
-    row = scorebook.get_by_segment(str(update.segment_id))
-    if row is None:
-        return None
-    front_vp = str(
-        getattr(update, "front_video_path", "") or getattr(update, "front_video", "") or ""
-    )
-    side_vp = str(getattr(update, "side_video_path", "") or getattr(update, "side_video", "") or "")
-    if update.status == "completed":
-        front_score = (
-            float(update.front_score) if getattr(update, "front_score", None) is not None else None
-        )
-        side_score = (
-            float(update.side_score) if getattr(update, "side_score", None) is not None else None
-        )
-        raw_scoring = getattr(update, "exam_scoring", None)
-        if isinstance(raw_scoring, Mapping):
-            scoring_dict = deepcopy(dict(raw_scoring))
-            raw_c_score = scoring_dict.get("combined_score")
-            combined_score = None if raw_c_score is None else float(raw_c_score)
-            raw_pct = scoring_dict.get("combined_percent")
-            if raw_pct is not None:
-                combined_percent: int | None = int(raw_pct)
-            elif combined_score is not None:
-                combined_percent = unit_score_to_percent(combined_score)
-            else:
-                combined_percent = None
-            extra_warnings = collect_similarity_warnings(scoring_dict, row.warnings)
-            scorebook.update_row(
-                row,
-                status="completed",
-                front_score=front_score,
-                side_score=side_score,
-                combined_score=combined_score,
-                combined_percent=combined_percent,
-                action_scores=_action_scores_from_update(update, scoring_dict),
-                scoring_mode=str(scoring_dict.get("scoring_mode") or ""),
-                similarity_score=(
-                    float(scoring_dict["similarity_score"])
-                    if scoring_dict.get("similarity_score") is not None
-                    else None
-                ),
-                rule_score=(
-                    float(scoring_dict["rule_score"])
-                    if scoring_dict.get("rule_score") is not None
-                    else None
-                ),
-                violation_count=int(scoring_dict.get("violation_count") or 0),
-                pass_count=int(scoring_dict.get("pass_count") or 0),
-                unable_count=int(scoring_dict.get("unable_count") or 0),
-                needs_review_count=int(scoring_dict.get("needs_review_count") or 0),
-                total_deduction_points=float(scoring_dict.get("total_deduction_points") or 0.0),
-                exam_scoring=scoring_dict,
-                warnings=extra_warnings,
-                front_video_path=front_vp,
-                side_video_path=side_vp,
-                error_code=None,
-                error_message=None,
-            )
-        else:
-            raw_pct = getattr(update, "combined_percent", None)
-            combined_pct = None if raw_pct is None else int(raw_pct)
-            scorebook.update_row(
-                row,
-                status="completed",
-                front_score=front_score,
-                side_score=side_score,
-                combined_percent=combined_pct,
-                combined_score=None if combined_pct is None else float(combined_pct) / 100.0,
-                action_scores=_action_scores_from_update(update, None),
-                front_video_path=front_vp,
-                side_video_path=side_vp,
-                error_code=None,
-                error_message=None,
-            )
-    elif update.status in {"failed", "skipped", "cancelled"}:
-        extra: dict[str, Any] = {}
-        if front_vp:
-            extra["front_video_path"] = front_vp
-        if side_vp:
-            extra["side_video_path"] = side_vp
-        scorebook.update_row(
-            row,
-            status="failed" if update.status == "failed" else update.status,
-            error_code=update.error_code,
-            error_message=update.message,
-            **extra,
-        )
-    elif update.status in _PROCESSING_STATUSES:
-        scorebook.update_row(row, status="processing")
-    return row
 
 
 class ScorebookRegistry:
@@ -276,16 +155,16 @@ class ScorebookRegistry:
         target_book: ExamScorebook | None = None,
     ) -> ScorebookOwnership:
         key = str(run_id or "").strip()
-        raw_dir = str(session_dir).strip() if session_dir is not None else ""
-        target_dir = Path(raw_dir) if raw_dir else None
-        norm_target = normalize_session_dir(target_dir)
+        raw_dir = str(session_dir) if session_dir is not None else ""
+        target_dir = Path(raw_dir) if raw_dir.strip() else None
+        target_keys = session_dir_keys(target_dir)
 
         by_run = self._by_run.get(key) if key else None
         if by_run is not None and by_run is not ignore_book:
-            if norm_target is None:
-                same_dir = normalize_session_dir(scorebook_session_dir(by_run)) is None
+            if not target_keys:
+                same_dir = not session_dir_keys(scorebook_session_dir(by_run))
             else:
-                same_dir = matches_session_dir(by_run, norm_target, target_book)
+                same_dir = matches_session_dir(by_run, target_keys, target_book)
             if not same_dir:
                 return self._build_ownership_unlocked(
                     "run_id_conflict", run_id=key, target_dir=target_dir, owner=by_run
@@ -296,11 +175,11 @@ class ScorebookRegistry:
                 status, run_id=key, target_dir=target_dir, owner=by_run
             )
 
-        if norm_target is not None:
+        if target_keys:
             dir_matches = [
                 book
                 for book in self._books
-                if book is not ignore_book and matches_session_dir(book, norm_target, target_book)
+                if book is not ignore_book and matches_session_dir(book, target_keys, target_book)
             ]
             if dir_matches:
                 in_flight_match = next(
@@ -326,25 +205,38 @@ class ScorebookRegistry:
         with self._lock:
             return self._inspect_owner_unlocked(run_id, session_dir)
 
+    def _collect_matching_books_unlocked(
+        self,
+        key: str,
+        target_dir: Path | None,
+        *,
+        ignore_book: ExamScorebook | None = None,
+        target_book: ExamScorebook | None = None,
+    ) -> list[ExamScorebook]:
+        matched: list[ExamScorebook] = []
+        existing = self._by_run.get(key) if key else None
+        if existing is not None and existing is not ignore_book:
+            matched.append(existing)
+        target_keys = session_dir_keys(target_dir)
+        if target_keys:
+            for book in self._books:
+                if (
+                    book is not ignore_book
+                    and not any(item is book for item in matched)
+                    and matches_session_dir(book, target_keys, target_book)
+                ):
+                    matched.append(book)
+        return matched
+
     def _collect_replaced_idle_unlocked(
         self,
         key: str,
         target_dir: Path | None,
         scorebook: ExamScorebook,
     ) -> list[ExamScorebook]:
-        replaced: list[ExamScorebook] = []
-        existing = self._by_run.get(key) if key else None
-        if existing is not None and existing is not scorebook:
-            replaced.append(existing)
-        norm_target = normalize_session_dir(target_dir)
-        if norm_target is not None:
-            for book in self._books:
-                if (
-                    book is not scorebook
-                    and not any(item is book for item in replaced)
-                    and matches_session_dir(book, norm_target, scorebook)
-                ):
-                    replaced.append(book)
+        replaced = self._collect_matching_books_unlocked(
+            key, target_dir, ignore_book=scorebook, target_book=scorebook
+        )
         for old in replaced:
             self._release_book_unlocked(old)
         return replaced
@@ -371,7 +263,7 @@ class ScorebookRegistry:
         if hasattr(scorebook, "run_id") and key and not scorebook.run_id:
             scorebook.run_id = key
         for old in replaced:
-            _close_book(old, flush=False)
+            close_scorebook_no_flush(old)
 
     def mount(self, scorebook: ExamScorebook, *, run_id: str = "") -> ExamScorebook:
         """纯内存挂载已加载的 ``ExamScorebook``（不触发隐式落盘，受在途与冲突守卫约束）。"""
@@ -401,14 +293,14 @@ class ScorebookRegistry:
         """
         with self._lock:
             has_proc = has_processing_rows(scorebook)
-            if not has_proc and _is_cleanly_persisted(scorebook):
+            if not has_proc and _is_clean_before_flush(scorebook):
                 self._release_book_unlocked(scorebook)
                 close_immediately = True
             else:
                 self._track_detached_unlocked(scorebook)
                 close_immediately = False
         if close_immediately:
-            _close_book(scorebook, flush=False)
+            close_scorebook_no_flush(scorebook)
             return False
 
         persisted_ok = _persist_scorebook(scorebook)
@@ -424,29 +316,98 @@ class ScorebookRegistry:
                 elif has_proc:
                     needs_followup = True
         if released:
-            _close_book(scorebook, flush=False)
+            close_scorebook_no_flush(scorebook)
             return False
         if needs_followup:
             self._try_finalize_detached(scorebook, skip_flush_if_clean=False)
         with self._lock:
             return self._is_detached_unlocked(scorebook)
 
+    def release_idle_owner(
+        self,
+        run_id: str,
+        session_dir: Path | str | None,
+        *,
+        keep_mounted_on_failure: Any | None = None,
+        before_release: Callable[[Any], None] | None = None,
+    ) -> IdleReleaseResult:
+        """按 ``(run_id, session_dir)`` 释放全部同场空闲台账；干净零写盘，脏表按移交语义落盘并在失败时保留。"""
+        key = str(run_id or "").strip()
+        raw_dir = str(session_dir) if session_dir is not None else ""
+        target_dir = Path(raw_dir) if raw_dir.strip() else None
+        with self._lock:
+            ownership = self._inspect_owner_unlocked(key, target_dir)
+            if ownership.status == "free":
+                return IdleReleaseResult(True, (), None)
+            if ownership.status != "same_session_idle":
+                return IdleReleaseResult(False, (), ownership)
+            targets = [
+                (book, self._owner_run_id_unlocked(book))
+                for book in self._collect_matching_books_unlocked(key, target_dir)
+            ]
+
+        released_books: list[ExamScorebook] = []
+        for book, owner_rid in targets:
+            if before_release is not None:
+                before_release(book)
+            with self._lock:
+                still_present = any(item is book for item in self._books) or any(
+                    item is book for item in self._by_run.values()
+                )
+                if not still_present:
+                    continue
+                if has_processing_rows(book) or self._is_detached_unlocked(book):
+                    return IdleReleaseResult(
+                        False,
+                        tuple(released_books),
+                        self._inspect_owner_unlocked(key, target_dir),
+                    )
+                if _is_clean_before_flush(book):
+                    self._release_book_unlocked(book)
+                    clean_release = True
+                else:
+                    clean_release = False
+            if clean_release:
+                close_scorebook_no_flush(book)
+                released_books.append(book)
+                continue
+            if not self.detach(book):
+                released_books.append(book)
+                continue
+            with self._lock:
+                if keep_mounted_on_failure is not None and book is keep_mounted_on_failure:
+                    self._detached = [item for item in self._detached if item is not book]
+                    if not any(item is book for item in self._books):
+                        self._books.append(book)
+                    if owner_rid and (
+                        owner_rid not in self._by_run or self._by_run[owner_rid] is book
+                    ):
+                        self._by_run[owner_rid] = book
+                blocked = self._build_ownership_unlocked(
+                    "same_session_in_flight",
+                    run_id=key,
+                    target_dir=target_dir,
+                    owner=book,
+                )
+            return IdleReleaseResult(False, tuple(released_books), blocked)
+        return IdleReleaseResult(True, tuple(released_books), None)
+
     def _matching_detached_unlocked(
         self, run_id: str, session_dir: Path | str | None
     ) -> list[ExamScorebook]:
         key = str(run_id or "").strip()
-        norm_dir = normalize_session_dir(session_dir)
-        if not key and norm_dir is None:
+        target_keys = session_dir_keys(session_dir)
+        if not key and not target_keys:
             return list(self._detached)
         matched: list[ExamScorebook] = []
         if key:
             target = self._by_run.get(key)
             if target is not None and self._is_detached_unlocked(target):
                 matched.append(target)
-        if norm_dir is not None:
+        if target_keys:
             for book in self._detached:
                 if not any(item is book for item in matched) and matches_session_dir(
-                    book, norm_dir
+                    book, target_keys
                 ):
                     matched.append(book)
         return matched
@@ -533,7 +494,7 @@ class ScorebookRegistry:
                 return False
             already_clean = (
                 skip_flush_if_clean
-                and _uses_native_flush(scorebook)
+                and _tracks_dirty_state(scorebook)
                 and _has_persistence_target(scorebook)
                 and _is_cleanly_persisted(scorebook)
             )
@@ -550,16 +511,18 @@ class ScorebookRegistry:
                 self._release_book_unlocked(scorebook)
                 released = True
         if released:
-            _close_book(scorebook, flush=False)
+            close_scorebook_no_flush(scorebook)
         return released
 
 
 __all__ = [
     "ExamSessionIdentity",
+    "IdleReleaseResult",
     "OwnershipStatus",
     "ScorebookOwnership",
     "ScorebookOwnershipError",
     "ScorebookRegistry",
     "apply_segment_update",
+    "close_scorebook_no_flush",
     "inspect_exam_session_identity",
 ]

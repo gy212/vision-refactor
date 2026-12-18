@@ -31,11 +31,13 @@ from core.workflows.exam.persistence import (
 from core.workflows.exam.records import exam_config_from_dict, exam_config_to_dict
 from core.workflows.exam.registry import (
     ExamSessionIdentity,
+    IdleReleaseResult,
     OwnershipStatus,
     ScorebookOwnership,
     ScorebookOwnershipError,
     ScorebookRegistry,
     apply_segment_update,
+    close_scorebook_no_flush,
     inspect_exam_session_identity,
 )
 from core.workflows.exam.roster import (
@@ -79,6 +81,7 @@ __all__ = [
     "ExamSessionSummary",
     "IDLE_PHASES",
     "IMPORT_HEADERS",
+    "IdleReleaseResult",
     "LoadedExamSession",
     "OwnershipStatus",
     "RULE_SUMMARY_HEADERS",
@@ -90,6 +93,7 @@ __all__ = [
     "align_frame_counts",
     "apply_segment_update",
     "build_row_report_model",
+    "close_scorebook_no_flush",
     "collect_action_names",
     "exam_config_from_dict",
     "exam_config_to_dict",

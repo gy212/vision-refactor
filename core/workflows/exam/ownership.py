@@ -1,16 +1,21 @@
 # -*- coding: utf-8 -*-
-"""考试场次身份标识与台账所有权契约：轻量只读身份解析、路径规范化与在途/冲突所有权模型。"""
+"""考试场次身份标识与台账所有权契约：同源路径/场次号解析、L1 目录键等价比较、无写盘关闭与所有权模型。"""
 
 from __future__ import annotations
 
 from collections.abc import Mapping
 from dataclasses import dataclass
+import inspect
 import json
+import logging
 import os
 from pathlib import Path
 from typing import Any, Literal
 
+from core.media.segment_layout import DirectoryKey, SegmentLayout
 from core.workflows.exam.records import EXAM_SESSION_FILENAME
+
+_logger = logging.getLogger(__name__)
 
 OwnershipStatus = Literal[
     "free",
@@ -30,7 +35,7 @@ class ExamSessionIdentity:
 
 @dataclass(frozen=True)
 class ScorebookOwnership:
-    """台账所有权与挂载预检结果（按 ``run_id`` 与规范化 ``session_dir`` 联合判定）。"""
+    """台账所有权与挂载预检结果（按 ``run_id`` 与目录身份键集合联合判定）。"""
 
     status: OwnershipStatus
     run_id: str
@@ -53,6 +58,15 @@ class ScorebookOwnership:
     @property
     def is_conflict(self) -> bool:
         return self.status == "run_id_conflict"
+
+
+@dataclass(frozen=True)
+class IdleReleaseResult:
+    """释放同场空闲台账的结果：区分成功释放、在途/冲突阻塞与落盘失败保留。"""
+
+    released: bool
+    released_books: tuple[Any, ...] = ()
+    blocked_ownership: ScorebookOwnership | None = None
 
 
 def format_ownership_error(ownership: ScorebookOwnership) -> str:
@@ -79,41 +93,71 @@ class ScorebookOwnershipError(RuntimeError):
         super().__init__(message or format_ownership_error(ownership))
 
 
+def resolve_exam_session_target(run_dir_or_file: Path | str) -> tuple[Path, Path]:
+    """单一事实来源：解析场次目录与 ``exam_session.json`` 路径（兼容目录、``.json``/``.xlsx`` 与非法路径）。"""
+    target = Path(run_dir_or_file)
+    try:
+        is_file = target.is_file()
+    except OSError:
+        is_file = False
+    suffix = target.suffix.lower()
+    if is_file or suffix in {".json", ".xlsx"}:
+        run_dir = target.parent
+        session_file = target if suffix == ".json" else run_dir / EXAM_SESSION_FILENAME
+        return run_dir, session_file
+    return target, target / EXAM_SESSION_FILENAME
+
+
+def resolve_exam_run_id(raw_run_id: Any, *, run_dir: Path) -> str:
+    """单一事实来源：仅接受非空 ``str``（去首尾空白），其余类型或全空白统一回落目录名去 ``exam_`` 前缀。"""
+    if isinstance(raw_run_id, str):
+        cleaned = raw_run_id.strip()
+        if cleaned:
+            return cleaned
+    return run_dir.name.removeprefix("exam_")
+
+
 def inspect_exam_session_identity(run_dir_or_file: Path | str) -> ExamSessionIdentity:
-    """轻量只读解析场次目录或快照文件的 ``(run_id, run_dir)``，不创建 ``ExamScorebook``。"""
-    raw_target = Path(run_dir_or_file)
-    is_session_file = raw_target.is_file() or raw_target.suffix.lower() in {".json", ".xlsx"}
-    run_dir = raw_target.parent if is_session_file else raw_target
-    session_file = (
-        raw_target
-        if is_session_file and raw_target.suffix.lower() == ".json"
-        else run_dir / EXAM_SESSION_FILENAME
-    )
-    run_id = run_dir.name.removeprefix("exam_")
-    if session_file.is_file():
+    """轻量只读解析场次目录或快照文件的 ``(run_id, run_dir)``，与 ``load_exam_session`` 同源且不创建台账。"""
+    run_dir, session_file = resolve_exam_session_target(run_dir_or_file)
+    raw_id: Any = None
+    try:
+        has_file = session_file.is_file()
+    except OSError:
+        has_file = False
+    if has_file:
         try:
             parsed = json.loads(session_file.read_text(encoding="utf-8-sig"))
         except (OSError, ValueError):
             parsed = None
         if isinstance(parsed, Mapping):
-            raw_id = str(parsed.get("run_id") or "").strip()
-            if raw_id:
-                run_id = raw_id
-    return ExamSessionIdentity(run_id=run_id, run_dir=run_dir)
+            raw_id = parsed.get("run_id")
+    return ExamSessionIdentity(
+        run_id=resolve_exam_run_id(raw_id, run_dir=run_dir),
+        run_dir=run_dir,
+    )
 
 
-def normalize_session_dir(path: Path | str | None) -> str | None:
-    """规范化场次目录路径用于跨平台/相对路径/软链接等价比较。"""
+def session_dir_keys(path: Path | str | None) -> frozenset[DirectoryKey]:
+    """复用 L1 ``SegmentLayout.directory_keys`` 解析目录身份键集合（支持扩展前缀、大小写与 inode 别名）。"""
     if path is None:
-        return None
-    raw = str(path).strip()
-    if not raw:
-        return None
+        return frozenset()
+    raw = str(path)
+    if not raw.strip():
+        return frozenset()
     try:
-        resolved = Path(raw).resolve(strict=False)
+        return frozenset(SegmentLayout.directory_keys(Path(raw)))
     except (OSError, RuntimeError):
-        resolved = Path(os.path.abspath(raw))
-    return os.path.normcase(str(resolved))
+        return frozenset((("path", os.path.normcase(os.path.abspath(raw))),))
+
+
+def same_path_identity(left: Path | str | None, right: Path | str | None) -> bool:
+    """按 ``SegmentLayout.directory_keys`` 键集合交集判定两路径是否指向同一目标。"""
+    left_keys = session_dir_keys(left)
+    right_keys = session_dir_keys(right)
+    if not left_keys or not right_keys:
+        return not left_keys and not right_keys
+    return bool(left_keys & right_keys)
 
 
 def scorebook_session_dir(scorebook: Any) -> Path | None:
@@ -129,10 +173,15 @@ def scorebook_session_dir(scorebook: Any) -> Path | None:
 
 def scorebook_run_id(scorebook: Any, *, fallback: str = "") -> str:
     """解析台账场次号：优先显式 ``fallback`` / ``scorebook.run_id``，再回落目录名。"""
-    rid = str(fallback or getattr(scorebook, "run_id", "") or "").strip()
-    if not rid and getattr(scorebook, "run_dir", None) is not None:
-        rid = Path(scorebook.run_dir).name.removeprefix("exam_")
-    return rid
+    for raw in (fallback, getattr(scorebook, "run_id", None)):
+        if isinstance(raw, str):
+            cleaned = raw.strip()
+            if cleaned:
+                return cleaned
+    run_dir = getattr(scorebook, "run_dir", None)
+    if run_dir is not None:
+        return Path(run_dir).name.removeprefix("exam_")
+    return ""
 
 
 def has_processing_rows(scorebook: Any) -> bool:
@@ -142,11 +191,14 @@ def has_processing_rows(scorebook: Any) -> bool:
 
 def matches_session_dir(
     owner: Any,
-    norm_target: str,
+    target_keys: frozenset[DirectoryKey],
     target_book: Any = None,
 ) -> bool:
-    """判断已登记台账与目标目录/目标台账是否指向同一场次目录。"""
-    if normalize_session_dir(scorebook_session_dir(owner)) != norm_target:
+    """判断已登记台账与目标目录身份键集合（及目标台账）是否指向同一场次目录。"""
+    if not target_keys:
+        return False
+    owner_keys = session_dir_keys(scorebook_session_dir(owner))
+    if not (owner_keys & target_keys):
         return False
     if (
         target_book is not None
@@ -156,5 +208,36 @@ def matches_session_dir(
         owner_path = getattr(owner, "path", None)
         target_path = getattr(target_book, "path", None)
         if owner_path is not None and target_path is not None:
-            return normalize_session_dir(owner_path) == normalize_session_dir(target_path)
+            return same_path_identity(owner_path, target_path)
     return True
+
+
+def _close_accepts_flush(close_fn: Any) -> bool:
+    try:
+        params = inspect.signature(close_fn).parameters
+    except (TypeError, ValueError):
+        return False
+    flush_param = params.get("flush")
+    if flush_param is not None:
+        return flush_param.kind in {
+            inspect.Parameter.POSITIONAL_OR_KEYWORD,
+            inspect.Parameter.KEYWORD_ONLY,
+        }
+    return any(param.kind is inspect.Parameter.VAR_KEYWORD for param in params.values())
+
+
+def close_scorebook_no_flush(scorebook: Any) -> None:
+    """安全无写盘关闭台账：经签名判断调用 ``close(flush=False)`` 或 ``close()``，绝不因内部 ``TypeError`` 回退刷盘。"""
+    if scorebook is None:
+        return
+    close_fn = getattr(scorebook, "close", None)
+    if not callable(close_fn):
+        return
+    accepts_flush = _close_accepts_flush(close_fn)
+    try:
+        if accepts_flush:
+            close_fn(flush=False)
+        else:
+            close_fn()
+    except Exception:
+        _logger.warning("关闭台账失败", exc_info=True)
