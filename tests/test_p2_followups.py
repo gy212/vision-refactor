@@ -1,5 +1,6 @@
 # -*- coding: utf-8 -*-
 """P2 评审遗留项（PR #4 评论）的回归：延迟导入 mediapipe、骨架导出只解码一遍、模型目录只解析一次、绘制接受数组。"""
+
 from __future__ import annotations
 
 import os
@@ -16,7 +17,7 @@ if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
 from batch import batch_export_skeleton as bes  # noqa: E402
-from core.media import video_source  # noqa: E402
+from core.media import is_h264_mp4, video_source  # noqa: E402
 from core.pose import extract as extract_mod  # noqa: E402
 from core.pose import render  # noqa: E402
 from core.pose.landmarks import RowLandmark  # noqa: E402
@@ -25,18 +26,36 @@ FIX = _REPO_ROOT / "tests" / "fixtures" / "pose33_v3" / "student_raw.npz"
 
 
 def test_importing_pose_packages_does_not_load_mediapipe_or_touch_log_env():
-    code = ("import os, sys; os.environ.pop('GLOG_minloglevel', None); import core.pose, core.evaluation, "
-            "core.services; print('mediapipe' in sys.modules, os.environ.get('GLOG_minloglevel'))")
-    env = {k: v for k, v in os.environ.items() if k not in ("GLOG_minloglevel", "TF_CPP_MIN_LOG_LEVEL")}
-    out = subprocess.run([sys.executable, "-B", "-c", code], cwd=_REPO_ROOT, env=env, capture_output=True,
-                         text=True, check=True)
+    code = (
+        "import os, sys; os.environ.pop('GLOG_minloglevel', None); import core.pose, core.evaluation, "
+        "core.services; print('mediapipe' in sys.modules, os.environ.get('GLOG_minloglevel'))"
+    )
+    env = {
+        k: v for k, v in os.environ.items() if k not in ("GLOG_minloglevel", "TF_CPP_MIN_LOG_LEVEL")
+    }
+    out = subprocess.run(
+        [sys.executable, "-B", "-c", code],
+        cwd=_REPO_ROOT,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
     assert out.stdout.split() == ["False", "None"]
 
 
 def test_mediapipe_runtime_sets_log_levels_before_import():
-    code = ("import os, sys; from core.pose.mediapipe_runtime import mediapipe; mp = mediapipe(); "
-            "print(mp is sys.modules['mediapipe'], os.environ['GLOG_minloglevel'], os.environ['TF_CPP_MIN_LOG_LEVEL'])")
-    out = subprocess.run([sys.executable, "-B", "-c", code], cwd=_REPO_ROOT, capture_output=True, text=True, check=True)
+    code = (
+        "import os, sys; from core.pose.mediapipe_runtime import mediapipe; mp = mediapipe(); "
+        "print(mp is sys.modules['mediapipe'], os.environ['GLOG_minloglevel'], os.environ['TF_CPP_MIN_LOG_LEVEL'])"
+    )
+    out = subprocess.run(
+        [sys.executable, "-B", "-c", code],
+        cwd=_REPO_ROOT,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
     assert out.stdout.split() == ["True", "3", "3"]
 
 
@@ -59,8 +78,10 @@ class _ScriptedEngine:
         i, self.n = self.n, self.n + 1
         if i in (3, 4):
             return None, []
-        return [SimpleNamespace(x=float(r[0]), y=float(r[1]), z=float(r[2]), visibility=float(r[3]))
-                for r in self.raw[i]], []
+        return [
+            SimpleNamespace(x=float(r[0]), y=float(r[1]), z=float(r[2]), visibility=float(r[3]))
+            for r in self.raw[i]
+        ], []
 
     def close(self):
         pass
@@ -77,9 +98,13 @@ def test_skeleton_export_decodes_once_and_matches_two_pass_output(tmp_path, monk
 
     monkeypatch.setattr(extract_mod, "open_video", counting_open)
     monkeypatch.setattr(extract_mod, "create_engine", lambda spec, **_kw: _ScriptedEngine())
-    landmarks, meta = bes._extract_pose_and_video(video, out_video=tmp_path / "out.avi", pose_variant="full",
-                                                  draw_face=False)
-    assert len(opened) == 1 and landmarks.shape == (9, 33, 4) and meta["skeleton_video"].endswith("out.avi")
+    target = tmp_path / "out.mp4"
+    landmarks, meta = bes._extract_pose_and_video(
+        video, out_video=target, pose_variant="full", draw_face=False
+    )
+    delivered = Path(meta["skeleton_video"])
+    assert len(opened) == 1 and landmarks.shape == (9, 33, 4) and delivered == target
+    assert is_h264_mp4(delivered)
 
     # 旧的两遍做法：先提取，再重新解码逐帧画骨架。两者逐帧像素一致。
     raw = np.load(FIX, allow_pickle=True)["landmarks"]
@@ -92,31 +117,31 @@ def test_skeleton_export_decodes_once_and_matches_two_pass_output(tmp_path, monk
             render.draw_skeleton(frame, raw[i].astype(np.float64))
         expected.append(frame)
     cap.release()
-    out = cv2.VideoCapture(str(tmp_path / "out.avi"))
-    assert int(out.get(cv2.CAP_PROP_FRAME_COUNT)) == 9
-    out.release()
-    # mp4v 有损，比对编码前的帧：直接用钩子收集
+    with video_source.open_video(delivered) as out_source:
+        decoded_count = sum(1 for _ in out_source)
+    assert decoded_count == 9
+    # H.264 有损，比对送入编码器前的帧：拦截 H264VideoWriter.write 收集真实渲染帧
     frames = []
+    real_writer_cls = bes.H264VideoWriter
 
-    class _Collect(bes._SkeletonVideoWriter):
-        def __init__(self, *a, **k):
-            super().__init__(*a, **k)
+    class _SpyWriter(real_writer_cls):
+        def write(self, frame):
+            frames.append(frame.copy())
+            super().write(frame)
 
-        def __call__(self, frame, pose_landmarks):
-            annotated = frame.bgr.copy()
-            if pose_landmarks is not None:
-                render.draw_skeleton(annotated, pose_landmarks)
-            frames.append(annotated)
-
-    monkeypatch.setattr(bes, "_SkeletonVideoWriter", _Collect)
-    bes._extract_pose_and_video(video, out_video=tmp_path / "out2.avi", pose_variant="full", draw_face=False)
+    monkeypatch.setattr(bes, "H264VideoWriter", _SpyWriter)
+    bes._extract_pose_and_video(
+        video, out_video=tmp_path / "out2.mp4", pose_variant="full", draw_face=False
+    )
     assert len(frames) == 9 and all(np.array_equal(a, b) for a, b in zip(frames, expected))
 
 
 def test_extract_resolves_models_dir_once_for_all_segments(monkeypatch, tmp_path):
     video = _avi(tmp_path / "seg.avi", 12)
     calls, dirs = [], []
-    monkeypatch.setattr(extract_mod, "default_models_dir", lambda: calls.append(1) or tmp_path / "models")
+    monkeypatch.setattr(
+        extract_mod, "default_models_dir", lambda: calls.append(1) or tmp_path / "models"
+    )
 
     def fake_create(spec, *, models_dir=None, download=True):
         dirs.append(models_dir)
