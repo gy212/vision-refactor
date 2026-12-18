@@ -214,3 +214,77 @@ def test_history_dialog_ssot_bom_superseded_aborted_and_xlsx_only(
         bom_entry = hist_mod.inspect_session_dir(bom_dir)
         assert bom_entry is not None
         assert (bom_entry.progress_text, bom_entry.can_resume) == ("1/1", False)
+
+
+def test_history_dialog_stays_open_when_mount_callback_returns_false(
+    headless_tk: Any, tmp_path: Path
+) -> None:
+    with headless_tk.modules(
+        "apps.tk.views.widgets", "apps.tk.views.exam_workspace.history_dialog"
+    ) as (
+        (widgets_mod, hist_mod),
+        tcl_error,
+    ):
+        headless_tk.patch_widgets(
+            widgets_mod,
+            hist_mod,
+            tcl_error=tcl_error,
+            ttk_overrides={
+                "Treeview": lambda m=None, **kw: _DialogTree(m, tcl_error=tcl_error, **kw)
+            },
+        )
+        run_resume = tmp_path / "exam_blocked"
+        sessions = [
+            SimpleNamespace(
+                run_dir=run_resume,
+                run_id="exam_blocked",
+                created_at="2026-12-18 10:00",
+                scoring_mode="rules_only",
+                completed_count=1,
+                total_count=2,
+                phase="aborted",
+                can_resume=True,
+            )
+        ]
+        allow_mount = [False]
+        seen: list[tuple[str, Path]] = []
+
+        def _on_review(path: Path) -> bool:
+            seen.append(("review", path))
+            return allow_mount[0]
+
+        def _on_resume(path: Path) -> bool:
+            seen.append(("resume", path))
+            return allow_mount[0]
+
+        dlg = hist_mod.ExamHistoryDialog(
+            headless_tk.widget(tcl_error=tcl_error),
+            sessions=sessions,
+            on_open_review=_on_review,
+            on_resume=_on_resume,
+        )
+        assert dlg.is_open() is True
+        dlg.open_review()
+        dlg.resume_selected()
+        assert seen == [("review", run_resume), ("resume", run_resume)]
+        assert dlg.is_open() is True
+
+        allow_mount[0] = True
+        dlg.open_review()
+        assert dlg.is_open() is False
+
+        dlg2 = hist_mod.ExamHistoryDialog(
+            headless_tk.widget(tcl_error=tcl_error),
+            sessions=sessions,
+            on_resume=_on_resume,
+        )
+        dlg2.resume_selected()
+        assert dlg2.is_open() is False
+
+        dlg3 = hist_mod.ExamHistoryDialog(
+            headless_tk.widget(tcl_error=tcl_error),
+            sessions=sessions,
+            on_open_review=lambda _p: None,
+        )
+        dlg3.open_review()
+        assert dlg3.is_open() is False

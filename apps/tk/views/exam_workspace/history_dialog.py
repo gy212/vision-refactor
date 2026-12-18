@@ -129,8 +129,8 @@ class ExamHistoryDialog:
         *,
         sessions: Sequence[Any] | Callable[[], Sequence[Any]] | None = None,
         record_dir: Path | None = None,
-        on_open_review: Callable[[Path], None] | None = None,
-        on_resume: Callable[[Path], None] | None = None,
+        on_open_review: Callable[[Path], Any] | None = None,
+        on_resume: Callable[[Path], Any] | None = None,
         summarize_session: Callable[[Path | str], Any] | None = None,
     ) -> None:
         self._win = Toplevel(parent)
@@ -257,17 +257,21 @@ class ExamHistoryDialog:
         entry = self.selected_entry()
         if entry is None or not self.is_open():
             return
+        should_close = True
         if self._on_open_review is not None:
-            self._on_open_review(entry.run_dir)
-        self.close()
+            should_close = self._on_open_review(entry.run_dir) is not False
+        if should_close:
+            self.close()
 
     def resume_selected(self) -> None:
         entry = self.selected_entry()
         if entry is None or not entry.can_resume or not self.is_open():
             return
+        should_close = True
         if self._on_resume is not None:
-            self._on_resume(entry.run_dir)
-        self.close()
+            should_close = self._on_resume(entry.run_dir) is not False
+        if should_close:
+            self.close()
 
     def browse_directory(self, chosen: str | Path | None = None) -> HistorySessionEntry | None:
         """手动选择任意历史 ``exam_*`` 目录并加入/选中于列表。"""

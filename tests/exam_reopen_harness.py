@@ -150,9 +150,9 @@ class GatedScoreStep:
             ctx.commit_point()
         self.started.set()
         while not self.release.wait(timeout=0.01):
-            if not self.commit_before_wait and (token.cancelled or ctx.stop_evt.is_set()):
+            if token.cancelled or ctx.stop_evt.is_set():
                 raise Cancelled(token.reason)
-        if not self.commit_before_wait and (token.cancelled or ctx.stop_evt.is_set()):
+        if token.cancelled or ctx.stop_evt.is_set():
             raise Cancelled(token.reason)
         return Terminal("completed", "后台评分完成", result=dict(self.result_payload))
 
@@ -227,6 +227,15 @@ class WriterTracker:
     def reset_flush_count(self, book: ExamScorebook) -> None:
         with self._lock:
             self._flush_counts[id(book)] = 0
+
+    def close_live(self) -> None:
+        with self._lock:
+            books = [book for book, _ in self._live.values()]
+        for book in books:
+            try:
+                book.close(flush=False)
+            except Exception:
+                pass
 
 
 def scoring_payload(cfg: ExamScoringConfig, *, violation: bool = False) -> dict[str, Any]:
@@ -308,6 +317,9 @@ def submit_gated_exam_job(
     front_v = Path(res_payload["front_video_path"])
     side_v = Path(res_payload["side_video_path"])
     step = GatedScoreStep(res_payload, commit_before_wait=commit_before_wait)
+    steps = getattr(env, "steps", None)
+    if isinstance(steps, list):
+        steps.append(step)
     seg = FinishedSegment(
         ref=seg_ref,
         views={
@@ -370,155 +382,178 @@ def reopen_stack(
         "apps.tk.views.exam_workspace.panel",
         "apps.tk.views.practice_checks_dialog",
     )
-    tracker = WriterTracker(monkeypatch)
-    with headless_tk.modules(*mods_tuple) as (mods, tcl_error):
-        from apps.tk.controllers.exam_host import ExamHostAdapter
-        from apps.tk.controllers.flags import LiveFlags
-        from apps.tk.controllers.recording import RecordingController
+    with monkeypatch.context() as mp:
+        tracker = WriterTracker(mp)
+        with headless_tk.modules(*mods_tuple) as (mods, tcl_error):
+            import apps.tk.controllers.exam_host as exam_host_mod
+            from apps.tk.controllers.exam_host import ExamHostAdapter
+            from apps.tk.controllers.flags import LiveFlags
+            from apps.tk.controllers.recording import RecordingController
 
-        monkeypatch.setattr(
-            "apps.tk.controllers.recording_status.model_installed", lambda *_a, **_k: True
-        )
-        panel_mod = mods[4]
-        headless_tk.patch_widgets(
-            *mods,
-            tcl_error=tcl_error,
-            ttk_overrides={
-                "Treeview": lambda m=None, **kw: _TreeStub(m, tcl_error=tcl_error, **kw)
-            },
-        )
-        alerts: list[tuple[str, str, str]] = []
-        for m in (mods[1], mods[3], panel_mod, mods[5]):
-            monkeypatch.setattr(
-                m.messagebox, "showinfo", lambda t, s, **_k: alerts.append(("info", str(t), str(s)))
+            def noop(*_a: Any, **_k: Any) -> None:
+                return None
+
+            orig_ws_ctrl = exam_host_mod.ExamWorkspaceController
+
+            def _headless_ws_ctrl(*args: Any, **kwargs: Any) -> Any:
+                kwargs.setdefault("announcer", SimpleNamespace(announce=noop, close=noop))
+                return orig_ws_ctrl(*args, **kwargs)
+
+            mp.setattr(exam_host_mod, "ExamWorkspaceController", _headless_ws_ctrl)
+            mp.setattr(
+                "apps.tk.controllers.recording_status.model_installed", lambda *_a, **_k: True
             )
-            monkeypatch.setattr(
-                m.messagebox,
-                "showerror",
-                lambda t, s, **_k: alerts.append(("error", str(t), str(s))),
+            panel_mod = mods[4]
+            headless_tk.patch_widgets(
+                *mods,
+                tcl_error=tcl_error,
+                ttk_overrides={
+                    "Treeview": lambda m=None, **kw: _TreeStub(m, tcl_error=tcl_error, **kw)
+                },
             )
-            monkeypatch.setattr(m.messagebox, "askyesno", lambda *_a, **_k: True)
+            alerts: list[tuple[str, str, str]] = []
+            for m in (mods[1], mods[3], panel_mod, mods[5]):
+                mp.setattr(
+                    m.messagebox,
+                    "showinfo",
+                    lambda t, s, **_k: alerts.append(("info", str(t), str(s))),
+                )
+                mp.setattr(
+                    m.messagebox,
+                    "showerror",
+                    lambda t, s, **_k: alerts.append(("error", str(t), str(s))),
+                )
+                mp.setattr(m.messagebox, "askyesno", lambda *_a, **_k: True)
 
-        root = headless_tk.widget(tcl_error=tcl_error)
-        record_dir = tmp_path / "recordings"
-        record_dir.mkdir(parents=True, exist_ok=True)
-        scorebooks, modes, controls = ScorebookRegistry(), ModeManager(), LiveControls()
-        workflows = WorkflowHost(scorebooks)
-        flags = LiveFlags(recording_ready=False, dual_active=False)
-        dispatcher = QueuedDispatcher()
+            root = headless_tk.widget(tcl_error=tcl_error)
+            record_dir = tmp_path / "recordings"
+            record_dir.mkdir(parents=True, exist_ok=True)
+            scorebooks, modes, controls = ScorebookRegistry(), ModeManager(), LiveControls()
+            workflows = WorkflowHost(scorebooks)
+            flags = LiveFlags(recording_ready=False, dual_active=False)
+            dispatcher = QueuedDispatcher()
 
-        def noop(*_a: Any, **_k: Any) -> None:
-            return None
+            rec_panel = SimpleNamespace(
+                **{
+                    k: _VarStub(v)
+                    for k, v in dict(
+                        record_dir_var=str(record_dir),
+                        auto_var=False,
+                        auto_scale_var=100.0,
+                        auto_compare_var=False,
+                        auto_compare_scale_var=0.0,
+                        auto_compare_hint_var="",
+                        record_skeleton_var=False,
+                        status_var="",
+                    ).items()
+                },
+                front_pool=SimpleNamespace(set=noop),
+                side_pool=SimpleNamespace(set=noop),
+                pool_paths=lambda _v: (),
+                set_pool_status=noop,
+                is_open=lambda: True,
+                set_manual_locked=noop,
+                set_record_state=noop,
+                set_auto_enabled=noop,
+                set_can_record=noop,
+                set_controls_state=noop,
+                record_stop_btn=SimpleNamespace(configure=noop),
+            )
+            status_view = SimpleNamespace(show_compare=noop, recording_status_var=_VarStub(""))
+            result_panel = SimpleNamespace(
+                clear=noop,
+                grid_remove=noop,
+                set_exam_result=noop,
+                select_check=noop,
+                check_tree=SimpleNamespace(get_children=lambda: ()),
+            )
+            ws_panel = panel_mod.ExamWorkspacePanel(root, root=root)
+            window = SimpleNamespace(
+                root=root,
+                preview=SimpleNamespace(frame=FakeWidget(root), set_roi_editable=noop),
+                result_panel=result_panel,
+                recording=rec_panel,
+                status=status_view,
+                exam_workspace=ws_panel,
+                practice=SimpleNamespace(controls=SimpleNamespace(refresh_checks_button=noop)),
+                show_exam=noop,
+                show_exam_result_page=noop,
+                show_preview_page=noop,
+            )
+            session_state = {"active": False}
 
-        rec_panel = SimpleNamespace(
-            **{
-                k: _VarStub(v)
-                for k, v in dict(
-                    record_dir_var=str(record_dir),
-                    auto_var=False,
-                    auto_scale_var=100.0,
-                    auto_compare_var=False,
-                    auto_compare_scale_var=0.0,
-                    auto_compare_hint_var="",
-                    record_skeleton_var=False,
-                    status_var="",
-                ).items()
-            },
-            front_pool=SimpleNamespace(set=noop),
-            side_pool=SimpleNamespace(set=noop),
-            pool_paths=lambda _v: (),
-            set_pool_status=noop,
-            is_open=lambda: True,
-            set_manual_locked=noop,
-            set_record_state=noop,
-            set_auto_enabled=noop,
-            set_can_record=noop,
-            set_controls_state=noop,
-            record_stop_btn=SimpleNamespace(configure=noop),
-        )
-        status_view = SimpleNamespace(show_compare=noop, recording_status_var=_VarStub(""))
-        result_panel = SimpleNamespace(
-            clear=noop,
-            grid_remove=noop,
-            set_exam_result=noop,
-            select_check=noop,
-            check_tree=SimpleNamespace(get_children=lambda: ()),
-        )
-        ws_panel = panel_mod.ExamWorkspacePanel(root, root=root)
-        window = SimpleNamespace(
-            root=root,
-            preview=SimpleNamespace(frame=FakeWidget(root), set_roi_editable=noop),
-            result_panel=result_panel,
-            recording=rec_panel,
-            status=status_view,
-            exam_workspace=ws_panel,
-            practice=SimpleNamespace(controls=SimpleNamespace(refresh_checks_button=noop)),
-            show_exam=noop,
-            show_exam_result_page=noop,
-            show_preview_page=noop,
-        )
-        session_state = {"active": False}
+            def start_session() -> None:
+                session_state["active"] = True
+                flags.dual_active = flags.recording_ready = True
 
-        def start_session() -> None:
-            session_state["active"] = True
-            flags.dual_active = flags.recording_ready = True
+            def stop_session() -> None:
+                session_state["active"] = flags.dual_active = flags.recording_ready = False
 
-        def stop_session() -> None:
-            session_state["active"] = flags.dual_active = flags.recording_ready = False
-
-        host = ExamHostAdapter(
-            root,
-            workflows=workflows,
-            scorebooks=scorebooks,
-            modes=modes,
-            controls=controls,
-            flags=flags,
-            post=dispatcher.post,
-            session_active=lambda: session_state["active"],
-        )
-        recording = RecordingController(
-            window,
-            workflows=workflows,
-            modes=modes,
-            flags=flags,
-            post=dispatcher.post,
-            session_live=lambda: controls,
-            exam_open=lambda: host.exam_panel is not None,
-            record_dir=record_dir,
-        )
-        recording.build_service()
-        monkeypatch.setattr(recording, "start_segment", lambda *_a, **_k: SimpleNamespace(ok=True))
-        monkeypatch.setattr(recording, "finish", lambda *, discard=False: None)
-        host.attach(
-            window,
-            SimpleNamespace(
-                start=start_session,
-                stop=stop_session,
-                active=lambda: session_state["active"],
-                live_now=lambda: controls,
-            ),
-            SimpleNamespace(
-                dual_selection_problem=lambda role_label="考试模式": None, sync_warmup=noop
-            ),
-            recording,
-        )
-        env = SimpleNamespace(
-            root=root,
-            host=host,
-            recording=recording,
-            scorebooks=scorebooks,
-            workflows=workflows,
-            ws_panel=ws_panel,
-            record_dir=record_dir,
-            alerts=alerts,
-            flags=flags,
-            dispatcher=dispatcher,
-            pump=dispatcher.pump,
-            tracker=tracker,
-        )
-        try:
-            yield env
-        finally:
-            recording.service.finalizer.close(2.0)
-            dispatcher.pump()
-            scorebooks.close_all()
+            host = ExamHostAdapter(
+                root,
+                workflows=workflows,
+                scorebooks=scorebooks,
+                modes=modes,
+                controls=controls,
+                flags=flags,
+                post=dispatcher.post,
+                session_active=lambda: session_state["active"],
+            )
+            recording = RecordingController(
+                window,
+                workflows=workflows,
+                modes=modes,
+                flags=flags,
+                post=dispatcher.post,
+                session_live=lambda: controls,
+                exam_open=lambda: host.exam_panel is not None,
+                record_dir=record_dir,
+            )
+            recording.build_service()
+            mp.setattr(recording, "start_segment", lambda *_a, **_k: SimpleNamespace(ok=True))
+            mp.setattr(recording, "finish", lambda *, discard=False: None)
+            host.attach(
+                window,
+                SimpleNamespace(
+                    start=start_session,
+                    stop=stop_session,
+                    active=lambda: session_state["active"],
+                    live_now=lambda: controls,
+                ),
+                SimpleNamespace(
+                    dual_selection_problem=lambda role_label="考试模式": None, sync_warmup=noop
+                ),
+                recording,
+            )
+            steps: list[GatedScoreStep] = []
+            env = SimpleNamespace(
+                root=root,
+                host=host,
+                recording=recording,
+                scorebooks=scorebooks,
+                workflows=workflows,
+                ws_panel=ws_panel,
+                record_dir=record_dir,
+                alerts=alerts,
+                flags=flags,
+                dispatcher=dispatcher,
+                pump=dispatcher.pump,
+                tracker=tracker,
+                steps=steps,
+            )
+            try:
+                yield env
+            finally:
+                for step in steps:
+                    step.release.set()
+                try:
+                    recording.service.finalizer.close(2.0)
+                finally:
+                    dispatcher.pump()
+                    if host.exam_panel is not None:
+                        try:
+                            host.exam_panel.close()
+                        except Exception:
+                            pass
+                    scorebooks.close_all()
+                    tracker.close_live()

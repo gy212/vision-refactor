@@ -412,8 +412,8 @@ class ExamWorkspacePanel:
         *,
         sessions: Any,
         record_dir: Path,
-        on_open_review: Callable[[Path], None],
-        on_resume: Callable[[Path], None],
+        on_open_review: Callable[[Path], Any],
+        on_resume: Callable[[Path], Any],
     ) -> None:
         """打开历史场次列表弹窗。"""
         if not self.is_open():

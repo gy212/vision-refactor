@@ -294,18 +294,19 @@ class ExamWorkspaceController:
             on_error=self.error,
         )
 
-    def open_history_for_review(self, run_dir: Path) -> None:
-        self._open_history_session(run_dir)
+    def open_history_for_review(self, run_dir: Path) -> bool:
+        return self._open_history_session(run_dir) is not None
 
-    def resume_history_session(self, run_dir: Path) -> None:
+    def resume_history_session(self, run_dir: Path) -> bool:
         loaded = self._open_history_session(run_dir)
         if loaded is None:
-            return
+            return False
         if not loaded.can_resume or not loaded.scorebook.pending_candidates():
             self.info("断点续考", "该场次暂无待考考生，已切换为历史复核模式。")
-            return
+            return True
         cfg = loaded.exam_config if loaded.exam_config is not None else self.setup.load_config()
         self.on_start(override_config=cfg)
+        return True
 
     def sync_workspace(self) -> None:
         if not self.is_open():

@@ -4,22 +4,19 @@
 from __future__ import annotations
 
 from collections.abc import Callable
-import logging
 from pathlib import Path
 from typing import Any
 
 from core.workflows import (
-    ExamSessionIdentity,
     LoadedExamSession,
     ScorebookOwnership,
     ScorebookOwnershipError,
+    close_scorebook_no_flush,
     inspect_exam_session_identity,
     load_exam_session,
 )
 
 from apps.tk.controllers import exam_snapshot as snap
-
-_logger = logging.getLogger(__name__)
 
 
 def format_mount_block_notice(ownership: ScorebookOwnership) -> tuple[bool, str, str, str]:
@@ -69,19 +66,6 @@ def _report_mount_block(
     (on_error if is_error else on_info)(title, dialog_text)
 
 
-def close_unmounted_scorebook(scorebook: Any) -> None:
-    """无写盘关闭被拦截而未挂载的临时 ``ExamScorebook``，避免后台写线程泄漏。"""
-    try:
-        scorebook.close(flush=False)
-    except TypeError:
-        try:
-            scorebook.close()
-        except Exception:
-            _logger.warning("关闭未挂载台账失败", exc_info=True)
-    except Exception:
-        _logger.warning("关闭未挂载台账失败", exc_info=True)
-
-
 def query_mount_ownership(
     scorebooks: Any,
     run_id: str,
@@ -92,57 +76,40 @@ def query_mount_ownership(
     return scorebooks.inspect_owner(run_id, session_dir)
 
 
-def _mounted_run_id(exam: Any, scorebook: Any) -> str:
-    return str(getattr(scorebook, "run_id", "") or exam.session.run_id or "").strip()
-
-
-def _mounted_session_dir(exam: Any, scorebook: Any) -> Path | None:
-    run_dir = getattr(scorebook, "run_dir", None)
-    if run_dir is not None:
-        return Path(run_dir)
-    path = getattr(scorebook, "path", None)
-    if path is not None:
-        return Path(path).parent
-    return Path(exam.run_dir) if exam.run_dir is not None else None
-
-
-def _is_same_mounted_book(exam: Any, ownership: ScorebookOwnership) -> bool:
-    book = exam.scorebook
-    if book is None:
-        return False
-    mounted_rid = _mounted_run_id(exam, book)
-    if mounted_rid and ownership.owner_run_id and mounted_rid == ownership.owner_run_id:
-        return True
-    mounted_dir = _mounted_session_dir(exam, book)
-    return mounted_dir is not None and ownership.owner_dir == mounted_dir
-
-
-def _release_idle_same_session(
+def _reset_after_released_mount_failure(
     exam: Any,
-    identity: ExamSessionIdentity,
-    ownership: ScorebookOwnership,
+    panel: Any,
+    review: Any,
     *,
-    on_status: Callable[[str], None],
-    on_info: Callable[[str, str], None],
-    on_error: Callable[[str, str], None],
-) -> tuple[bool, bool]:
-    """重开同场空闲台账前先释放旧写者，保证单写者与只读零写盘；返回 ``(ok, released_mounted)``。"""
-    scorebooks = exam.host.exam_scorebooks
-    if _is_same_mounted_book(exam, ownership):
-        exam.persist_session(force=False)
-        old_book = exam.scorebook
-        old_run_id = _mounted_run_id(exam, old_book)
-        retained = snap.hand_over_scorebook(exam.host, old_book)
-        if retained:
-            blocked = scorebooks.inspect_owner(identity.run_id, identity.run_dir)
-            scorebooks.mount(old_book, run_id=old_run_id)
-            _report_mount_block(blocked, on_status=on_status, on_info=on_info, on_error=on_error)
-            return False, False
+    on_sync: Callable[[], None],
+) -> None:
+    """旧在屏台账已释放但后续装载失败时，清理详情页、清空陈旧行并恢复全局草稿。"""
+    panel.close_dialogs()
+    review.close_detail()
+    exam.session.load_roster([])
+    exam.session.run_id = ""
+    if exam.on_roster_replaced is not None:
+        exam.on_roster_replaced()
+    exam.refresh_rows()
+    on_sync()
+
+
+def _restore_prev_after_mount_failure(
+    exam: Any,
+    scorebooks: Any,
+    prev_book: Any,
+    prev_run_id: str,
+    *,
+    retained_prev: bool,
+) -> None:
+    if prev_book is None:
+        return
+    if retained_prev:
+        scorebooks.mount(prev_book, run_id=prev_run_id)
+        exam.scorebook = prev_book
+    else:
         exam.clear_scorebook_state()
-        return True, True
-    if ownership.owner_run_id:
-        scorebooks.unregister(ownership.owner_run_id, close=True)
-    return True, False
+        exam.refresh_rows()
 
 
 def commit_loaded_scorebook(exam: Any, loaded: LoadedExamSession) -> bool:
@@ -150,34 +117,49 @@ def commit_loaded_scorebook(exam: Any, loaded: LoadedExamSession) -> bool:
     scorebooks = exam.host.exam_scorebooks
     prev_book = exam.scorebook
     if prev_book is not loaded.scorebook:
-        ownership = query_mount_ownership(scorebooks, loaded.run_id, loaded.run_dir)
+        try:
+            ownership = query_mount_ownership(scorebooks, loaded.run_id, loaded.run_dir)
+        except Exception:
+            close_scorebook_no_flush(loaded.scorebook)
+            raise
         if not ownership.can_mount:
-            close_unmounted_scorebook(loaded.scorebook)
+            close_scorebook_no_flush(loaded.scorebook)
             is_err, title, msg, status = format_mount_block_notice(ownership)
             exam.status(status)
             exam.alert(title, msg, error=is_err)
             return False
 
-    prev_run_id = _mounted_run_id(exam, prev_book) if prev_book is not None else ""
+    prev_run_id = (
+        str(getattr(prev_book, "run_id", "") or exam.session.run_id or "").strip()
+        if prev_book is not None
+        else ""
+    )
     retained_prev = False
     if prev_book is not None and prev_book is not loaded.scorebook:
-        retained_prev = snap.hand_over_scorebook(exam.host, prev_book)
+        try:
+            retained_prev = snap.hand_over_scorebook(exam.host, prev_book)
+        except Exception:
+            close_scorebook_no_flush(loaded.scorebook)
+            raise
         exam.scorebook = None
 
     try:
         snap.mount_loaded_scorebook(exam.host, loaded)
     except ScorebookOwnershipError as exc:
-        close_unmounted_scorebook(loaded.scorebook)
-        if prev_book is not None and retained_prev:
-            scorebooks.mount(prev_book, run_id=prev_run_id)
-            exam.scorebook = prev_book
-        elif prev_book is not None:
-            exam.clear_scorebook_state()
-            exam.refresh_rows()
+        close_scorebook_no_flush(loaded.scorebook)
+        _restore_prev_after_mount_failure(
+            exam, scorebooks, prev_book, prev_run_id, retained_prev=retained_prev
+        )
         is_err, title, msg, status = format_mount_block_notice(exc.ownership)
         exam.status(status)
         exam.alert(title, msg, error=is_err)
         return False
+    except Exception:
+        close_scorebook_no_flush(loaded.scorebook)
+        _restore_prev_after_mount_failure(
+            exam, scorebooks, prev_book, prev_run_id, retained_prev=retained_prev
+        )
+        raise
     return True
 
 
@@ -191,38 +173,47 @@ def open_history_session(
     on_info: Callable[[str, str], None],
     on_error: Callable[[str, str], None],
 ) -> LoadedExamSession | None:
-    """历史复核与断点续考共用的唯一挂载入口：建写者前先查所有权，通过后再读盘并挂载。"""
+    """历史复核与断点续考共用的唯一挂载入口：建写者前经 L5 校验并释放空闲同场，再读盘挂载。"""
+    scorebooks = exam.host.exam_scorebooks
     identity = inspect_exam_session_identity(run_dir)
-    ownership = query_mount_ownership(exam.host.exam_scorebooks, identity.run_id, identity.run_dir)
-    if not ownership.can_mount:
-        _report_mount_block(
-            ownership, on_status=panel.set_status, on_info=on_info, on_error=on_error
-        )
+    scorebooks.flush_detached(run_id=identity.run_id, session_dir=identity.run_dir)
+    current_book = exam.scorebook
+    release_res = scorebooks.release_idle_owner(
+        identity.run_id,
+        identity.run_dir,
+        keep_mounted_on_failure=current_book,
+        before_release=lambda book: (
+            exam.persist_session(force=False) if book is current_book else None
+        ),
+    )
+    released_mounted = current_book is not None and any(
+        book is current_book for book in release_res.released_books
+    )
+    if released_mounted:
+        exam.clear_scorebook_state()
+    if not release_res.released:
+        if released_mounted:
+            _reset_after_released_mount_failure(exam, panel, review, on_sync=on_sync)
+        if release_res.blocked_ownership is not None:
+            _report_mount_block(
+                release_res.blocked_ownership,
+                on_status=panel.set_status,
+                on_info=on_info,
+                on_error=on_error,
+            )
         return None
-
-    released_mounted = False
-    if ownership.status == "same_session_idle":
-        ok, released_mounted = _release_idle_same_session(
-            exam,
-            identity,
-            ownership,
-            on_status=panel.set_status,
-            on_info=on_info,
-            on_error=on_error,
-        )
-        if not ok:
-            return None
 
     try:
         loaded = load_exam_session(run_dir)
+        mounted = exam.load_loaded_session(loaded, timing=None)
     except Exception:
         if released_mounted:
-            exam.refresh_rows()
+            _reset_after_released_mount_failure(exam, panel, review, on_sync=on_sync)
         raise
 
-    if not exam.load_loaded_session(loaded, timing=None):
+    if not mounted:
         if released_mounted:
-            exam.refresh_rows()
+            _reset_after_released_mount_failure(exam, panel, review, on_sync=on_sync)
         return None
     panel.close_dialogs()
     review.close_detail()

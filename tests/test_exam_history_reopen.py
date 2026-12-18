@@ -88,10 +88,10 @@ def test_scenario_1_same_session_reopen_conflict_and_roster_switch_retry(
         env.alerts.clear()
 
         # 1a) 同场复核 + 同场续考 + 路径变体（相对上级/快照文件路径）均走公共入口在建写者前拦截
-        ws_ctrl.open_history_for_review(run_dir)
-        ws_ctrl.resume_history_session(run_dir)
-        ws_ctrl.open_history_for_review(run_dir / ".." / run_dir.name)
-        ws_ctrl.resume_history_session(run_dir / EXAM_SESSION_FILENAME)
+        assert ws_ctrl.open_history_for_review(run_dir) is False
+        assert ws_ctrl.resume_history_session(run_dir) is False
+        assert ws_ctrl.open_history_for_review(run_dir / ".." / run_dir.name) is False
+        assert ws_ctrl.resume_history_session(run_dir / EXAM_SESSION_FILENAME) is False
         assert env.tracker.created_count == created_before
         assert ep.scorebook is active_book
         assert ep.session.phase == "completed"
@@ -108,8 +108,8 @@ def test_scenario_1_same_session_reopen_conflict_and_roster_switch_retry(
             encoding="utf-8",
         )
         env.alerts.clear()
-        ws_ctrl.open_history_for_review(conflict_dir)
-        ws_ctrl.resume_history_session(conflict_dir)
+        assert ws_ctrl.open_history_for_review(conflict_dir) is False
+        assert ws_ctrl.resume_history_session(conflict_dir) is False
         assert env.tracker.created_count == created_before
         assert ep.scorebook is active_book
         assert len(env.alerts) == 2
@@ -183,8 +183,8 @@ def test_scenario_1_same_session_reopen_conflict_and_roster_switch_retry(
 
         created_after_switch = env.tracker.created_count
         env.alerts.clear()
-        ws_ctrl.open_history_for_review(detached_dir)
-        ws_ctrl.resume_history_session(detached_dir)
+        assert ws_ctrl.open_history_for_review(detached_dir) is False
+        assert ws_ctrl.resume_history_session(detached_dir) is False
         assert env.tracker.created_count == created_after_switch
         assert ep.scorebook is None
         assert ep.session.rows[0].candidate.student_id == "NEW1"
@@ -200,14 +200,14 @@ def test_scenario_1_same_session_reopen_conflict_and_roster_switch_retry(
         assert env.scorebooks.has_run_id(detached_id) is True
 
         env.alerts.clear()
-        ws_ctrl.open_history_for_review(detached_dir)
+        assert ws_ctrl.open_history_for_review(detached_dir) is False
         assert env.tracker.created_count == created_after_switch
         assert any("Excel locked by viewer" in msg or "占用" in msg for _, _, msg in env.alerts)
 
         # 解除占锁后重开：先重试落盘并释放旧写者，再单写者挂载历史
         lock_excel[0] = False
         env.alerts.clear()
-        ws_ctrl.open_history_for_review(detached_dir)
+        assert ws_ctrl.open_history_for_review(detached_dir) is True
         assert env.alerts == []
         assert ep.run_dir == detached_dir
         assert ep.scorebook is not None and ep.scorebook is not detached_book
@@ -220,6 +220,83 @@ def test_scenario_1_same_session_reopen_conflict_and_roster_switch_retry(
         assert xlsx_d[0]["状态"] == "completed"
         assert xlsx_d[0]["综合分"] == expected_d["combined_percent"]
         assert xlsx_d[0]["片段ID"] == seg_ref_d.segment_id
+
+
+def test_scenario_1b_aborted_inflight_blocks_review_resume_and_keeps_dialog_open(
+    monkeypatch: pytest.MonkeyPatch, headless_tk: Any, tmp_path: Path
+) -> None:
+    """场景 1b（同场中止态）：前生在途 processing、后生 pending 时同场复核/续考均拦截且弹窗保持打开。"""
+    cfg = ExamScoringConfig(actions=("stance",), scoring_mode="rules_only", default_deduction=10.0)
+    with reopen_stack(monkeypatch, headless_tk, tmp_path) as env:
+        env.host.open()
+        ep = env.host.exam_panel
+        ws_ctrl = ep.view
+        ep.replace_roster([ExamCandidate(1, "A1", "前生在途"), ExamCandidate(2, "A2", "后生待考")])
+        ws_ctrl.on_start(override_config=cfg)
+
+        active_book = ep.scorebook
+        run_dir = ep.run_dir
+        run_id = ep.session.run_id
+        assert active_book is not None and run_dir is not None and run_id
+
+        seg_ref = make_exam_segment_ref(env.record_dir, "20261218_105001")
+        row_a1 = drive_record_to_processing(ep, seg_ref=seg_ref)
+        step, expected = submit_gated_exam_job(
+            env,
+            run_id=run_id,
+            row=row_a1,
+            seg_ref=seg_ref,
+            cfg=cfg,
+            violation=True,
+        )
+        ep.event("abort_exam")
+        env.pump()
+        assert ep.session.phase == "aborted"
+        assert row_a1.status == "processing" and row_a1.segment_id == seg_ref.segment_id
+        assert ep.session.rows[1].status == "pending"
+
+        # 通过真实历史弹窗触发复核与断点续考：均拦截、零新建写者、弹窗保持打开
+        ws_ctrl.on_open_history()
+        hdlg = env.ws_panel.history_dialog
+        assert hdlg is not None and hdlg.is_open() is True
+        assert hdlg.selected_entry() is not None and hdlg.selected_entry().can_resume is True
+
+        created_before = env.tracker.created_count
+        env.alerts.clear()
+        hdlg.open_review()
+        hdlg.resume_selected()
+        assert hdlg.is_open() is True
+        assert env.tracker.created_count == created_before
+        assert ep.scorebook is active_book
+        assert ep.session.phase == "aborted"
+        assert row_a1.status == "processing" and row_a1.segment_id == seg_ref.segment_id
+        assert len(env.alerts) == 2
+        assert all(kind == "info" and "稍后" in msg for kind, _t, msg in env.alerts)
+
+        # 放行前生录后回填后，直接从保持打开的弹窗点续考即可关闭弹窗并叫号后生
+        step.release.set()
+        assert env.recording.service.finalizer.wait_idle(5.0)
+        env.pump()
+        active_book.flush()
+        assert row_a1.status == "completed"
+        assert row_a1.combined_percent == expected["combined_percent"]
+
+        env.alerts.clear()
+        hdlg.resume_selected()
+        assert hdlg.is_open() is False
+        assert env.alerts == []
+        assert ep.session.phase == "calling"
+        assert ep.session.current is not None and ep.session.current.candidate.student_id == "A2"
+        assert env.tracker.max_concurrent_for(run_dir) == 1
+
+        snap, xlsx_rows = read_disk_state(run_dir)
+        assert snap["rows"][0]["status"] == "completed"
+        assert snap["rows"][0]["segment_id"] == seg_ref.segment_id
+        assert snap["rows"][0]["combined_percent"] == expected["combined_percent"]
+        assert snap["rows"][1]["status"] == "pending"
+        assert xlsx_rows[0]["状态"] == "completed"
+        assert xlsx_rows[0]["综合分"] == expected["combined_percent"]
+        assert xlsx_rows[0]["片段ID"] == seg_ref.segment_id
 
 
 def test_scenario_2_cross_session_browse_single_handoff_flush_and_late_backfill(
@@ -558,10 +635,11 @@ def test_scenario_5_window_close_drains_inflight_cancel_and_commit_protected(
             assert observed_budget == [12.0]
             assert env.scorebooks.has_detached is True
 
-            if commit_before_wait:
-                step.release.set()
-
             assert coord.join_release(5.0)
+            if commit_before_wait:
+                # 取消广播已在 commit_point 之后执行完毕：受提交保护任务绝不能被提前取消
+                assert not env.recording.service.finalizer.idle
+                step.release.set()
             assert env.recording.service.finalizer.wait_idle(5.0)
             deadline = time.monotonic() + 5.0
             while not destroyed[0] and time.monotonic() < deadline:
