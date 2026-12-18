@@ -10,6 +10,7 @@
 from __future__ import annotations
 
 import logging
+import os
 import struct
 import uuid
 from collections.abc import Callable, Iterable, Iterator
@@ -179,8 +180,12 @@ def _new_staging_mp4(target: Path) -> Path:
     return target.with_name(f"_tmp_{uuid.uuid4().hex}.mp4")
 
 
+def _path_key(path: Path) -> str:
+    return os.path.normcase(str(path.resolve(strict=False)))
+
+
 def _same_path(a: Path, b: Path) -> bool:
-    return a.resolve(strict=False) == b.resolve(strict=False)
+    return _path_key(a) == _path_key(b)
 
 
 def _unlink_staging(path: Path) -> None:
@@ -191,10 +196,15 @@ def _unlink_staging(path: Path) -> None:
 
 
 def _discard_if_not_target(paths: Iterable[Path], *, target: Path) -> None:
-    target_resolved = target.resolve(strict=False)
+    target_key = _path_key(target)
     for path in dict.fromkeys(paths):
-        if path.resolve(strict=False) != target_resolved:
+        if _path_key(path) != target_key:
             _unlink_staging(path)
+
+
+def _raise_if_cancelled(stop_evt: Event | None) -> None:
+    if stop_evt is not None and stop_evt.is_set():
+        raise InterruptedError("视频导出已取消")
 
 
 @contextmanager
@@ -256,11 +266,19 @@ def finalize_h264_video(
     final_target = _normalize_mp4_target(target_path)
     temps: list[Path] = [written]
     try:
+        _raise_if_cancelled(stop_evt)
         if frames is not None and int(frames) <= 0:
             raise VideoExportError(f"未写出任何有效帧，未生成视频：{final_target}")
         suf = written.suffix.lower()
         if suf == ".avi":
-            transcoded_path = _writer.transcode_to_h264(written, stop_evt=stop_evt)
+            transcode_src = written
+            if written.is_file() and _same_path(written.with_suffix(".mp4"), final_target):
+                final_target.parent.mkdir(parents=True, exist_ok=True)
+                isolated_avi = _new_staging_mp4(final_target).with_suffix(".avi")
+                replace_file(written, isolated_avi, durable=False)
+                temps.append(isolated_avi)
+                transcode_src = isolated_avi
+            transcoded_path = _writer.transcode_to_h264(transcode_src, stop_evt=stop_evt)
             if transcoded_path is not None:
                 temps.append(Path(transcoded_path))
             if transcoded_path is None or Path(transcoded_path).suffix.lower() != ".mp4":
@@ -285,9 +303,11 @@ def finalize_h264_video(
                 f"不支持的视频暂存格式（{written.suffix or '无后缀'}）：{written}"
             )
 
+        _raise_if_cancelled(stop_evt)
         frame_count = _verify_h264_artifact(
             candidate, final_target, frames=frames, validator=validator
         )
+        _raise_if_cancelled(stop_evt)
         final_target.parent.mkdir(parents=True, exist_ok=True)
         if not _same_path(candidate, final_target):
             replace_file(candidate, final_target)
