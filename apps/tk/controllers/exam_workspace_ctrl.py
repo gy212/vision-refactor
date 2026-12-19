@@ -36,6 +36,7 @@ class ExamWorkspaceController:
         self.panel = panel
         self.setup = setup or ExamSetupController()
         self._exited = False
+        self._last_sync_key: tuple[Any, ...] | None = None
         self.exam = ExamController(host, self, announcer=announcer, restore=False)
         self.exam.on_sync = self.sync_workspace
         self.exam.on_roster_replaced = self._restore_setup_draft
@@ -87,7 +88,8 @@ class ExamWorkspaceController:
         self._apply_roi(load_workspace_roi(self.host, self.setup))
         if restore:
             self.exam.restore_roster(EXAM_ROSTER_PATH.read(PreferenceStore().raw()))
-        self.sync_workspace()
+        else:
+            self.sync_workspace()
 
     def _config_editable(self) -> bool:
         return (
@@ -252,7 +254,6 @@ class ExamWorkspaceController:
             self.exam.apply_timing_config(self.setup.load_timing())
         if self.exam.start_exam(self._save_roi_for_start, exam_config=cfg, auto_start_dual=True):
             self.panel.switch_tab("run")
-            self.sync_workspace()
 
     def on_retest(self) -> None:
         self.exam.retest(
@@ -289,7 +290,6 @@ class ExamWorkspaceController:
             self.panel,
             self.review,
             run_dir,
-            on_sync=self.sync_workspace,
             on_info=self.info,
             on_error=self.error,
         )
@@ -311,9 +311,9 @@ class ExamWorkspaceController:
     def sync_workspace(self) -> None:
         if not self.is_open():
             return
-        banner, phase_kw = rules.workspace_sync_payload(self.exam, self.setup.load_config)
-        self.panel.set_session_banner(banner)
-        self.panel.set_phase(self.exam.session.phase, **phase_kw)
+        self._last_sync_key = rules.sync_workspace_panel(
+            self.exam, self.panel, self.setup.load_config, last_key=self._last_sync_key
+        )
 
     # ------------------------------------------------------------------ ExamView & ExamReviewHost
     def info(self, title: str, text: str) -> None:

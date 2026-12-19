@@ -480,6 +480,14 @@ def select_student_scoring_row(group: Sequence[ExamResultRow]) -> tuple[ExamResu
     return select_latest_attempt_row(group), False
 
 
+def select_scoring_rows(rows: Sequence[ExamResultRow]) -> list[ExamResultRow]:
+    """按学号首次出现顺序筛选每名考生的最终计分行（优先最后成功，否则最后一次尝试）。"""
+    by_sid: dict[str, list[ExamResultRow]] = {}
+    for row in rows:
+        by_sid.setdefault(row.candidate.student_id, []).append(row)
+    return [select_student_scoring_row(group)[0] for group in by_sid.values()]
+
+
 def reconcile_student_scoring_rows(
     rows: Sequence[ExamResultRow], student_id: str
 ) -> list[ExamResultRow]:

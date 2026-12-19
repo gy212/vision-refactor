@@ -90,14 +90,11 @@ def _reset_after_released_mount_failure(
     exam: Any,
     panel: Any,
     review: Any,
-    *,
-    on_sync: Callable[[], None],
 ) -> None:
     """旧在屏台账已释放但后续装载失败时，清理弹窗/详情页、清空陈旧行并恢复全局草稿。"""
     panel.close_dialogs()
     review.close_detail()
     _reset_exam_session_to_draft(exam)
-    on_sync()
 
 
 def _restore_prev_after_mount_failure(
@@ -174,7 +171,6 @@ def open_history_session(
     review: Any,
     run_dir: Path,
     *,
-    on_sync: Callable[[], None],
     on_info: Callable[[str, str], None],
     on_error: Callable[[str, str], None],
 ) -> LoadedExamSession | None:
@@ -198,7 +194,7 @@ def open_history_session(
         exam.clear_scorebook_state()
     if not release_res.released:
         if released_mounted:
-            _reset_after_released_mount_failure(exam, panel, review, on_sync=on_sync)
+            _reset_after_released_mount_failure(exam, panel, review)
         if release_res.blocked_ownership is not None:
             _report_mount_block(
                 release_res.blocked_ownership,
@@ -213,12 +209,12 @@ def open_history_session(
         mounted = exam.load_loaded_session(loaded, timing=None)
     except Exception:
         if released_mounted or (current_book is not None and exam.scorebook is None):
-            _reset_after_released_mount_failure(exam, panel, review, on_sync=on_sync)
+            _reset_after_released_mount_failure(exam, panel, review)
         raise
 
     if not mounted:
         if released_mounted or (current_book is not None and exam.scorebook is None):
-            _reset_after_released_mount_failure(exam, panel, review, on_sync=on_sync)
+            _reset_after_released_mount_failure(exam, panel, review)
         return None
     panel.close_dialogs()
     review.close_detail()
@@ -226,7 +222,6 @@ def open_history_session(
         panel.set_config(loaded.exam_config)
     panel.set_timing(exam.session.config)
     panel.switch_tab("run")
-    on_sync()
     msg = "；".join(loaded.warnings) if loaded.warnings else f"已打开历史场次：{loaded.run_id}"
     panel.set_status(msg)
     return loaded
