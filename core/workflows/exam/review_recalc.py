@@ -7,13 +7,14 @@ from collections.abc import Mapping, Sequence
 from copy import deepcopy
 from typing import Any, TypeVar
 
-from core.evaluation import ACTIONS, recalculate_exam_scores, summarize_exam_action_scores
+from core.evaluation import recalculate_exam_scores, summarize_exam_action_scores
 from core.workflows.exam.boundary import (
     parse_finite_float,
     parse_finite_int,
     parse_unit_score,
     safe_seq,
 )
+from core.workflows.exam.records import apply_exam_scoring_summary
 from core.workflows.exam.scoring_integrity import inspect_exam_scoring_integrity
 
 _RowT = TypeVar("_RowT", bound=Any)
@@ -223,28 +224,8 @@ def _write_back_reviewed_row(
         and str(act.get("action_label") or "") not in row.action_scores
         for act in updated_scoring["actions"]
     )
-    action_scores: dict[str, float] = {}
-    for act in updated_scoring["actions"]:
-        act_id = str(act.get("action") or "")
-        key = act_id if use_id_keys else str(act.get("action_label") or ACTIONS.get(act_id, act_id))
-        if act.get("final_score") is not None:
-            action_scores[key] = float(act["final_score"])
-
-    raw_c = updated_scoring["combined_score"]
-    raw_p = updated_scoring["combined_percent"]
     row.reviews = reviews_copy
-    row.exam_scoring = updated_scoring
-    row.scoring_mode = str(updated_scoring["scoring_mode"])
-    row.similarity_score = updated_scoring["similarity_score"]
-    row.rule_score = updated_scoring["rule_score"]
-    row.combined_score = None if raw_c is None else float(raw_c)
-    row.combined_percent = None if raw_p is None else int(raw_p)
-    row.violation_count = int(updated_scoring["violation_count"])
-    row.pass_count = int(updated_scoring["pass_count"])
-    row.unable_count = int(updated_scoring["unable_count"])
-    row.needs_review_count = int(updated_scoring["needs_review_count"])
-    row.total_deduction_points = float(updated_scoring["total_deduction_points"])
-    row.action_scores = action_scores
+    apply_exam_scoring_summary(row, updated_scoring, use_action_id_keys=use_id_keys)
     return row
 
 
