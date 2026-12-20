@@ -298,13 +298,87 @@ def _normalize_action_templates(raw: Any) -> dict[str, dict[str, str]]:
     return out
 
 
+def _is_existing_dir(path: Path) -> bool:
+    try:
+        return path.is_dir()
+    except OSError:
+        return False
+
+
+def _has_illegal_record_dir_chars(text: str) -> bool:
+    """按控制字符 → 剥离 Windows 扩展前缀 → 非法字符 → 非盘符冒号的顺序校验录制根目录文本。"""
+    if any(ord(ch) < 32 for ch in text):
+        return True
+    upper = text.upper()
+    if upper.startswith("\\\\?\\UNC\\"):
+        body = text[8:]
+    elif upper.startswith("\\\\?\\"):
+        body = text[4:]
+    else:
+        body = text
+    if not body or any(ch in '<>"|?*' for ch in body):
+        return True
+    has_drive = (
+        len(body) >= 3
+        and body[0].isascii()
+        and body[0].isalpha()
+        and body[1] == ":"
+        and body[2] in ("/", "\\")
+    )
+    rest = body[2:] if has_drive else body
+    return ":" in rest
+
+
+def parse_record_dir(raw: Path | str | None) -> Path | None:
+    """校验录制根目录（允许尚未创建但祖先为有效目录的路径与相对路径）；非法或空值返回 None。"""
+    if not isinstance(raw, (str, Path)):
+        return None
+    text = str(raw).strip()
+    if not text or _has_illegal_record_dir_chars(text):
+        return None
+    candidate = Path(text)
+    try:
+        candidate.lstat()
+    except FileNotFoundError:
+        for parent in candidate.parents:
+            try:
+                parent.lstat()
+            except FileNotFoundError:
+                continue
+            except OSError:
+                return None
+            return candidate if _is_existing_dir(parent) else None
+        return candidate
+    except OSError:
+        return None
+    return candidate if _is_existing_dir(candidate) else None
+
+
+def resolve_record_dir(
+    raw: Path | str | None, fallback: Path | Callable[[], Path]
+) -> tuple[Path, bool]:
+    """解析录制根目录；为空或非法时惰性回退到 ``fallback``，返回 ``(路径, 是否来自输入)``。"""
+    parsed = parse_record_dir(raw)
+    if parsed is not None:
+        return parsed, True
+    base = fallback() if callable(fallback) else fallback
+    return Path(base), False
+
+
+def _parse_record_dir_pref(raw: Any) -> str:
+    if not isinstance(raw, str):
+        return ""
+    parsed = parse_record_dir(raw)
+    return str(parsed) if parsed is not None else ""
+
+
 CAMERA_SELECTION: PrefKey[CameraSelectionPref] = PrefKey(
     "camera_selection",
     CameraSelectionPref(),
     _parse_camera_selection,
     _dump_camera_selection,
 )
-RECORD_DIR: PrefKey[str] = PrefKey("record_dir", "", lambda raw: str(raw or ""), str)
+RECORD_DIR: PrefKey[str] = PrefKey("record_dir", "", _parse_record_dir_pref, str)
 
 # 一条龙/考试的正、侧模板池；旧的单值键只读不写，作为列表键缺失时的回退。
 FRONT_TEMPLATE_LEGACY: PrefKey[tuple[Path, ...]] = PrefKey(
@@ -399,16 +473,20 @@ def save_camera_selection(selection: CameraSelectionPref) -> None:
 
 
 def load_record_dir() -> Path:
-    """读取用户上次选择的录制保存目录；无记录或目录已不存在时回退 ``outputs_dir()``。"""
+    """读取用户上次选择的录制保存目录；无记录、非法或目录已不存在时回退 ``outputs_dir()``。"""
     saved = PreferenceStore().get(RECORD_DIR)
-    if saved and Path(saved).is_dir():
-        return Path(saved)
+    parsed = parse_record_dir(saved)
+    if parsed is not None and _is_existing_dir(parsed):
+        return parsed
     return paths.outputs_dir()
 
 
 def save_record_dir(directory: Path | str) -> None:
-    """持久化录制保存目录（尽力而为，失败静默）。"""
-    PreferenceStore().set(RECORD_DIR, str(directory))
+    """持久化录制保存目录（非法值静默忽略；尽力而为，写盘失败静默）。"""
+    parsed = parse_record_dir(directory)
+    if parsed is None:
+        return
+    PreferenceStore().set(RECORD_DIR, str(parsed))
 
 
 def load_template_pools() -> tuple[list[Path], list[Path]]:
