@@ -4,7 +4,7 @@
 from __future__ import annotations
 
 import logging
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from tkinter import BooleanVar, DoubleVar, Scrollbar, StringVar, TclError, Text, ttk
 from typing import Any
 
@@ -14,6 +14,8 @@ from PIL import Image, ImageTk
 from core.media import VIDEO_SUFFIXES, VIEW_LABELS
 
 from apps.tk.controllers.template_builder import (
+    PreviewFrame,
+    format_preview_title,
     format_range_summary,
     min_duration_seconds,
     min_step_seconds,
@@ -158,11 +160,13 @@ class FramePreviewSlot:
         self.image_label.pack(fill="both", expand=True, pady=(4, 0))
         self.photo: ImageTk.PhotoImage | None = None
 
-    def show_frame(self, title: str, bgr: Any, *, master: Any) -> None:
+    def show_frame(
+        self, title: str, bgr: Any, *, master: Any, empty_text: str = "无法解码当前帧"
+    ) -> None:
         self.title_var.set(title)
         if bgr is None:
             self.photo = None
-            self.image_label.configure(image="", text="无法解码当前帧")
+            self.image_label.configure(image="", text=empty_text)
             return
         rgb = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
         pil_img = Image.fromarray(rgb)
@@ -210,12 +214,20 @@ class DualPreviewPanel:
         self.slots[show_key].frame.grid()
 
     def show_frames(
-        self, frames: dict[str, tuple[int, Any]], metas: dict[str, Any], *, master: Any
+        self, frames: Mapping[str, PreviewFrame], metas: Mapping[str, Any], *, master: Any
     ) -> None:
-        for view, (idx, bgr) in frames.items():
+        for view, frame in frames.items():
+            if view not in metas:
+                continue
             slot_key = "side" if view == "side" else "front"
             fps = float(metas[view].fps) or 30.0
-            self.slots[slot_key].show_frame(f"帧 {idx}（{idx / fps:.2f}s）", bgr, master=master)
+            empty_text = "正在核对画面…" if frame.confirming else "无法解码当前帧"
+            self.slots[slot_key].show_frame(
+                format_preview_title(frame, fps),
+                frame.bgr,
+                master=master,
+                empty_text=empty_text,
+            )
 
 
 def build_range_row(
@@ -266,12 +278,17 @@ class SyncRangePanel:
         *,
         deltas: Sequence[int],
         get_metas: Callable[[], dict[str, Any]],
-        on_preview: Callable[[bool], None],
+        on_scrub: Callable[[bool], None],
+        on_commit: Callable[[], None],
     ) -> None:
         self._get_metas = get_metas
-        self._on_preview = on_preview
+        self._on_scrub = on_scrub
+        self._on_commit = on_commit
         self._max_s = 0.0
         self._suppress = False
+        self._enabled = True
+        self._dragging = False
+        self._slide_dirty = False
         self.anchor_var = StringVar(value="start")
         self.start_var, self.end_var = DoubleVar(value=0.0), DoubleVar(value=0.0)
         self.start_time_var, self.end_time_var = (
@@ -291,7 +308,7 @@ class SyncRangePanel:
                 text=text,
                 value=val,
                 variable=self.anchor_var,
-                command=lambda: self._on_preview(False),
+                command=self._on_anchor_changed,
             )
             rb.pack(side="left", padx=(4, 12) if val == "start" else (0, 0))
             self.widgets.append(rb)
@@ -324,6 +341,9 @@ class SyncRangePanel:
             on_slide=lambda val, w=which: self._on_slide(w, val),
             on_nudge=lambda d, w=which: self._nudge(w, d),
         )
+        scale.bind("<ButtonPress-1>", self._on_press, add="+")
+        scale.bind("<ButtonRelease-1>", self._on_release, add="+")
+        scale.bind("<KeyRelease>", self._on_key_release, add="+")
         for delta, btn in btns.items():
             self.nudge_buttons[(which, delta)] = btn
         self.widgets.extend(widgets)
@@ -331,11 +351,13 @@ class SyncRangePanel:
 
     def reset_for_metas(self, metas: dict[str, Any]) -> None:
         self._max_s = max(0.0, min_duration_seconds(metas))
+        self._clear_drag()
         self._suppress = True
         try:
             upper = max(self._max_s, 1e-3)
             self.start_scale.configure(from_=0.0, to=upper)
             self.end_scale.configure(from_=0.0, to=upper)
+            self.anchor_var.set("start")
             self.start_var.set(0.0)
             self.end_var.set(self._max_s)
         finally:
@@ -344,7 +366,10 @@ class SyncRangePanel:
         self.sync_labels()
 
     def set_enabled(self, enabled: bool) -> None:
-        state = "normal" if enabled else "disabled"
+        self._enabled = bool(enabled)
+        if not self._enabled:
+            self._clear_drag()
+        state = "normal" if self._enabled else "disabled"
         for widget in self.widgets:
             widget.configure(state=state)
 
@@ -357,9 +382,36 @@ class SyncRangePanel:
     def active_time(self) -> float:
         return self.start_var.get() if self.anchor_var.get() == "start" else self.end_var.get()
 
+    def _clear_drag(self) -> None:
+        self._dragging = False
+        self._slide_dirty = False
+
+    def _on_press(self, _event: Any = None) -> None:
+        if not self._enabled or not self._get_metas():
+            return
+        self._dragging = True
+
+    def _on_release(self, _event: Any = None) -> None:
+        was_active = self._dragging or self._slide_dirty
+        self._clear_drag()
+        if was_active and self._enabled and self._get_metas():
+            self._on_commit()
+
+    def _on_key_release(self, _event: Any = None) -> None:
+        if not self._enabled or not self._get_metas() or self._dragging or not self._slide_dirty:
+            return
+        self._slide_dirty = False
+        self._on_commit()
+
+    def _on_anchor_changed(self) -> None:
+        if not self._enabled or not self._get_metas():
+            return
+        self._clear_drag()
+        self._on_commit()
+
     def _on_slide(self, which: str, value: str) -> None:
         metas = self._get_metas()
-        if self._suppress or not metas:
+        if self._suppress or not self._enabled or not metas:
             return
         step, raw = min_step_seconds(metas), float(value)
         self._suppress = True
@@ -376,12 +428,13 @@ class SyncRangePanel:
         finally:
             self._suppress = False
         self.anchor_var.set(which)
+        self._slide_dirty = True
         self.sync_labels()
-        self._on_preview(True)
+        self._on_scrub(self._dragging)
 
     def _nudge(self, which: str, delta_frames: int) -> None:
         metas = self._get_metas()
-        if not metas:
+        if not self._enabled or not metas:
             return
         fps, step = next(iter(metas.values())).fps, min_step_seconds(metas)
         self._suppress = True
@@ -397,5 +450,6 @@ class SyncRangePanel:
             self.anchor_var.set(which)
         finally:
             self._suppress = False
+        self._clear_drag()
         self.sync_labels()
-        self._on_preview(False)
+        self._on_commit()
