@@ -28,7 +28,6 @@ import json
 import os
 import sys
 import time
-from dataclasses import dataclass, field
 from pathlib import Path
 
 import numpy as np
@@ -42,6 +41,17 @@ _REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
+from analysis.calibration_cache import (
+    YOLO_RAW_EXTRACT_CONF_THR,
+    CacheRequest,
+    RawCache,
+    build_cache_scope,
+    cache_file_path,
+    load_matching_cache,
+    resolve_max_frames,
+    save_cache_atomic,
+    validate_end_frame,
+)
 from analysis.calibration_stats import (
     PASS_SCORE_THR,
     SampleFeatures,
@@ -59,7 +69,6 @@ from analysis.yolo_report import (
     collect_analysis_env,
 )
 from core.evaluation import POSE33_BASELINE
-from core.foundation import load_npz, npz_meta
 from core.pose import (
     BODY_CORE_V1,
     POSE33_V3,
@@ -74,74 +83,55 @@ from core.pose.backends.yolo import evaluate_multi_person_gate
 YOLO_CONF_THR_GRID: tuple[float, ...] = (0.2, 0.3, 0.4, 0.5, 0.6, 0.7)
 
 
-@dataclass
-class RawCache:
-    """原始关键点缓存（每后端每视频只推理一次；可持久化到磁盘）。"""
-
-    sample_id: str
-    video_path: str
-    view: str = "mixed"
-    multi_person: bool = False
-    mp_landmarks: np.ndarray | None = None  # (T,33,4)
-    mp_valid_mask: np.ndarray | None = None  # (T,33) bool
-    mp_fps: float = 30.0
-    mp_infer_sec: float = 0.0
-    mp_frames: int = 0
-    yolo_landmarks: np.ndarray | None = None  # (T,33,4) 第 4 通道保留原始 conf
-    yolo_fps: float = 30.0
-    yolo_infer_sec: float = 0.0
-    yolo_frames: int = 0
-    yolo_num_persons_per_frame: list = field(default_factory=list)
-
-
-def _cache_file(out_dir: Path, sample_id: str) -> Path:
-    return out_dir / "raw_cache" / f"{sample_id}.npz"
-
-
 def extract_or_load_cache(
     sample: dict,
     *,
     pose_variant: str,
-    yolo_model: str | Path | None,
+    yolo_model: str | Path | object | None,
     out_dir: Path,
     end_frame: int | None,
     force: bool,
 ) -> RawCache:
     sid = sample["id"]
     vp = Path(sample["path"])
-    cf = _cache_file(out_dir, sid)
-    if cf.exists() and not force:
-        d = load_npz(cf)
-        meta = npz_meta(d)
-        print(f"[cache] {sid} <- {cf.name}")
-        return RawCache(
-            sample_id=sid,
-            video_path=str(vp),
-            view=str(sample.get("view", "mixed")),
-            multi_person=(sample.get("multi_person") is True),
-            mp_landmarks=d["mp_landmarks"],
-            mp_valid_mask=d["mp_valid_mask"],
-            mp_fps=float(meta["mp_fps"]),
-            mp_infer_sec=float(meta["mp_infer_sec"]),
-            mp_frames=int(meta["mp_frames"]),
-            yolo_landmarks=d["yolo_landmarks"],
-            yolo_fps=float(meta["yolo_fps"]),
-            yolo_infer_sec=float(meta["yolo_infer_sec"]),
-            yolo_frames=int(meta["yolo_frames"]),
-            yolo_num_persons_per_frame=list(meta.get("yolo_num_persons_per_frame", [])),
-        )
+    cf = cache_file_path(out_dir, sid)
+    validated_end = validate_end_frame(end_frame)
+    request = CacheRequest(
+        sample_id=sid,
+        video_path=vp,
+        pose_variant=pose_variant,
+        yolo_model=yolo_model,
+        end_frame=validated_end,
+    )
+    if not force:
+        lookup = load_matching_cache(cf, sample, request)
+        if lookup.cache is not None:
+            if lookup.status == "prefix_hit":
+                print(f"[cache:prefix] {sid} <- {cf.name} (end_frame={validated_end})")
+            else:
+                print(f"[cache] {sid} <- {cf.name}")
+            return lookup.cache
+        if cf.exists():
+            print(f"[cache:rebuild] {sid} <- {cf.name} ({lookup.reason})")
+
+    scope = build_cache_scope(request)
 
     from core.pose import extract_pose_raw
     from core.pose.backends.yolo import extract_yolo_landmark_series
 
     print(f"[extract] {sid} <- {vp}")
     t0 = time.perf_counter()
-    mp_landmarks, mp_meta = extract_pose_raw(vp, pose_variant=pose_variant, end_frame=end_frame)
+    mp_landmarks, mp_meta = extract_pose_raw(
+        vp, pose_variant=scope["models"]["pose_variant"], end_frame=validated_end
+    )
     mp_infer = time.perf_counter() - t0
 
     t0 = time.perf_counter()
     yolo_landmarks, _v, yolo_meta = extract_yolo_landmark_series(
-        vp, yolo_model=yolo_model, valid_conf_thr=0.0, end_frame=end_frame
+        vp,
+        yolo_model=yolo_model,
+        valid_conf_thr=YOLO_RAW_EXTRACT_CONF_THR,
+        end_frame=validated_end,
     )
     yolo_infer = time.perf_counter() - t0
 
@@ -161,28 +151,7 @@ def extract_or_load_cache(
         yolo_frames=int(yolo_landmarks.shape[0]),
         yolo_num_persons_per_frame=list(yolo_meta.get("num_persons_per_frame", [])),
     )
-
-    cf.parent.mkdir(parents=True, exist_ok=True)
-    np.savez_compressed(
-        cf,
-        mp_landmarks=cache.mp_landmarks,
-        mp_valid_mask=cache.mp_valid_mask,
-        yolo_landmarks=cache.yolo_landmarks,
-        meta=np.array(
-            {
-                "mp_fps": cache.mp_fps,
-                "mp_infer_sec": cache.mp_infer_sec,
-                "mp_frames": cache.mp_frames,
-                "yolo_fps": cache.yolo_fps,
-                "yolo_infer_sec": cache.yolo_infer_sec,
-                "yolo_frames": cache.yolo_frames,
-                "yolo_num_persons_per_frame": cache.yolo_num_persons_per_frame,
-                "yolo_artifact_metadata": dict(YOLO_ARTIFACT_METADATA),
-                **{f"yolo_{key}": value for key, value in YOLO_ARTIFACT_METADATA.items()},
-            },
-            dtype=object,
-        ),
-    )
+    save_cache_atomic(cf, cache, scope)
     return cache
 
 
@@ -251,6 +220,7 @@ def build_features(cache: RawCache, *, yolo_conf_thr: float) -> SampleFeatures:
 
 def _load_caches(args: argparse.Namespace, out_dir: Path) -> dict[str, RawCache]:
     """按样本清单（可选 ``--only`` 过滤）提取或读回每个样本的原始缓存；缺失的样本跳过。"""
+    end_frame = resolve_max_frames(args.max_frames)
     samples_cfg = json.loads(Path(args.samples).read_text(encoding="utf-8"))
     samples = samples_cfg.get("samples", [])
     if args.only:
@@ -266,7 +236,7 @@ def _load_caches(args: argparse.Namespace, out_dir: Path) -> dict[str, RawCache]
             pose_variant=args.pose_variant,
             yolo_model=args.yolo_model,
             out_dir=out_dir,
-            end_frame=(args.max_frames - 1) if args.max_frames else None,
+            end_frame=end_frame,
             force=args.force_extract,
         )
     return caches
@@ -389,6 +359,16 @@ def run(args: argparse.Namespace) -> int:
     return 0
 
 
+def _parse_positive_int(raw: str) -> int:
+    try:
+        value = int(raw)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(f"必须为正整数：{raw!r}") from exc
+    if value <= 0:
+        raise argparse.ArgumentTypeError(f"必须为正整数：{raw!r}")
+    return value
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(description="S3 body_core_v1 三路对照 + 阈值标定（Issue #10）")
     p.add_argument("--samples", default="docs/yolo_eval_samples.json")
@@ -402,7 +382,12 @@ def build_parser() -> argparse.ArgumentParser:
         help="逐样本明细/标定使用的 YOLO valid_conf_thr",
     )
     p.add_argument("--only", default=None, help="只跑指定样本 id（逗号分隔）")
-    p.add_argument("--max-frames", type=int, default=None, help="每段最多帧数（调试用）")
+    p.add_argument(
+        "--max-frames",
+        type=_parse_positive_int,
+        default=None,
+        help="每段最多帧数（正整数，调试用）",
+    )
     p.add_argument("--force-extract", action="store_true", help="忽略磁盘缓存，强制重新推理")
     return p
 
