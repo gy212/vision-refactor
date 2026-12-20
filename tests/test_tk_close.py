@@ -395,7 +395,13 @@ def test_app_close_registers_open_panel_scorebook_persists_backfills_and_release
     registry = ScorebookRegistry()
     book = ExamScorebook(path=xlsx_path, run_dir=run_dir, run_id="run-close-1", throttle_s=60.0)
     try:
-        book.load_candidates([ExamCandidate(1, "S1", "甲"), ExamCandidate(2, "S2", "乙")])
+        book.load_candidates(
+            [
+                ExamCandidate(1, "S1", "甲"),
+                ExamCandidate(2, "S2", "乙"),
+                ExamCandidate(3, "S3", "丙"),
+            ]
+        )
         book.bind_segment(book.rows[0], segment_id="seg_1", segment_dir=str(run_dir / "seg_1"))
         book.bind_segment(book.rows[1], segment_id="seg_2", segment_dir=str(run_dir / "seg_2"))
         book.update_row(book.rows[0], status="processing")
@@ -458,9 +464,11 @@ def test_app_close_registers_open_panel_scorebook_persists_backfills_and_release
         xlsx_rows = _read_summary_xlsx_rows(xlsx_path, EXPORT_HEADERS)
         assert xlsx_rows["S1"]["姓名"] == "甲" and xlsx_rows["S1"]["状态"] == "processing"
         assert xlsx_rows["S2"]["姓名"] == "乙" and xlsx_rows["S2"]["状态"] == "processing"
+        assert xlsx_rows["S3"]["姓名"] == "丙" and xlsx_rows["S3"]["状态"] == "pending"
         session_rows = _read_session_json_rows(session_path)
         assert session_rows["S1"]["status"] == "processing"
         assert session_rows["S2"]["status"] == "processing"
+        assert session_rows["S3"]["status"] == "pending"
 
         matched = registry.apply(
             SegmentUpdate(
@@ -475,6 +483,11 @@ def test_app_close_registers_open_panel_scorebook_persists_backfills_and_release
         assert registry.has_detached and registry.has_processing
         assert book.rows[0].status == "completed" and book.rows[0].combined_percent == 88
 
+        # 刷新节流时钟后追加一条非强制脏更新（pending + throttle_s=60.0），确保必须由 close_all 终刷落盘
+        book.flush()
+        book.update_row(book.rows[2], error_message="关窗前终刷")
+        assert book.is_dirty
+
         registry.close_all()
 
         assert not registry.has_detached
@@ -486,21 +499,25 @@ def test_app_close_registers_open_panel_scorebook_persists_backfills_and_release
         final_xlsx = _read_summary_xlsx_rows(xlsx_path, EXPORT_HEADERS)
         assert final_xlsx["S1"]["状态"] == "completed" and final_xlsx["S1"]["综合分"] == 88
         assert final_xlsx["S2"]["状态"] == "processing"
+        assert final_xlsx["S3"]["错误信息"] == "关窗前终刷"
         final_session = _read_session_json_rows(session_path)
         assert final_session["S1"]["status"] == "completed"
         assert final_session["S1"]["combined_percent"] == 88
         assert final_session["S2"]["status"] == "processing"
+        assert final_session["S3"]["error_message"] == "关窗前终刷"
+
+        # 必须由 registry.close_all() 本身回收写盘线程（在 finally 兜底 close 前断言）
+        spawned_writers = [t for t in _scorebook_writer_threads() if t not in baseline_writers]
+        for thread in spawned_writers:
+            thread.join(timeout=1.0)
+        alive_writers = [t.name for t in spawned_writers if t.is_alive()]
+        assert not alive_writers, f"exam-scorebook-writer 线程未释放：{alive_writers}"
 
         # 重复 close_all 幂等且不破坏已落盘文件
         registry.close_all()
         assert _read_summary_xlsx_rows(xlsx_path, EXPORT_HEADERS)["S1"]["综合分"] == 88
+        assert _read_summary_xlsx_rows(xlsx_path, EXPORT_HEADERS)["S3"]["错误信息"] == "关窗前终刷"
         assert _read_session_json_rows(session_path)["S1"]["combined_percent"] == 88
     finally:
         registry.close_all()
         book.close()
-
-    spawned_writers = [t for t in _scorebook_writer_threads() if t not in baseline_writers]
-    for thread in spawned_writers:
-        thread.join(timeout=1.0)
-    alive_writers = [t.name for t in spawned_writers if t.is_alive()]
-    assert not alive_writers, f"exam-scorebook-writer 线程未释放：{alive_writers}"
