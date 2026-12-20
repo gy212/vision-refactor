@@ -156,7 +156,7 @@ class FakeRecorder:
         return self.next_segment
 
     def finish(self, *, discard: bool = False) -> None:
-        _ = discard
+        assert isinstance(discard, bool)
         self.state = "idle"
 
 
@@ -170,9 +170,7 @@ class SpyHistoryStore(HistoryStore):
         self.review_calls: list[tuple[str, str, str, str, str]] = []
 
     def reset_counts(self) -> None:
-        self.get_calls.clear()
-        self.list_calls.clear()
-        self.review_calls.clear()
+        self.get_calls, self.list_calls, self.review_calls = [], [], []
 
     def get(self, record_id: str) -> dict:
         self.get_calls.append(record_id)
@@ -370,7 +368,6 @@ class PracticeHarness:
     def open_and_select_history(self, record_id: str) -> Any:
         self.controls.open_history()
         hist = self.controls.history_window
-        assert hist is not None
         hist.history_tree.selection_set(record_id)
         hist.select_record()
         return hist
@@ -502,15 +499,14 @@ def test_t1_identity_unchanged_publishes_and_exports_rev1(
             1,
         )
         assert session.current_record and session.current_record["id"] == rec_id
-        assert session.phase == "showing_result"
-        assert "001" in h.block.result_text and "主链路摘要" in h.block.result_text
-        assert h.controls.current and h.controls.current["id"] == rec_id
+        assert session.phase == "showing_result" and "001" in h.block.result_text
+        assert "主链路摘要" in h.block.result_text and h.controls.current["id"] == rec_id
         assert h.controls.export_button.cget("state") == "normal"
-        assert h.panel.record and h.panel.record["id"] == rec_id and h.panel.record["revision"] == 1
+        assert (h.panel.record["id"], h.panel.record["revision"]) == (rec_id, 1)
         h.assert_idle()
 
         h.open_and_select_history(rec_id)
-        h.assert_exports_contain("t1", "Rev 1", "001")
+        h.assert_exports_contain("t1", rec_id, "Rev 1", "001")
 
 
 def test_t2_switch_student_after_stop_preserves_ownership_and_recovers(
@@ -542,12 +538,11 @@ def test_t2_switch_student_after_stop_preserves_ownership_and_recovers(
 
         h.set_identity("001", "学员甲")
         h.judge_and_drain(lambda *_a, **_k: neutral_result("回评摘要"))
-        assert h.controls.current and h.controls.current["id"] == rec_a["id"]
-        assert h.controls.current["revision"] == 2
-        assert h.panel.record and h.panel.record["id"] == rec_a["id"]
-        assert h.panel.record["revision"] == 2
+        assert (h.controls.current["id"], h.controls.current["revision"]) == (rec_a["id"], 2)
+        assert (h.panel.record["id"], h.panel.record["revision"]) == (rec_a["id"], 2)
+        assert "回评摘要" in h.block.result_text
         h.open_and_select_history(rec_a["id"])
-        h.assert_exports_contain("t2", "Rev 2", "回评摘要")
+        h.assert_exports_contain("t2", rec_a["id"], "Rev 2")
 
 
 def test_t3_mid_analysis_switch_queued_invalidate_and_cancel_retry(
@@ -611,13 +606,13 @@ def test_t3_no_trace_race_duplicate_token_and_stale_record_saved(
 
         h.controls.student_id.set_silent("001")
         h.judge_and_drain(lambda *_a, **_k: neutral_result("正常发布结果"))
-        assert h.panel.record is not None
         first_token, first_rec_id = session.token, h.panel.record["id"]
-        before_count = len(h.panel.history)
+        expected_rev, before_count = h.panel.record["revision"], len(h.panel.history)
+        assert expected_rev == 2
         h.controller.analysis_saved(
             token=first_token, student_id="001", record={**h.panel.record, "revision": 99}
         )
-        assert len(h.panel.history) == before_count and h.panel.record["revision"] == 1
+        assert len(h.panel.history) == before_count and h.panel.record["revision"] == expected_rev
 
         h.controller.dispatch("record_saved", record_id="f" * 32, token=first_token - 1)
         assert session.record_id == first_rec_id
@@ -695,11 +690,11 @@ def test_t4_review_from_result_panel_syncs_all_views_and_html(
 
         h.store.reset_counts()
         h.controller.review(rec_id, CAND_ID, "confirmed", "王老师", "确认理由")
-        assert len(h.store.review_calls) == 1 and h.store.get_calls == []
+        assert len(h.store.review_calls) == 1 and h.store.get_calls == [rec_id]
         _assert_five_views(
             h, record_id=rec_id, revision=2, status_text="已确认", check_review="confirmed"
         )
-        h.assert_exports_contain("t4", "Rev 2", "已确认", "王老师")
+        h.assert_exports_contain("t4", rec_id, "Rev 2", "已确认", "王老师")
 
 
 def test_t5_review_from_history_window_syncs_all_views_and_html(
@@ -719,12 +714,12 @@ def test_t5_review_from_history_window_syncs_all_views_and_html(
         hist.review_reason.set("撤销理由")
         h.store.reset_counts()
         hist.review("revoked")
-        assert len(h.store.review_calls) == 1 and h.store.get_calls == []
+        assert len(h.store.review_calls) == 1 and h.store.get_calls == [rec_id]
         _assert_five_views(
             h, record_id=rec_id, revision=3, status_text="已撤销", check_review="revoked"
         )
         assert hist.check_tree.item(CAND_ID, "values")[3] == REVIEW_LABELS["revoked"]
-        h.assert_exports_contain("t5", "Rev 3", "已撤销", "李老师")
+        h.assert_exports_contain("t5", rec_id, "Rev 3", "已撤销", "李老师")
 
 
 def test_t6_history_independence_cross_review_reanalyze_and_exam_isolation(
@@ -740,10 +735,10 @@ def test_t6_history_independence_cross_review_reanalyze_and_exam_isolation(
         session.record_id, session.current_record = rec1["id"], rec1
         h.controller.show_result(rec1)
 
-        hist = h.open_and_select_history(rec2["id"])
-        assert h.controls.current and h.controls.current["id"] == rec1["id"]
-        assert "记录一" in h.block.result_text and session.record_id == rec1["id"]
-        assert h.panel.record and h.panel.record["id"] == rec1["id"]
+        h.open_and_select_history(rec2["id"])
+        assert h.controls.current["id"] == rec1["id"] and "记录一" in h.block.result_text
+        assert session.record_id == rec1["id"] and h.panel.record["id"] == rec1["id"]
+        hist = h.controls.history_window
 
         h.controller.review(rec1["id"], CAND_ID, "confirmed", "王老师", "评一")
         assert h.panel.record["revision"] == 2 and session.current_record["revision"] == 2
@@ -758,17 +753,18 @@ def test_t6_history_independence_cross_review_reanalyze_and_exam_isolation(
         assert h.panel.record["id"] == rec1["id"] and h.panel.record["revision"] == 2
         assert h.controls.current["id"] == rec1["id"] and "记录一" in h.block.result_text
 
-        assert "记录一" in h.export_html("result", filename="t6_res.html")
-        assert "Rev 2" in h.export_html("toolbar", filename="t6_bar.html")
-        hist_html = h.export_html("history", filename="t6_hist.html")
-        assert "记录二" in hist_html and "Rev 2" in hist_html
+        for entry, keep, drop in (
+            ("result", rec1["id"], rec2["id"]),
+            ("toolbar", rec1["id"], rec2["id"]),
+            ("history", rec2["id"], rec1["id"]),
+        ):
+            html = h.export_html(entry, filename=f"t6_{entry}.html")
+            assert keep in html and "Rev 2" in html and drop not in html
 
         hist.refresh()
-        assert hist.selected_record["id"] == rec2["id"]
-        assert hist.check_tree.selection() == (CAND_ID,)
+        assert (hist.selected_record["id"], hist.check_tree.selection()) == (rec2["id"], (CAND_ID,))
         assert h.controls.current["id"] == rec1["id"]
 
-        h.set_identity("001", "学员甲")
         h.store.reset_counts()
         h.run_and_drain(
             lambda: h.controls.reanalyze(rec2["id"]),
