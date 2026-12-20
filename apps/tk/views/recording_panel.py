@@ -29,7 +29,7 @@ class RecordingPanel:
         parent: Any,
         *,
         root: Any,
-        record_dir: Path,
+        record_dir: Path | None = None,
         front: Iterable[Path],
         side: Iterable[Path],
     ) -> None:
@@ -39,7 +39,7 @@ class RecordingPanel:
         self.auto_compare_scale_var = DoubleVar(root, value=1.0)
         self.auto_compare_hint_var = StringVar(root, value=auto_compare_hint(True))
         self.record_skeleton_var = BooleanVar(root, value=False)
-        self.record_dir_var = StringVar(root, value=str(record_dir))
+        self.record_dir_var = StringVar(root, value="" if record_dir is None else str(record_dir))
         self.template_status_var = StringVar(root, value="")
         self.pools: dict[str, Listbox] = {}
         group = self.frame = ttk.Labelframe(parent, text="录制", padding=8)
@@ -121,6 +121,7 @@ class RecordingPanel:
         auto_scale: Callable[[str], None],
         auto_changed: Callable[[], None],
         choose_dir: Callable[[], None],
+        commit_dir: Callable[[], Any] | None = None,
         build_templates: Callable[[], None] | None = None,
     ) -> None:
         self.record_btn.configure(command=toggle)
@@ -128,6 +129,9 @@ class RecordingPanel:
         self.auto_compare_scale.configure(command=auto_scale)
         self.auto_compare_var.trace_add("write", lambda *_args: auto_changed())
         self.record_dir_btn.configure(command=choose_dir)
+        if commit_dir is not None:
+            for seq in ("<Return>", "<FocusOut>"):
+                self.record_dir_entry.bind(seq, lambda _event: commit_dir())
         if build_templates is not None:
             self.build_templates_btn.configure(command=build_templates)
         for view, add, remove in self._pool_buttons:
