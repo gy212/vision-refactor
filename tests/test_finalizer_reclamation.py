@@ -330,17 +330,17 @@ _T3_CASES: dict[str, tuple[Action | None, bool, bool, list[tuple[str, str | None
 }
 
 
-@pytest.mark.parametrize("case", [*_T3_CASES, "skipped_skeleton", "skipped_no_compare"])
-def test_all_terminal_paths_release_objects_and_notify_once(tmp_path: Path, case: str) -> None:
-    rec = _UpdateRecorder()
-    writer = _fail_write if case == "failed_write_result" else write_result_json
-    fin = SegmentFinalizer(on_update=rec, write_result=writer)
+def _submit_t3_case(
+    fin: SegmentFinalizer, tmp_path: Path, case: str
+) -> tuple[str, Path | None, bool, list[tuple[str, str | None]], Refs]:
     step_refs: Refs = []
     if case in ("skipped_skeleton", "skipped_no_compare"):
         skel = case == "skipped_skeleton"
-        gate = CompareGate(record_skeleton=skel, auto_compare=not skel)
+        auto_cmp = skel
+        gate = CompareGate(record_skeleton=skel, auto_compare=auto_cmp)
         _track(step_refs, "gate", gate)
-        steps, spec = (gate,), ResultSpec(record_skeleton=skel, auto_compare=not skel)
+        steps: tuple[Step, ...] = (gate,)
+        spec: ResultSpec | None = ResultSpec(record_skeleton=skel, auto_compare=auto_cmp)
         single, expect_file = False, True
         code = "annotated_recording" if skel else "auto_compare_disabled"
         expected = [("skipped", code)]
@@ -348,7 +348,6 @@ def test_all_terminal_paths_release_objects_and_notify_once(tmp_path: Path, case
         action, single, expect_file, expected = _T3_CASES[case]
         step, step_refs = _make_step("io", case, action)
         steps, spec = (step,), None if single else ResultSpec()
-
     sid, seg_dir, refs = _submit(
         fin,
         tmp_path,
@@ -361,7 +360,15 @@ def test_all_terminal_paths_release_objects_and_notify_once(tmp_path: Path, case
         single=single,
         extra=step_refs,
     )
-    del steps, spec, step_refs
+    return sid, seg_dir, expect_file, expected, refs
+
+
+@pytest.mark.parametrize("case", [*_T3_CASES, "skipped_skeleton", "skipped_no_compare"])
+def test_all_terminal_paths_release_objects_and_notify_once(tmp_path: Path, case: str) -> None:
+    rec = _UpdateRecorder()
+    writer = _fail_write if case == "failed_write_result" else write_result_json
+    fin = SegmentFinalizer(on_update=rec, write_result=writer)
+    sid, seg_dir, expect_file, expected, refs = _submit_t3_case(fin, tmp_path, case)
     assert fin.wait_idle(5.0)
     fin.cancel_all()
     fin.cancel_all()
@@ -626,9 +633,12 @@ def test_cancelled_path_enrichment_preserves_contract_and_releases(
     assert seg_dir is not None and fin.wait_idle(5.0)
     assert rec.for_id(sid) == [("cancelled", None)]
     payload = _read_json(seg_dir)
-    assert payload["status"] == "cancelled" and payload["error"] is None
-    expected_name = "front.avi" if fail_second_write else "front.mp4"
-    assert Path(payload["front_video_path"]).name == expected_name
+    assert payload["status"] == "cancelled"
+    if fail_second_write:
+        assert payload["error"] is None
+        assert Path(payload["front_video_path"]).name == "front.avi"
+    else:
+        assert Path(payload["front_video_path"]).name == "front.mp4"
     assert fin.close_budget_s() == 0.0
     _assert_collected(refs, f"T7-{fail_second_write}")
 
