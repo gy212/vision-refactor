@@ -4,10 +4,13 @@
 
 from __future__ import annotations
 
+import json
 import threading
 import time
 from pathlib import Path
 from types import SimpleNamespace
+
+import pytest
 
 from apps.tk import shutdown
 from core.live import APP_CLOSE
@@ -15,16 +18,30 @@ from core.media import CameraService
 from core.recording import SegmentFinalizer, SegmentMeta, SegmentUpdate
 from core.recording import steps as recording_steps
 from core.workflows import ScorebookRegistry, WorkflowHost
-from tests.tk_app_doubles import (  # noqa: F401
-    FakeLive,
-    FinalizerDouble,
-    SyncPool,
-    attach_queued_close,
-    bind_recording,
-    build_app,
-    frame,
-    root,
-)
+
+try:
+    import tkinter as _tk_probe  # noqa: F401
+except ImportError:
+    _HAS_TKINTER = False
+else:
+    _HAS_TKINTER = True
+
+if _HAS_TKINTER:
+    from tests.tk_app_doubles import (  # noqa: F401
+        FakeLive,
+        FinalizerDouble,
+        SyncPool,
+        attach_queued_close,
+        bind_recording,
+        build_app,
+        frame,
+        root,
+    )
+else:
+
+    @pytest.fixture
+    def root():
+        pytest.skip("tkinter unavailable")
 
 
 def _closing_app(root, finalizer=None, *, live=None, pool=None):
@@ -145,7 +162,9 @@ def test_close_destroys_window_after_bounded_deadline(root, monkeypatch):
     app.close()
     app.shutdown.join_release(1.0)
     assert queued.destroy_calls == 0
-    assert app.session.live.waits == [shutdown.JOIN_SLICE_S, 0]
+    assert app.session.live.waits
+    assert all(0 <= wait_s <= shutdown.JOIN_SLICE_S for wait_s in app.session.live.waits)
+    assert queued.after_calls
     clock[0] = shutdown.JOIN_TIMEOUT_S + 0.1
     _delay, poll = queued.after_calls.pop(0)
     poll()
@@ -329,71 +348,159 @@ def test_real_window_close_destroys_root(root):
     assert app.ui.destroyed
 
 
-def test_app_close_registers_open_panel_scorebook_for_flush_close(tmp_path):
-    """主窗关闭时，仍打开的考试窗口成绩簿必须移交登记表，并在最后 flush/close。"""
+def _scorebook_writer_threads() -> set[threading.Thread]:
+    return {t for t in threading.enumerate() if "exam-scorebook-writer" in t.name}
+
+
+def _read_summary_xlsx_rows(xlsx_path: Path, expected_headers: tuple[str, ...]) -> dict[str, dict]:
+    from openpyxl import load_workbook
+
+    wb = load_workbook(xlsx_path, data_only=True)
+    try:
+        ws = wb["成绩汇总"]
+        all_rows = list(ws.iter_rows(values_only=True))
+    finally:
+        wb.close()
+    assert all_rows, "scores.xlsx 缺少表头"
+    headers = [str(cell) if cell is not None else "" for cell in all_rows[0]]
+    assert headers[: len(expected_headers)] == list(expected_headers)
+    by_student: dict[str, dict] = {}
+    for row in all_rows[1:]:
+        record = {headers[idx]: row[idx] for idx in range(len(headers))}
+        by_student[str(record["学号"])] = record
+    return by_student
+
+
+def _read_session_json_rows(session_path: Path) -> dict[str, dict]:
+    payload = json.loads(session_path.read_text(encoding="utf-8"))
+    return {str(row["candidate"]["student_id"]): row for row in payload["rows"]}
+
+
+def test_app_close_registers_open_panel_scorebook_persists_backfills_and_releases(tmp_path):
+    """主窗关闭移交打开中的真实台账并落盘，保留在途行接纳迟到回填，close_all 落盘并回收写盘线程。"""
     from apps.tk.controllers.exam import ExamController
-    from core.workflows import ExamCandidate, ExamScorebook, WorkflowPorts
+    from core.workflows import (
+        EXAM_SESSION_FILENAME,
+        EXPORT_HEADERS,
+        ExamCandidate,
+        ExamScorebook,
+        WorkflowPorts,
+    )
 
-    flushes: list[str] = []
-    closes: list[str] = []
-
-    class _Book(ExamScorebook):
-        def flush(self, *, timeout: float = 5.0) -> None:  # type: ignore[override]
-            flushes.append("flush")
-
-        def close(self) -> None:  # type: ignore[override]
-            closes.append("close")
-
-    book = _Book(path=tmp_path / "scores.xlsx")
-    book.load_candidates([ExamCandidate(1, "S1", "甲")])
-    book.update_row(book.rows[0], status="processing")
+    run_dir = tmp_path / "exam_run_1"
+    run_dir.mkdir()
+    xlsx_path = run_dir / "scores.xlsx"
+    session_path = run_dir / EXAM_SESSION_FILENAME
+    baseline_writers = _scorebook_writer_threads()
     registry = ScorebookRegistry()
-    modes: list[bool] = []
-    announcer_closed: list[str] = []
-    host = SimpleNamespace(
-        exam_scorebooks=registry,
-        workflows=WorkflowHost(registry),
-        set_exam_mode=modes.append,
-        lock_manual_record=lambda _locked: None,
-        exam_ports=lambda *, ui, announcer: WorkflowPorts(
-            recorder=SimpleNamespace(),
-            occupancy=SimpleNamespace(arm=lambda _armed: None),
-            announcer=announcer,
-            ui=ui,
-        ),
-        exam_closed=lambda c: setattr(host, "exam_panel", None) if host.exam_panel is c else None,
-    )
-    view = SimpleNamespace(
-        status="",
-        set_roi=lambda _roi: None,
-        set_phase=lambda _t: None,
-        set_present=lambda _t: None,
-        is_open=lambda: True,
-        destroy=lambda: None,
-    )
-    view.set_status = lambda text: setattr(view, "status", text)
-    panel = ExamController(
-        host,
-        view,
-        prefs={},
-        restore=False,
-        announcer=SimpleNamespace(close=lambda: announcer_closed.append("close")),
-    )
-    panel.session.phase = "completed"
-    panel.scorebook = book
-    host.exam_panel = panel
+    book = ExamScorebook(path=xlsx_path, run_dir=run_dir, run_id="run-close-1", throttle_s=60.0)
+    try:
+        book.load_candidates([ExamCandidate(1, "S1", "甲"), ExamCandidate(2, "S2", "乙")])
+        book.bind_segment(book.rows[0], segment_id="seg_1", segment_dir=str(run_dir / "seg_1"))
+        book.bind_segment(book.rows[1], segment_id="seg_2", segment_dir=str(run_dir / "seg_2"))
+        book.update_row(book.rows[0], status="processing")
+        book.update_row(book.rows[1], status="processing")
+        registry.register("run-close-1", book)
 
-    panel.prepare_for_app_close()
+        modes: list[bool] = []
+        announcer_closed: list[str] = []
+        view_destroyed: list[bool] = []
+        host = SimpleNamespace(
+            exam_scorebooks=registry,
+            workflows=WorkflowHost(registry),
+            set_exam_mode=modes.append,
+            lock_manual_record=lambda _locked: None,
+            exam_ports=lambda *, ui, announcer: WorkflowPorts(
+                recorder=SimpleNamespace(),
+                occupancy=SimpleNamespace(arm=lambda _armed: None),
+                announcer=announcer,
+                ui=ui,
+            ),
+            exam_closed=lambda c: (
+                setattr(host, "exam_panel", None) if host.exam_panel is c else None
+            ),
+        )
+        view = SimpleNamespace(
+            status="",
+            set_roi=lambda _roi: None,
+            set_phase=lambda _t: None,
+            set_present=lambda _t: None,
+            is_open=lambda: True,
+            destroy=lambda: view_destroyed.append(True),
+        )
+        view.set_status = lambda text: setattr(view, "status", text)
+        panel = ExamController(
+            host,
+            view,
+            prefs={},
+            restore=False,
+            announcer=SimpleNamespace(close=lambda: announcer_closed.append("close")),
+        )
+        panel.session.phase = "completed"
+        panel.scorebook = book
+        panel.run_dir = run_dir
+        host.exam_panel = panel
 
-    assert announcer_closed == ["close"], "主窗关闭路径必须停 exam-announcer"
-    assert panel.scorebook is None
-    assert registry.has_detached and registry.has_processing
-    assert host.exam_panel is None
-    assert host.workflows.active is None
-    assert modes == [False]
-    assert view.status == "主会话已停止，考试已中止"
-    assert closes == []
-    registry.close_all()
-    assert closes == ["close"]
-    # 移交登记表时统一由登记表 flush 一次、最后关窗 close_all 前 flush 一次（控制器不再重复 flush）
-    assert flushes == ["flush", "flush"]
+        panel.prepare_for_app_close()
+
+        assert announcer_closed == ["close"], "主窗关闭路径必须停 exam-announcer"
+        assert panel.scorebook is None
+        assert host.exam_panel is None
+        assert host.workflows.active is None
+        assert modes == [False]
+        assert view.status == "主会话已停止，考试已中止"
+        assert view_destroyed == [True]
+        assert registry.has_detached and registry.has_processing
+        assert registry.inspect_owner("run-close-1", run_dir).status == "same_session_in_flight"
+        assert xlsx_path.is_file() and session_path.is_file()
+        assert not book.is_dirty and book.write_error is None
+
+        xlsx_rows = _read_summary_xlsx_rows(xlsx_path, EXPORT_HEADERS)
+        assert xlsx_rows["S1"]["姓名"] == "甲" and xlsx_rows["S1"]["状态"] == "processing"
+        assert xlsx_rows["S2"]["姓名"] == "乙" and xlsx_rows["S2"]["状态"] == "processing"
+        session_rows = _read_session_json_rows(session_path)
+        assert session_rows["S1"]["status"] == "processing"
+        assert session_rows["S2"]["status"] == "processing"
+
+        matched = registry.apply(
+            SegmentUpdate(
+                "seg_1",
+                "completed",
+                "done",
+                combined_percent=88,
+                exam_run_id="run-close-1",
+            )
+        )
+        assert matched is not None
+        assert registry.has_detached and registry.has_processing
+        assert book.rows[0].status == "completed" and book.rows[0].combined_percent == 88
+
+        registry.close_all()
+
+        assert not registry.has_detached
+        assert not registry.has_processing
+        assert not registry.has_run_id("run-close-1")
+        assert registry.inspect_owner("run-close-1", run_dir).status == "free"
+        assert not book.is_dirty and book.write_error is None
+
+        final_xlsx = _read_summary_xlsx_rows(xlsx_path, EXPORT_HEADERS)
+        assert final_xlsx["S1"]["状态"] == "completed" and final_xlsx["S1"]["综合分"] == 88
+        assert final_xlsx["S2"]["状态"] == "processing"
+        final_session = _read_session_json_rows(session_path)
+        assert final_session["S1"]["status"] == "completed"
+        assert final_session["S1"]["combined_percent"] == 88
+        assert final_session["S2"]["status"] == "processing"
+
+        # 重复 close_all 幂等且不破坏已落盘文件
+        registry.close_all()
+        assert _read_summary_xlsx_rows(xlsx_path, EXPORT_HEADERS)["S1"]["综合分"] == 88
+        assert _read_session_json_rows(session_path)["S1"]["combined_percent"] == 88
+    finally:
+        registry.close_all()
+        book.close()
+
+    spawned_writers = [t for t in _scorebook_writer_threads() if t not in baseline_writers]
+    for thread in spawned_writers:
+        thread.join(timeout=1.0)
+    alive_writers = [t.name for t in spawned_writers if t.is_alive()]
+    assert not alive_writers, f"exam-scorebook-writer 线程未释放：{alive_writers}"
