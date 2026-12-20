@@ -20,7 +20,13 @@ from core.workflows.exam.html_export import (
     export_exam_batch_html as export_exam_batch_html,
     export_row_html as export_row_html,
 )
-from core.workflows.exam.records import ExamResultRow, resolve_row_combined_percent
+from core.workflows.exam.records import (
+    EXAM_SUMMARY_SCALAR_FIELDS,
+    ExamResultRow,
+    resolve_row_combined_percent,
+    resolve_row_scoring_summary,
+    row_scoring_summary,
+)
 
 _FORMULA_PREFIXES = ("=", "+", "-", "@")
 
@@ -109,47 +115,24 @@ def collect_action_names(rows: Iterable[ExamResultRow]) -> list[str]:
 
 def _rule_summary_values(row: ExamResultRow) -> list[Any]:
     es = row.exam_scoring if isinstance(row.exam_scoring, Mapping) else None
-    mode = str(row.scoring_mode or (es.get("scoring_mode") if es else "") or "")
-    if not mode and es is None:
+    summary = resolve_row_scoring_summary(row)
+    if not summary.scoring_mode and es is None:
         return [""] * len(RULE_SUMMARY_HEADERS)
-    sim_score = row.similarity_score
-    if sim_score is None and es is not None:
-        sim_score = es.get("similarity_score")
-    rule_score = row.rule_score
-    if rule_score is None and es is not None:
-        rule_score = es.get("rule_score")
-    ded_points = (
-        row.total_deduction_points
-        if es is None
-        else float(es.get("total_deduction_points", row.total_deduction_points) or 0.0)
-    )
-    viol_n = (
-        row.violation_count
-        if es is None
-        else int(es.get("violation_count", row.violation_count) or 0)
-    )
-    pass_n = row.pass_count if es is None else int(es.get("pass_count", row.pass_count) or 0)
-    unable_n = (
-        row.unable_count if es is None else int(es.get("unable_count", row.unable_count) or 0)
-    )
-    review_n = (
-        row.needs_review_count
-        if es is None
-        else int(es.get("needs_review_count", row.needs_review_count) or 0)
-    )
     needs_review, _, _ = summarize_template_review_status(es)
     sim_cell = (
-        "无法判定" if sim_score is None and needs_review else _format_front_side_export(sim_score)
+        "无法判定"
+        if summary.similarity_score is None and needs_review
+        else _format_front_side_export(summary.similarity_score)
     )
     return [
-        SCORING_MODE_LABELS.get(mode, mode),
+        SCORING_MODE_LABELS.get(summary.scoring_mode, summary.scoring_mode),
         sim_cell,
-        _format_front_side_export(rule_score),
-        round(float(ded_points), 1),
-        int(viol_n),
-        int(pass_n),
-        int(unable_n),
-        int(review_n),
+        _format_front_side_export(summary.rule_score),
+        round(float(summary.total_deduction_points), 1),
+        int(summary.violation_count),
+        int(summary.pass_count),
+        int(summary.unable_count),
+        int(summary.needs_review_count),
     ]
 
 
@@ -342,16 +325,7 @@ def _collect_deduction_detail_rows(rows: Iterable[ExamResultRow]) -> list[list[A
 
 
 _XLSX_SCORING_KEYS = (
-    "scoring_mode",
-    "combined_score",
-    "combined_percent",
-    "similarity_score",
-    "rule_score",
-    "total_deduction_points",
-    "violation_count",
-    "pass_count",
-    "unable_count",
-    "needs_review_count",
+    *EXAM_SUMMARY_SCALAR_FIELDS,
     "similarity_unavailable",
     "similarity_unavailable_reason",
     "template_needs_review",
@@ -447,8 +421,6 @@ def snapshot_rows_for_xlsx(rows: Iterable[ExamResultRow]) -> list[ExamResultRow]
             segment_dir=r.segment_dir,
             front_score=r.front_score,
             side_score=r.side_score,
-            combined_score=r.combined_score,
-            combined_percent=r.combined_percent,
             error_code=r.error_code,
             error_message=r.error_message,
             warnings=list(r.warnings),
@@ -459,14 +431,7 @@ def snapshot_rows_for_xlsx(rows: Iterable[ExamResultRow]) -> list[ExamResultRow]
             attempt_index=r.attempt_index,
             is_scoring_row=r.is_scoring_row,
             row_id=r.row_id,
-            scoring_mode=r.scoring_mode,
-            similarity_score=r.similarity_score,
-            rule_score=r.rule_score,
-            violation_count=r.violation_count,
-            pass_count=r.pass_count,
-            unable_count=r.unable_count,
-            needs_review_count=r.needs_review_count,
-            total_deduction_points=r.total_deduction_points,
+            **row_scoring_summary(r).to_row_fields(),
             exam_scoring=_snapshot_exam_scoring_for_xlsx(r.exam_scoring),
             front_video_path=r.front_video_path,
             side_video_path=r.side_video_path,
