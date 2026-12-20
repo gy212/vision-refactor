@@ -731,3 +731,65 @@ def test_executor_immediate_begin_failure_carries_the_reason():
         "begin_failed",
         {"now": 1.0, "message": BeginError("stopping").message},
     )
+
+
+def test_practice_ownership_normalization_token_consumption_and_record_saved():
+    """学号归一化、归属不符拦截、代次消费及带 token 的 record_saved 门禁。"""
+    s = _practice()
+    s.segment = PracticeSegment("seg", None, ready=True, terminal=True)
+    s.identity = {"studentId": " 001 "}
+    s.phase = "ready_to_judge"
+    s.handle("judge")
+    assert s.handle("record_saved", record_id="stale", token=99) == [] and s.record_id is None
+    s.handle("record_saved", record_id="r1", token=1)
+    assert s.record_id == "r1"
+    bad_rec = {"id": "r1", "studentId": "002"}
+    assert s.handle("analysis_saved", token=1, student_id="002", record=bad_rec) == []
+    assert s.handle("analysis_saved", token=1, student_id="001", record=bad_rec) == []
+    assert s.active_token == 1 and s.active_student_id == " 001 "
+    good = {"id": "r1", "studentId": " 001 "}
+    cmds = s.handle(
+        "analysis_saved", token=1, student_id="001", record=good, current_student_id=" 001 "
+    )
+    assert (
+        _kinds_of(cmds) == ["SHOW_RESULT"]
+        and s.active_token is None
+        and s.active_student_id is None
+    )
+    assert (
+        s.handle("analysis_saved", token=1, student_id="001", record=good, current_student_id="001")
+        == []
+    )
+    s.handle("judge")
+    assert (
+        s.handle("analysis_saved", token=2, student_id="001", record=good, current_student_id="002")
+        == []
+    )
+    assert s.active_token is None and s.active_student_id is None
+    assert (
+        s.handle("analysis_saved", token=2, student_id="001", record=good, current_student_id="001")
+        == []
+    )
+
+
+def test_practice_record_updated_and_cleanup():
+    """record_updated 仅同 ID 更新；取消、再练与退出清空 active_student_id，退出清空 record_id。"""
+    s = _practice()
+    s.segment = PracticeSegment("seg", None, ready=True, terminal=True)
+    s.identity = {"studentId": "001"}
+    s.handle("judge")
+    rec_v1 = {"id": "r1", "studentId": "001", "revision": 1}
+    rec_v2 = {"id": "r1", "studentId": "001", "revision": 2}
+    s.handle("analysis_saved", token=1, student_id="001", record=rec_v1)
+    assert s.handle("record_updated", record={"id": "r2", "revision": 9}) == []
+    assert s.handle("record_updated", record={"id": "", "revision": 9}) == []
+    assert s.current_record is rec_v1
+    assert s.handle("record_updated", record=rec_v2) == [] and s.current_record is rec_v2
+    s.handle("judge")
+    s.handle("analysis_cancelled")
+    assert s.active_token is None and s.active_student_id is None
+    s.handle("judge")
+    s.handle("practice_again")
+    assert s.active_token is None and s.active_student_id is None
+    s.handle("exit")
+    assert s.active_student_id is None and s.record_id is None and s.current_record is None

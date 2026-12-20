@@ -70,6 +70,10 @@ def _readable(path: Any) -> Path | None:
     return Path(path) if path is not None and Path(path).is_file() else None
 
 
+def _strip_student_id(value: Any) -> Any:
+    return value.strip() if isinstance(value, str) else value
+
+
 class PracticeSession:
     """一次学生练习模式内的流程状态。``identity`` 在开录瞬间读取学生、动作与左右式，无效时抛 ``ValueError``。"""
 
@@ -129,6 +133,7 @@ class PracticeSession:
             "analysis_start_failed": self._on_analysis_start_failed,
             "record_saved": self._on_record_saved,
             "analysis_saved": self._on_analysis_saved,
+            "record_updated": self._on_record_updated,
             "identity_changed": self._on_identity_changed,
             "analysis_cancelled": self._on_analysis_cancelled,
             "practice_again": self._on_practice_again,
@@ -375,8 +380,12 @@ class PracticeSession:
             self.phase = self._rest_phase()
         return []
 
-    def _on_record_saved(self, *, record_id: str | None, **_: Any) -> list[Command]:
+    def _on_record_saved(
+        self, *, record_id: str | None, token: int | None = None, **_: Any
+    ) -> list[Command]:
         """评判任务的记录已落盘：之后对同一片段重评时覆盖这条记录（不论结果是否上屏）。"""
+        if token is not None and (self.active_token is None or token != self.active_token):
+            return []
         self.record_id = record_id
         return []
 
@@ -389,15 +398,42 @@ class PracticeSession:
         current_student_id: str | None = None,
         **_: Any,
     ) -> list[Command]:
-        """分析完成且已保存：按任务代次与当前学号双重拦截晚到或作废的结果。"""
+        """分析完成且已保存：按任务代次与学号双重核验，通过后消费代次并发布结果。"""
         if self.active_token is None or token != self.active_token:
             return []
-        if current_student_id is not None and current_student_id != student_id:
+        expected_sid = _strip_student_id(student_id)
+        if self.active_student_id is not None and expected_sid != _strip_student_id(
+            self.active_student_id
+        ):
             return []
+        if (
+            isinstance(record.get("studentId"), str)
+            and expected_sid is not None
+            and record["studentId"].strip() != expected_sid
+        ):
+            return []
+        if current_student_id is not None and _strip_student_id(current_student_id) != expected_sid:
+            self.active_token = None
+            self.active_student_id = None
+            return []
+        self.active_token = None
+        self.active_student_id = None
         self.current_record = record
         self.record_id = record.get("id")
         self.phase = "showing_result"
         return [Command("SHOW_RESULT", {"record": record})]
+
+    def _on_record_updated(self, *, record: dict[str, Any], **_: Any) -> list[Command]:
+        """复核或补充分析产生新修订后，仅在记录 ID 一致时更新当前展示记录。"""
+        record_id = record.get("id")
+        if (
+            isinstance(self.current_record, dict)
+            and isinstance(record_id, str)
+            and bool(record_id)
+            and self.current_record.get("id") == record_id
+        ):
+            self.current_record = record
+        return []
 
     def _on_identity_changed(self, **_: Any) -> list[Command]:
         """修改了学号：作废当前任务代次，清空旧记录。"""
@@ -408,6 +444,7 @@ class PracticeSession:
 
     def _on_analysis_cancelled(self, **_: Any) -> list[Command]:
         self.active_token = None
+        self.active_student_id = None
         return []
 
     def _on_practice_again(self, **_: Any) -> list[Command]:
@@ -419,6 +456,7 @@ class PracticeSession:
             self.segment.ready, self.segment.front, self.segment.side = False, None, None
         self.phase = "idle"
         self.active_token = None
+        self.active_student_id = None
         return [
             Command("DISARM_OCCUPANCY"),
             _status("已返回录制预览。进入黄框就位后请点击「开始」"),
@@ -456,5 +494,6 @@ class PracticeSession:
         self.active_token = None
         self.active_student_id = None
         self.current_record = None
+        self.record_id = None
         cmds = [Command("DISARM_OCCUPANCY"), *abandon]
         return [*cmds, Command("END_SEGMENT", {})] if recording else cmds
