@@ -436,25 +436,26 @@ def test_t6_source_changes_rebuild_and_equivalent_path_hits(
     assert np.array_equal(c4.mp_landmarks, fake_extractors.last_mp)
 
     large = tmp_path / "large.mp4"
+    large_model = tmp_path / "large.pt"
     base_large = bytes([0x31]) * _LARGE_FILE_BYTES
     large.write_bytes(base_large)
-    _call_cache(_sample("big", large), out_dir=out_dir)
+    _call_cache(_sample("big", large), out_dir=out_dir, yolo_model=large_model)
     assert fake_extractors.total_calls() == (5, 5)
 
     head_mod = bytearray(base_large)
     head_mod[16] ^= 0xFF
     _overwrite_same_size_same_mtime(large, bytes(head_mod))
-    _call_cache(_sample("big", large), out_dir=out_dir)
+    _call_cache(_sample("big", large), out_dir=out_dir, yolo_model=large_model)
     assert fake_extractors.total_calls() == (6, 6)
 
     tail_mod = bytearray(bytes(head_mod))
     tail_mod[_TAIL_OFFSET] ^= 0xFF
     _overwrite_same_size_same_mtime(large, bytes(tail_mod))
-    _call_cache(_sample("big", large), out_dir=out_dir)
+    _call_cache(_sample("big", large), out_dir=out_dir, yolo_model=large_model)
     assert fake_extractors.total_calls() == (7, 7)
 
     monkeypatch.chdir(tmp_path)
-    _call_cache(_sample("big", Path("large.mp4")), out_dir=out_dir)
+    _call_cache(_sample("big", Path("large.mp4")), out_dir=out_dir, yolo_model=large_model)
     assert fake_extractors.total_calls() == (7, 7)
 
 
