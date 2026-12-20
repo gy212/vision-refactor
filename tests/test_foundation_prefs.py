@@ -11,9 +11,13 @@ import pytest
 
 from core.foundation import (
     load_practice_disabled_checks,
+    load_record_dir,
+    parse_record_dir,
     paths,
     prefs,
+    resolve_record_dir,
     save_practice_disabled_checks,
+    save_record_dir,
 )
 from core.foundation.prefs import (
     CAMERA_SELECTION,
@@ -30,6 +34,7 @@ from core.foundation.prefs import (
     EXAM_SIMILARITY_WEIGHT,
     EXAM_STANCE,
     PRACTICE_DISABLED_CHECKS,
+    RECORD_DIR,
     CameraEndpointPref,
     CameraSelectionPref,
     PreferenceStore,
@@ -429,3 +434,116 @@ def test_camera_selection_backward_compatible_with_legacy_indices_and_roundtrip(
     assert normalize_camera_device_id(123) is None
     with pytest.raises(TypeError):
         store.set(CAMERA_SELECTION, (0, 1))  # type: ignore[arg-type]
+
+
+def test_parse_record_dir_valid_and_invalid_classes(tmp_path):
+    existing = tmp_path / "records"
+    existing.mkdir()
+    child = existing / "nested" / "pending"
+    blocked = tmp_path / "file.txt"
+    blocked.write_text("x", encoding="utf-8")
+
+    assert parse_record_dir(existing) == existing
+    assert parse_record_dir(f"  {existing}  ") == existing
+    assert parse_record_dir(child) == child
+    assert parse_record_dir(Path(".")) == Path(".")
+    assert parse_record_dir(r"D:\recordings") == Path(r"D:\recordings")
+    assert parse_record_dir(r"\\?\D:\rec") == Path(r"\\?\D:\rec")
+    assert parse_record_dir(r"\\?\UNC\server\share\rec") == Path(r"\\?\UNC\server\share\rec")
+
+    for bad in (
+        None,
+        "",
+        "   ",
+        123,
+        True,
+        ["x"],
+        "bad\x00dir",
+        "bad\rdir",
+        "bad\ndir",
+        "bad\tdir",
+        "bad<dir>",
+        'bad"dir',
+        "bad|dir",
+        "bad?dir",
+        "bad*dir",
+        r"\\?\D:\bad?dir",
+        r"\\?",
+        r"\\?\UNC",
+        "foo:bar",
+        "D:/a:b",
+        "D:",
+        "D:sub",
+        blocked,
+        blocked / "sub",
+    ):
+        assert parse_record_dir(bad) is None, f"expected None for {bad!r}"
+
+
+def test_parse_record_dir_symlinks(tmp_path):
+    target_dir = tmp_path / "target_dir"
+    target_dir.mkdir()
+    target_file = tmp_path / "target_file.txt"
+    target_file.write_text("x", encoding="utf-8")
+    link_dir = tmp_path / "link_dir"
+    link_file = tmp_path / "link_file"
+    broken = tmp_path / "broken_link"
+    try:
+        link_dir.symlink_to(target_dir, target_is_directory=True)
+        link_file.symlink_to(target_file)
+        broken.symlink_to(tmp_path / "missing_target")
+    except (OSError, NotImplementedError):
+        pytest.skip("无符号链接创建权限")
+
+    assert parse_record_dir(link_dir) == link_dir
+    assert parse_record_dir(link_file) is None
+    assert parse_record_dir(broken) is None
+    assert parse_record_dir(broken / "sub") is None
+
+
+def test_resolve_record_dir_fallback_and_lazy_factory(tmp_path):
+    existing = tmp_path / "ok"
+    existing.mkdir()
+    fallback_dir = tmp_path / "fallback"
+    calls = 0
+
+    def make_fallback() -> Path:
+        nonlocal calls
+        calls += 1
+        return fallback_dir
+
+    assert resolve_record_dir(existing, make_fallback) == (existing, True)
+    assert calls == 0
+    assert resolve_record_dir("", make_fallback) == (fallback_dir, False)
+    assert calls == 1
+    assert resolve_record_dir("bad<dir>", fallback_dir) == (fallback_dir, False)
+
+
+def test_record_dir_pref_roundtrip_and_invalid_non_overwrite(tmp_path):
+    real = paths.repo_root() / "user_prefs.json"
+    before = real.read_bytes() if real.exists() else None
+    dir_a = tmp_path / "dir_a"
+    dir_a.mkdir()
+    missing = tmp_path / "missing"
+    blocked = tmp_path / "blocked.txt"
+    blocked.write_text("x", encoding="utf-8")
+    prefs_file = PreferenceStore().path()
+    _write(prefs_file, {"keep_me": {"n": 1}})
+
+    save_record_dir(f"  {dir_a}  ")
+    data = json.loads(prefs_file.read_text(encoding="utf-8"))
+    assert data == {"keep_me": {"n": 1}, "record_dir": str(dir_a)}
+    assert PreferenceStore().get(RECORD_DIR) == str(dir_a)
+    assert load_record_dir() == dir_a
+
+    save_record_dir("   ")
+    save_record_dir(blocked)
+    assert json.loads(prefs_file.read_text(encoding="utf-8"))["record_dir"] == str(dir_a)
+    assert load_record_dir() == dir_a
+
+    for bad_saved in (123, "", "   ", str(missing), str(blocked)):
+        _write(prefs_file, {"keep_me": {"n": 1}, "record_dir": bad_saved})
+        assert load_record_dir() == paths.outputs_dir()
+
+    after = real.read_bytes() if real.exists() else None
+    assert after == before
