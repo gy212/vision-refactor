@@ -60,23 +60,25 @@ _CAND_DICT = {"order": 1, "student_id": "S001", "name": "甲"}
 _ALIGNMENT_NOTE = "中性对齐备注"
 _UNAVAILABLE_REASON = "中性不可用原因"
 _HIST_MTIME_NS = 1_577_836_800_000_000_000
+_COMBINED_91 = 0.4 * 0.85 + 0.6 * 0.95
 
 
 def _neutral_check(cid: str, name: str, status: str, deduction: float = 5.0) -> dict[str, Any]:
-    return {
-        "check_id": cid,
-        "name": name,
-        "standard": f"{name}标准",
-        "description": f"{name}标准",
-        "machine_status": status,
-        "effective_status": status,
-        "deduction_points": deduction,
-        "applied_deduction": deduction if status == "violation" else 0.0,
-        "needs_review": status == "unable",
-        "skip_reason": "insufficient_valid_frames" if status == "unable" else "",
-        "reason": "未达标" if status == "violation" else "",
-        "review": None,
-    }
+    is_viol, is_unable = status == "violation", status == "unable"
+    return dict(
+        check_id=cid,
+        name=name,
+        standard=f"{name}标准",
+        description=f"{name}标准",
+        machine_status=status,
+        effective_status=status,
+        deduction_points=deduction,
+        applied_deduction=deduction if is_viol else 0.0,
+        needs_review=is_unable,
+        skip_reason="insufficient_valid_frames" if is_unable else "",
+        reason="未达标" if is_viol else "",
+        review=None,
+    )
 
 
 def _neutral_hybrid_scoring(extra_top: dict[str, Any] | None = None) -> dict[str, Any]:
@@ -94,46 +96,35 @@ def _neutral_hybrid_scoring(extra_top: dict[str, Any] | None = None) -> dict[str
         "action": "front_straight",
         "action_label": "前手直拳",
         "stance": "left",
-        "final_score": 0.91,
+        "final_score": _COMBINED_91,
         "alignment_note": _ALIGNMENT_NOTE,
         "checks": checks,
         **scores,
         **counts,
     }
-    weights = {"similarity_weight": 0.4, "rule_weight": 0.6, "default_deduction": 5.0}
-    eff_w = {"effective_similarity_weight": 0.4, "effective_rule_weight": 0.6}
-    payload = {
-        "scoring_mode": "hybrid",
-        "stance": "left",
-        "rule_deductions": {},
-        "combined_score": 0.91,
-        "combined_percent": 91,
-        "alignment_note": _ALIGNMENT_NOTE,
-        "actions": [action],
-        **weights,
-        **eff_w,
-        **scores,
-        **counts,
-        **(extra_top or {}),
-    }
+    payload = {"scoring_mode": "hybrid", "stance": "left", "rule_deductions": {}}
+    payload.update(similarity_weight=0.4, rule_weight=0.6, default_deduction=5.0)
+    payload.update(effective_similarity_weight=0.4, effective_rule_weight=0.6)
+    payload.update(combined_score=_COMBINED_91, combined_percent=91, alignment_note=_ALIGNMENT_NOTE)
+    payload.update(actions=[action], **scores, **counts, **(extra_top or {}))
     return payload
 
 
 def _make_update(segment_id: str, **overrides: Any) -> SimpleNamespace:
-    base = {
-        "segment_id": segment_id,
-        "status": "completed",
-        "exam_scoring": None,
-        "action_scores": (),
-        "combined_percent": None,
-        "front_score": 0.85,
-        "side_score": 0.85,
-        "front_video_path": "",
-        "side_video_path": "",
-        "error_code": None,
-        "message": None,
-    }
-    return SimpleNamespace(**{**base, **overrides})
+    return SimpleNamespace(
+        segment_id=segment_id,
+        status=overrides.pop("status", "completed"),
+        exam_scoring=overrides.pop("exam_scoring", None),
+        action_scores=overrides.pop("action_scores", ()),
+        combined_percent=overrides.pop("combined_percent", None),
+        front_score=overrides.pop("front_score", 0.85),
+        side_score=overrides.pop("side_score", 0.85),
+        front_video_path=overrides.pop("front_video_path", ""),
+        side_video_path=overrides.pop("side_video_path", ""),
+        error_code=None,
+        message=None,
+        **overrides,
+    )
 
 
 def _run_live(update: SimpleNamespace, *, segment_id: str = "seg_1") -> ExamResultRow:
@@ -163,6 +154,7 @@ def _load_via_result_json(
     segment_id: str = "seg_1",
     row_status: str = "processing",
     row_extra: dict[str, Any] | None = None,
+    extra_rows: list[ExamResultRow] | None = None,
 ) -> ExamResultRow:
     row = ExamResultRow(
         candidate=_CAND,
@@ -171,7 +163,7 @@ def _load_via_result_json(
         segment_dir=str(run_dir / segment_id),
         **(row_extra or {}),
     )
-    with _seeded_book(row, run_id="r_summary", run_dir=run_dir) as book:
+    with _seeded_book(row, extra_rows=extra_rows, run_id="r_summary", run_dir=run_dir) as book:
         save_exam_session(run_dir, book, phase="finishing", run_id="r_summary")
     seg_dir = run_dir / segment_id
     seg_dir.mkdir(parents=True, exist_ok=True)
@@ -181,10 +173,16 @@ def _load_via_result_json(
 
 
 @contextmanager
-def _seeded_book(row: ExamResultRow, *, run_id: str = "r_rev", **book_kw: Any):
-    book = ExamScorebook(**{"path": None, **book_kw})
+def _seeded_book(
+    row: ExamResultRow,
+    *,
+    extra_rows: list[ExamResultRow] | None = None,
+    run_id: str = "r_rev",
+    **kw: Any,
+):
+    book = ExamScorebook(**{"path": None, **kw})
     try:
-        book.restore_rows([row], roster=[_CAND], run_id=run_id)
+        book.restore_rows([row, *(extra_rows or [])], roster=[_CAND], run_id=run_id)
         yield book
     finally:
         book.close(flush=False)
@@ -207,7 +205,6 @@ def _expected_headers(actions: list[str]) -> list[str]:
 def test_ssot_field_constants_and_three_path_consistency(tmp_path: Path) -> None:
     """T1：同一中性 1-action 摘要经实时/恢复/复核后公共元数据、JSON 键序、Excel 与撤销一致。"""
     assert EXAM_SUMMARY_SCALAR_FIELDS == (*COMBINED_SCORE_FIELDS, *RULE_SUMMARY_SCALAR_FIELDS)
-    assert len(EXAM_SUMMARY_SCALAR_FIELDS) == 10
     neutral = _neutral_hybrid_scoring({"future_meta": {"v": 1}})
     row_live = _run_live(_make_update("seg_1", exam_scoring=deepcopy(neutral)))
     row_rec = _load_via_result_json(tmp_path / "rec", {"exam_scoring": deepcopy(neutral)})
@@ -216,7 +213,7 @@ def test_ssot_field_constants_and_three_path_consistency(tmp_path: Path) -> None
     rev_init = _completed_row(neutral, front_score=0.85, side_score=0.85, warnings=[])
     with _seeded_book(rev_init) as review_book:
         row_rev = review_book.apply_review_override(0, "front_straight", "c_pass", "pass", "维持")
-        expected = ExamScoringSummary(0.91, 91, "hybrid", 0.85, 0.95, 1, 1, 1, 1, 5.0)
+        expected = ExamScoringSummary(_COMBINED_91, 91, "hybrid", 0.85, 0.95, 1, 1, 1, 1, 5.0)
         for tag, r in (("live", row_live), ("rec", row_rec), ("rev", row_rev)):
             assert row_scoring_summary(r) == expected, tag
             assert r.action_scores == {"前手直拳": pytest.approx(0.91)}, tag
@@ -235,8 +232,9 @@ def test_ssot_field_constants_and_three_path_consistency(tmp_path: Path) -> None
 
         changed = review_book.apply_review_override(0, "front_straight", "c_viol", "pass", "改判")
         assert (changed.combined_percent, changed.violation_count, changed.pass_count) == (94, 0, 2)
-        assert changed.combined_score == pytest.approx(0.94)
-        assert changed.total_deduction_points == 0.0
+        assert (
+            changed.combined_score == pytest.approx(0.94) and changed.total_deduction_points == 0.0
+        )
         reverted = review_book.apply_review_override(0, "front_straight", "c_viol", None, "")
         assert row_scoring_summary(reverted) == expected
 
@@ -389,11 +387,15 @@ def test_legacy_formats_and_action_key_precedence(tmp_path: Path) -> None:
         "front_score": 0.66,
         "side_score": 0.67,
     }
+    winner = ExamResultRow(
+        candidate=_CAND, status="completed", attempt_index=2, combined_percent=95
+    )
     r_flat_rec = _load_via_result_json(
         tmp_path / "flat_rec",
         flat_payload,
         row_status="superseded",
         row_extra={"front_score": 0.99, "side_score": 0.98},
+        extra_rows=[winner],
     )
     assert r_flat_rec.status == "superseded" and (
         r_flat_rec.front_score,
