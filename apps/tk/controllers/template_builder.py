@@ -13,6 +13,18 @@ from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any, Protocol
 
+from apps.tk.controllers.template_preview import (
+    NUDGE_DELTAS as NUDGE_DELTAS,
+    ExactFramesIter,
+    PreviewFrame as PreviewFrame,
+    TemplatePreviewSession,
+    format_preview_title as format_preview_title,
+    frame_ranges_for_times as frame_ranges_for_times,
+    min_duration_seconds as min_duration_seconds,
+    min_step_seconds as min_step_seconds,
+    nudge_time as nudge_time,
+    sec_to_frame as sec_to_frame,
+)
 from core.foundation import TaskGroup
 from core.media import VIEW_LABELS as _MEDIA_VIEW_LABELS, DecodeOptions, VideoMeta, VideoSource
 from core.services import (
@@ -42,66 +54,10 @@ class TemplateBuilderView(Protocol):
     def set_running(self, running: bool) -> None: ...
     def set_status(self, text: str) -> None: ...
     def show_progress(self, stage: str, done: int, total: int) -> None: ...
+    def on_preview_frames(self, frames: dict[str, PreviewFrame]) -> None: ...
     def on_generated(self, results: list[TemplateCreateResult], summary: str) -> None: ...
     def on_cancelled(self) -> None: ...
     def on_failed(self, message: str) -> None: ...
-
-
-def sec_to_frame(t_s: float, fps: float, frame_count: int) -> int:
-    """秒数换算到合法闭区间帧号 ``[0, frame_count - 1]``。"""
-    if frame_count <= 0:
-        return 0
-    rate = float(fps) if fps and fps > 0 else 30.0
-    idx = int(round(max(0.0, float(t_s)) * rate))
-    return max(0, min(idx, int(frame_count) - 1))
-
-
-def frame_ranges_for_times(
-    metas: Mapping[str, VideoMeta],
-    start_s: float,
-    end_s: float,
-) -> dict[str, tuple[int, int]]:
-    """按各路实际 fps 把时间区间转为含端点的 ``(start_frame, end_frame)``，保底 ``start < end``。"""
-    ranges: dict[str, tuple[int, int]] = {}
-    for view, meta in metas.items():
-        n = int(meta.frame_count)
-        s = sec_to_frame(start_s, meta.fps, n)
-        e = sec_to_frame(end_s, meta.fps, n)
-        if e <= s and n > 1:
-            if s < n - 1:
-                e = s + 1
-            else:
-                s = max(0, e - 1)
-        ranges[view] = (s, e)
-    return ranges
-
-
-def min_duration_seconds(metas: Mapping[str, VideoMeta]) -> float:
-    """已加载各路视频的公共时长（秒）。"""
-    if not metas:
-        return 0.0
-    return min(float(m.frame_count) / (float(m.fps) or 30.0) for m in metas.values())
-
-
-def min_step_seconds(metas: Mapping[str, VideoMeta]) -> float:
-    """一帧的最小时间间隔（用于滑块保底拉开 start < end）。"""
-    if not metas:
-        return 1.0 / 30.0
-    min_fps = min(float(m.fps) or 30.0 for m in metas.values())
-    return 1.0 / max(1.0, min_fps)
-
-
-def nudge_time(
-    current_s: float,
-    delta_frames: int,
-    fps: float,
-    min_s: float,
-    max_s: float,
-) -> float:
-    """按帧步进调整秒数并夹紧到 ``[min_s, max_s]``。"""
-    rate = float(fps) if fps and fps > 0 else 30.0
-    target = float(current_s) + (float(delta_frames) / rate)
-    return max(float(min_s), min(float(max_s), target))
 
 
 def format_sources_info(metas: Mapping[str, VideoMeta]) -> str:
@@ -192,6 +148,7 @@ class TemplateBuilderController:
         post: Post,
         *,
         open_source: Callable[[Path], VideoSource] | None = None,
+        iter_frames: ExactFramesIter | None = None,
         create_pair: Callable[..., list[TemplateCreateResult]] = create_template_pair,
         out_dir: Path | None = None,
     ) -> None:
@@ -203,12 +160,21 @@ class TemplateBuilderController:
         self._sources: dict[str, VideoSource] = {}
         self._metas: dict[str, VideoMeta] = {}
         self._tasks = TaskGroup("template-builder")
+        self._preview = TemplatePreviewSession(
+            post,
+            lambda frames: self._view.on_preview_frames(frames),
+            iter_frames=iter_frames,
+        )
         self._stop_evt = threading.Event()
         self._single_mode = False
 
     @property
     def busy(self) -> bool:
         return bool(self._tasks.pending())
+
+    @property
+    def preview_busy(self) -> bool:
+        return self._preview.busy
 
     @property
     def metas(self) -> dict[str, VideoMeta]:
@@ -227,6 +193,7 @@ class TemplateBuilderController:
                 logger.debug("关闭视频句柄失败：%s", exc)
         self._sources.clear()
         self._metas.clear()
+        self._preview.reset_source("source_changed")
 
     def _open_views(
         self, view_paths: Mapping[str, Path], *, single_mode: bool
@@ -289,16 +256,28 @@ class TemplateBuilderController:
         self._sources.pop(old_view)
         self._sources[view] = src
         self._metas[view] = meta
+        self._preview.invalidate("view_changed")
         return dict(self._metas)
 
-    def read_preview_frames(self, t_s: float) -> dict[str, tuple[int, Any]]:
-        """按时刻读取各路当前帧，返回 ``{view: (frame_idx, bgr_or_none)}``。"""
-        out: dict[str, tuple[int, Any]] = {}
-        for view, src in self._sources.items():
-            meta = self._metas[view]
-            idx = sec_to_frame(t_s, meta.fps, meta.frame_count)
-            out[view] = (idx, src.read_at(idx))
-        return out
+    def read_preview_frames(self, t_s: float) -> dict[str, PreviewFrame]:
+        """快速近似预览：未加载源返回空字典，命中缓存返精确帧，否则走 ``read_at``。"""
+        if not self._metas:
+            return {}
+        return self._preview.read_fast(t_s, self._metas, self._sources)
+
+    def confirm_preview_frames(self, t_s: float) -> dict[str, PreviewFrame]:
+        """精确确认预览帧号：未加载源返回空字典，后台顺读完成后回调视图。"""
+        if not self._metas:
+            return {}
+        return self._preview.confirm(t_s, self._metas, self._sources)
+
+    def cancel_preview_confirm(self) -> None:
+        """取消在途精确核对并推进请求代次。"""
+        self._preview.cancel("cancelled")
+
+    def wait_preview_idle(self, timeout: float = 2.0) -> bool:
+        """等待后台预览核对线程退出。"""
+        return self._preview.wait_idle(timeout)
 
     def plan_paths(self, action_name: str) -> dict[str, Path]:
         """计算待生成模板路径；未加载视频时按当前单/双视角占位预览或返回空字典。"""
@@ -329,6 +308,7 @@ class TemplateBuilderController:
         clean_name = sanitize_action_name(action_name)
         frame_ranges_for_times(self._metas, start_s, end_s)
         videos = {view: meta.path for view, meta in self._metas.items()}
+        self._preview.invalidate("generating")
 
         self._stop_evt.clear()
         self._view.set_running(True)
@@ -374,4 +354,5 @@ class TemplateBuilderController:
 
     def close(self) -> None:
         self._stop_evt.set()
+        self._preview.close()
         self.close_sources()
