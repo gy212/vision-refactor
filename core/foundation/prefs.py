@@ -310,7 +310,7 @@ def _has_illegal_record_dir_chars(text: str) -> bool:
     if any(ord(ch) < 32 for ch in text):
         return True
     upper = text.upper()
-    if upper.startswith("\\\\?\\UNC\\"):
+    if upper.startswith("\\\\?\\UNC\\") or upper == "\\\\?\\UNC":
         body = text[8:]
     elif upper.startswith("\\\\?\\"):
         body = text[4:]
