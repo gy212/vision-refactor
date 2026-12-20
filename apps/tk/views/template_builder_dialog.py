@@ -26,6 +26,8 @@ from core.services import TemplateCreateResult, sanitize_action_name
 
 from apps.tk.controllers.template_builder import (
     COMPARE_BACKFILL_OPTIONS,
+    NUDGE_DELTAS,
+    PreviewFrame,
     TemplateBuilderController,
     filter_backfill_results,
     format_sources_info,
@@ -46,7 +48,7 @@ logger = logging.getLogger(__name__)
 _SINGLE_VIEW_OPTIONS = ("正面", "侧面", "不加视角后缀")
 _SINGLE_VIEW_MAP = {"正面": "front", "侧面": "side", "不加视角后缀": "single"}
 _PREVIEW_DEBOUNCE_MS = 30
-_NUDGE_DELTAS = (-5, -1, 1, 5)
+_CONFIRM_SETTLE_MS = 200
 
 
 class TemplateBuilderDialog:
@@ -72,6 +74,7 @@ class TemplateBuilderDialog:
         self._on_created = on_created
         self._pool_mode = pool_mode
         self._preview_after_id: str | None = None
+        self._confirm_after_id: str | None = None
         self._lockable_widgets: list[Any] = []
         self._active_run: tuple[Any, str, bool, str] | None = None
         self._running = False
@@ -102,6 +105,14 @@ class TemplateBuilderDialog:
         self._sync_auto_add_controls()
         self._range.set_enabled(False)
         self._win.protocol("WM_DELETE_WINDOW", self._on_close)
+
+    @property
+    def preview_panel(self) -> DualPreviewPanel:
+        return self._preview_panel
+
+    @property
+    def range_panel(self) -> SyncRangePanel:
+        return self._range
 
     def is_open(self) -> bool:
         return window_exists(self._win)
@@ -136,7 +147,7 @@ class TemplateBuilderDialog:
 
     def close(self) -> None:
         """外部（主窗关闭）或窗口关闭协议触发：停任务、消定时器、关视频句柄并销毁窗体。"""
-        self._cancel_preview_debounce()
+        self._cancel_preview_timers()
         self.controller.close()
         if self.is_open():
             self._win.destroy()
@@ -175,11 +186,10 @@ class TemplateBuilderDialog:
         self._slots = self._preview_panel.slots
         self._range = SyncRangePanel(
             box,
-            deltas=_NUDGE_DELTAS,
+            deltas=NUDGE_DELTAS,
             get_metas=lambda: self.controller.metas,
-            on_preview=lambda debounced: (
-                self._schedule_preview() if debounced else self._render_preview()
-            ),
+            on_scrub=self._on_scrub,
+            on_commit=self._confirm_preview,
         )
         self.anchor_var = self._range.anchor_var
         self.start_var = self._range.start_var
@@ -191,7 +201,6 @@ class TemplateBuilderDialog:
         self.end_scale = self._range.end_scale
         self.nudge_buttons = self._range.nudge_buttons
         self._range_widgets = self._range.widgets
-        self._lockable_widgets.extend(self._range_widgets)
 
     def _build_options(self, outer: ttk.Frame) -> None:
         box = ttk.Labelframe(outer, text="③ 命名与生成选项", padding=8)
@@ -325,12 +334,12 @@ class TemplateBuilderDialog:
             return
         self.controller.set_single_view(self._selected_single_view())
         self._sync_source_ui()
-        self._render_preview()
+        self._confirm_preview()
 
     def _on_sources_loaded(self) -> None:
         self._range.reset_for_metas(self.controller.metas)
         self._sync_source_ui()
-        self._render_preview()
+        self._confirm_preview()
         self.set_status("视频已加载，请拖动滑块确认起止区间并填写动作名称")
 
     def _sync_source_ui(self) -> None:
@@ -341,26 +350,47 @@ class TemplateBuilderDialog:
         self._sync_auto_add_controls()
         self._refresh_output_hint()
 
-    def _schedule_preview(self) -> None:
-        self._cancel_preview_debounce()
-        self._preview_after_id = self._win.after(_PREVIEW_DEBOUNCE_MS, self._render_preview)
+    def _on_scrub(self, dragging: bool) -> None:
+        self._cancel_preview_timers()
+        if not self.is_open() or self._running:
+            return
+        self.controller.cancel_preview_confirm()
+        self._preview_after_id = self._win.after(_PREVIEW_DEBOUNCE_MS, self._render_fast_preview)
+        if not dragging:
+            self._confirm_after_id = self._win.after(_CONFIRM_SETTLE_MS, self._confirm_preview)
 
-    def _cancel_preview_debounce(self) -> None:
-        if self._preview_after_id is not None:
-            try:
-                self._win.after_cancel(self._preview_after_id)
-            except TclError as exc:
-                logger.debug("取消预览防抖定时器失败：%s", exc)
-            self._preview_after_id = None
+    def _cancel_timer(self, after_id: str | None) -> None:
+        if after_id is None:
+            return
+        try:
+            self._win.after_cancel(after_id)
+        except TclError as exc:
+            logger.debug("取消预览定时器失败：%s", exc)
 
-    def _render_preview(self) -> None:
+    def _cancel_preview_timers(self) -> None:
+        self._cancel_timer(self._preview_after_id)
         self._preview_after_id = None
-        if not self.is_open():
+        self._cancel_timer(self._confirm_after_id)
+        self._confirm_after_id = None
+
+    def _render_fast_preview(self) -> None:
+        self._preview_after_id = None
+        if not self.is_open() or self._running:
             return
         metas = self.controller.metas
         if not metas:
             return
         frames = self.controller.read_preview_frames(self._range.active_time())
+        self._preview_panel.show_frames(frames, metas, master=self._win)
+
+    def _confirm_preview(self) -> None:
+        self._cancel_preview_timers()
+        if not self.is_open() or self._running:
+            return
+        metas = self.controller.metas
+        if not metas:
+            return
+        frames = self.controller.confirm_preview_frames(self._range.active_time())
         self._preview_panel.show_frames(frames, metas, master=self._win)
 
     def _refresh_output_hint(self) -> None:
@@ -441,6 +471,7 @@ class TemplateBuilderDialog:
                 return
             if not self.is_open():
                 return
+        self._cancel_preview_timers()
         self._set_result("")
         self._active_run = (
             self._on_created,
@@ -466,19 +497,31 @@ class TemplateBuilderDialog:
     # ------------------------------------------------------------------ TemplateBuilderView
     def set_running(self, running: bool) -> None:
         self._running = bool(running)
+        if self._running:
+            self._cancel_preview_timers()
         state = "disabled" if self._running else "normal"
         self.generate_btn.configure(state=state)
-        self.stop_btn.configure(state="normal" if running else "disabled")
+        self.stop_btn.configure(state="normal" if self._running else "disabled")
         for widget in self._lockable_widgets:
-            if widget in (self.single_view_combo, self.compare_backfill_combo) and not running:
+            if (
+                widget in (self.single_view_combo, self.compare_backfill_combo)
+                and not self._running
+            ):
                 widget.configure(state="readonly")
-            elif widget in self._range_widgets and not running:
-                widget.configure(state="normal" if self.controller.metas else "disabled")
             else:
                 widget.configure(state=state)
-        if not running:
+        self._range.set_enabled(not self._running and bool(self.controller.metas))
+        if not self._running:
             self._progress.hide()
             self._sync_auto_add_controls()
+
+    def on_preview_frames(self, frames: dict[str, PreviewFrame]) -> None:
+        if not self.is_open() or self._running or not frames:
+            return
+        metas = self.controller.metas
+        if not metas:
+            return
+        self._preview_panel.show_frames(frames, metas, master=self._win)
 
     def set_status(self, text: str) -> None:
         self.status_var.set(text)
