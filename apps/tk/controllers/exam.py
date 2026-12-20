@@ -102,6 +102,8 @@ class ExamController:
     def _notify_sync(self) -> None:
         if self.on_sync is not None:
             self.on_sync()
+        elif self.view.is_open():
+            self.view.set_phase(f"阶段：{self.session.phase}")
 
     def apply_timing_config(self, timing: ExamSessionConfig) -> None:
         """更新考试节拍参数；空闲阶段同步更新进退场检测门控。"""
@@ -171,7 +173,6 @@ class ExamController:
             self.on_roster_replaced()
         self._index_rows()
         self.refresh_rows()
-        self._notify_sync()
 
     def load_loaded_session(
         self, loaded: LoadedExamSession, *, timing: ExamSessionConfig | None = None
@@ -186,7 +187,8 @@ class ExamController:
         self._last_saved_sig = rules.session_state_signature(self.session)
         self.host.workflows.activate(self.session, self.executor)
         self._index_rows()
-        self.refresh_rows()
+        if self.view.is_open():
+            self.view.show_rows(self.session.rows)
         self.refresh()
         return True
 
@@ -352,7 +354,6 @@ class ExamController:
             return
         self.view.show_rows(self.session.rows)
         self._index_rows()
-        self.view.set_phase(f"阶段：{self.session.phase}")
         self.persist_session()
         self._notify_sync()
 
@@ -363,7 +364,6 @@ class ExamController:
             return
         if self.session.phase in {"completed", "aborted"} and not self._dual.awaiting:
             snap.set_host_scoring_config(self.host, None)
-        self.view.set_phase(f"阶段：{self.session.phase}")
         if self.session.present is not None:
             self.view.set_present("占用：有人" if self.session.present else "占用：无人")
         if self.scorebook is not None and self.scorebook.write_error:

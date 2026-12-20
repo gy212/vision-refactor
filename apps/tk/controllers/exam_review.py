@@ -14,7 +14,6 @@ from core.workflows import (
     build_row_report_model,
     export_exam_batch_html,
     export_row_html,
-    write_scorebook_xlsx,
 )
 
 
@@ -236,25 +235,32 @@ class ExamReviewController:
         self._host.error("复核改判失败", err_detail)
 
     def export_excel(self) -> Path | None:
-        """导出 Excel 成绩单（含成绩汇总与扣分明细两个工作表）。"""
+        """先询问目标路径，再由台账持锁快照导出 Excel 成绩单（不预刷写源文件）。"""
         if not self._host.is_alive():
             return None
         book = self._host.scorebook()
         if book is None:
             self._host.info("导出", "尚无本场成绩台账，无法导出。")
             return None
-        book.flush()
         initial_dir = self._host.run_dir() or book.run_dir or self._host.record_dir()
         dest = self._host.ask_export_excel("成绩汇总.xlsx", initial_dir)
-        if not dest or not self._host.is_alive():
+        if not dest or not self._host.is_alive() or self._host.scorebook() is not book:
             return None
         try:
-            write_scorebook_xlsx(dest, book.rows)
-            self._host.info("导出成功", f"已导出 Excel 成绩单：\n{dest}")
-            return Path(dest)
+            written = book.export_xlsx(dest)
+        except PermissionError as exc:
+            reason = "目标成绩文件可能正被 Excel 占用，或目标目录无写入权限"
+            msg = f"{reason}，请检查后重试。\n{exc}"
+            self._host.set_status(f"导出失败：{reason}（{Path(dest).name}）")
+            self._host.error("导出失败", msg)
+            return None
         except Exception as exc:
+            self._host.set_status(f"导出失败：{exc}")
             self._host.error("导出失败", str(exc))
             return None
+        self._host.set_status(f"已导出 Excel 成绩单：{written}")
+        self._host.info("导出成功", f"已导出 Excel 成绩单：\n{written}")
+        return written
 
     def export_row_html(self, row_index: int | None) -> Path | None:
         """导出指定考生行的离线 HTML 图文报告。"""

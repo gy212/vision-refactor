@@ -3,7 +3,13 @@
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing, contextmanager
+import hashlib
+import os
 from pathlib import Path
+import threading
+import time
 from typing import Any
 
 from openpyxl import load_workbook
@@ -17,8 +23,10 @@ from core.workflows import (
     ExamResultRow,
     ExamScorebook,
     build_row_report_model,
+    collect_action_names,
     export_exam_batch_html,
     export_row_html,
+    load_exam_session,
     write_scorebook_xlsx,
 )
 from tests.test_exam_reporting import _make_exam_check, _make_single_exam_scoring
@@ -447,13 +455,6 @@ def test_p1_15_unable_reason_prefers_skip_reason_when_description_equals_standar
 
 def test_p1_18_batch_html_export_isolates_single_candidate_failure(tmp_path) -> None:
     """批量 HTML 导出单人 OSError 时不得中断其余考生，并写入 errors 列表。"""
-    from core.workflows.exam import (
-        ExamCandidate,
-        ExamResultRow,
-        ExamScorebook,
-        export_exam_batch_html,
-    )
-
     c1 = ExamCandidate(order=1, student_id="2026001", name="张三")
     c2 = ExamCandidate(order=2, student_id="2026002", name="李四")
     c3 = ExamCandidate(order=3, student_id="2026003", name="王五")
@@ -472,12 +473,326 @@ def test_p1_18_batch_html_export_isolates_single_candidate_failure(tmp_path) -> 
 
     errors: list[tuple[str, str]] = []
     exported = export_exam_batch_html(book, batch_dir, errors=errors)
-    assert [p.name for p in exported] == [
-        "001_2026001_张三.html",
-        "003_2026003_王五.html",
-    ]
+    assert [p.name for p in exported] == ["001_2026001_张三.html", "003_2026003_王五.html"]
     assert len(errors) == 1
     assert "李四" in errors[0][0]
     # 不传 errors 参数保持默认 list[Path] 向下兼容
-    batch_dir2 = tmp_path / "batch_compat"
-    assert len(export_exam_batch_html(book, batch_dir2)) == 3
+    assert len(export_exam_batch_html(book, tmp_path / "batch_compat")) == 3
+
+
+_HIST_MTIME_NS = 1_577_836_800_000_000_000
+
+
+def _fp(path: Path) -> tuple[bytes, int]:
+    return (hashlib.sha256(path.read_bytes()).digest(), path.stat().st_mtime_ns)
+
+
+@contextmanager
+def _managed_book(book: ExamScorebook):
+    try:
+        yield book
+    finally:
+        book.close(flush=False)
+
+
+def _try_symlink(link: Path, target: Path, *, target_is_directory: bool = False) -> bool:
+    try:
+        link.symlink_to(target, target_is_directory=target_is_directory)
+        return True
+    except OSError:
+        return False
+
+
+def _seed_extra_sheet(xlsx: Path) -> None:
+    with closing(load_workbook(xlsx)) as wb:
+        ws = wb["手工补充"] if "手工补充" in wb.sheetnames else wb.create_sheet("手工补充")
+        ws["A1"] = "手工备注A1"
+        wb.save(xlsx)
+    os.utime(xlsx, ns=(_HIST_MTIME_NS, _HIST_MTIME_NS))
+
+
+def _seed_history(tmp_path: Path, name: str, *, corrupt_json: bool = False):
+    run_dir, xlsx = tmp_path / name, tmp_path / name / "成绩汇总.xlsx"
+    session_json = run_dir / "exam_session.json"
+    chk = {
+        "check_id": "c1",
+        "name": "出拳",
+        "machine_status": "violation",
+        "effective_status": "violation",
+        "deduction_points": 5.0,
+        "applied_deduction": 5.0,
+    }
+    row = ExamResultRow(
+        candidate=ExamCandidate(1, "2026001", "张三", "一班", "备注"),
+        status="completed",
+        combined_score=0.85,
+        combined_percent=85,
+        action_scores={"正拳": 0.85},
+        scoring_mode="rules_only",
+        violation_count=1,
+        total_deduction_points=5.0,
+        exam_scoring=_build_export_scoring(checks=[chk]),
+    )
+    rows = [row]
+    with _managed_book(ExamScorebook(path=None, run_dir=run_dir, run_id=name)) as seed:
+        seed.restore_rows(rows)
+        seed.save_session(phase="completed")
+    write_scorebook_xlsx(xlsx, rows)
+    _seed_extra_sheet(xlsx)
+    if corrupt_json:
+        session_json.write_text("{corrupt-json", encoding="utf-8")
+    os.utime(session_json, ns=(_HIST_MTIME_NS, _HIST_MTIME_NS))
+    return run_dir, xlsx, session_json, rows
+
+
+def _assert_untouched(xlsx: Path, json_path: Path, xfp: Any, jfp: Any) -> None:
+    assert (_fp(xlsx), _fp(json_path)) == (xfp, jfp)
+    with closing(load_workbook(xlsx)) as wb:
+        assert "手工补充" in wb.sheetnames and wb["手工补充"]["A1"].value == "手工备注A1"
+
+
+def _assert_matches_export(path: Path, expected_rows: list[ExamResultRow], tmp_dir: Path) -> None:
+    ref = tmp_dir / f"_ref_{path.stem}.xlsx"
+    write_scorebook_xlsx(ref, expected_rows)
+    with closing(load_workbook(path)) as got, closing(load_workbook(ref)) as want:
+        assert got.sheetnames == ["成绩汇总", "扣分明细"]
+        acts = [f"{n}分" for n in collect_action_names(expected_rows)]
+        h1 = [c.value for c in got["成绩汇总"][1]]
+        assert h1 == [*EXPORT_HEADERS, *acts, *RULE_SUMMARY_HEADERS]
+        assert [c.value for c in got["扣分明细"][1]] == list(DEDUCTION_DETAIL_HEADERS)
+        for s in ("成绩汇总", "扣分明细"):
+            assert list(got[s].iter_rows(values_only=True)) == list(
+                want[s].iter_rows(values_only=True)
+            )
+
+
+def _cells(path: Path, row: int, *cols: int) -> tuple[Any, ...]:
+    with closing(load_workbook(path)) as wb:
+        return tuple(wb["成绩汇总"].cell(row, c).value for c in cols)
+
+
+def test_l1_targets_workbook_aliases_and_export_fail_fast(tmp_path: Path, monkeypatch) -> None:
+    run_dir, xlsx, _, rows = _seed_history(tmp_path, "exam_l1")
+    link_dir, leaf, hard = tmp_path / "sym", tmp_path / "leaf.xlsx", tmp_path / "h.xlsx"
+    monkeypatch.chdir(tmp_path)
+    dotdot = run_dir / ".." / "exam_l1/成绩汇总.xlsx"
+    aliases: list[Path | str] = [xlsx, str(xlsx), Path(run_dir.name) / "成绩汇总.xlsx", dotdot]
+    if _try_symlink(link_dir, run_dir, target_is_directory=True):
+        aliases.append(link_dir / "成绩汇总.xlsx")
+    if _try_symlink(leaf, xlsx):
+        aliases.append(leaf)
+    try:
+        os.link(xlsx, hard)
+        aliases.append(hard)
+    except OSError:
+        pass
+    with _managed_book(ExamScorebook(path=xlsx, run_dir=run_dir)) as book:
+        book.restore_rows(rows)
+        assert all(book.targets_workbook(a) for a in aliases)
+        assert not any(book.targets_workbook(o) for o in (run_dir / "副本.xlsx", "", "   "))
+        for blank in ("", "   "):
+            with pytest.raises(ValueError, match="不能为空"):
+                book.export_xlsx(blank)
+        snap = book.snapshot_xlsx_rows()
+        snap[0].warnings.append("mutated")
+        snap[0].action_scores["正拳"] = 0.0
+        assert not book.rows[0].warnings and book.rows[0].action_scores["正拳"] == 0.85
+        assert not book.is_dirty
+    assert not ExamScorebook(path=None).targets_workbook(xlsx)
+
+
+def test_l2_export_xlsx_save_as_preserves_source_and_dirty_state(tmp_path: Path) -> None:
+    run_dir, xlsx, session_json, rows = _seed_history(tmp_path, "exam_l2")
+    xfp, jfp = _fp(xlsx), _fp(session_json)
+    with _managed_book(load_exam_session(run_dir).scorebook) as book:
+        dst = tmp_path / "copy_clean.xlsx"
+        assert book.export_xlsx(dst) == dst and not book.is_dirty and book.write_error is None
+        _assert_untouched(xlsx, session_json, xfp, jfp)
+        _assert_matches_export(dst, book.rows, tmp_path)
+    with _managed_book(ExamScorebook(path=None)) as dirty:
+        dirty.restore_rows(rows)
+        dirty.update_row(dirty.rows[0], combined_score=0.99, combined_percent=99)
+        dst_d = tmp_path / "copy_dirty.xlsx"
+        assert dirty.is_dirty and dirty.export_xlsx(dst_d) == dst_d and dirty.is_dirty
+        _assert_matches_export(dst_d, dirty.rows, tmp_path)
+
+
+def test_l3_export_xlsx_overwrite_coordinates_write_lock_and_json(tmp_path: Path) -> None:
+    run_dir, xlsx, session_json, rows = _seed_history(tmp_path, "exam_l3")
+    xfp, jfp = _fp(xlsx), _fp(session_json)
+    link_dir, leaf = tmp_path / "sym_l3", tmp_path / "leaf_l3.xlsx"
+    targets = [xlsx, run_dir / ".." / "exam_l3/成绩汇总.xlsx"]
+    if _try_symlink(link_dir, run_dir, target_is_directory=True):
+        targets.insert(1, link_dir / "成绩汇总.xlsx")
+    has_leaf = _try_symlink(leaf, xlsx)
+    with _managed_book(load_exam_session(run_dir).scorebook) as book:
+        if has_leaf:
+            assert book.export_xlsx(leaf) == leaf and not leaf.is_symlink()
+            _assert_untouched(xlsx, session_json, xfp, jfp)
+            _assert_matches_export(leaf, book.rows, tmp_path)
+        for t in targets:
+            _seed_extra_sheet(xlsx)
+            with closing(load_workbook(xlsx)) as wb:
+                assert "手工补充" in wb.sheetnames and xlsx.stat().st_mtime_ns == _HIST_MTIME_NS
+            assert book.export_xlsx(t) == t and _fp(session_json) == jfp
+            assert xlsx.stat().st_mtime_ns != _HIST_MTIME_NS
+            _assert_matches_export(xlsx, book.rows, tmp_path)
+
+    active = max_active = 0
+    guard, entered, release = threading.Lock(), threading.Event(), threading.Event()
+
+    def gated(p: Path, srows: list[ExamResultRow]) -> None:
+        nonlocal active, max_active
+        with guard:
+            active += 1
+            max_active = max(max_active, active)
+        entered.set()
+        release.wait(timeout=5.0)
+        try:
+            write_scorebook_xlsx(p, srows)
+        finally:
+            with guard:
+                active -= 1
+
+    with (
+        _managed_book(ExamScorebook(path=xlsx, run_dir=run_dir, write_fn=gated)) as b2,
+        ThreadPoolExecutor(max_workers=2) as pool,
+    ):
+        b2.restore_rows(rows)
+        f1 = pool.submit(b2.export_xlsx, xlsx)
+        assert entered.wait(timeout=3.0)
+        copy_fast = tmp_path / "copy_fast.xlsx"
+        assert b2.export_xlsx(copy_fast) == copy_fast
+        _assert_matches_export(copy_fast, b2.rows, tmp_path)
+        f2_alias = run_dir / ".." / run_dir.name / "成绩汇总.xlsx"
+        f2 = pool.submit(b2.export_xlsx, f2_alias)
+        time.sleep(0.15)
+        assert not f2.done()
+        release.set()
+        assert (f1.result(5.0), f2.result(5.0)) == (xlsx, f2_alias) and max_active == 1
+        assert _fp(session_json) == jfp and not b2.is_dirty and b2.write_error is None
+
+
+def test_l4_export_xlsx_permission_error_and_compensation(tmp_path: Path, monkeypatch) -> None:
+    run_dir, xlsx, session_json, rows = _seed_history(tmp_path, "exam_l4")
+    xfp, jfp, locked, calls = _fp(xlsx), _fp(session_json), True, 0
+    clean_names = {"成绩汇总.xlsx", "exam_session.json"}
+
+    def maybe_locked(p: Path, srows: list[ExamResultRow]) -> None:
+        nonlocal calls
+        calls += 1
+        if locked:
+            raise PermissionError("locked by excel")
+        write_scorebook_xlsx(p, srows)
+
+    with _managed_book(ExamScorebook(path=xlsx, run_dir=run_dir, write_fn=maybe_locked)) as b:
+        b.restore_rows(rows)
+        assert b.export_xlsx(tmp_path / "copy_l4_ok.xlsx").is_file()
+        _assert_untouched(xlsx, session_json, xfp, jfp)
+        with pytest.raises(PermissionError, match="locked by excel"):
+            b.export_xlsx(xlsx)
+        _assert_untouched(xlsx, session_json, xfp, jfp)
+        assert {p.name for p in run_dir.iterdir()} == clean_names
+        assert not b.is_dirty and b.write_error is None
+        locked, before = False, calls
+        time.sleep(0.12)
+        assert calls == before and _fp(xlsx) == xfp
+
+        locked = True
+        b.update_row(b.rows[0], combined_score=0.96, combined_percent=96)
+        b.flush()
+        assert b.is_dirty and (b.write_error or "").startswith("scorebook_locked:")
+        dst_c = tmp_path / "copy_l4_comp.xlsx"
+        assert b.export_xlsx(dst_c) == dst_c
+        _assert_matches_export(dst_c, b.rows, tmp_path)
+        with pytest.raises(PermissionError):
+            b.export_xlsx(xlsx)
+        assert b.is_dirty and (b.write_error or "").startswith("scorebook_locked:")
+        locked = False
+        b.flush()
+        assert not b.is_dirty and b.write_error is None
+        _assert_matches_export(xlsx, b.rows, tmp_path)
+
+    def _deny(orig: Any, s: Any, d: Any) -> None:
+        if xlsx in (Path(s), Path(d)):
+            raise PermissionError("sharing violation")
+        orig(s, d)
+
+    with _managed_book(ExamScorebook(path=xlsx, run_dir=run_dir)) as b_real:
+        b_real.restore_rows(rows)
+        fp2, jfp2 = _fp(xlsx), _fp(session_json)
+        orig_rep, orig_ren = os.replace, os.rename
+        monkeypatch.setattr(os, "replace", lambda s, d: _deny(orig_rep, s, d))
+        monkeypatch.setattr(os, "rename", lambda s, d: _deny(orig_ren, s, d))
+        assert b_real.export_xlsx(tmp_path / "copy_l4_real.xlsx").is_file()
+        with pytest.raises(PermissionError, match="sharing violation"):
+            b_real.export_xlsx(xlsx)
+        assert (_fp(xlsx), _fp(session_json)) == (fp2, jfp2)
+        assert {p.name for p in run_dir.iterdir()} == clean_names
+
+
+def test_l5_export_xlsx_late_updates_and_degraded_recovery(tmp_path: Path, monkeypatch) -> None:
+    import core.workflows.exam.scorebook as sb_mod
+
+    run_dir, xlsx, _, rows = _seed_history(tmp_path, "exam_l5")
+    copy_late, orig_write, hit = tmp_path / "copy_l5_late.xlsx", sb_mod.write_scorebook_xlsx, False
+    with _managed_book(ExamScorebook(path=xlsx, run_dir=run_dir, throttle_s=0.05)) as b:
+
+        def write_late(p: Path, srows: list[ExamResultRow]) -> None:
+            nonlocal hit
+            if Path(p) == copy_late and not hit:
+                hit = True
+                b.update_row(
+                    b.rows[0],
+                    combined_score=0.99,
+                    combined_percent=99,
+                    error_message="S2",
+                    action_scores={"正拳": 0.99},
+                )
+            orig_write(p, srows)
+
+        b.restore_rows(rows)
+        monkeypatch.setattr(sb_mod, "write_scorebook_xlsx", write_late)
+        b.export_xlsx(copy_late)
+        monkeypatch.setattr(sb_mod, "write_scorebook_xlsx", orig_write)
+        assert hit and _cells(copy_late, 2, 5, 9, 18) == (85, None, 85.0)
+        b.flush(only_if_dirty=True)
+        _assert_matches_export(xlsx, b.rows, tmp_path)
+
+    entered, release, events = threading.Event(), threading.Event(), []
+
+    def gated_s1(p: Path, srows: list[ExamResultRow]) -> None:
+        pct = srows[0].combined_percent
+        events.append(("start", pct))
+        if not entered.is_set():
+            entered.set()
+            release.wait(timeout=5.0)
+        write_scorebook_xlsx(p, srows)
+        events.append(("end", pct))
+
+    run_dir, xlsx, _, rows = _seed_history(tmp_path, "exam_l5_b2")
+    b2_inst = ExamScorebook(path=xlsx, run_dir=run_dir, write_fn=gated_s1, throttle_s=0.05)
+    with _managed_book(b2_inst) as b2, ThreadPoolExecutor(max_workers=1) as pool:
+        b2.restore_rows(rows)
+        f1 = pool.submit(b2.export_xlsx, xlsx)
+        assert entered.wait(timeout=3.0)
+        b2.update_row(b2.rows[0], combined_score=0.98, combined_percent=98)
+        time.sleep(0.12)
+        assert b2.is_dirty and events == [("start", 85)]
+        release.set()
+        assert f1.result(5.0) == xlsx
+        deadline = time.monotonic() + 3.0
+        while b2.is_dirty and time.monotonic() < deadline:
+            time.sleep(0.02)
+        want = [("start", 85), ("end", 85), ("start", 98), ("end", 98)]
+        assert not b2.is_dirty and events == want and _cells(xlsx, 2, 5) == (98,)
+
+    d_dir, d_xlsx, d_json, _ = _seed_history(tmp_path, "exam_l5_deg", corrupt_json=True)
+    d_xfp, d_jfp, d_copy = _fp(d_xlsx), _fp(d_json), tmp_path / "copy_l5_deg.xlsx"
+    with _managed_book(load_exam_session(d_dir).scorebook) as db:
+        assert db.degraded_snapshot is True
+        db.export_xlsx(d_copy)
+        _assert_untouched(d_xlsx, d_json, d_xfp, d_jfp)
+        db.export_xlsx(d_xlsx)
+        assert _fp(d_json) == d_jfp and db.degraded_snapshot is True
+        assert _cells(d_copy, 2, 5) == (85,) and _cells(d_xlsx, 2, 5) == (85,)

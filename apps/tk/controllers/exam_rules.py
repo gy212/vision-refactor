@@ -280,6 +280,23 @@ def workspace_sync_payload(
     }
 
 
+def sync_workspace_panel(
+    exam: Any,
+    panel: Any,
+    default_loader: Callable[[], ExamScoringConfig],
+    *,
+    last_key: tuple[Any, ...] | None = None,
+) -> tuple[Any, ...]:
+    """按会话展示载荷去重并同步工作台横幅与阶段；仅载荷变化时刷新控件并返回最新去重键。"""
+    banner, phase_kw = workspace_sync_payload(exam, default_loader)
+    phase = exam.session.phase
+    sync_key = (phase, banner, tuple(sorted(phase_kw.items())))
+    if sync_key != last_key:
+        panel.set_session_banner(banner)
+        panel.set_phase(phase, **phase_kw)
+    return sync_key
+
+
 def collect_start_validation_errors(
     host: Any,
     session: ExamSession,
@@ -360,5 +377,6 @@ __all__ = [
     "session_config",
     "session_state_signature",
     "start_refusal",
+    "sync_workspace_panel",
     "workspace_sync_payload",
 ]

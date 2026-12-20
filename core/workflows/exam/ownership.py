@@ -171,6 +171,27 @@ def scorebook_session_dir(scorebook: Any) -> Path | None:
     return None
 
 
+def infer_scorebook_run_dir(
+    path: Path | None,
+    run_dir: Path | None,
+    *,
+    has_exam_config: bool,
+) -> Path | None:
+    """推断台账所属场次目录（显式 run_dir > 含配置/标准文件名/已有快照的 path.parent）。"""
+    if run_dir is not None:
+        return Path(run_dir)
+    if path is None:
+        return None
+    resolved = Path(path)
+    if (
+        has_exam_config
+        or resolved.name == "成绩汇总.xlsx"
+        or (resolved.parent / EXAM_SESSION_FILENAME).is_file()
+    ):
+        return resolved.parent
+    return None
+
+
 def scorebook_run_id(scorebook: Any, *, fallback: str = "") -> str:
     """解析台账场次号：优先显式 ``fallback`` / ``scorebook.run_id``，再回落目录名。"""
     for raw in (fallback, getattr(scorebook, "run_id", None)):

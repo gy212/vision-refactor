@@ -22,6 +22,7 @@ from core.workflows.exam.export import (
     snapshot_rows_for_xlsx,
     write_scorebook_xlsx,
 )
+from core.workflows.exam.ownership import infer_scorebook_run_dir, same_path_identity
 from core.workflows.exam.records import (
     EXAM_SESSION_FILENAME,
     ExamCandidate,
@@ -32,7 +33,7 @@ from core.workflows.exam.records import (
     is_scored_completed_row,
     local_timestamp,
     reconcile_student_scoring_rows,
-    select_student_scoring_row,
+    select_scoring_rows,
     write_session_snapshot,
 )
 from core.workflows.exam.review_recalc import apply_row_review_override
@@ -46,25 +47,6 @@ _HARD_TERMINAL = frozenset({"completed", "skipped", "superseded", "cancelled"})
 _POLICY_STATUSES = frozenset(
     {"completed", "failed", "skipped", "superseded", "processing", "pending"}
 )
-
-
-def _infer_run_dir(
-    path: Path | None,
-    run_dir: Path | None,
-    exam_config: ExamScoringConfig | Mapping[str, Any] | None,
-) -> Path | None:
-    if run_dir is not None:
-        return Path(run_dir)
-    if path is None:
-        return None
-    resolved = Path(path)
-    if (
-        exam_config is not None
-        or resolved.name == "成绩汇总.xlsx"
-        or (resolved.parent / EXAM_SESSION_FILENAME).is_file()
-    ):
-        return resolved.parent
-    return None
 
 
 class ExamScorebook:
@@ -86,7 +68,9 @@ class ExamScorebook:
         degraded_snapshot: bool = False,
     ) -> None:
         self.path = Path(path) if path else None
-        self.run_dir: Path | None = _infer_run_dir(self.path, run_dir, exam_config)
+        self.run_dir: Path | None = infer_scorebook_run_dir(
+            self.path, run_dir, has_exam_config=exam_config is not None
+        )
         self.exam_config: dict[str, Any] | None = exam_config_to_dict(exam_config)
         self.roster: list[ExamCandidate] = list(roster) if roster is not None else []
         self.run_id: str = str(run_id or "")
@@ -337,14 +321,34 @@ class ExamScorebook:
     def scoring_rows(self) -> list[ExamResultRow]:
         """导出用：每学号优先最后成功，否则最后一次尝试。"""
         with self._lock:
-            by_sid: dict[str, list[ExamResultRow]] = {}
-            for r in self._rows:
-                by_sid.setdefault(r.candidate.student_id, []).append(r)
-            out: list[ExamResultRow] = []
-            for group in by_sid.values():
-                winner, _ = select_student_scoring_row(group)
-                out.append(winner)
-            return out
+            return select_scoring_rows(self._rows)
+
+    def snapshot_xlsx_rows(self) -> list[ExamResultRow]:
+        """持内存锁生成导出用轻量行快照；零磁盘 I/O 且不触碰写锁或脏状态。"""
+        with self._lock:
+            return snapshot_rows_for_xlsx(self._rows)
+
+    def targets_workbook(self, dest: Path | str) -> bool:
+        """判断目标路径是否指向当前台账原工作簿（支持规范化路径与链接等价）。"""
+        if not str(dest).strip():
+            return False
+        with self._lock:
+            source = self.path
+        return source is not None and same_path_identity(dest, source)
+
+    def export_xlsx(self, dest: Path | str) -> Path:
+        """将当前内存一致性快照导出到指定路径；覆盖原表时协调写锁且不改写 JSON 或脏状态。"""
+        if not str(dest).strip():
+            raise ValueError("导出目标路径不能为空")
+        target = Path(dest)
+        if self.targets_workbook(target):
+            with self._write_lock:
+                with self._lock:
+                    rows = self._snapshot_rows_for_write_unlocked()
+                self._write_fn(target, rows)
+            return target
+        write_scorebook_xlsx(target, self.snapshot_xlsx_rows())
+        return target
 
     def save_session(
         self,
@@ -450,18 +454,20 @@ class ExamScorebook:
         with self._lock:
             self._snapshot_cache.clear()
 
+    def _snapshot_rows_for_write_unlocked(self) -> list[ExamResultRow]:
+        return (
+            snapshot_rows_for_xlsx(self._rows)
+            if self._write_fn is write_scorebook_xlsx
+            else [deepcopy(r) for r in self._rows]
+        )
+
     def _prepare_xlsx_snapshot_unlocked(
         self, path: Path | None
     ) -> tuple[list[ExamResultRow] | None, BaseException | None, str]:
         if path is None:
             return None, None, ""
         try:
-            rows = (
-                snapshot_rows_for_xlsx(self._rows)
-                if self._write_fn is write_scorebook_xlsx
-                else [deepcopy(r) for r in self._rows]
-            )
-            return rows, None, ""
+            return self._snapshot_rows_for_write_unlocked(), None, ""
         except Exception as exc:
             _logger.warning("准备成绩台账快照异常：%s", path, exc_info=True)
             return None, exc, f"scorebook_write_failed: {exc}"
