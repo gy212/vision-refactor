@@ -102,7 +102,7 @@ class ExamController:
     def _notify_sync(self) -> None:
         if self.on_sync is not None:
             self.on_sync()
-        else:
+        elif self.view.is_open():
             self.view.set_phase(f"阶段：{self.session.phase}")
 
     def apply_timing_config(self, timing: ExamSessionConfig) -> None:

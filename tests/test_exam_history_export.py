@@ -50,6 +50,25 @@ _EXTRA_CELL_A1 = "考官备注"
 _EXTRA_CELL_B1 = "原表保留校验"
 
 
+def _try_symlink(link: Path, target: Path, *, target_is_directory: bool = False) -> bool:
+    try:
+        link.symlink_to(target, target_is_directory=target_is_directory)
+    except OSError:
+        return False
+    return True
+
+
+def _add_extra_sheet(xlsx_path: Path) -> None:
+    wb = openpyxl.load_workbook(xlsx_path)
+    try:
+        ws = wb.create_sheet(_EXTRA_SHEET)
+        ws["A1"] = _EXTRA_CELL_A1
+        ws["B1"] = _EXTRA_CELL_B1
+        wb.save(xlsx_path)
+    finally:
+        wb.close()
+
+
 def _fingerprint(path: Path) -> tuple[str, int]:
     digest = hashlib.sha256(path.read_bytes()).hexdigest()
     return digest, path.stat().st_mtime_ns
@@ -134,14 +153,7 @@ def _seed_history_run(
         book.close(flush=False)
 
     if extra_sheet:
-        wb = openpyxl.load_workbook(xlsx_path)
-        try:
-            ws = wb.create_sheet(_EXTRA_SHEET)
-            ws["A1"] = _EXTRA_CELL_A1
-            ws["B1"] = _EXTRA_CELL_B1
-            wb.save(xlsx_path)
-        finally:
-            wb.close()
+        _add_extra_sheet(xlsx_path)
     if corrupt_json:
         json_path.write_text("{corrupt json", encoding="utf-8")
 
@@ -258,19 +270,28 @@ def test_t3_history_export_explicit_overwrite_aliases_and_degraded_json(
         json_before = _fingerprint(json_path)
         rel_alias = run_dir / ".." / run_dir.name / "成绩汇总.xlsx"
         link_dir = tmp_path / "sym_run"
-        link_dir.symlink_to(run_dir, target_is_directory=True)
-        sym_alias = link_dir / "成绩汇总.xlsx"
+        aliases = [xlsx_path, rel_alias]
+        if _try_symlink(link_dir, run_dir, target_is_directory=True):
+            aliases.append(link_dir / "成绩汇总.xlsx")
 
         env.host.open()
         ws = env.host.exam_panel.view
         assert ws.open_history_for_review(run_dir) is True
         book = ws.exam.scorebook
         assert book is not None
-        for idx, alias in enumerate((rel_alias, sym_alias)):
+        for idx, alias in enumerate(aliases):
+            if idx > 0:
+                _add_extra_sheet(xlsx_path)
+            os.utime(xlsx_path, ns=(_HISTORICAL_NS, _HISTORICAL_NS))
+            before_names, _ = _read_workbook(xlsx_path)
+            assert _EXTRA_SHEET in before_names
             monkeypatch.setattr(
                 _panel_module().filedialog, "asksaveasfilename", lambda p=alias, **_k: str(p)
             )
             assert ws.review.export_excel() == alias
+            after_names, _ = _read_workbook(xlsx_path)
+            assert _EXTRA_SHEET not in after_names
+            assert xlsx_path.stat().st_mtime_ns != _HISTORICAL_NS
             assert _fingerprint(json_path) == json_before
             _assert_matches_reference(xlsx_path, book.rows, tmp_path / f"ref_alias_{idx}.xlsx")
 
@@ -533,6 +554,7 @@ def test_t7_workspace_sync_coalesced_and_independent_of_persistence(
         action, check_id = _find_action_check(ws_init.exam.scorebook.rows[0])
         assert ws_init.review.apply_review(action, check_id, "pass", "复核") is not None
         assert len(sync_calls) == 1
+        assert len(phase_calls) == 0 and len(banner_calls) == 0
         assert len(save_calls) == 1
 
         # 开考与中止为真实阶段切换，必须立即推送 panel.set_phase
@@ -546,8 +568,15 @@ def test_t7_workspace_sync_coalesced_and_independent_of_persistence(
         assert phase_calls[-1][0] == "aborted"
         ws_init.exam.close()
 
-    # 独立 ExamController（on_sync=None）仍单次回调 view.set_phase
+    # 独立 ExamController（on_sync=None）在开窗时回调 view.set_phase，关窗后不再回调
+    view_open = True
     seen_phases: list[str] = []
+
+    def _close_and_fail() -> None:
+        nonlocal view_open
+        view_open = False
+        raise RuntimeError("dual start failed")
+
     fake_view = SimpleNamespace(
         info=lambda *_a: None,
         error=lambda *_a: None,
@@ -560,7 +589,7 @@ def test_t7_workspace_sync_coalesced_and_independent_of_persistence(
         show_rows=lambda _r: None,
         select_row=lambda _id: None,
         selected=lambda: None,
-        is_open=lambda: True,
+        is_open=lambda: view_open,
         destroy=lambda: None,
     )
     registry = ScorebookRegistry()
@@ -580,6 +609,9 @@ def test_t7_workspace_sync_coalesced_and_independent_of_persistence(
         lock_manual_record=lambda _b: None,
         exam_primary_rotation=lambda: 0,
         exam_record_dir=lambda: tmp_path,
+        is_dual_ready=lambda: False,
+        is_session_active=lambda: False,
+        start_dual_session=_close_and_fail,
         post=lambda cb: cb(),
         exam_closed=lambda _c: None,
     )
@@ -594,6 +626,11 @@ def test_t7_workspace_sync_coalesced_and_independent_of_persistence(
         ctrl.refresh_rows()
         ctrl.refresh()
         assert seen_phases == ["阶段：idle", "阶段：idle"]
+        ctrl.replace_roster([ExamCandidate(1, "S98", "关窗测试")])
+        seen_phases.clear()
+        assert ctrl.start_exam(lambda: True, auto_start_dual=True) is False
+        assert view_open is False
+        assert seen_phases == ["阶段：ready"]
     finally:
         ctrl.close()
         registry.close_all()

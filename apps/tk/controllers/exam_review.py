@@ -249,8 +249,9 @@ class ExamReviewController:
         try:
             written = book.export_xlsx(dest)
         except PermissionError as exc:
-            msg = f"目标成绩文件可能正被 Excel 占用，请关闭后重试。\n{exc}"
-            self._host.set_status(f"导出失败：目标成绩文件可能正被占用（{Path(dest).name}）")
+            reason = "目标成绩文件可能正被 Excel 占用，或目标目录无写入权限"
+            msg = f"{reason}，请检查后重试。\n{exc}"
+            self._host.set_status(f"导出失败：{reason}（{Path(dest).name}）")
             self._host.error("导出失败", msg)
             return None
         except Exception as exc:
