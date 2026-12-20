@@ -46,6 +46,7 @@ class PracticeControls:
         can_analyze: Callable[[], bool],
         on_identity_changed: Callable[[], None] | None = None,
         on_cancelled: Callable[[], None] | None = None,
+        on_record_updated: Callable[[dict], None] | None = None,
     ) -> None:
         self.root = root
         self._closing = False
@@ -57,12 +58,15 @@ class PracticeControls:
         self.can_analyze = can_analyze
         self.on_identity_changed = on_identity_changed
         self.on_cancelled = on_cancelled
+        self.on_record_updated = on_record_updated
         self.analysis = PracticeAnalysis(
             post,
             on_busy=set_busy,
             on_result=show_result,
             on_status=set_status,
             on_finished=self._on_finished,
+            current_student_id=lambda: self.student_id.get(),
+            on_record_updated=self._handle_record_updated,
         )
         self.history_window: HistoryWindow | None = None
         self.checks_dialog: PracticeChecksDialog | None = None
@@ -142,14 +146,36 @@ class PracticeControls:
         return validate_identity(self.student_id.get(), self.student_name.get(), action, stance)
 
     def identity_changed(self, *_args: object) -> None:
+        had_current = self.analysis.current is not None
         self.analysis.invalidate()
         self.export_button.configure(state="disabled")
         self._close_history()
+        if had_current:
+            self.show_result("")
         if self.on_identity_changed:
             try:
                 self.on_identity_changed()
             except Exception:
                 _logger.warning("学员身份变更回调执行失败", exc_info=True)
+
+    def publish_record(self, record: dict, *, include_status: bool = True) -> None:
+        if not self.is_open():
+            return
+        self.analysis.publish(record, include_status=include_status)
+        self.export_button.configure(state="normal" if not self.busy else "disabled")
+
+    def review_record(
+        self, record_id: str, check_id: str, decision: str, teacher: str, reason: str
+    ) -> dict:
+        return self.analysis.review(record_id, check_id, decision, teacher, reason)
+
+    def _handle_record_updated(self, record: dict) -> None:
+        if not self.is_open():
+            return
+        if self.history_window is not None and self.history_window.exists():
+            self.history_window.apply_record(record)
+        if self.on_record_updated is not None:
+            self.on_record_updated(record)
 
     def set_current(self, record: dict | None) -> None:
         self.analysis.current = record
@@ -178,6 +204,7 @@ class PracticeControls:
         record_id: str | None = None,
         on_saved: Callable[[dict], None] | None = None,
         token: Any = None,
+        defer_publish: bool = False,
     ) -> bool:
         """发起后台分析；配置错误或当前不可分析时返回 False，调用方据此恢复可重试状态。"""
         analyzer = self._analyzer(
@@ -195,6 +222,8 @@ class PracticeControls:
                 record_id=record_id,
                 on_saved=on_saved,
                 token=token,
+                expected_student_id=identity.get("studentId"),
+                defer_publish=defer_publish,
             )
         )
 
@@ -219,7 +248,14 @@ class PracticeControls:
         )
         if analyzer is not None and self._ready():
             self._begin(
-                self.analysis.analyze({}, None, None, analyzer=analyzer, record_id=record_id)
+                self.analysis.analyze(
+                    {},
+                    None,
+                    None,
+                    analyzer=analyzer,
+                    record_id=record_id,
+                    expected_student_id=record.get("studentId"),
+                )
             )
 
     def _analyzer(
