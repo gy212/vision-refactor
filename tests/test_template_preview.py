@@ -196,7 +196,7 @@ class _GatedIter:
     """可门控的 ``iter_frames`` 替身：严格响应 ``cancel.wait`` 并统计并发解码上限。"""
 
     def __init__(self, *, offset_fn: Any = None, block_pred: Any = None) -> None:
-        self.lock = threading.Lock()
+        self.cond = threading.Condition()
         self.entered = threading.Event()
         self.active = self.max_active = self.closed_count = 0
         self.records: list[tuple[Path, CancelToken | None, threading.Event]] = []
@@ -206,11 +206,12 @@ class _GatedIter:
         self, path: Path, indices: Iterable[int], *, cancel: CancelToken | None = None
     ) -> Iterable[tuple[int, Any]]:
         target, gate = Path(path), threading.Event()
-        with self.lock:
+        with self.cond:
             self.active += 1
             self.max_active = max(self.max_active, self.active)
             self.records.append((target, cancel, gate))
             self.entered.set()
+            self.cond.notify_all()
         offset = int(self.offset_fn(target)) if self.offset_fn else 0
         block = True if self.block_pred is None else bool(self.block_pred(target))
         try:
@@ -221,18 +222,22 @@ class _GatedIter:
                             cancel.raise_if_cancelled()
                 yield int(idx), _encode_frame(int(idx) + offset)
         finally:
-            with self.lock:
+            with self.cond:
                 self.active -= 1
                 self.closed_count += 1
 
+    def wait_count(self, expected: int, timeout: float = 2.0) -> bool:
+        with self.cond:
+            return self.cond.wait_for(lambda: len(self.records) >= expected, timeout)
+
     def release_all(self) -> None:
-        with self.lock:
+        with self.cond:
             gates = [g for _, _, g in self.records]
         for g in gates:
             g.set()
 
     def last_token(self) -> CancelToken:
-        with self.lock:
+        with self.cond:
             tok = self.records[-1][1]
         assert tok is not None
         return tok
@@ -417,16 +422,16 @@ def test_t2_vfr_jumps_prefetch_tight_budget_and_nonzero_pts(media_samples: dict[
             tight_q.post,
             tight_out.append,
             iter_frames=tight_counter,
-            max_bytes=int(raw0.nbytes),
-            max_entries=24,
+            max_cache_bytes=int(raw0.nbytes),
+            max_cache_entries=24,
         )
         try:
-            session.confirm(49.0 / vs.meta.fps, {"front": vs}, {"front": vs.meta})
+            session.confirm(49.0 / vs.meta.fps, {"front": vs.meta}, {"front": vs})
             assert session.wait_idle(5.0)
             tight_q.drain()
             assert _decode_frame(tight_out[-1]["front"].bgr) == 49
             before = len(tight_counter.calls)
-            hit49 = session.confirm(49.0 / vs.meta.fps, {"front": vs}, {"front": vs.meta})["front"]
+            hit49 = session.confirm(49.0 / vs.meta.fps, {"front": vs.meta}, {"front": vs})["front"]
             assert hit49.status == "exact" and _decode_frame(hit49.bgr) == 49
             assert len(tight_counter.calls) == before
         finally:
@@ -495,8 +500,11 @@ def test_t5_cancel_latest_wins_and_stale_callback_guard(media_samples: dict[str,
             assert view.previews == []
 
             tok2 = start(t49)
+            prev_len = len(gated.records)
             ctrl.confirm_preview_frames(t12)
             assert tok2.cancelled
+            gated.release_all()
+            assert gated.wait_count(prev_len + 1)
             gated.release_all()
             _wait_drain(ctrl, queue)
             assert len(view.previews) == 1 and _decode_frame(view.previews[0]["front"].bgr) == 12
@@ -504,17 +512,17 @@ def test_t5_cancel_latest_wins_and_stale_callback_guard(media_samples: dict[str,
             start(t49)
             gated.release_all()
             assert ctrl.wait_preview_idle(5.0) and len(queue.items) == 1
-            start(t12)
+            start(30.0 / fps)
             gated.release_all()
             _wait_drain(ctrl, queue)
-            assert len(view.previews) == 2 and view.previews[-1]["front"].frame_index == 12
+            assert len(view.previews) == 2 and view.previews[-1]["front"].frame_index == 30
 
-            tok4 = start(t49)
+            tok4 = start(60.0 / fps)
             ctrl.cancel_preview_confirm()
             assert tok4.cancelled
             gated.release_all()
             _wait_drain(ctrl, queue)
-            assert view.previews[-1]["front"].frame_index == 12 and gated.max_active <= 1
+            assert view.previews[-1]["front"].frame_index == 30 and gated.max_active <= 1
         finally:
             gated.release_all()
 
@@ -529,7 +537,7 @@ def test_t6_source_switch_view_switch_generate_isolation_and_empty(
         offset_fn=lambda p: 100 if p == video_b else 0, block_pred=lambda p: p == video_a
     )
     with _session_ctrl(
-        open_source=lambda p: _MetaOverrideSource(p, 0)
+        open_source=lambda p: _StubSource(p, frame_count=0)
         if p == bad
         else VideoSource(p, DecodeOptions(), None),
         create_pair=lambda *_a, **_k: [],
@@ -575,7 +583,7 @@ def test_t6_source_switch_view_switch_generate_isolation_and_empty(
             gated_g.release_all()
             _wait_drain(c2, q2)
             gated_g.entered.clear()
-            c2.confirm_preview_frames(15.0 / 30.0)
+            c2.confirm_preview_frames(40.0 / 30.0)
             assert gated_g.entered.wait(2.0)
             tok_gen = gated_g.last_token()
             assert (
@@ -689,10 +697,9 @@ def test_t8_headless_tk_dialog_wiring_and_timers(
         _wait_drain(dialog.controller, queue)
 
         dialog.nudge_buttons[("start", 5)].invoke()
-        assert "正在核对" in slot.title_var.get()
-        _wait_drain(dialog.controller, queue)
+        assert "帧 11（" in slot.title_var.get() and "已核对" in slot.title_var.get()
         dialog.range_panel.widgets[1].invoke()
-        assert dialog.anchor_var.get() == "end"
+        assert dialog.anchor_var.get() == "end" and "正在核对" in slot.title_var.get()
         _wait_drain(dialog.controller, queue)
 
         dialog.start_scale.command("0.4")
