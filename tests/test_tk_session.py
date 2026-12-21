@@ -14,12 +14,8 @@ import pytest
 pytest.importorskip("tkinter")
 
 from apps.tk.controllers import session as session_mod
-from apps.tk.controllers.session_config import (
-    UiState,
-    next_rotation_cw,
-    session_config,
-    session_spec,
-)
+from apps.tk.controllers.session_config import UiState, next_rotation_cw, session_config
+from apps.tk.input_source import InputRequest, device_to_capture_spec
 from apps.tk.views.capture_panel import NO_SECOND_CAMERA
 from apps.tk.views.recording_panel import RECORD_BTN_TEXT
 from core.live import (
@@ -67,7 +63,13 @@ def test_collect_state_requires_input_source(root):
 
 def test_collect_state_sets_source2_when_two_distinct_cameras_selected(root):
     state = _state_app(root, second_label="摄像头 1").session.collect_state()
-    assert (state.source, state.source2, state.enable_hands) == ("0", "1", False)
+    req = state.input_request
+    assert (req.primary_ref, req.secondary_ref, req.dual, state.enable_hands) == (
+        "0",
+        "1",
+        True,
+        False,
+    )
 
 
 def test_collect_state_rejects_same_camera_for_both_views(root):
@@ -80,7 +82,13 @@ def test_collect_state_ignores_second_camera_for_video_file_source(root):
         root, source="input.mp4", second_label="摄像头 1", skeleton=True
     ).session.collect_state()
     # 全局骨架开关与双摄无关；文件源同样透传勾选状态
-    assert (state.source, state.source2, state.record_skeleton) == ("input.mp4", None, True)
+    req = state.input_request
+    assert (req.primary_ref, req.secondary_ref, req.is_file, state.record_skeleton) == (
+        "input.mp4",
+        None,
+        True,
+        True,
+    )
 
 
 @pytest.mark.parametrize("second", [NO_SECOND_CAMERA, "摄像头 1"])
@@ -133,14 +141,15 @@ def test_ui_defaults_record_skeleton_off_and_auto_compare_on(root):
 def test_dual_session_config_freezes_capture_specs(student, size, policy):
     """开始时冻结的请求尺寸与策略原样进入两路 CaptureSpec（D-17 起各模式都是 1080p、require，这里也验证任意冻结值原样传递）。"""
     state = UiState(
-        source="0",
-        source2="1",
+        input_request=InputRequest.camera(
+            CameraEntry(label="摄像头 0", index=0),
+            CameraEntry(label="摄像头 1: Side Cam", index=1, name="Side Cam"),
+        ),
         pose_variant="full",
         workers=4,
         enable_hands=True,
         capture_size=size,
         capture_policy=policy,
-        camera_names=((1, "Side Cam"),),
     )
     config = session_config(state)
     assert config.dual and config.roles == (PRIMARY, SECONDARY)
@@ -151,21 +160,17 @@ def test_dual_session_config_freezes_capture_specs(student, size, policy):
     assert not config.parallel  # 双摄不走并行推理
 
 
-def test_session_spec_uses_frozen_size_policy_and_name(root):
+def test_device_to_capture_spec_uses_frozen_size_policy_and_name(root):
     app = build_app(root)
     app.modes.enter(PRACTICE)
     size = app.cameras.capture_size()
     app.modes.leave()
-    base = UiState(source="1", pose_variant="full", workers=1, enable_hands=True)
-    from dataclasses import replace
-
-    assert session_spec(replace(base, capture_size=size), "1") == CaptureSpec(
+    bare = CameraEntry(label="摄像头 1", index=1)
+    assert device_to_capture_spec(bare, size=size, policy="require") == CaptureSpec(
         1, 1920, 1080, policy="require"
     )
-    frozen = replace(
-        base, capture_size=(1920, 1080), capture_policy="require", camera_names=((1, "Side"),)
-    )
-    assert session_spec(frozen, "1") == CaptureSpec(
+    named = CameraEntry(label="摄像头 1: Side", index=1, name="Side")
+    assert device_to_capture_spec(named, size=(1920, 1080), policy="require") == CaptureSpec(
         1, 1920, 1080, expected_name="Side", policy="require"
     )
 
@@ -180,7 +185,15 @@ def test_session_input_opens_camera_stream_without_touching_pool(root):
     app = build_app(root)
     app.cameras.service = CameraService(pool=_Pool())
     config = session_config(
-        UiState(source="0", source2="1", pose_variant="full", workers=1, enable_hands=True)
+        UiState(
+            input_request=InputRequest.camera(
+                CameraEntry(label="摄像头 0", index=0),
+                CameraEntry(label="摄像头 1", index=1),
+            ),
+            pose_variant="full",
+            workers=1,
+            enable_hands=True,
+        )
     )
     assert isinstance(app.cameras.make_input(config), CameraInput)
 
@@ -195,7 +208,13 @@ def _start_app(root, state):
 def test_video_session_releases_camera_warmups_before_starting(root):
     events: list[str] = []
     app = _start_app(
-        root, UiState(source="input.mp4", pose_variant="full", workers=1, enable_hands=True)
+        root,
+        UiState(
+            input_request=InputRequest.video("input.mp4"),
+            pose_variant="full",
+            workers=1,
+            enable_hands=True,
+        ),
     )
     app.cameras.release_warmups = lambda: events.append("release")
     live = app.session.live
@@ -207,7 +226,15 @@ def test_video_session_releases_camera_warmups_before_starting(root):
 
 
 def test_start_resets_stale_match_text_and_enters_running_controls(root):
-    app = _start_app(root, UiState(source="0", pose_variant="full", workers=1, enable_hands=True))
+    app = _start_app(
+        root,
+        UiState(
+            input_request=InputRequest.camera(CameraEntry(label="摄像头 0", index=0)),
+            pose_variant="full",
+            workers=1,
+            enable_hands=True,
+        ),
+    )
     app.window.status.match_var.set("识别到：直拳 (0.91)")
     app.session.start()
     assert app.window.status.match_var.get() == "识别：待机"

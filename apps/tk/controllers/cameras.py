@@ -10,7 +10,7 @@ import logging
 import threading
 from collections.abc import Callable
 from dataclasses import replace
-from typing import Any
+from typing import Any, Literal
 
 from core.foundation import (
     CameraEndpointPref,
@@ -20,8 +20,6 @@ from core.foundation import (
 )
 from core.live import CameraInput, FrameInput, SessionConfig, VideoFileInput
 from core.media import (
-    PRIMARY,
-    SECONDARY,
     CameraService,
     CaptureSpec,
     ProcessCamera,
@@ -34,7 +32,7 @@ from core.media import (
 from core.media import CameraDevice as CameraEntry
 from core.workflows import ModeManager
 
-from apps.tk.input_source import InputSourceState
+from apps.tk import input_source
 from apps.tk.controllers.flags import LiveFlags
 
 _logger = logging.getLogger(__name__)
@@ -93,7 +91,7 @@ class CameraController:
         self._session_active = session_active
         self._set_status = set_status
         self.entries: list[CameraEntry] = []
-        self.source = InputSourceState()
+        self.source = input_source.InputSourceState()
         self.preferred_selection: CameraSelectionPref = load_camera_selection()
         self._deferred_snapshot: tuple[list[CameraEntry], bool] | None = None
         self.enumerating = threading.Event()
@@ -308,23 +306,33 @@ class CameraController:
         pri = (self.view.camera_choice.get() or "").strip()
         if not pri:
             return "请选择第一摄像头（正面）。"
-        pri_idx = self.index_for(pri)
-        sec_idx = self.index_for(sec)
-        if pri == sec or (pri_idx is not None and pri_idx == sec_idx):
+        pri_entry, sec_entry = self._entry_for_label(pri), self._entry_for_label(sec)
+        conflict = (
+            input_source.same_camera_device(pri_entry, sec_entry)
+            if pri_entry is not None and sec_entry is not None
+            else pri == sec
+        )
+        if conflict:
             return f"{role_label}需要两个不同的摄像头，第一与第二摄像头不能同选「{pri}」。"
         return None
 
-    def selected_indices(self) -> tuple[int | None, int | None]:
-        primary = (
-            int(self.source.value)
-            if self.source.kind == "camera" and self.source.value.isdigit()
-            else None
+    def input_request(
+        self, *, on_conflict: Literal["skip", "raise"] = "skip"
+    ) -> input_source.InputRequest | None:
+        """解析当前输入源与双摄选择；视频忽略副路，摄像头按策略处理同设备冲突。"""
+        return input_source.resolve_input_request(
+            self.source,
+            self.entries,
+            secondary_label=self.secondary_label(),
+            on_conflict=on_conflict,
         )
-        label = self.secondary_label()
-        secondary = self.index_for(label) if label else None
-        if primary is None or secondary == primary:
-            secondary = None
-        return primary, secondary
+
+    def selected_indices(self) -> tuple[int | None, int | None]:
+        req = self.input_request(on_conflict="skip")
+        if req is None or req.primary_device is None:
+            return None, None
+        sec = req.secondary_device
+        return req.primary_device.index, (None if sec is None else sec.index)
 
     # ------------------------------------------------------------------ 采集规格与预热
     def capture_size(self) -> tuple[int, int]:
@@ -335,42 +343,23 @@ class CameraController:
         """三种模式都严格要求 1080p，驱动给不出时失败并提示设备不支持（D-6、D-17）。"""
         return self.modes.current.requirements.fmt.policy
 
-    def camera_names(self) -> tuple[tuple[int, str], ...]:
-        """枚举得到的设备名，供打开时复核（V-3）；没有名称的设备不复核。"""
-        return tuple(
-            (entry.index, entry.name) for entry in self.entries if getattr(entry, "name", None)
-        )
-
-    def camera_device_ids(self) -> tuple[tuple[int, str], ...]:
-        """枚举得到的规范化硬件标识，供打开复核与 ``capture.json`` 记录。"""
-        return tuple(
-            (entry.index, entry.device_id)
-            for entry in self.entries
-            if getattr(entry, "device_id", None)
-        )
-
     def spec(self, index: int) -> CaptureSpec:
-        width, height = self.capture_size()
-        idx = int(index)
-        return CaptureSpec(
-            idx,
-            width,
-            height,
-            expected_name=dict(self.camera_names()).get(idx),
+        return input_source.device_to_capture_spec(
+            input_source.device_for_index(self.entries, int(index)),
+            size=self.capture_size(),
             policy=self.capture_policy(),
-            device_id=dict(self.camera_device_ids()).get(idx),
         )
 
     def sync_warmup(self, *, allow_running: bool = False) -> None:
         """按两个下拉和当前模式声明预热需求；配置一致则复用，不一致由池重新协商。"""
         if self.flags.closing or (self._session_active() and not allow_running):
             return
-        primary, secondary = self.selected_indices()
-        specs = {
-            role: self.spec(index)
-            for role, index in ((PRIMARY, primary), (SECONDARY, secondary))
-            if index is not None
-        }
+        req = self.input_request(on_conflict="skip")
+        specs = (
+            {}
+            if req is None
+            else req.capture_specs(size=self.capture_size(), policy=self.capture_policy())
+        )
         try:
             self.service.prepare(specs)
         except Exception as exc:

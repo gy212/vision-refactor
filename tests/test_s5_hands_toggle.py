@@ -391,10 +391,11 @@ def test_ui_session_pipelines_use_state_enable_hands(monkeypatch):
     P6 起取代对 app_ui 源码的 AST 检查：引擎在 core.live 的 stage 里构造。
     """
     from apps.tk.controllers.session_config import UiState, session_config
+    from apps.tk.input_source import InputRequest
     import core.live.presence as presence
     import core.live.stages as stages
     from core.live import PresenceSampler
-    from core.media import CapturedFrame
+    from core.media import CameraDevice, CapturedFrame
 
     specs = []
 
@@ -416,11 +417,16 @@ def test_ui_session_pipelines_use_state_enable_hands(monkeypatch):
     monkeypatch.setattr(presence, "create_engine", lambda spec, models_dir=None: _Engine(spec))
     monkeypatch.setattr(presence, "models_dir", lambda: Path("models"))
 
-    for source, source2 in (("0", None), ("0", "1"), ("video.mp4", None)):
+    cam0 = CameraDevice(label="摄像头 0", index=0)
+    cam1 = CameraDevice(label="摄像头 1", index=1)
+    for request in (
+        InputRequest.camera(cam0),
+        InputRequest.camera(cam0, cam1),
+        InputRequest.video("video.mp4"),
+    ):
         for hands in (True, False):
             state = UiState(
-                source=source,
-                source2=source2,
+                input_request=request,
                 pose_variant="heavy",
                 workers=1,
                 enable_hands=hands,
@@ -434,7 +440,12 @@ def test_ui_session_pipelines_use_state_enable_hands(monkeypatch):
             assert all(spec.pose_variant == "heavy" for spec in specs)
 
     # 站位检测管线：骨架关的双摄会话里启用后构造，恰一个，lite + 无手部，与界面开关无关。
-    state = UiState(source="0", source2="1", pose_variant="heavy", workers=1, enable_hands=True)
+    state = UiState(
+        input_request=InputRequest.camera(cam0, cam1),
+        pose_variant="heavy",
+        workers=1,
+        enable_hands=True,
+    )
     config = session_config(state)
     controls = LiveControls()
     controls.arm_occupancy("exam", True)
