@@ -640,7 +640,7 @@ def test_cli_camera_source_opens_through_camera_service(monkeypatch):
     )
     before = {p.pid for p in mp.active_children()}
 
-    source = cli.open_input("0")
+    source = cli.open_input(cli.build_session_config("0"))
     token = CancelToken()
     try:
         assert isinstance(source, CameraInput)
@@ -717,7 +717,7 @@ def test_cli_run_releases_capture_writer_and_windows_on_disconnect(monkeypatch, 
     inputs, writers, destroyed = [], [], []
     cli_open = cli.open_input
     monkeypatch.setattr(
-        cli, "open_input", lambda source: inputs.append(cli_open(source)) or inputs[-1]
+        cli, "open_input", lambda config: inputs.append(cli_open(config)) or inputs[-1]
     )
     monkeypatch.setattr(live_stages, "create_engine", lambda *_a, **_k: _Pipe())
 

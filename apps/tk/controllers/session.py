@@ -118,36 +118,23 @@ class SessionController:
 
     # ------------------------------------------------------------------ 开始与停止
     def collect_state(self) -> UiState:
-        """读取界面设置；第二摄像头只在主输入源也是摄像头时生效（唯一收敛点）。"""
-        source_state = self.cameras.source
-        source = source_state.value.strip()
-        if source_state.kind == "none" or not source:
+        """读取界面设置；输入源与第二摄像头统一经 ``cameras.input_request`` 收敛。"""
+        request = self.cameras.input_request(on_conflict="raise")
+        if request is None:
             raise ValueError("请先选择摄像头或视频")
-        capture, status = self.view.capture, self.view.status
-        source2 = None
-        label_2 = self.cameras.secondary_label()
-        if source.isdigit() and label_2:
-            index_2 = self.cameras.index_for(label_2)
-            if index_2 is not None:
-                if int(source) == index_2:
-                    raise ValueError("两个摄像头不能选同一个")
-                source2 = str(index_2)
-        recording = self.view.recording
+        capture, status, recording = self.view.capture, self.view.status, self.view.recording
         return UiState(
-            source=source,
+            input_request=request,
             pose_variant=capture.pose_var.get().strip() or "full",
             workers=clamp_workers(capture.workers_var.get() or 1),
             enable_hands=bool(capture.enable_hands_var.get()),
-            source2=source2,
             online_match_enabled=bool(status.online_match_var.get()),
             rotate=self.rotation(PRIMARY),
             rotate2=self.rotation(SECONDARY),
             record_skeleton=bool(recording.record_skeleton_var.get()),
-            auto_compare=bool(recording.auto_compare_var.get()) if source2 is not None else True,
+            auto_compare=bool(recording.auto_compare_var.get()) if request.dual else True,
             capture_size=self.cameras.capture_size(),
             capture_policy=self.cameras.capture_policy(),
-            camera_names=self.cameras.camera_names(),
-            camera_device_ids=self.cameras.camera_device_ids(),
         )
 
     def start(self) -> None:
@@ -185,8 +172,8 @@ class SessionController:
         foundation.diag.event(
             "session.start",
             session=token,
-            primary=state.source,
-            secondary=state.source2,
+            primary=state.input_request.primary_ref,
+            secondary=state.input_request.secondary_ref,
             requested="x".join(str(v) for v in state.capture_size),
             student=self.modes.is_active("practice"),
         )

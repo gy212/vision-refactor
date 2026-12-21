@@ -1,5 +1,6 @@
 # -*- coding: utf-8 -*-
 """输入源状态模型测试：Property 4 属性测试 + 示例测试 + 刷新门控示例。"""
+
 from __future__ import annotations
 
 import sys
@@ -16,16 +17,21 @@ from apps.tk.input_source import InputSourceState  # noqa: E402
 def _assert_invariant(state: InputSourceState) -> None:
     if state.kind == "camera":
         assert state.value.isdigit()
+        assert state.hint_text() == f"当前输入源：摄像头 {state.value}"
     elif state.kind == "video":
-        assert not state.value.isdigit()
+        assert isinstance(state.value, str) and state.value != ""
+        assert state.hint_text() == f"当前输入源：视频文件 {state.value}"
     elif state.kind == "none":
         assert state.value == ""
     else:
         raise AssertionError(f"非法 kind: {state.kind!r}")
 
 
-# 视频路径策略：保证非纯数字（含路径分隔符/扩展名），符合 video ⇒ not isdigit() 约定。
-_video_paths = st.from_regex(r"[A-Za-z]:[\\/][A-Za-z0-9_]+\.(mp4|avi|mov)", fullmatch=True)
+# 视频路径策略：同时覆盖常规路径与纯数字文件名（如 "0"），仅按 kind == "video" 区分来源。
+_video_paths = st.one_of(
+    st.from_regex(r"[A-Za-z]:[\\/][A-Za-z0-9_]+\.(mp4|avi|mov)", fullmatch=True),
+    st.sampled_from(("0", "1", "42", "./0")),
+)
 
 # 操作序列：("camera", index) 或 ("video", path)
 _ops = st.lists(
@@ -78,6 +84,16 @@ def test_video_to_camera_clears_video() -> None:
     assert state.kind == "camera"
     assert state.value == "0"
     assert state.value.isdigit()
+
+
+def test_select_video_numeric_name_keeps_video_kind() -> None:
+    state = InputSourceState()
+    state.select_camera(0)
+    state.select_video("0")
+    assert state.kind == "video"
+    assert state.value == "0"
+    assert state.hint_text() == "当前输入源：视频文件 0"
+    _assert_invariant(state)
 
 
 # ---- 刷新门控逻辑（纯函数形式的可注入断言，对应 _set_refresh_enabled 决策） ----
