@@ -5,7 +5,6 @@ from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import replace
-import math
 from pathlib import Path
 from tkinter import BooleanVar, DoubleVar, StringVar, filedialog, messagebox, ttk
 from typing import Any
@@ -19,6 +18,7 @@ from core.evaluation import (
 from core.live import DEFAULT_ROI
 from core.workflows import ExamSessionConfig
 
+from apps.tk.controllers import shared_settings as ss
 from apps.tk.controllers.exam_setup import (
     EXAM_SCORING_MODE_LABELS,
     TIMING_FIELD_SPECS,
@@ -28,23 +28,6 @@ from apps.tk.controllers.exam_setup import (
 )
 from apps.tk.controllers.practice_checks import count_catalog_enabled_checks
 from apps.tk.views.widgets import CollapsibleSection, window_exists
-
-
-def _format_num(value: float, *, precision: int = 1) -> str:
-    numeric = float(value)
-    if abs(numeric - round(numeric)) < 1e-6:
-        return str(int(round(numeric)))
-    return f"{numeric:.{precision}f}".rstrip("0").rstrip(".")
-
-
-def _parse_finite_float(raw: object) -> float | None:
-    if isinstance(raw, bool):
-        return None
-    try:
-        numeric = float(raw)  # type: ignore[arg-type]
-    except (TypeError, ValueError):
-        return None
-    return numeric if math.isfinite(numeric) else None
 
 
 class ExamSetupSection:
@@ -66,6 +49,7 @@ class ExamSetupSection:
         self._locked = False
         self._roi_editing = False
         self._updating_weights = False
+        self._weight_baseline_text = ""
         self._binding_widgets: list[Any] = []
         self.binding_rows: dict[str, dict[str, Any]] = {}
         self.action_vars: dict[str, BooleanVar] = {}
@@ -81,12 +65,8 @@ class ExamSetupSection:
         self.action_summary_var = StringVar(self.root, value="")
         self.scoring_mode_var = StringVar(self.root, value=self._config.scoring_mode)
         self.stance_var = StringVar(self.root, value=self._config.stance)
-        self.sim_pct_var = StringVar(
-            self.root, value=_format_num(float(self._config.similarity_weight) * 100.0)
-        )
-        self.rule_pct_var = StringVar(
-            self.root, value=_format_num(float(self._config.rule_weight) * 100.0)
-        )
+        self.sim_pct_var = StringVar(self.root, value="")
+        self.rule_pct_var = StringVar(self.root, value="")
         self.weight_scale_var = DoubleVar(
             self.root, value=float(self._config.similarity_weight) * 100.0
         )
@@ -221,7 +201,7 @@ class ExamSetupSection:
             row = ttk.Frame(body)
             row.pack(fill="x", pady=1)
             ttk.Label(row, text=spec.label, width=20, anchor="w").pack(side="left")
-            var = StringVar(self.root, value=f"{getattr(timing, spec.attr):g}")
+            var = StringVar(self.root, value=ss.format_timing_input(getattr(timing, spec.attr)))
             entry = ttk.Entry(row, textvariable=var, width=10)
             entry.pack(side="right")
             self.timing_vars[spec.attr] = var
@@ -230,10 +210,10 @@ class ExamSetupSection:
         roi_row = ttk.Frame(body)
         roi_row.pack(fill="x", pady=(6, 4))
         ttk.Label(roi_row, text="黄框 ROI：").pack(side="left")
-        for idx, axis in enumerate(("x0", "y0", "x1", "y1")):
+        for idx, axis in enumerate(ss.ROI_AXIS_LABELS):
             ttk.Label(roi_row, text=axis).pack(side="left", padx=(4, 1))
-            rvar = StringVar(self.root, value=f"{float(roi[idx]):.2f}")
-            rentry = ttk.Entry(roi_row, textvariable=rvar, width=5)
+            rvar = StringVar(self.root, value=ss.format_roi_input(float(roi[idx])))
+            rentry = ttk.Entry(roi_row, textvariable=rvar, width=6)
             rentry.pack(side="left", padx=(0, 4))
             self.roi_vars.append(rvar)
             self.roi_entries.append(rentry)
@@ -266,16 +246,18 @@ class ExamSetupSection:
 
     def get_config(self) -> ExamScoringConfig:
         """读取当前界面的完整考试评分配置快照。"""
-        sim_pct = _parse_finite_float(self.sim_pct_var.get())
-        if sim_pct is None:
-            sim_pct = float(self._config.similarity_weight) * 100.0
-        sim_w = round(max(0.0, min(100.0, sim_pct)) / 100.0, 4)
+        sim_w, rule_w = ss.resolve_config_weights(
+            self.sim_pct_var.get(),
+            self._weight_baseline_text,
+            self._config.similarity_weight,
+            self._config.rule_weight,
+        )
         return ExamScoringConfig(
             actions=self.selected_actions(),
             stance=self.stance_var.get() or "left",
             scoring_mode=(self.scoring_mode_var.get() or "hybrid"),  # type: ignore[arg-type]
             similarity_weight=sim_w,
-            rule_weight=round(1.0 - sim_w, 4),
+            rule_weight=rule_w,
             default_deduction=self._config.default_deduction,
             rule_deductions=dict(self._config.rule_deductions),
             disabled_checks=tuple(self._config.disabled_checks),
@@ -290,11 +272,12 @@ class ExamSetupSection:
             var.set(act in cfg.actions)
         self.scoring_mode_var.set(cfg.scoring_mode)
         self.stance_var.set(cfg.stance)
-        sw = _parse_finite_float(cfg.similarity_weight)
-        rw = _parse_finite_float(cfg.rule_weight)
+        sw = ss.parse_finite_float(cfg.similarity_weight)
+        rw = ss.parse_finite_float(cfg.rule_weight)
         total_w = (sw if sw is not None else 0.0) + (rw if rw is not None else 0.0)
         sim_ratio = (sw / total_w) if (sw is not None and total_w > 0.0) else 0.4
         self._sync_weight_vars(sim_ratio * 100.0)
+        self._weight_baseline_text = self.sim_pct_var.get().strip()
         self.set_rules_summary(cfg.disabled_checks, cfg.default_deduction, cfg.rule_deductions)
         self._refresh_action_and_template_views()
         self._sync_weight_widget_states()
@@ -314,21 +297,20 @@ class ExamSetupSection:
         enabled, total = count_catalog_enabled_checks(disabled_ids)
         extra = f" · {len(rule_deductions)}项自定义" if rule_deductions else ""
         self.rules_btn.configure(
-            text=f"规则与扣分（开 {enabled}/{total} · 默认扣{_format_num(default_deduction)}分{extra}）…"
+            text=f"规则与扣分（开 {enabled}/{total} · 默认扣{ss.format_deduction_input(default_deduction)}分{extra}）…"
         )
 
     def set_timing(self, timing: ExamSessionConfig) -> None:
         for spec in TIMING_FIELD_SPECS:
-            self.timing_vars[spec.attr].set(f"{float(getattr(timing, spec.attr)):g}")
+            self.timing_vars[spec.attr].set(ss.format_timing_input(getattr(timing, spec.attr)))
 
     def get_timing_raw(self) -> dict[str, str]:
         return {attr: var.get().strip() for attr, var in self.timing_vars.items()}
 
     def set_roi(self, roi: Sequence[float]) -> None:
         for idx, var in enumerate(self.roi_vars):
-            var.set(f"{float(roi[idx]):.2f}")
-        x0, y0, x1, y1 = (float(roi[i]) for i in range(4))
-        self.roi_summary_var.set(f"站位黄框：({x0:.2f}, {y0:.2f})-({x1:.2f}, {y1:.2f})")
+            var.set(ss.format_roi_input(float(roi[idx])))
+        self.roi_summary_var.set(f"站位黄框：{ss.format_roi_summary(roi)}")
 
     def get_roi_raw(self) -> tuple[str, ...]:
         return tuple(var.get().strip() for var in self.roi_vars)
@@ -425,16 +407,17 @@ class ExamSetupSection:
     def _sync_weight_vars(self, sim_pct: float) -> None:
         self._updating_weights = True
         try:
-            numeric = _parse_finite_float(sim_pct)
+            numeric = ss.parse_finite_float(sim_pct)
             if numeric is None:
                 numeric = float(self._config.similarity_weight) * 100.0
             clamped = max(0.0, min(100.0, numeric))
-            self.sim_pct_var.set(_format_num(clamped))
-            self.rule_pct_var.set(_format_num(100.0 - clamped))
+            self.sim_pct_var.set(ss.format_percent_input(clamped))
+            self.rule_pct_var.set(ss.format_percent_input(100.0 - clamped))
             self.weight_scale_var.set(clamped)
             self._refresh_weight_summary()
         finally:
             self._updating_weights = False
+        self._weight_baseline_text = ""
 
     def _refresh_weight_summary(self) -> None:
         mode = self.scoring_mode_var.get() or "hybrid"
@@ -455,10 +438,11 @@ class ExamSetupSection:
         self._refresh_weight_summary()
 
     def _apply_weight_pct(self, raw: object, *, is_sim: bool) -> None:
-        numeric = _parse_finite_float(raw)
+        numeric = ss.parse_finite_float(raw)
         if numeric is None:
             self._sync_weight_vars(self.weight_scale_var.get())
             return
+        self._weight_baseline_text = ""
         pct = numeric if is_sim else (100.0 - max(0.0, min(100.0, numeric)))
         self._sync_weight_vars(pct)
         self._emit_config_changed()
@@ -472,7 +456,7 @@ class ExamSetupSection:
         self._apply_weight_pct(rule_pct, is_sim=False)
 
     def _on_weight_scale(self, value: str) -> None:
-        numeric = _parse_finite_float(value)
+        numeric = ss.parse_finite_float(value)
         if not self._updating_weights and not self._locked and numeric is not None:
             self.set_similarity_percent(round(numeric))
 

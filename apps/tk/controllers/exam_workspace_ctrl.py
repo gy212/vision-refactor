@@ -9,7 +9,7 @@ from typing import Any
 
 from core import workflows as wf
 from core.evaluation import ExamScoringConfig
-from core.foundation import EXAM_ROSTER_PATH, PreferenceStore
+from core.foundation import EXAM_ROSTER_PATH
 
 from apps.tk.controllers import exam_rules as rules
 from apps.tk.controllers.exam import ExamController
@@ -17,7 +17,7 @@ from apps.tk.controllers.exam_history_mount import open_history_session
 from apps.tk.controllers.exam_review import ExamReviewController
 from apps.tk.controllers.exam_setup import ExamSetupController
 from apps.tk.controllers.exam_snapshot import load_workspace_roi
-from apps.tk.controllers.session_config import save_shared_roi
+from apps.tk.controllers.exam_workspace_setup import ExamWorkspaceSetupActions
 
 
 class ExamWorkspaceController:
@@ -37,10 +37,18 @@ class ExamWorkspaceController:
         self.setup = setup or ExamSetupController()
         self._exited = False
         self._last_sync_key: tuple[Any, ...] | None = None
-        self.exam = ExamController(host, self, announcer=announcer, restore=False)
+        self.exam = ExamController(
+            host, self, prefs=self.setup.store.raw(), announcer=announcer, restore=False
+        )
         self.exam.on_sync = self.sync_workspace
         self.exam.on_roster_replaced = self._restore_setup_draft
         self.review = ExamReviewController(self)
+        self._setup_actions = ExamWorkspaceSetupActions(
+            self,
+            is_editable=self._config_editable,
+            apply_roi=self._apply_roi,
+            resolve_exam_config=self._resolve_session_exam_config,
+        )
         self._bind_panel()
         self._load_initial_state(restore=restore)
 
@@ -87,7 +95,7 @@ class ExamWorkspaceController:
         self._restore_setup_draft()
         self._apply_roi(load_workspace_roi(self.host, self.setup))
         if restore:
-            self.exam.restore_roster(EXAM_ROSTER_PATH.read(PreferenceStore().raw()))
+            self.exam.restore_roster(EXAM_ROSTER_PATH.read(self.setup.store.raw()))
         else:
             self.sync_workspace()
 
@@ -100,119 +108,30 @@ class ExamWorkspaceController:
 
     # ------------------------------------------------------------------ 配置、规则、ROI 与历史
     def on_config_changed(self, cfg: ExamScoringConfig) -> None:
-        if self._config_editable():
-            self.setup.save_config(cfg, strict=False)
+        self._setup_actions.on_config_changed(cfg)
 
     def on_bind_template(self, action: str, view: str, path: Path) -> bool:
-        if not self._config_editable():
-            return False
-        try:
-            updated = self.setup.bind_template(action, view, path)
-        except ValueError as exc:
-            self.error("模板无效", str(exc))
-            return False
-        self.panel.set_config(updated)
-        self.panel.set_status("动作模板已绑定并校验通过")
-        return True
+        return self._setup_actions.on_bind_template(action, view, path)
 
     def on_clear_template(self, action: str, view: str) -> None:
-        if not self._config_editable():
-            return
-        updated = self.setup.clear_template(action, view)
-        self.panel.set_config(updated)
+        self._setup_actions.on_clear_template(action, view)
 
     def on_open_rules(self) -> None:
-        if not self._config_editable():
-            return
-        cfg = self.setup.load_config()
-        self.panel.open_rules_dialog(
-            stance=cfg.stance,
-            default_deduction=cfg.default_deduction,
-            rule_deductions=cfg.rule_deductions,
-            on_save_config=self._on_rules_saved,
-            disabled_checks=cfg.disabled_checks,
-        )
-
-    def _on_rules_saved(
-        self,
-        disabled_ids: tuple[str, ...],
-        default_deduction: float,
-        rule_deductions: Mapping[str, float],
-    ) -> None:
-        if not self._config_editable():
-            return
-        updated = self.setup.save_shared_rules_and_deductions(
-            disabled_ids,
-            default_deduction=default_deduction,
-            rule_deductions=rule_deductions,
-        )
-        self.panel.set_rules_summary(
-            updated.disabled_checks, updated.default_deduction, updated.rule_deductions
-        )
-        self.host.on_shared_rules_saved()
-        self.panel.set_status("已保存共享规则开关与扣分配置")
+        self._setup_actions.on_open_rules()
 
     def on_toggle_roi(self, editing: bool) -> None:
-        if editing and not self._config_editable():
-            return
-        roi = self.setup.load_roi()
-        self.host.set_preview_roi(
-            editable=bool(editing),
-            roi=roi,
-            on_change=self._on_preview_roi_changed,
-            show_readonly=True,
-        )
-
-    def _on_preview_roi_changed(self, roi_norm: tuple[float, float, float, float]) -> None:
-        if not self._config_editable():
-            return
-        saved = save_shared_roi(
-            roi_norm,
-            controls=self.host.controls,
-            rotate=self.host.exam_primary_rotation(),
-        )
-        self.exam.roi = saved
-        self.panel.set_roi(saved)
-        self.panel.set_status(
-            f"站位黄框已更新：({saved[0]:.2f}, {saved[1]:.2f})-({saved[2]:.2f}, {saved[3]:.2f})"
-        )
+        self._setup_actions.on_toggle_roi(editing)
 
     def on_apply_advanced(
         self, raw_timing: Mapping[str, object], raw_roi: Sequence[object]
     ) -> None:
-        if not self._config_editable():
-            return
-        try:
-            timing = self.setup.save_timing(raw_timing)
-            roi = self.setup.save_roi(raw_roi, rotate=self.host.exam_primary_rotation())
-        except ValueError as exc:
-            self.error("高级参数无效", str(exc))
-            return
-        self.exam.apply_timing_config(timing)
-        self._apply_roi(roi)
-        self.host.set_preview_roi(editable=False, roi=roi, show_readonly=True)
-        self.panel.set_status("高级节拍与站位 ROI 参数已保存")
+        self._setup_actions.on_apply_advanced(raw_timing, raw_roi)
 
     def on_reset_timing(self) -> None:
-        if not self._config_editable():
-            return
-        timing = self.setup.reset_timing()
-        self.exam.apply_timing_config(timing)
-        self.panel.set_timing(timing)
-        self.panel.set_status("已恢复默认高级节拍参数")
+        self._setup_actions.on_reset_timing()
 
     def on_validate(self, cfg: ExamScoringConfig) -> list[str]:
-        saved = (
-            self.setup.save_config(cfg, strict=False)
-            if self._config_editable()
-            else self._resolve_session_exam_config()
-        )
-        return rules.collect_start_validation_errors(
-            self.host,
-            self.exam.session,
-            saved,
-            can_resume=self.exam.can_resume_session(),
-        )
+        return self._setup_actions.on_validate(cfg)
 
     # ------------------------------------------------------------------ 名单、开考、重考、历史
     def on_download_template(self) -> None:
@@ -232,17 +151,6 @@ class ExamWorkspaceController:
         self.exam.import_roster(Path(path))
         self.panel.switch_tab("run")
 
-    def _save_roi_for_start(self) -> bool:
-        try:
-            roi = self.setup.save_roi(
-                self.panel.get_roi_raw(), rotate=self.host.exam_primary_rotation()
-            )
-        except ValueError as exc:
-            self.error("ROI", str(exc))
-            return False
-        self._apply_roi(roi)
-        return True
-
     def _resolve_session_exam_config(self) -> ExamScoringConfig:
         return rules.resolve_session_exam_config(
             self.exam.scorebook, self.exam.exam_config, self.setup.load_config
@@ -252,12 +160,14 @@ class ExamWorkspaceController:
         cfg = self._resolve_session_exam_config() if override_config is None else override_config
         if self.exam.scorebook is None:
             self.exam.apply_timing_config(self.setup.load_timing())
-        if self.exam.start_exam(self._save_roi_for_start, exam_config=cfg, auto_start_dual=True):
+        if self.exam.start_exam(
+            self._setup_actions.prepare_roi_for_start, exam_config=cfg, auto_start_dual=True
+        ):
             self.panel.switch_tab("run")
 
     def on_retest(self) -> None:
         self.exam.retest(
-            self._save_roi_for_start,
+            self._setup_actions.prepare_roi_for_start,
             config_provider=self._resolve_session_exam_config,
             auto_start_dual=True,
         )

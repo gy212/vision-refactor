@@ -13,7 +13,6 @@ from tkinter import messagebox
 from typing import Any
 
 from core.evaluation import DEFAULT_STANCE
-from core.foundation import EXAM_ROI, PreferenceStore
 from core.live import LiveControls
 from core.workflows import (
     PRACTICE,
@@ -28,12 +27,7 @@ from core.workflows import (
 from apps.tk.controllers.flags import LiveFlags
 from apps.tk.controllers.practice_analysis import same_record_id
 from apps.tk.controllers.practice_checks import validate_action_checks
-from apps.tk.controllers.session_config import (
-    OccupancyPort,
-    load_aligned_shared_roi,
-    save_shared_roi,
-    update_preview_roi_overlay,
-)
+from apps.tk.controllers.session_config import OccupancyPort, SharedRoiEditor
 
 READY_TEXT = "请选择正/侧双摄后点「开始」"
 INTRO_TEXT = (
@@ -75,7 +69,13 @@ class PracticeController:
         self._announcer_factory = announcer_factory
         self.practice: PracticeSession | None = None
         self.announcer: Any = None
-        self._roi_editing = False
+        self._roi_editor = SharedRoiEditor(
+            window,
+            self.block,
+            controls,
+            on_status=self.status,
+            on_error=lambda title, text: self.alert(title, text, error=True),
+        )
         self.analysis_controls.on_record_updated = self.on_record_updated
 
     @property
@@ -85,29 +85,12 @@ class PracticeController:
     def _main_status(self, text: str) -> None:
         self.window.status.status_var.set(text)
 
-    def _sync_preview_roi(self, editable: bool, *, show_readonly: bool = False) -> None:
-        self._roi_editing = bool(editable)
-        if hasattr(self.block, "set_roi_editing"):
-            self.block.set_roi_editing(self._roi_editing)
-        update_preview_roi_overlay(
-            self.window,
-            editable=self._roi_editing,
-            on_change=self._on_roi_changed,
-            show_readonly=show_readonly,
-        )
-
-    def _on_roi_changed(self, roi_norm: tuple[float, float, float, float]) -> None:
-        saved = save_shared_roi(roi_norm, controls=self.controls)
-        self.status(
-            f"站位黄框已更新：({saved[0]:.2f}, {saved[1]:.2f})-({saved[2]:.2f}, {saved[3]:.2f})"
-        )
-
     def toggle_roi(self) -> None:
         """在练习界面开启或关闭主预览的可视化站位黄框拖拽编辑。"""
         practice = self.practice
         if practice is None or practice.busy or practice.waiting or practice.recording:
             return
-        self._sync_preview_roi(not self._roi_editing, show_readonly=True)
+        self._roi_editor.sync(not self._roi_editor.editing, show_readonly=True)
 
     # ------------------------------------------------------------------ 进入与退出
     def _info(self, text: str) -> None:
@@ -137,10 +120,7 @@ class PracticeController:
         self.window.result_panel.clear()
         self.show_preview_view()
         self.window.show_practice(True)
-        load_aligned_shared_roi(self.window, self.controls, session_active=self.session.active())
-        self._roi_editing = False
-        if hasattr(self.block, "set_roi_editing"):
-            self.block.set_roi_editing(False)
+        self._roi_editor.load_aligned(session_active=self.session.active())
         if hasattr(self.analysis_controls, "refresh_checks_button"):
             self.analysis_controls.refresh_checks_button()
         self.block.set_result_text(INTRO_TEXT)
@@ -158,7 +138,7 @@ class PracticeController:
             if not self.flags.closing:
                 self._info("动作评判进行中，请稍候再退出。")
             return
-        self._sync_preview_roi(False, show_readonly=False)
+        self._roi_editor.sync(False, show_readonly=False)
         self.analysis_controls.close_dialogs()
         self.workflows.dispatch("exit")  # 若仍在录制则先结束片段，再停会话
         self._close_announcer()
@@ -232,9 +212,9 @@ class PracticeController:
         if problems:
             messagebox.showwarning("学生练习", problems[0], parent=self.window.root)
             return
-        self.controls.set_roi(PreferenceStore().get(EXAM_ROI))
-        if self._roi_editing:
-            self._sync_preview_roi(False, show_readonly=True)
+        self._roi_editor.sync_from_prefs()
+        if self._roi_editor.editing:
+            self._roi_editor.sync(False, show_readonly=True)
         if self.session.active():
             self.dispatch(
                 "start", now=time.monotonic(), session_ready=bool(self.flags.recording_ready)
@@ -320,8 +300,8 @@ class PracticeController:
         if practice is None:
             return
         judging, active = practice.busy, practice.recording or practice.waiting
-        if (judging or active) and self._roi_editing:
-            self._sync_preview_roi(False, show_readonly=True)
+        if (judging or active) and self._roi_editor.editing:
+            self._roi_editor.sync(False, show_readonly=True)
         self.analysis_controls.set_recording(active)
         self.block.set_buttons(
             start=not (judging or active),
