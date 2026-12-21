@@ -9,7 +9,6 @@ from __future__ import annotations
 
 from collections.abc import Callable
 import inspect
-import json
 from pathlib import Path
 from threading import Event
 from typing import Any
@@ -22,8 +21,8 @@ from batch.backend_options import (
     meta_for_backend,
     run_in_order,
 )
+from batch.staged_publish import BatchPublishGroup
 from core.evaluation import COMPARE, load_template
-from core.foundation import to_jsonable, write_dict_csv
 from core.media import iter_videos
 
 
@@ -207,15 +206,23 @@ def _body_core_student(
     return row, payload
 
 
-def _write_body_core_outputs(out_dir: Path, results: list[tuple[dict, dict]]) -> tuple[Path, Path]:
-    """写 ``compare_results.jsonl`` 与 ``compare_results.csv``，返回两条路径。"""
-    jsonl_path = out_dir / "compare_results.jsonl"
-    with jsonl_path.open("w", encoding="utf-8") as jf:
-        for _row, payload in results:
-            jf.write(json.dumps(to_jsonable(payload), ensure_ascii=False) + "\n")
-    rows = [row for row, _payload in results]
-    csv_path = out_dir / "compare_results.csv"
-    write_dict_csv(csv_path, rows)
+def _publish_body_core_outputs(
+    out_dir: Path,
+    results: list[tuple[dict, dict]],
+    *,
+    stop_evt: Event | None = None,
+) -> tuple[Path | None, Path]:
+    """成组暂存并原子提交 ``compare_results.jsonl`` 与 ``compare_results.csv``。"""
+    with BatchPublishGroup(stop_evt=stop_evt) as group:
+        jsonl_path = group.stage_jsonl(
+            out_dir / "compare_results.jsonl",
+            (payload for _row, payload in results),
+        )
+        csv_path = group.stage_csv(
+            out_dir / "compare_results.csv",
+            (row for row, _payload in results),
+        )
+        group.commit()
     return csv_path, jsonl_path
 
 
@@ -288,7 +295,8 @@ def run_body_core_batch(
     )
     if run_stop.is_set():
         raise InterruptedError("批处理任务已取消")
-    csv_path, jsonl_path = _write_body_core_outputs(out_dir, results)
+    csv_path, jsonl_path = _publish_body_core_outputs(out_dir, results, stop_evt=run_stop)
     print(f"Saved templates: {templates[0]} , {templates[1]}")
-    print(f"Saved debug/calibration results: {csv_path}")
+    if csv_path is not None:
+        print(f"Saved debug/calibration results: {csv_path}")
     print(f"Saved jsonl: {jsonl_path}")
