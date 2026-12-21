@@ -11,7 +11,7 @@ import time
 from typing import Any, Protocol
 
 from core.evaluation import exam_config as exam_cfg_mod
-from core.foundation import EXAM_ROI, EXAM_ROI_ROTATE, PreferenceStore
+from core.foundation import PreferenceStore
 from core.workflows import (
     IDLE_PHASES,
     ExamResultRow,
@@ -25,11 +25,11 @@ from core.workflows import (
 from apps.tk.controllers.exam_rules import (
     exam_start_guard,
     next_available_run_id,
-    roi_problem,
     session_state_signature,
     start_refusal,
 )
 from apps.tk.controllers.session_config import load_aligned_shared_roi
+from apps.tk.controllers.shared_settings import commit_shared_roi
 
 _logger = logging.getLogger(__name__)
 
@@ -199,6 +199,7 @@ def load_workspace_roi(host: Any, setup: Any) -> tuple[float, float, float, floa
             host.window,
             host.controls,
             session_active=host.is_session_active(),
+            store=setup.store if hasattr(setup, "store") else None,
         )
     roi = setup.load_roi()
     host.controls.set_roi(roi)
@@ -206,31 +207,32 @@ def load_workspace_roi(host: Any, setup: Any) -> tuple[float, float, float, floa
 
 
 def save_validated_roi(
-    values: Callable[[], Sequence[float]],
+    values: Callable[[], Sequence[object]],
     *,
     host: Any,
     occupancy: Any,
     view: Any,
+    store: PreferenceStore | None = None,
 ) -> tuple[float, float, float, float] | None:
-    """校验、持久化并向站位检测器分发 ROI。"""
+    """校验、严格持久化并向站位检测器分发 ROI。"""
     try:
-        roi = tuple(float(v) for v in values())
+        raw = values()
     except Exception:
         view.error("ROI", "ROI 数值无效")
         return None
-    problem = roi_problem(roi)
-    if problem:
-        view.error("ROI", problem)
-        return None
     try:
-        rotate = int(host.exam_primary_rotation())
+        rotate = host.exam_primary_rotation()
     except Exception:
         rotate = 0
-    PreferenceStore().update({EXAM_ROI: roi, EXAM_ROI_ROTATE: rotate})
+    try:
+        roi = commit_shared_roi(raw, rotate=rotate, store=store)
+    except (ValueError, OSError) as exc:
+        view.error("ROI", str(exc))
+        return None
     view.set_roi(roi)
     occupancy.set_roi(roi)
     view.set_status("ROI 已保存")
-    return roi  # type: ignore[return-value]
+    return roi
 
 
 def preflight_and_guard_start(

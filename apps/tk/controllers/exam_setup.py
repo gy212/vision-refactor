@@ -6,8 +6,7 @@
 from __future__ import annotations
 
 from collections.abc import Iterable, Mapping, Sequence
-from dataclasses import dataclass, replace
-import math
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -15,10 +14,21 @@ from core import evaluation as ev
 from core import foundation as fd
 from core.workflows import ExamSessionConfig
 
-from apps.tk.controllers.exam_rules import roi_problem
-from apps.tk.controllers.practice_checks import (
+from apps.tk.controllers.shared_settings import (
+    AdvancedSettingsDraft,
+    TIMING_FIELD_SPECS,
+    TimingFieldSpec,
+    commit_advanced_settings,
+    commit_shared_roi,
+    commit_shared_rules_and_deductions,
+    commit_timing_settings,
+    format_roi_summary,
+    parse_bounded_float,
     parse_nonneg_finite_float,
-    validate_deduction_config,
+    parse_timing_config,
+    read_timing_config,
+    validate_deduction_bounds,
+    validate_roi_tuple,
 )
 
 EXAM_SCORING_MODE_LABELS: dict[str, str] = {
@@ -26,43 +36,6 @@ EXAM_SCORING_MODE_LABELS: dict[str, str] = {
     "hybrid": "模板 + 规则加权",
     "template_only": "仅模板打分",
 }
-
-
-@dataclass(frozen=True)
-class TimingFieldSpec:
-    """单个高级节拍参数的元信息（偏好键、中文名称与合理边界）。"""
-
-    attr: str
-    pref_key: fd.PrefKey[float]
-    label: str
-    default: float
-    min_value: float
-    max_value: float
-
-
-TIMING_FIELD_SPECS: tuple[TimingFieldSpec, ...] = (
-    TimingFieldSpec(
-        "post_call_guard_s", fd.EXAM_POST_CALL_GUARD_S, "叫号保护时长（秒）", 1.5, 0.0, 60.0
-    ),
-    TimingFieldSpec(
-        "inter_student_gap_s", fd.EXAM_INTER_STUDENT_GAP_S, "考生间隔时长（秒）", 2.0, 0.0, 60.0
-    ),
-    TimingFieldSpec("enter_stable_s", fd.EXAM_ENTER_STABLE_S, "进框稳定时长（秒）", 0.8, 0.0, 30.0),
-    TimingFieldSpec("empty_hold_s", fd.EXAM_EMPTY_HOLD_S, "离场空框判定（秒）", 2.0, 0.0, 30.0),
-    TimingFieldSpec("min_record_s", fd.EXAM_MIN_RECORD_S, "最短录制时长（秒）", 3.0, 0.0, 300.0),
-)
-
-
-def _bounded_number(
-    raw: object, *, field_name: str, min_val: float = 0.0, max_val: float = 100.0
-) -> float:
-    parsed = parse_nonneg_finite_float(
-        raw, allow_blank=False, field_name=field_name, max_val=max_val
-    )
-    assert parsed is not None
-    if parsed < min_val:
-        raise ValueError(f"{field_name}必须在 {min_val:g}～{max_val:g} 之间")
-    return parsed
 
 
 def normalize_actions_order(actions: Iterable[str]) -> tuple[str, ...]:
@@ -109,7 +82,7 @@ def action_sequence_summary(actions: Sequence[str]) -> str:
 
 def parse_weight_percent(raw: object, *, field_name: str = "权重比例") -> float:
     """解析 0～100 百分比权重输入。"""
-    return _bounded_number(raw, field_name=field_name, min_val=0.0, max_val=100.0)
+    return parse_bounded_float(raw, field_name=field_name, min_val=0.0, max_val=100.0)
 
 
 def weight_pair_from_similarity_percent(sim_percent: object) -> tuple[float, float]:
@@ -140,40 +113,6 @@ def validate_template_file(path: Path | str) -> Path:
         raise ValueError(exc.message) from exc
 
 
-def parse_timing_config(raw_values: Mapping[str, object] | ExamSessionConfig) -> ExamSessionConfig:
-    """校验 5 个高级节拍参数并返回 ``ExamSessionConfig``。"""
-    src = (
-        {s.attr: getattr(raw_values, s.attr) for s in TIMING_FIELD_SPECS}
-        if isinstance(raw_values, ExamSessionConfig)
-        else raw_values
-    )
-    return ExamSessionConfig(
-        **{
-            s.attr: _bounded_number(
-                src.get(s.attr, s.default),
-                field_name=s.label,
-                min_val=s.min_value,
-                max_val=s.max_value,
-            )
-            for s in TIMING_FIELD_SPECS
-        }
-    )
-
-
-def validate_roi_tuple(raw: Sequence[object]) -> tuple[float, float, float, float]:
-    """校验归一化 ROI 四元组 ``(x0, y0, x1, y1)`` 并给出清晰中文错误。"""
-    if len(raw) != 4:
-        raise ValueError("站位 ROI 必须包含 x0、y0、x1、y1 四个坐标")
-    coords = tuple(
-        _bounded_number(v, field_name=f"ROI {lab}", min_val=0.0, max_val=1.0)
-        for v, lab in zip(raw, ("x0", "y0", "x1", "y1"))
-    )
-    problem = roi_problem(coords)
-    if problem:
-        raise ValueError(f"站位 ROI 无效：{problem}")
-    return coords  # type: ignore[return-value]
-
-
 def _serialize_templates(
     templates: Mapping[str, ev.ActionTemplateBinding],
 ) -> dict[str, dict[str, str]]:
@@ -187,17 +126,6 @@ def _serialize_templates(
         if entry:
             out[action] = entry
     return out
-
-
-def _validate_deduction_map(
-    default_deduction: object, rule_deductions: Mapping[str, object] | None
-) -> tuple[float, dict[str, float]]:
-    if any(not isinstance(cid, str) or not cid.strip() for cid in (rule_deductions or {})):
-        raise ValueError("单项扣分配置包含空的检查项 ID")
-    default_val, cleaned = validate_deduction_config(default_deduction, rule_deductions)
-    if default_val > 100.0 or any(pts > 100.0 for pts in cleaned.values()):
-        raise ValueError("扣分值必须在 0～100 之间")
-    return default_val, cleaned
 
 
 class ExamSetupController:
@@ -228,7 +156,7 @@ class ExamSetupController:
             )
             assert sim_parsed is not None and rule_parsed is not None
             sim_w, rule_w = sim_parsed, rule_parsed
-        default_ded, ded_map = _validate_deduction_map(cfg.default_deduction, cfg.rule_deductions)
+        default_ded, ded_map = validate_deduction_bounds(cfg.default_deduction, cfg.rule_deductions)
         templates_dict = {
             a: b
             for a, b in cfg.templates.items()
@@ -337,43 +265,23 @@ class ExamSetupController:
         rule_deductions: Mapping[str, float] | None = None,
     ) -> ev.ExamScoringConfig:
         """同步保存共享规则开关 ``PRACTICE_DISABLED_CHECKS`` 与考试扣分配置，保证练考同标。"""
-        default_val, ded_map = _validate_deduction_map(default_deduction, rule_deductions)
-        cleaned_disabled = tuple(
-            dict.fromkeys(s.strip() for s in disabled_ids if isinstance(s, str) and s.strip())
-        )
-        self.store.update(
-            {
-                fd.EXAM_DEFAULT_DEDUCTION: default_val,
-                fd.EXAM_RULE_DEDUCTIONS: ded_map,
-                fd.PRACTICE_DISABLED_CHECKS: cleaned_disabled,
-            },
-            strict=True,
+        commit_shared_rules_and_deductions(
+            disabled_ids,
+            default_deduction=default_deduction,
+            rule_deductions=rule_deductions,
+            store=self.store,
         )
         return self.load_config()
 
     def load_timing(self) -> ExamSessionConfig:
         """读取 5 个高级节拍参数（非法持久化值安全回退默认）。"""
-        raw = self.store.raw()
-        values = {
-            s.attr: (
-                float(val)
-                if math.isfinite(val := s.pref_key.read(raw)) and s.min_value <= val <= s.max_value
-                else s.default
-            )
-            for s in TIMING_FIELD_SPECS
-        }
-        return ExamSessionConfig(**values)
+        return read_timing_config(self.store.raw())
 
     def save_timing(
         self, raw_values: Mapping[str, object] | ExamSessionConfig
     ) -> ExamSessionConfig:
         """校验并持久化 5 个高级节拍参数。"""
-        cfg = parse_timing_config(raw_values)
-        self.store.update(
-            {spec.pref_key: float(getattr(cfg, spec.attr)) for spec in TIMING_FIELD_SPECS},
-            strict=True,
-        )
-        return cfg
+        return commit_timing_settings(raw_values, store=self.store)
 
     def reset_timing(self) -> ExamSessionConfig:
         return self.save_timing(ExamSessionConfig())
@@ -384,9 +292,33 @@ class ExamSetupController:
     def save_roi(
         self, raw_roi: Sequence[object], *, rotate: int | None = None
     ) -> tuple[float, float, float, float]:
-        roi = validate_roi_tuple(raw_roi)
-        payload: dict[fd.PrefKey[Any], Any] = {fd.EXAM_ROI: roi}
-        if rotate is not None:
-            payload[fd.EXAM_ROI_ROTATE] = int(rotate)
-        self.store.update(payload, strict=True)
-        return roi
+        return commit_shared_roi(raw_roi, rotate=rotate, store=self.store)
+
+    def save_advanced(
+        self,
+        raw_timing: Mapping[str, object] | ExamSessionConfig,
+        raw_roi: Sequence[object],
+        *,
+        rotate: int | None = None,
+    ) -> AdvancedSettingsDraft:
+        """全量校验后单次严格原子保存 5 个节拍参数、站位 ROI 与可选旋转角。"""
+        return commit_advanced_settings(raw_timing, raw_roi, rotate=rotate, store=self.store)
+
+
+__all__ = [
+    "AdvancedSettingsDraft",
+    "EXAM_SCORING_MODE_LABELS",
+    "ExamSetupController",
+    "TIMING_FIELD_SPECS",
+    "TimingFieldSpec",
+    "action_sequence_summary",
+    "format_roi_summary",
+    "normalize_actions_order",
+    "normalize_hybrid_weights",
+    "parse_timing_config",
+    "parse_weight_percent",
+    "template_requirement_summary",
+    "validate_roi_tuple",
+    "validate_template_file",
+    "weight_pair_from_similarity_percent",
+]
