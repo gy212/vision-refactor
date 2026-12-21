@@ -6,12 +6,10 @@ from __future__ import annotations
 from collections.abc import Callable, Sequence
 from itertools import count
 
+from core.reporting import measurement_display
 from core.reporting.html.icons import status_icon
 from core.reporting.html.sanitize import safe_clean
-from core.reporting.measurement_display import (
-    CheckMeasurementView,
-    build_check_measurement_view,
-)
+from core.reporting.measurement_display import CheckMeasurementView
 from core.reporting.practice_types import NormalizedCheck
 
 
@@ -30,7 +28,7 @@ def check_has_details(
     view: CheckMeasurementView | None = None,
 ) -> bool:
     """判断检查项是否存在测量数据、详细依据、分阶段复核或复核日志可渲染。"""
-    resolved = build_check_measurement_view(check) if view is None else view
+    resolved = measurement_display.build_check_measurement_view(check) if view is None else view
     return bool(
         resolved.essential_lines or resolved.detail_lines or resolved.audit_lines or check.members
     )
@@ -83,7 +81,7 @@ def render_audit_block(
     view: CheckMeasurementView | None = None,
 ) -> str:
     """将检查项的复核历史记录格式化为转义脱敏后的 HTML 区块。"""
-    resolved = build_check_measurement_view(check) if view is None else view
+    resolved = measurement_display.build_check_measurement_view(check) if view is None else view
     if not resolved.audit_lines:
         return ""
     lines = [
@@ -107,7 +105,7 @@ def render_measurement_tabs(
     view: CheckMeasurementView | None = None,
 ) -> str:
     """渲染纯 CSS 零脚本「必要数据 | 详细」双子页切换面板。"""
-    resolved = build_check_measurement_view(check) if view is None else view
+    resolved = measurement_display.build_check_measurement_view(check) if view is None else view
     row_indent = f"{indent}      "
     if resolved.essential_lines:
         essential_rows = _render_structured_lines(resolved.essential_lines, indent=row_indent)
@@ -156,6 +154,7 @@ def render_issue_details(
     fill_fn: Callable[..., str],
     next_tab_id: Callable[[], str],
     exam_mode: bool = False,
+    view: CheckMeasurementView | None = None,
 ) -> str:
     """用共享 ``issue_details.html`` 外壳渲染内嵌纯 CSS「必要数据 | 详细」子页。"""
     tabs_html = render_measurement_tabs(
@@ -163,6 +162,7 @@ def render_issue_details(
         tab_group=next_tab_id(),
         exam_mode=exam_mode,
         indent="            ",
+        view=view,
     )
     return fill_fn("issue_details", tabs=tabs_html)
 
@@ -176,7 +176,7 @@ def render_incomplete_row(
     exam_mode: bool = False,
 ) -> str:
     """渲染压平后的单层「暂无法判断」条目：标题、状态、标准、具体原因、截图及直接内嵌测量子页。"""
-    view = build_check_measurement_view(check)
+    view = measurement_display.build_check_measurement_view(check)
     status_html = f'<span class="issue-tag tag-unable">{safe_clean(check.status_display)}</span>'
     if exam_mode and check.needs_review:
         status_html += '<span class="issue-tag tag-review-needed">待复核</span>'
@@ -220,7 +220,7 @@ def render_unmeasured_pass_row(
     exam_mode: bool = False,
 ) -> str:
     """渲染含缺测轮次的未见异常/通过检查项，展示实测与缺测依据、诊断图及测量子页。"""
-    view = build_check_measurement_view(check)
+    view = measurement_display.build_check_measurement_view(check)
     icon_name = "pass" if exam_mode else "not_observed"
     if exam_mode and check.review_display:
         badge = f'<span class="issue-tag tag-adjudicated-pass">{safe_clean(check.review_display)}</span>'

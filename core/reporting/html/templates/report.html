@@ -322,7 +322,7 @@ ${extra_css}  </style>
         <div class="action-info">动作：${action_display}</div>${header_extra}
       </div>
       <div class="header-date">
-        <div>记录时间：${time_display}</div>
+        <div>记录时间：${recorded_time_display}</div>
         <div>${revision_line}</div>
         <div>规则版本：${rule_version}</div>
       </div>
@@ -340,7 +340,7 @@ ${timeline_section}
 ${sections}
     <footer class="footer-note">
       <div>注：报告中“1 倍上身长”指肩到胯的躯干长度。</div>
-      <div>武术散打动作识别系统 · 报告生成时间：${time_display} · ${footer_id_text}</div>
+      <div>武术散打动作识别系统 · ${footer_generated_part}${footer_id_text}</div>
       <div>${footer_disclaimer}</div>
     </footer>
   </div>

@@ -8,6 +8,7 @@ import math
 from string import Template
 
 from core.evaluation.rules.instance_coverage import has_unmeasured_instances
+from core.reporting import measurement_display
 from core.reporting.html.icons import status_icon
 from core.reporting.html.measurement_tabs import (
     check_has_details,
@@ -177,13 +178,15 @@ def _render_violation_section(
             extras = []
             if check.evidence_refs:
                 extras.append(evidence_grid_fn(check))
-            if check_has_details(check):
+            mview = measurement_display.build_check_measurement_view(check)
+            if check_has_details(check, mview):
                 extras.append(
                     render_issue_details(
                         check,
                         fill_fn=fill_fn,
                         next_tab_id=next_tab_id,
                         exam_mode=True,
+                        view=mview,
                     )
                 )
             cards.append(
