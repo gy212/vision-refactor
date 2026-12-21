@@ -764,18 +764,18 @@ def test_exam_host_and_practice_controller_suppress_modals_when_closing(
         adapter.open()  # closing=True 时不弹“请先退出学生练习”也不开窗
 
         result_updates: list[dict] = []
+        sv = SimpleNamespace(set=lambda _t: None)
+        controls = SimpleNamespace(busy=False)
+        controls.review_record = lambda *_a: (
+            setattr(flags, "closing", True) or controls.on_record_updated({"id": "r1"})
+        )
+        panel = SimpleNamespace(
+            mode="practice", record={"id": "r1"}, set_record=result_updates.append
+        )
         window = SimpleNamespace(
-            practice=SimpleNamespace(
-                controls=SimpleNamespace(
-                    history=lambda: SimpleNamespace(
-                        review=lambda *_a: setattr(flags, "closing", True) or {"id": "r1"}
-                    )
-                ),
-                status_var=SimpleNamespace(set=lambda _t: None),
-                set_result_text=lambda _t: None,
-            ),
-            status=SimpleNamespace(status_var=SimpleNamespace(set=lambda _t: None)),
-            result_panel=SimpleNamespace(set_record=result_updates.append),
+            practice=SimpleNamespace(controls=controls, status_var=sv, set_result_text=sv.set),
+            status=SimpleNamespace(status_var=sv),
+            result_panel=panel,
             root=None,
         )
         flags.closing = False

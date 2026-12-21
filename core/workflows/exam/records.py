@@ -14,14 +14,11 @@ from core.evaluation import (
     ActionTemplateBinding,
     ExamScoringConfig,
     exam_config as eval_exam_config,
-    unit_score_to_percent,
 )
 from core.foundation.atomic_io import JsonUtf8Chunks, atomic_write_json
 from core.foundation.jsonable import to_jsonable
 from core.workflows.exam.boundary import (
     extract_action_scores,
-    parse_exam_score_pair,
-    parse_finite_float,
     parse_finite_int,
     parse_unit_score,
     portable_exam_path,
@@ -30,6 +27,19 @@ from core.workflows.exam.boundary import (
     safe_seq,
 )
 from core.workflows.exam.scoring_integrity import sanitize_exam_scoring_containers
+from core.workflows.exam.summary_mapping import (
+    COMBINED_SCORE_FIELDS as COMBINED_SCORE_FIELDS,
+    EXAM_SUMMARY_SCALAR_FIELDS as EXAM_SUMMARY_SCALAR_FIELDS,
+    RULE_SUMMARY_SCALAR_FIELDS as RULE_SUMMARY_SCALAR_FIELDS,
+    ExamScoringSummary as ExamScoringSummary,
+    apply_exam_scoring_summary as apply_exam_scoring_summary,
+    build_exam_scoring_row_fields as build_exam_scoring_row_fields,
+    extract_exam_scoring_action_scores as extract_exam_scoring_action_scores,
+    extract_exam_summary_scalars as extract_exam_summary_scalars,
+    resolve_row_combined_percent as resolve_row_combined_percent,
+    resolve_row_scoring_summary as resolve_row_scoring_summary,
+    row_scoring_summary as row_scoring_summary,
+)
 
 EXAM_SESSION_FILENAME = "exam_session.json"
 EXAM_SESSION_SCHEMA_VERSION = 1
@@ -313,6 +323,7 @@ def portable_row_paths(
 def row_to_dict(row: ExamResultRow, *, run_dir: Path | str | None = None) -> dict[str, Any]:
     """将 ``ExamResultRow`` 完整序列化为 JSON 字典；提供 ``run_dir`` 时优先输出相对路径。"""
     seg_dir, front_vp, side_vp = portable_row_paths(row, run_dir=run_dir)
+    summary = row_scoring_summary(row)
     return {
         "row_id": row.row_id,
         "candidate": candidate_to_dict(row.candidate),
@@ -321,8 +332,8 @@ def row_to_dict(row: ExamResultRow, *, run_dir: Path | str | None = None) -> dic
         "segment_dir": seg_dir,
         "front_score": row.front_score,
         "side_score": row.side_score,
-        "combined_score": row.combined_score,
-        "combined_percent": row.combined_percent,
+        "combined_score": summary.combined_score,
+        "combined_percent": summary.combined_percent,
         "error_code": row.error_code,
         "error_message": row.error_message,
         "warnings": list(row.warnings),
@@ -332,14 +343,7 @@ def row_to_dict(row: ExamResultRow, *, run_dir: Path | str | None = None) -> dic
         "record_ended_at": row.record_ended_at,
         "attempt_index": int(row.attempt_index),
         "is_scoring_row": bool(row.is_scoring_row),
-        "scoring_mode": row.scoring_mode,
-        "similarity_score": row.similarity_score,
-        "rule_score": row.rule_score,
-        "violation_count": int(row.violation_count),
-        "pass_count": int(row.pass_count),
-        "unable_count": int(row.unable_count),
-        "needs_review_count": int(row.needs_review_count),
-        "total_deduction_points": float(row.total_deduction_points),
+        **summary.to_rule_summary_fields(),
         "exam_scoring": to_jsonable(row.exam_scoring) if row.exam_scoring is not None else None,
         "reviews": to_jsonable(row.reviews),
         "front_video_path": front_vp,
@@ -357,32 +361,19 @@ def row_from_dict(raw: Mapping[str, Any], *, warnings: list[str] | None = None) 
     candidate = candidate_from_dict(cand_raw)
     status_raw = str(raw.get("status") or "pending")
     status: RowStatus = status_raw if status_raw in VALID_ROW_STATUSES else "pending"  # type: ignore[assignment]
-    action_scores = extract_action_scores(raw.get("action_scores"))
     raw_scoring = raw.get("exam_scoring")
     exam_scoring = deepcopy(dict(raw_scoring)) if isinstance(raw_scoring, Mapping) else None
-    es = exam_scoring or {}
-    scoring_mode = str(raw.get("scoring_mode") or es.get("scoring_mode") or "")
-    sim_score = parse_unit_score(raw.get("similarity_score", es.get("similarity_score")))
-    rule_score = parse_unit_score(raw.get("rule_score", es.get("rule_score")))
     row_warnings = [str(w) for w in safe_seq(raw.get("warnings"))]
     field_warnings: list[str] = []
     row_label = f"成绩行 {candidate.student_id}"
     if raw_scoring is not None and not isinstance(raw_scoring, Mapping):
         field_warnings.append(f"{row_label} exam_scoring 字段格式无效，已忽略")
-    raw_comb = raw.get("combined_score")
-    if raw_comb is None:
-        raw_comb = es.get("combined_score")
-    raw_pct = raw.get("combined_percent")
-    if raw_pct is None:
-        raw_pct = es.get("combined_percent")
-    combined_score, combined_percent = parse_exam_score_pair(
-        raw_comb,
-        raw_pct,
-        label=row_label,
+    summary = extract_exam_summary_scalars(
+        raw,
+        fallback=exam_scoring,
+        score_label=row_label,
         warnings=field_warnings,
     )
-    if combined_percent is None and combined_score is not None:
-        combined_percent = unit_score_to_percent(combined_score)
     if exam_scoring is not None:
         sanitize_exam_scoring_containers(
             exam_scoring,
@@ -395,16 +386,11 @@ def row_from_dict(raw: Mapping[str, Any], *, warnings: list[str] | None = None) 
             warnings.append(msg)
         if msg not in row_warnings:
             row_warnings.append(msg)
+    if raw.get("action_scores") is None and exam_scoring is not None:
+        action_scores = extract_exam_scoring_action_scores(exam_scoring)
+    else:
+        action_scores = extract_action_scores(raw.get("action_scores"))
     attempt_index = parse_finite_int(raw.get("attempt_index"), min_val=1) or 1
-    viol_cnt = parse_finite_int(raw.get("violation_count", es.get("violation_count")), min_val=0)
-    pass_cnt = parse_finite_int(raw.get("pass_count", es.get("pass_count")), min_val=0)
-    unable_cnt = parse_finite_int(raw.get("unable_count", es.get("unable_count")), min_val=0)
-    review_cnt = parse_finite_int(
-        raw.get("needs_review_count", es.get("needs_review_count")), min_val=0
-    )
-    total_ded = parse_finite_float(
-        raw.get("total_deduction_points", es.get("total_deduction_points")), min_val=0.0
-    )
     return ExamResultRow(
         candidate=candidate,
         status=status,
@@ -412,8 +398,6 @@ def row_from_dict(raw: Mapping[str, Any], *, warnings: list[str] | None = None) 
         segment_dir=_opt_str(raw.get("segment_dir")),
         front_score=parse_unit_score(raw.get("front_score")),
         side_score=parse_unit_score(raw.get("side_score")),
-        combined_score=combined_score,
-        combined_percent=combined_percent,
         error_code=_opt_str(raw.get("error_code")),
         error_message=_opt_str(raw.get("error_message")),
         warnings=row_warnings,
@@ -424,14 +408,7 @@ def row_from_dict(raw: Mapping[str, Any], *, warnings: list[str] | None = None) 
         attempt_index=attempt_index,
         is_scoring_row=bool(raw.get("is_scoring_row", True)),
         row_id=str(raw.get("row_id") or ""),
-        scoring_mode=scoring_mode,
-        similarity_score=sim_score,
-        rule_score=rule_score,
-        violation_count=viol_cnt or 0,
-        pass_count=pass_cnt or 0,
-        unable_count=unable_cnt or 0,
-        needs_review_count=review_cnt or 0,
-        total_deduction_points=total_ded or 0.0,
+        **summary.to_row_fields(),
         exam_scoring=exam_scoring,
         reviews=_normalize_reviews(raw.get("reviews")),
         front_video_path=str(raw.get("front_video_path") or ""),
@@ -454,15 +431,6 @@ def derive_roster_from_rows(rows: Sequence[ExamResultRow]) -> list[ExamCandidate
 def select_latest_attempt_row(rows: Sequence[ExamResultRow]) -> ExamResultRow:
     """按尝试次数最大者择优，并列时稳定取最后一行。"""
     return max(reversed(rows), key=lambda r: r.attempt_index)
-
-
-def resolve_row_combined_percent(row: ExamResultRow) -> int | None:
-    """返回考生行百分制综合分；缺 ``combined_percent`` 但有有效 ``combined_score`` 时按统一取整规则补齐。"""
-    if row.combined_percent is not None:
-        return int(row.combined_percent)
-    if row.combined_score is not None:
-        return unit_score_to_percent(row.combined_score)
-    return None
 
 
 def is_scored_completed_row(row: ExamResultRow) -> bool:
