@@ -216,6 +216,10 @@ def _assert_released_once(
     pool: CameraPool, events: EventLog, cap: GateCapture, index: int, *, attempts: int = 1
 ) -> None:
     assert (cap.release_attempts, cap.release_calls) == (attempts, 1)
+    assert events.wait_for(
+        lambda e: e.get("event") == "released" and e.get("index") == index,
+        timeout=_TIMEOUT_S,
+    )
     assert len(events.of("released", index=index)) == 1
     assert not pool.device_busy(index)
 
