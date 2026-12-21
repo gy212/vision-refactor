@@ -9,6 +9,8 @@ import math
 import numbers
 from typing import Any
 
+import numpy as np
+
 from core import foundation as fd
 from core.evaluation import DEFAULT_EXAM_DEDUCTION
 from core.workflows import ExamSessionConfig
@@ -63,7 +65,7 @@ class SharedRulesDraft:
 
 
 def _is_bool_like(raw: object) -> bool:
-    return isinstance(raw, bool) or type(raw).__name__ == "bool_"
+    return isinstance(raw, (bool, np.bool_))
 
 
 def _parse_finite(raw: object, *, field_name: str, allow_blank: bool) -> float | None:
