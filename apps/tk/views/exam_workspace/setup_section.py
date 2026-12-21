@@ -49,7 +49,8 @@ class ExamSetupSection:
         self._locked = False
         self._roi_editing = False
         self._updating_weights = False
-        self._weight_baseline_text = ""
+        self._sim_weight_baseline_text = ""
+        self._rule_weight_baseline_text = ""
         self._binding_widgets: list[Any] = []
         self.binding_rows: dict[str, dict[str, Any]] = {}
         self.action_vars: dict[str, BooleanVar] = {}
@@ -248,7 +249,7 @@ class ExamSetupSection:
         """读取当前界面的完整考试评分配置快照。"""
         sim_w, rule_w = ss.resolve_config_weights(
             self.sim_pct_var.get(),
-            self._weight_baseline_text,
+            self._sim_weight_baseline_text,
             self._config.similarity_weight,
             self._config.rule_weight,
         )
@@ -264,6 +265,20 @@ class ExamSetupSection:
             templates=dict(self._templates),
         )
 
+    def _weight_pct_from_config(self, cfg: ExamScoringConfig) -> float:
+        sw = ss.parse_finite_float(cfg.similarity_weight)
+        rw = ss.parse_finite_float(cfg.rule_weight)
+        total_w = (sw if sw is not None else 0.0) + (rw if rw is not None else 0.0)
+        return ((sw / total_w) if (sw is not None and total_w > 0.0) else 0.4) * 100.0
+
+    def sync_committed_config(self, cfg: ExamScoringConfig) -> None:
+        """同步已提交配置快照与双权重基线，不销毁重建模板控件或打断滑块拖动。"""
+        self._config = cfg
+        self._templates = dict(cfg.templates)
+        pct = max(0.0, min(100.0, self._weight_pct_from_config(cfg)))
+        self._sim_weight_baseline_text = ss.format_percent_input(pct)
+        self._rule_weight_baseline_text = ss.format_percent_input(100.0 - pct)
+
     def set_config(self, cfg: ExamScoringConfig) -> None:
         """从配置对象刷新全部考前配置控件。"""
         self._config = cfg
@@ -272,12 +287,9 @@ class ExamSetupSection:
             var.set(act in cfg.actions)
         self.scoring_mode_var.set(cfg.scoring_mode)
         self.stance_var.set(cfg.stance)
-        sw = ss.parse_finite_float(cfg.similarity_weight)
-        rw = ss.parse_finite_float(cfg.rule_weight)
-        total_w = (sw if sw is not None else 0.0) + (rw if rw is not None else 0.0)
-        sim_ratio = (sw / total_w) if (sw is not None and total_w > 0.0) else 0.4
-        self._sync_weight_vars(sim_ratio * 100.0)
-        self._weight_baseline_text = self.sim_pct_var.get().strip()
+        self._sync_weight_vars(self._weight_pct_from_config(cfg))
+        self._sim_weight_baseline_text = self.sim_pct_var.get().strip()
+        self._rule_weight_baseline_text = self.rule_pct_var.get().strip()
         self.set_rules_summary(cfg.disabled_checks, cfg.default_deduction, cfg.rule_deductions)
         self._refresh_action_and_template_views()
         self._sync_weight_widget_states()
@@ -417,7 +429,6 @@ class ExamSetupSection:
             self._refresh_weight_summary()
         finally:
             self._updating_weights = False
-        self._weight_baseline_text = ""
 
     def _refresh_weight_summary(self) -> None:
         mode = self.scoring_mode_var.get() or "hybrid"
@@ -440,9 +451,15 @@ class ExamSetupSection:
     def _apply_weight_pct(self, raw: object, *, is_sim: bool) -> None:
         numeric = ss.parse_finite_float(raw)
         if numeric is None:
-            self._sync_weight_vars(self.weight_scale_var.get())
+            base = (
+                ss.parse_finite_float(self._sim_weight_baseline_text)
+                if self._sim_weight_baseline_text
+                else None
+            )
+            self._sync_weight_vars(self.weight_scale_var.get() if base is None else base)
             return
-        self._weight_baseline_text = ""
+        self._sim_weight_baseline_text = ""
+        self._rule_weight_baseline_text = ""
         pct = numeric if is_sim else (100.0 - max(0.0, min(100.0, numeric)))
         self._sync_weight_vars(pct)
         self._emit_config_changed()
@@ -464,6 +481,9 @@ class ExamSetupSection:
         if self._updating_weights or self._locked:
             return
         raw = (self.sim_pct_var if is_sim else self.rule_pct_var).get().strip()
+        baseline = self._sim_weight_baseline_text if is_sim else self._rule_weight_baseline_text
+        if baseline and raw == baseline:
+            return
         self._apply_weight_pct(raw, is_sim=is_sim)
 
     def _refresh_action_and_template_views(self) -> None:

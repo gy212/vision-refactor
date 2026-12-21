@@ -291,18 +291,22 @@ def _workspace_stack(
         host = _build_host_and_rec(root, window, controls, flags, rec_dir, {"on": False})
         setup = ExamSetupController(store)
         ctrl = ExamWorkspaceController(host, ws_panel, setup=setup, restore=True)
-        yield SimpleNamespace(
-            ctrl=ctrl,
-            setup=setup,
-            panel=ws_panel,
-            host=host,
-            preview=preview,
-            controls=controls,
-            alerts=alerts,
-            checks_refreshed=checks_refreshed,
-            record_dir=rec_dir,
-            store=store,
-        )
+        try:
+            yield SimpleNamespace(
+                ctrl=ctrl,
+                setup=setup,
+                panel=ws_panel,
+                host=host,
+                preview=preview,
+                controls=controls,
+                alerts=alerts,
+                checks_refreshed=checks_refreshed,
+                record_dir=rec_dir,
+                store=store,
+            )
+        finally:
+            ctrl.exam.close()
+            host.exam_scorebooks.close_all()
 
 
 def _seed_history_run(record_dir: Path, cfg: ExamScoringConfig, *, phase: str = "paused") -> Path:
@@ -319,6 +323,7 @@ def _seed_history_run(record_dir: Path, cfg: ExamScoringConfig, *, phase: str = 
     )
     book.load_candidates(roster)
     save_exam_session(run_dir, book, phase=phase)
+    book.close()
     return run_dir
 
 
@@ -441,19 +446,20 @@ def test_precision_preservation_explicit_edit_and_unsaved_start(
         assert ws.panel.setup.sim_pct_var.get() == "23.45"
         assert ws.panel.setup.rule_pct_var.get() == "76.55"
 
-        # 权重浮点尾噪收敛与基线保护
-        base = dict(actions=("stance",), scoring_mode="rules_only")
+        # 权重浮点尾噪收敛与高精度/非归一化基线保护
+        base = dict(actions=("stance",), scoring_mode="hybrid")
         ws.panel.set_config(ExamScoringConfig(**base, similarity_weight=0.29, rule_weight=0.71))
-        assert ws.panel.setup.sim_pct_var.get() == "29"
-        assert ws.panel.setup.rule_pct_var.get() == "71"
-        ws.panel.set_config(ExamScoringConfig(**base, similarity_weight=0.2345, rule_weight=0.7655))
-        ws.panel.setup.sim_pct_var.set("abc")
-        ws.panel.setup.sim_entry.trigger("<FocusOut>")
-        assert ws.panel.setup.get_config().similarity_weight == 0.2345
+        assert (ws.panel.setup.sim_pct_var.get(), ws.panel.setup.rule_pct_var.get()) == ("29", "71")
+        for sw, rw in ((third, 1.0 - third), (2.0, 3.0)):
+            ws.panel.set_config(ExamScoringConfig(**base, similarity_weight=sw, rule_weight=rw))
+            ws.panel.setup.sim_pct_var.set("abc")
+            ws.panel.setup.sim_entry.trigger("<FocusOut>")
+            got = ws.panel.setup.get_config()
+            assert (got.similarity_weight, got.rule_weight) == (sw, rw)
         ws.panel.setup.sim_pct_var.set("23.4")
         ws.panel.setup.sim_entry.trigger("<Return>")
-        assert ws.panel.setup.get_config().similarity_weight == 0.234
-        assert ws.panel.setup.get_config().rule_weight == 0.766
+        got = ws.panel.setup.get_config()
+        assert (got.similarity_weight, got.rule_weight) == (0.234, 0.766)
 
         # 不编辑 ROI 直接保存高级参数：写盘 1 次并保住 0.2345 与逐比特 1/3
         writes.clear()
@@ -471,6 +477,7 @@ def test_precision_preservation_explicit_edit_and_unsaved_start(
         assert ws.ctrl.exam.roi[0] == 0.23
 
         # 载入 0.2345 并填入未保存草稿 "0.9"，挂载名单后直接开考：零写盘且沿用 0.2345
+        ws.ctrl.on_config_changed(ExamScoringConfig(actions=("stance",), scoring_mode="rules_only"))
         store.update({EXAM_ROI: (0.2345, 0.1, 0.8, 0.95)}, strict=True)
         ws.panel.set_roi((0.2345, 0.1, 0.8, 0.95))
         ws.panel.setup.roi_vars[0].set("0.9")

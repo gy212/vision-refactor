@@ -194,6 +194,10 @@ class SharedRoiEditor:
         on_status: Callable[[str], None] | None = None,
         on_error: Callable[[str, str], None] | None = None,
         store: PreferenceStore | None = None,
+        set_overlay: Callable[..., Any] | None = None,
+        on_saved: Callable[[tuple[float, float, float, float]], None] | None = None,
+        rotate_provider: Callable[[], int | None] | None = None,
+        can_edit: Callable[[], bool] | None = None,
     ) -> None:
         self.window = window
         self.block = block
@@ -201,27 +205,63 @@ class SharedRoiEditor:
         self._on_status = on_status
         self._on_error = on_error
         self.store = store
+        self._set_overlay = set_overlay
+        self._on_saved = on_saved
+        self._rotate_provider = rotate_provider
+        self._can_edit = can_edit
         self.editing = False
 
+    def _apply_overlay(
+        self,
+        *,
+        editable: bool,
+        roi: Sequence[float] | None = None,
+        on_change: Any = None,
+        show_readonly: bool = False,
+    ) -> tuple[float, float, float, float]:
+        if self._set_overlay is not None:
+            result = self._set_overlay(
+                editable=bool(editable),
+                roi=roi,
+                on_change=on_change if editable else None,
+                show_readonly=show_readonly,
+            )
+            if result is not None:
+                return tuple(float(v) for v in result)  # type: ignore[return-value]
+            if roi is not None:
+                return tuple(float(v) for v in roi)  # type: ignore[return-value]
+            return self.controls.occupancy.get().roi
+        return update_preview_roi_overlay(
+            self.window,
+            editable=editable,
+            roi=roi,
+            on_change=on_change,
+            show_readonly=show_readonly,
+            store=self.store,
+        )
+
     def sync(
-        self, editable: bool, *, show_readonly: bool = False
+        self,
+        editable: bool,
+        *,
+        roi: Sequence[float] | None = None,
+        show_readonly: bool = False,
     ) -> tuple[float, float, float, float]:
         """按编辑、只读或关闭状态同步控制按钮与主窗预览黄框叠加层。"""
         self.editing = bool(editable)
         if hasattr(self.block, "set_roi_editing"):
             self.block.set_roi_editing(self.editing)
-        return update_preview_roi_overlay(
-            self.window,
+        return self._apply_overlay(
             editable=self.editing,
-            on_change=self.on_drag_changed,
+            roi=roi,
+            on_change=self.on_drag_changed if self.editing else None,
             show_readonly=show_readonly,
-            store=self.store,
         )
 
     def load_aligned(
         self, *, session_active: bool, show_readonly: bool = True
     ) -> tuple[float, float, float, float]:
-        """进入练习模式时对齐主摄旋转、读取共享 ROI 并复位为只读黄框。"""
+        """进入练考模式时对齐主摄旋转、读取共享 ROI 并复位为只读黄框。"""
         roi = load_aligned_shared_roi(
             self.window,
             self.controls,
@@ -244,20 +284,27 @@ class SharedRoiEditor:
     def on_drag_changed(
         self, roi_norm: Sequence[float]
     ) -> tuple[float, float, float, float] | None:
-        """处理预览黄框拖拽提交；校验或写盘失败时恢复已保存黄框并回调错误提示。"""
+        """处理预览黄框拖拽提交；校验或写盘失败时回滚至内存已提交黄框并回调错误提示。"""
+        if self._can_edit is not None and not self._can_edit():
+            return None
+        committed_roi = self.controls.occupancy.get().roi
+        rotate = self._rotate_provider() if self._rotate_provider is not None else None
         try:
-            saved = save_shared_roi(roi_norm, controls=self.controls, store=self.store)
+            saved = save_shared_roi(
+                roi_norm, controls=self.controls, rotate=rotate, store=self.store
+            )
         except (ValueError, OSError) as exc:
-            update_preview_roi_overlay(
-                self.window,
+            self._apply_overlay(
                 editable=self.editing,
-                on_change=self.on_drag_changed,
+                roi=committed_roi,
+                on_change=self.on_drag_changed if self.editing else None,
                 show_readonly=True,
-                store=self.store,
             )
             if self._on_error is not None:
                 self._on_error("站位黄框保存失败", str(exc))
             return None
+        if self._on_saved is not None:
+            self._on_saved(saved)
         if self._on_status is not None:
             self._on_status(f"站位黄框已更新：{format_roi_summary(saved)}")
         return saved

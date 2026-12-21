@@ -38,7 +38,12 @@ class ExamWorkspaceController:
         self._exited = False
         self._last_sync_key: tuple[Any, ...] | None = None
         self.exam = ExamController(
-            host, self, prefs=self.setup.store.raw(), announcer=announcer, restore=False
+            host,
+            self,
+            prefs=self.setup.store.raw(),
+            store=self.setup.store,
+            announcer=announcer,
+            restore=False,
         )
         self.exam.on_sync = self.sync_workspace
         self.exam.on_roster_replaced = self._restore_setup_draft

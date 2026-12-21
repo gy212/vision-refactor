@@ -10,8 +10,8 @@ from typing import Any, TypeVar
 from core.evaluation import ExamScoringConfig
 
 from apps.tk.controllers import exam_rules as rules
-from apps.tk.controllers.session_config import save_shared_roi
-from apps.tk.controllers.shared_settings import RoiNorm, format_roi_summary
+from apps.tk.controllers.session_config import SharedRoiEditor
+from apps.tk.controllers.shared_settings import RoiNorm
 
 _T = TypeVar("_T")
 
@@ -31,6 +31,22 @@ class ExamWorkspaceSetupActions:
         self._is_editable = is_editable
         self._apply_roi = apply_roi
         self._resolve_exam_config = resolve_exam_config
+        self._roi_editor = SharedRoiEditor(
+            getattr(workspace.host, "window", None),
+            workspace.panel,
+            workspace.host.controls,
+            on_status=workspace.panel.set_status,
+            on_error=lambda title, msg: workspace.error(title, msg),
+            store=workspace.setup.store,
+            set_overlay=workspace.host.set_preview_roi,
+            on_saved=self._on_roi_saved,
+            rotate_provider=workspace.host.exam_primary_rotation,
+            can_edit=is_editable,
+        )
+
+    def _on_roi_saved(self, saved: RoiNorm) -> None:
+        self.workspace.exam.roi = saved
+        self.workspace.panel.set_roi(saved)
 
     def _run_save(self, title: str, action: Callable[[], _T]) -> _T | None:
         try:
@@ -40,10 +56,15 @@ class ExamWorkspaceSetupActions:
             return None
 
     def on_config_changed(self, cfg: ExamScoringConfig) -> None:
-        if self._is_editable():
-            self._run_save(
-                "配置保存失败", lambda: self.workspace.setup.save_config(cfg, strict=True)
-            )
+        if not self._is_editable():
+            return
+        updated = self._run_save(
+            "配置保存失败", lambda: self.workspace.setup.save_config(cfg, strict=True)
+        )
+        if updated is not None:
+            self.workspace.panel.sync_committed_config(updated)
+            return
+        self.workspace.panel.set_config(self.workspace.setup.load_config())
 
     def on_bind_template(self, action: str, view: str, path: Path) -> bool:
         if not self._is_editable():
@@ -102,38 +123,7 @@ class ExamWorkspaceSetupActions:
         if editing and not self._is_editable():
             return
         roi = self.workspace.setup.load_roi()
-        self.workspace.host.set_preview_roi(
-            editable=bool(editing),
-            roi=roi,
-            on_change=self.on_preview_roi_changed,
-            show_readonly=True,
-        )
-
-    def on_preview_roi_changed(self, roi_norm: RoiNorm) -> None:
-        if not self._is_editable():
-            return
-        setup = self.workspace.setup
-        host = self.workspace.host
-        exam = self.workspace.exam
-        try:
-            saved = save_shared_roi(
-                roi_norm,
-                controls=host.controls,
-                rotate=host.exam_primary_rotation(),
-                store=setup.store,
-            )
-        except (ValueError, OSError) as exc:
-            host.set_preview_roi(
-                editable=True,
-                roi=exam.roi,
-                on_change=self.on_preview_roi_changed,
-                show_readonly=True,
-            )
-            self.workspace.error("站位黄框保存失败", str(exc))
-            return
-        exam.roi = saved
-        self.workspace.panel.set_roi(saved)
-        self.workspace.panel.set_status(f"站位黄框已更新：{format_roi_summary(saved)}")
+        self._roi_editor.sync(bool(editing), roi=roi, show_readonly=True)
 
     def on_apply_advanced(
         self, raw_timing: Mapping[str, object], raw_roi: Sequence[object]
@@ -152,7 +142,7 @@ class ExamWorkspaceSetupActions:
         self.workspace.exam.apply_timing_config(draft.timing)
         self.workspace.panel.set_timing(draft.timing)
         self._apply_roi(draft.roi)
-        self.workspace.host.set_preview_roi(editable=False, roi=draft.roi, show_readonly=True)
+        self._roi_editor.sync(False, roi=draft.roi, show_readonly=True)
         self.workspace.panel.set_status("高级节拍与站位 ROI 参数已保存")
 
     def on_reset_timing(self) -> None:
