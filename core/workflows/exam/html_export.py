@@ -9,10 +9,9 @@ from pathlib import Path
 import re
 from typing import TYPE_CHECKING, Any
 
-from core.evaluation import unit_score_to_percent
 from core.reporting import NormalizedReportModel, build_exam_report_model, export_exam_html
 from core.workflows.exam.boundary import relocate_exam_video_path
-from core.workflows.exam.records import ExamResultRow
+from core.workflows.exam.records import ExamResultRow, resolve_row_scoring_summary
 
 _logger = logging.getLogger(__name__)
 
@@ -27,19 +26,8 @@ def _fallback_exam_scoring(row: ExamResultRow) -> dict[str, Any]:
         and row.combined_score is None
     ):
         raise ValueError(f"考生「{row.candidate.name}」尚未完成评定，无法生成报告")
-    if row.combined_score is not None:
-        combined: float | None = float(row.combined_score)
-    elif row.combined_percent is not None:
-        combined = float(row.combined_percent) / 100.0
-    else:
-        combined = None
-    if row.combined_percent is not None:
-        combined_pct: int | None = int(row.combined_percent)
-    elif combined is not None:
-        combined_pct = unit_score_to_percent(combined)
-    else:
-        combined_pct = None
-    mode = row.scoring_mode or "template_only"
+    summary = resolve_row_scoring_summary(row)
+    mode = summary.scoring_mode or "template_only"
     actions_payload = [
         {
             "action": name,
@@ -57,22 +45,19 @@ def _fallback_exam_scoring(row: ExamResultRow) -> dict[str, Any]:
         for name, score in row.action_scores.items()
     ]
     out: dict[str, Any] = {
+        **summary.to_row_fields(),
         "scoring_mode": mode,
         "stance": "left",
         "similarity_weight": 1.0 if mode == "template_only" else 0.0,
         "rule_weight": 1.0 if mode == "rules_only" else 0.0,
-        "similarity_score": row.similarity_score if row.similarity_score is not None else combined,
-        "rule_score": row.rule_score,
-        "combined_score": combined,
-        "combined_percent": combined_pct,
-        "violation_count": int(row.violation_count),
-        "pass_count": int(row.pass_count),
-        "unable_count": int(row.unable_count),
-        "needs_review_count": int(row.needs_review_count),
-        "total_deduction_points": float(row.total_deduction_points),
+        "similarity_score": (
+            summary.similarity_score
+            if summary.similarity_score is not None
+            else summary.combined_score
+        ),
         "actions": actions_payload,
     }
-    if combined is None and mode != "rules_only":
+    if summary.combined_score is None and mode != "rules_only":
         out["similarity_unavailable"] = True
         out["similarity_unavailable_reason"] = (
             "；".join(row.warnings)

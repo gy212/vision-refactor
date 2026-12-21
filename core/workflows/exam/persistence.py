@@ -11,15 +11,12 @@ import logging
 from pathlib import Path
 from typing import Any
 
-from core.evaluation import ACTIONS, ExamScoringConfig
+from core.evaluation import ExamScoringConfig
 from core.media.segment_layout import SegmentLayout
 from core.workflows.exam.boundary import (
-    collect_similarity_warnings,
     extract_action_scores,
     is_explicit_unavailable_actions,
     merge_unique_warnings,
-    parse_finite_float,
-    parse_finite_int,
     parse_unit_score,
     relocate_exam_segment_dir,
     relocate_exam_video_path,
@@ -34,6 +31,7 @@ from core.workflows.exam.records import (
     EXAM_SESSION_FILENAME,
     ExamCandidate,
     ExamResultRow,
+    apply_exam_scoring_summary,
     candidate_from_dict,
     derive_roster_from_rows,
     exam_config_from_dict,
@@ -176,27 +174,12 @@ def _apply_completed_result_json(
                 row.warnings.append(msg)
         if not reviews_applied and is_scored_completed_row(row):
             return
-        if scoring_dict is raw_scoring_copy:
-            comb, pct = raw_comb, raw_pct
-        else:
+        if scoring_dict is not raw_scoring_copy:
             comb, pct, ok = resolve_exam_scoring_pair(scoring_dict, label=tag, warnings=warnings)
             if not ok:
                 return
             scoring_dict["combined_score"], scoring_dict["combined_percent"] = comb, pct
-        row.exam_scoring = scoring_dict
-        row.scoring_mode = str(scoring_dict.get("scoring_mode") or "")
-        row.similarity_score = parse_unit_score(scoring_dict.get("similarity_score"))
-        row.rule_score = parse_unit_score(scoring_dict.get("rule_score"))
-        row.combined_score, row.combined_percent = comb, pct
-        for attr in ("violation_count", "pass_count", "unable_count", "needs_review_count"):
-            setattr(row, attr, parse_finite_int(scoring_dict.get(attr), min_val=0) or 0)
-        row.total_deduction_points = (
-            parse_finite_float(scoring_dict.get("total_deduction_points"), min_val=0.0) or 0.0
-        )
-        row.action_scores = extract_action_scores(
-            scoring_dict.get("actions"), action_labels=ACTIONS, score_key="final_score"
-        )
-        row.warnings = collect_similarity_warnings(scoring_dict, row.warnings)
+        apply_exam_scoring_summary(row, scoring_dict)
     else:
         if row.reviews and is_scored_completed_row(row):
             msg = f"{tag} 缺少 exam_scoring 明细，无法应用已保存复核，已保留原成绩"
