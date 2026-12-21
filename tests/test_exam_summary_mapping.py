@@ -29,6 +29,7 @@ from core.workflows.exam import (
     save_exam_session,
     write_scorebook_xlsx,
 )
+from core.workflows.exam.export import row_to_export_values, snapshot_rows_for_xlsx
 from core.workflows.exam.records import (
     COMBINED_SCORE_FIELDS,
     EXAM_SUMMARY_SCALAR_FIELDS,
@@ -499,3 +500,171 @@ def test_unknown_fields_html_fallback_and_save_as_isolation(tmp_path: Path) -> N
         assert book.rows[0].exam_scoring["combined_percent"] == 94
     finally:
         book.close(flush=False)
+
+
+def test_row_summary_dirty_boundaries_and_v1_empty_export(tmp_path: Path) -> None:
+    """P1-1 回归：es=None/缺键脏值、bool/NaN/Inf/85.7 拦截、v1 8 空列、双向推导与 0 优先级。"""
+    dirty_none_kw: dict[str, Any] = dict(
+        scoring_mode="hybrid",
+        violation_count="bad",
+        pass_count=True,
+        unable_count=-1,
+        needs_review_count=math.inf,
+        total_deduction_points="oops",
+        combined_percent=True,
+    )
+    r_dirty = ExamResultRow(candidate=_CAND, status="completed", exam_scoring=None, **dirty_none_kw)
+    s_dirty = resolve_row_scoring_summary(r_dirty)
+    assert (s_dirty.violation_count, s_dirty.pass_count, s_dirty.unable_count) == (0, 0, 0)
+    assert (s_dirty.needs_review_count, s_dirty.total_deduction_points) == (0, 0.0)
+    assert s_dirty.combined_percent is None and resolve_row_combined_percent(r_dirty) is None
+    ms_dirty = build_row_report_model(r_dirty).exam_score_summary
+    assert ms_dirty is not None and ms_dirty.combined_percent is None
+    assert (ms_dirty.violation_count, ms_dirty.pass_count, ms_dirty.unable_count) == (0, 0, 0)
+    assert (ms_dirty.needs_review_count, ms_dirty.total_deduction_points) == (0, 0.0)
+
+    # snapshot_rows_for_xlsx 不在锁内强转裸 int/float，交由导出统一走边界解析
+    snapped = snapshot_rows_for_xlsx([r_dirty])[0]
+    assert snapped.violation_count == "bad" and snapped.pass_count is True
+    snap_vals = row_to_export_values(snapped, include_rule_summary=True)
+    assert snap_vals[4] == "" and tuple(snap_vals[17:]) == (
+        "模板相似度 + 规则扣分",
+        "",
+        "",
+        0.0,
+        0,
+        0,
+        0,
+        0,
+    )
+
+    # exam_scoring 为 Mapping 但缺键回退至行级脏值时，仍拦截 bool/脏串/NaN
+    missing_kw: dict[str, Any] = dict(
+        scoring_mode="   ",
+        violation_count="bad",
+        pass_count=True,
+        unable_count=math.nan,
+        needs_review_count=True,
+        total_deduction_points="oops",
+        combined_percent=True,
+        exam_scoring={"scoring_mode": " hybrid "},
+    )
+    s_missing = resolve_row_scoring_summary(
+        ExamResultRow(candidate=_CAND, status="completed", **missing_kw)
+    )
+    assert s_missing.scoring_mode == "hybrid" and s_missing.combined_percent is None
+    assert (s_missing.violation_count, s_missing.pass_count, s_missing.unable_count) == (0, 0, 0)
+    assert (s_missing.needs_review_count, s_missing.total_deduction_points) == (0, 0.0)
+
+    # bool 计分模式与空白 scoring_mode + exam_scoring=None 导出保持 v1 8 空列
+    bool_mode_kw: dict[str, Any] = {"scoring_mode": True, "exam_scoring": None}
+    r_bool_mode = ExamResultRow(candidate=_CAND, status="completed", **bool_mode_kw)
+    assert resolve_row_scoring_summary(r_bool_mode).scoring_mode == ""
+    ms_bool_mode = build_row_report_model(r_bool_mode).exam_score_summary
+    assert ms_bool_mode is not None and ms_bool_mode.scoring_mode == "template_only"
+    r_ws = ExamResultRow(
+        candidate=_CAND,
+        status="completed",
+        scoring_mode="   ",
+        combined_score=0.85,
+        combined_percent=None,
+        exam_scoring=None,
+    )
+    assert resolve_row_scoring_summary(r_ws).scoring_mode == ""
+    assert resolve_row_scoring_summary(r_ws).combined_percent == 85
+    assert row_to_export_values(r_ws, include_rule_summary=True)[17:] == [""] * 8
+    v1_xlsx = tmp_path / "v1_ws.xlsx"
+    write_scorebook_xlsx(v1_xlsx, [r_ws])
+    v1_headers, v1_body = _read_sheet1(v1_xlsx)
+    assert v1_headers == _expected_headers([])
+    assert type(v1_body[0][4]) is int and v1_body[0][4] == 85
+    assert all(cell in (None, "") for cell in v1_body[0][17:])
+
+    # es=None 与 es={} 双向推导一致、0.975->98 舍入、双在高精度 (0.854, 85) 不覆盖
+    for es in (None, {}):
+        s_from_score = resolve_row_scoring_summary(
+            ExamResultRow(
+                candidate=_CAND,
+                status="completed",
+                combined_score=0.85,
+                combined_percent=None,
+                exam_scoring=es,
+            )
+        )
+        assert (s_from_score.combined_score, s_from_score.combined_percent) == (0.85, 85)
+        s_from_pct = resolve_row_scoring_summary(
+            ExamResultRow(
+                candidate=_CAND,
+                status="completed",
+                combined_score=None,
+                combined_percent=85,
+                exam_scoring=es,
+            )
+        )
+        assert (s_from_pct.combined_score, s_from_pct.combined_percent) == (0.85, 85)
+        s_pair = resolve_row_scoring_summary(
+            ExamResultRow(
+                candidate=_CAND,
+                status="completed",
+                combined_score=0.854,
+                combined_percent=85,
+                exam_scoring=es,
+            )
+        )
+        assert (s_pair.combined_score, s_pair.combined_percent) == (pytest.approx(0.854), 85)
+    r_975 = ExamResultRow(candidate=_CAND, combined_score=0.975, combined_percent=None)
+    assert resolve_row_combined_percent(r_975) == 98
+    assert resolve_row_scoring_summary(r_975).combined_percent == 98
+
+    # NaN / Inf / 非整数 85.7 / bool 拦截（不崩溃、不截断、不误转 1）
+    for raw_pct, raw_comb, expected_pct in (
+        (85.7, None, None),
+        (85.7, 0.72, 72),
+        (True, 0.72, 72),
+        (float("nan"), None, None),
+        (float("inf"), None, None),
+        (None, float("nan"), None),
+        (None, float("inf"), None),
+        (None, True, None),
+    ):
+        edge_kw: dict[str, Any] = {"combined_percent": raw_pct, "combined_score": raw_comb}
+        r_edge = ExamResultRow(candidate=_CAND, status="completed", **edge_kw)
+        assert resolve_row_combined_percent(r_edge) == expected_pct
+        assert resolve_row_scoring_summary(r_edge).combined_percent == expected_pct
+
+    # 主映射显式 0 / 0.0 不被非零 fallback 覆盖
+    zero_primary = {
+        "combined_score": 0.0,
+        "combined_percent": 0,
+        "similarity_score": 0.0,
+        "rule_score": 0.0,
+        "violation_count": 0,
+        "pass_count": 0,
+        "unable_count": 0,
+        "needs_review_count": 0,
+        "total_deduction_points": 0.0,
+    }
+    nonzero_fb = {
+        "combined_score": 0.9,
+        "combined_percent": 90,
+        "similarity_score": 0.8,
+        "rule_score": 0.95,
+        "violation_count": 3,
+        "pass_count": 4,
+        "unable_count": 2,
+        "needs_review_count": 1,
+        "total_deduction_points": 12.5,
+    }
+    s_zero = extract_exam_summary_scalars(zero_primary, fallback=nonzero_fb)
+    assert s_zero == ExamScoringSummary(0.0, 0, "", 0.0, 0.0, 0, 0, 0, 0, 0.0)
+    r_zero = resolve_row_scoring_summary(
+        ExamResultRow(
+            candidate=_CAND,
+            status="completed",
+            similarity_score=0.0,
+            rule_score=0.0,
+            exam_scoring={"similarity_score": 0.8, "rule_score": 0.95, "pass_count": 0},
+            pass_count=5,
+        )
+    )
+    assert (r_zero.similarity_score, r_zero.rule_score, r_zero.pass_count) == (0.0, 0.0, 0)

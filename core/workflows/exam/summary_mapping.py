@@ -74,11 +74,28 @@ def _parse_scoring_mode(value: Any) -> str:
     return "" if value is None or isinstance(value, bool) else str(value).strip()
 
 
+def _raw_row_summary_fields(row: ExamResultRow) -> dict[str, Any]:
+    return {
+        "combined_score": row.combined_score,
+        "combined_percent": row.combined_percent,
+        "scoring_mode": row.scoring_mode,
+        "similarity_score": row.similarity_score,
+        "rule_score": row.rule_score,
+        "violation_count": row.violation_count,
+        "pass_count": row.pass_count,
+        "unable_count": row.unable_count,
+        "needs_review_count": row.needs_review_count,
+        "total_deduction_points": row.total_deduction_points,
+    }
+
+
 def resolve_row_combined_percent(row: ExamResultRow) -> int | None:
-    """返回考生行百分制综合分；缺 ``combined_percent`` 但有有效 ``combined_score`` 时补齐。"""
-    if row.combined_percent is not None:
-        return int(row.combined_percent)
-    return unit_score_to_percent(row.combined_score) if row.combined_score is not None else None
+    """返回考生行百分制综合分；缺有效 ``combined_percent`` 但有有效 ``combined_score`` 时补齐。"""
+    pct = parse_finite_int(row.combined_percent, min_val=0, max_val=100)
+    if pct is not None:
+        return pct
+    comb = parse_unit_score(row.combined_score)
+    return unit_score_to_percent(comb) if comb is not None else None
 
 
 def extract_exam_summary_scalars(
@@ -204,19 +221,25 @@ def row_scoring_summary(row: ExamResultRow) -> ExamScoringSummary:
 
 def resolve_row_scoring_summary(row: ExamResultRow) -> ExamScoringSummary:
     """结合行级字段与 ``exam_scoring`` 解析导出用摘要，统一走边界解析且不改写行对象。"""
+    row_fields = _raw_row_summary_fields(row)
     es = row.exam_scoring
     if not isinstance(es, Mapping):
-        return row_scoring_summary(row)
+        return extract_exam_summary_scalars(row_fields, derive_combined_pair=True)
     raw_counts = (*_SUMMARY_COUNT_FIELDS, "total_deduction_points")
-    row_fields = row_scoring_summary(row).to_row_fields()
     primary: dict[str, Any] = {
-        "combined_score": row.combined_score,
-        "combined_percent": resolve_row_combined_percent(row),
-        "scoring_mode": _parse_scoring_mode(row.scoring_mode) or es.get("scoring_mode"),
+        "combined_score": row_fields["combined_score"],
+        "combined_percent": row_fields["combined_percent"],
+        "scoring_mode": _parse_scoring_mode(row_fields["scoring_mode"]) or es.get("scoring_mode"),
         "similarity_score": (
-            row.similarity_score if row.similarity_score is not None else es.get("similarity_score")
+            row_fields["similarity_score"]
+            if row_fields["similarity_score"] is not None
+            else es.get("similarity_score")
         ),
-        "rule_score": row.rule_score if row.rule_score is not None else es.get("rule_score"),
+        "rule_score": (
+            row_fields["rule_score"]
+            if row_fields["rule_score"] is not None
+            else es.get("rule_score")
+        ),
         **{k: es[k] if k in es else row_fields[k] for k in raw_counts},
     }
-    return extract_exam_summary_scalars(primary, derive_combined_pair=False)
+    return extract_exam_summary_scalars(primary, derive_combined_pair=True)

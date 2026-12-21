@@ -25,7 +25,6 @@ from core.workflows.exam.records import (
     ExamResultRow,
     resolve_row_combined_percent,
     resolve_row_scoring_summary,
-    row_scoring_summary,
 )
 
 _FORMULA_PREFIXES = ("=", "+", "-", "@")
@@ -431,7 +430,16 @@ def snapshot_rows_for_xlsx(rows: Iterable[ExamResultRow]) -> list[ExamResultRow]
             attempt_index=r.attempt_index,
             is_scoring_row=r.is_scoring_row,
             row_id=r.row_id,
-            **row_scoring_summary(r).to_row_fields(),
+            combined_score=r.combined_score,
+            combined_percent=r.combined_percent,
+            scoring_mode=r.scoring_mode,
+            similarity_score=r.similarity_score,
+            rule_score=r.rule_score,
+            violation_count=r.violation_count,
+            pass_count=r.pass_count,
+            unable_count=r.unable_count,
+            needs_review_count=r.needs_review_count,
+            total_deduction_points=r.total_deduction_points,
             exam_scoring=_snapshot_exam_scoring_for_xlsx(r.exam_scoring),
             front_video_path=r.front_video_path,
             side_video_path=r.side_video_path,

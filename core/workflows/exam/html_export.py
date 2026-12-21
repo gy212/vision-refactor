@@ -11,11 +11,7 @@ from typing import TYPE_CHECKING, Any
 
 from core.reporting import NormalizedReportModel, build_exam_report_model, export_exam_html
 from core.workflows.exam.boundary import relocate_exam_video_path
-from core.workflows.exam.records import (
-    ExamResultRow,
-    extract_exam_summary_scalars,
-    row_scoring_summary,
-)
+from core.workflows.exam.records import ExamResultRow, resolve_row_scoring_summary
 
 _logger = logging.getLogger(__name__)
 
@@ -30,7 +26,7 @@ def _fallback_exam_scoring(row: ExamResultRow) -> dict[str, Any]:
         and row.combined_score is None
     ):
         raise ValueError(f"考生「{row.candidate.name}」尚未完成评定，无法生成报告")
-    summary = extract_exam_summary_scalars(row_scoring_summary(row).to_row_fields())
+    summary = resolve_row_scoring_summary(row)
     mode = summary.scoring_mode or "template_only"
     actions_payload = [
         {
