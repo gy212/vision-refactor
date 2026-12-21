@@ -12,7 +12,7 @@ from collections.abc import Callable, Mapping, Sequence
 import logging
 from pathlib import Path
 import tkinter as tk
-from tkinter import StringVar, Toplevel
+from tkinter import StringVar
 from typing import Any
 
 import cv2
@@ -42,6 +42,7 @@ from apps.tk.views.practice_result.evidence_formatting import (
     format_practice_check_meta,
     pair_view_selections,
 )
+from apps.tk.views.practice_result.evidence_zoom import EvidenceZoomWindows
 from apps.tk.views.practice_result.exam_view_types import ExamCheckViewInfo
 from apps.tk.views.practice_result.style import FONT, STYLE_A, card, label
 
@@ -136,7 +137,7 @@ class EvidenceView:
         self._photo_cache: OrderedDict[PhotoCacheKey, ImageTk.PhotoImage] = OrderedDict()
         self._prefetcher = EvidenceFramePrefetcher(max_bytes=raw_cache_budget_bytes)
         self._active_zoom: dict[str, EvidenceZoomTarget] = {}
-        self._zoom_windows: list[Any] = []
+        self._zoom_windows = EvidenceZoomWindows()
         self.frame.bind("<Destroy>", self._on_destroy)
 
     def _build_basis_section(self, basis: tk.Frame) -> None:
@@ -227,6 +228,10 @@ class EvidenceView:
     def cached_raw_frame_count(self) -> int:
         return self._prefetcher.cached_frame_count
 
+    @property
+    def zoom_window_count(self) -> int:
+        return len(self._zoom_windows)
+
     def has_zoomable_frames(self) -> bool:
         return bool(self._active_zoom)
 
@@ -306,7 +311,7 @@ class EvidenceView:
         self._prefetcher.reset()
         self._photo_cache.clear()
         self._active_zoom.clear()
-        self._close_zoom_windows()
+        self._zoom_windows.close_all()
         self.show_empty("请从左侧选择检查项目查看依据")
 
     def close(self) -> None:
@@ -314,20 +319,13 @@ class EvidenceView:
         self._prefetcher.close()
         self._photo_cache.clear()
         self._active_zoom.clear()
-        self._close_zoom_windows()
+        for box in self.boxes.values():
+            box.photo = None
+        self._zoom_windows.close_all()
 
     def _on_destroy(self, event: Any = None) -> None:
         if event is None or getattr(event, "widget", self.frame) is self.frame:
             self.close()
-
-    def _close_zoom_windows(self) -> None:
-        for win in list(self._zoom_windows):
-            try:
-                if win.winfo_exists():
-                    win.destroy()
-            except Exception:
-                logger.debug("关闭放大看图窗口失败", exc_info=True)
-        self._zoom_windows.clear()
 
     def zoom_view(self, view: str | None = None) -> Any:
         """放大显示当前检查项的指定视角证据帧（或任一可用视角），复绘隔离只读原帧。"""
@@ -346,18 +344,7 @@ class EvidenceView:
                 valid_mask=target.valid_mask,
                 highlight_joints=set(target.highlight_joints) if target.highlight_joints else None,
             )
-        win = Toplevel(self.frame)
-        win.title(f"证据帧放大查看 · {target.caption}")
-        rgb = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2RGB)
-        pil_img = Image.fromarray(rgb)
-        pil_img.thumbnail((900, 650), Image.Resampling.LANCZOS)
-        photo = ImageTk.PhotoImage(pil_img, master=win)
-        lbl = tk.Label(win, image=photo, bg="#111827")
-        lbl.pack(fill="both", expand=True)
-        # 在窗口实例属性上保留引用以免 PhotoImage 被 GC 回收
-        self._zoom_windows.append(win)
-        setattr(win, "zoom_photo", photo)
-        return win
+        return self._zoom_windows.open(self.frame, target.caption, frame_bgr)
 
     def prefetch_checks(
         self,
