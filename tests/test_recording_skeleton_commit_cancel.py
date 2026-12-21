@@ -101,6 +101,18 @@ def _terminal_updates(updates: list[SegmentUpdate]) -> list[SegmentUpdate]:
     return [u for u in updates if u.status in {"completed", "skipped", "failed", "cancelled"}]
 
 
+def _finalizer_threads() -> set[threading.Thread]:
+    return {t for t in threading.enumerate() if t.name.startswith("finalizer/")}
+
+
+def _assert_no_leaked_finalizer_threads(baseline: set[threading.Thread]) -> None:
+    spawned = [t for t in _finalizer_threads() if t not in baseline]
+    for thread in spawned:
+        thread.join(timeout=1.0)
+    alive = [t.name for t in spawned if t.is_alive()]
+    assert not alive, f"finalizer 线程未释放：{alive}"
+
+
 def _assert_clean_cancelled_raw(
     seg_dir: Path,
     front: Path,
@@ -177,48 +189,138 @@ def test_cancel_during_permission_retry_then_unlock_restores_both_raw_files(
     _fix_abundant_resources(monkeypatch)
     seg_dir, front, side, seg, plan = _make_dual_job(tmp_path, f"seg_perm_{lock_phase}")
     raw_front, raw_side = front.read_bytes(), side.read_bytes()
+    baseline_threads = _finalizer_threads()
     locked = threading.Event()
     locked.set()
-    retry_hit = threading.Event()
+    retry_wait_entered = threading.Event()
+    cancel_unlocked = threading.Event()
+    replace_lock = threading.Lock()
+    replace_calls: list[tuple[Path, Path]] = []
+    calls_after_cancel: list[tuple[Path, Path]] = []
+    locked_attempts = [0]
+    wait_calls = [0]
     real_replace = atomic_io.os.replace
+    real_commit = skeleton_mod.atomic_commit_staged
 
     def locked_replace(src, dst) -> None:
         src_p, dst_p = Path(src), Path(dst)
-        hit_backup = lock_phase == "backup_dst" and src_p == front and dst_p.suffix == ".bak"
-        hit_src = (
-            lock_phase == "replace_src" and src_p.name == "front.skeleton.mp4" and dst_p == front
-        )
-        if (hit_backup or hit_src) and locked.is_set():
-            retry_hit.set()
-            raise PermissionError(13, "WinError 32: file in use", str(src), str(dst))
+        with replace_lock:
+            replace_calls.append((src_p, dst_p))
+            if (
+                cancel_unlocked.is_set()
+                and dst_p != seg_dir / "result.json"
+                and src_p.suffix != ".bak"
+            ):
+                calls_after_cancel.append((src_p, dst_p))
+            hit_backup = lock_phase == "backup_dst" and src_p == front and dst_p.suffix == ".bak"
+            hit_src = (
+                lock_phase == "replace_src"
+                and src_p.name == "front.skeleton.mp4"
+                and dst_p == front
+            )
+            if (hit_backup or hit_src) and locked.is_set():
+                locked_attempts[0] += 1
+                raise PermissionError(13, "WinError 32: file in use", str(src), str(dst))
         real_replace(src, dst)
 
+    def gated_commit(*args, **kwargs):
+        real_wait_retry = kwargs.get("wait_retry")
+
+        def wait_retry(delay_s: float) -> None:
+            wait_calls[0] += 1
+            if wait_calls[0] == 1:
+                return
+            if wait_calls[0] == 2:
+                retry_wait_entered.set()
+                assert cancel_unlocked.wait(3.0)
+            if real_wait_retry is not None:
+                real_wait_retry(delay_s)
+
+        kwargs["wait_retry"] = wait_retry
+        return real_commit(*args, **kwargs)
+
     monkeypatch.setattr(atomic_io.os, "replace", locked_replace)
-    monkeypatch.setattr(atomic_io, "REPLACE_RETRIES", 20)
-    monkeypatch.setattr(atomic_io, "REPLACE_RETRY_DELAY_S", 0.05)
+    monkeypatch.setattr(skeleton_mod, "atomic_commit_staged", gated_commit)
 
     updates: list[SegmentUpdate] = []
     finalizer = SegmentFinalizer(on_update=updates.append)
     try:
         assert finalizer.submit(seg, plan)
-        assert retry_hit.wait(3.0)
+        assert retry_wait_entered.wait(3.0)
         finalizer.cancel_all()
         locked.clear()  # 模拟取消后立即解除文件锁：重试前必须检测取消并中止，不得趁机覆盖原片
+        cancel_unlocked.set()
         assert finalizer.wait_idle(3.0)
     finally:
         locked.clear()
+        cancel_unlocked.set()
         finalizer.close(2.0)
 
+    assert locked_attempts[0] == 2
+    assert calls_after_cancel == []
+    if lock_phase == "replace_src":
+        assert any(src.suffix == ".bak" and dst == front for src, dst in replace_calls)
     _assert_clean_cancelled_raw(seg_dir, front, side, raw_front, raw_side, updates)
+    assert finalizer.idle
+    assert not finalizer.submit(seg, plan)
+    _assert_no_leaked_finalizer_threads(baseline_threads)
+
+
+def test_transient_permission_error_retries_replace_and_commits_cleanly(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """替换阶段遇前两次瞬态 PermissionError 时有界重试，第三次成功提交双路骨架且无残留。"""
+    _fix_abundant_resources(monkeypatch)
+    seg_dir, front, side, seg, plan = _make_dual_job(tmp_path, "seg_perm_transient_ok")
+    baseline_threads = _finalizer_threads()
+    target_attempts = [0]
+    real_replace = atomic_io.os.replace
+    real_commit = skeleton_mod.atomic_commit_staged
+
+    def transient_replace(src, dst) -> None:
+        src_p, dst_p = Path(src), Path(dst)
+        if src_p.name == "front.skeleton.mp4" and dst_p == front:
+            target_attempts[0] += 1
+            if target_attempts[0] <= 2:
+                raise PermissionError(13, "WinError 32: file in use", str(src), str(dst))
+        real_replace(src, dst)
+
+    def fast_retry_commit(*args, **kwargs):
+        kwargs["wait_retry"] = lambda _delay_s: None
+        return real_commit(*args, **kwargs)
+
+    monkeypatch.setattr(atomic_io.os, "replace", transient_replace)
+    monkeypatch.setattr(skeleton_mod, "atomic_commit_staged", fast_retry_commit)
+
+    updates: list[SegmentUpdate] = []
+    finalizer = SegmentFinalizer(on_update=updates.append)
+    try:
+        assert finalizer.submit(seg, plan)
+        assert finalizer.wait_idle(3.0)
+    finally:
+        finalizer.close(2.0)
+
+    assert target_attempts[0] == 3
+    terms = _terminal_updates(updates)
+    assert len(terms) == 1 and terms[0].status == "skipped"
+    payload = json.loads((seg_dir / "result.json").read_text(encoding="utf-8"))
+    assert payload["status"] == "skipped"
+    assert sorted(p.name for p in seg_dir.iterdir()) == ["front.mp4", "result.json", "side.mp4"]
+    assert front.read_bytes() == b"SKELETON_FRONT_PAYLOAD"
+    assert side.read_bytes() == b"SKELETON_SIDE_PAYLOAD"
+    assert finalizer.idle
+    assert not finalizer.submit(seg, plan)
+    _assert_no_leaked_finalizer_threads(baseline_threads)
 
 
 def test_cancel_after_first_view_replaced_rolls_back_first_and_keeps_second_raw(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """仅第一路已替换（备份仍在）、第二路替换前触发取消：两路均恢复原片且无 .bak/临时文件残留。"""
+    """仅第一路已替换、第二路替换前触发取消：两路均恢复原片且无任何备份或临时文件残留。"""
     _fix_abundant_resources(monkeypatch)
     seg_dir, front, side, seg, plan = _make_dual_job(tmp_path, "seg_after_front")
     raw_front, raw_side = front.read_bytes(), side.read_bytes()
+    baseline_threads = _finalizer_threads()
     front_replaced = threading.Event()
     release_side = threading.Event()
     real_replace = atomic_io.os.replace
@@ -227,7 +329,7 @@ def test_cancel_after_first_view_replaced_rolls_back_first_and_keeps_second_raw(
         real_replace(src, dst)
         if Path(src).name == "front.skeleton.mp4" and Path(dst) == front:
             assert front.read_bytes() == b"SKELETON_FRONT_PAYLOAD"
-            assert list(seg_dir.glob("_bak_*.bak"))
+            assert side.read_bytes() == raw_side
             front_replaced.set()
             assert release_side.wait(3.0)
 
@@ -245,6 +347,9 @@ def test_cancel_after_first_view_replaced_rolls_back_first_and_keeps_second_raw(
         finalizer.close(2.0)
 
     _assert_clean_cancelled_raw(seg_dir, front, side, raw_front, raw_side, updates)
+    assert finalizer.idle
+    assert not finalizer.submit(seg, plan)
+    _assert_no_leaked_finalizer_threads(baseline_threads)
 
 
 @pytest.mark.parametrize(
@@ -262,7 +367,7 @@ def test_cancel_after_commit_point_publishes_committed_terminal_matching_disk(
     with_compare_gate: bool,
     expected_status: str,
 ) -> None:
-    """跨过不可回滚提交临界点（开始删备份）后触发关窗取消：终态真实反映已提交结果，不误标 cancelled。"""
+    """跨过不可回滚提交临界点后、清理备份前触发关窗取消：终态唯一且真实反映已提交骨架成片。"""
     _fix_abundant_resources(monkeypatch)
     seg_dir, front, side, seg, plan = _make_dual_job(
         tmp_path,
@@ -271,31 +376,34 @@ def test_cancel_after_commit_point_publishes_committed_terminal_matching_disk(
         record_skeleton=True,
         with_compare_gate=with_compare_gate,
     )
+    baseline_threads = _finalizer_threads()
     post_commit_hit = threading.Event()
-    release_discard = threading.Event()
-    real_unlink = Path.unlink
+    release_commit = threading.Event()
+    real_commit = skeleton_mod.atomic_commit_staged
 
-    def pause_on_first_backup_discard(self: Path, missing_ok: bool = False) -> None:
-        if (
-            self.parent == seg_dir
-            and self.name.startswith("_bak_")
-            and not post_commit_hit.is_set()
-        ):
+    def pause_after_on_commit(*args, **kwargs):
+        real_on_commit = kwargs.get("on_commit")
+
+        def wrapped_on_commit() -> None:
+            if real_on_commit is not None:
+                real_on_commit()
             post_commit_hit.set()
-            assert release_discard.wait(3.0)
-        real_unlink(self, missing_ok=missing_ok)
+            assert release_commit.wait(3.0)
 
-    monkeypatch.setattr(Path, "unlink", pause_on_first_backup_discard)
+        kwargs["on_commit"] = wrapped_on_commit
+        return real_commit(*args, **kwargs)
+
+    monkeypatch.setattr(skeleton_mod, "atomic_commit_staged", pause_after_on_commit)
     updates: list[SegmentUpdate] = []
     finalizer = SegmentFinalizer(on_update=updates.append)
     try:
         assert finalizer.submit(seg, plan)
         assert post_commit_hit.wait(3.0)
         finalizer.cancel_all()
-        release_discard.set()
+        release_commit.set()
         assert finalizer.wait_idle(3.0)
     finally:
-        release_discard.set()
+        release_commit.set()
         finalizer.close(2.0)
 
     terms = _terminal_updates(updates)
@@ -305,6 +413,9 @@ def test_cancel_after_commit_point_publishes_committed_terminal_matching_disk(
     assert sorted(p.name for p in seg_dir.iterdir()) == ["front.mp4", "result.json", "side.mp4"]
     assert front.read_bytes() == b"SKELETON_FRONT_PAYLOAD"
     assert side.read_bytes() == b"SKELETON_SIDE_PAYLOAD"
+    assert finalizer.idle
+    assert not finalizer.submit(seg, plan)
+    _assert_no_leaked_finalizer_threads(baseline_threads)
 
 
 class _DeterministicMarkerEngine:
@@ -423,7 +534,17 @@ def test_real_8frame_dual_pipeline_fsync_cancel_keeps_raw_and_normal_matches_h26
 ) -> None:
     """端到端双路 8 帧真实录像→初次 H.264 转码→骨架渲染→二次转码：fsync 取消保双原片，跨秒成片码流与逐帧一致。"""
     _fix_abundant_resources(monkeypatch)
-    monkeypatch.setattr(annotate_mod, "create_engine", lambda _spec: _DeterministicMarkerEngine())
+    baseline_threads = _finalizer_threads()
+    engines_lock = threading.Lock()
+    active_engines: list[_DeterministicMarkerEngine] = []
+
+    def make_engine(_spec, *, color: tuple[int, int, int] = (20, 240, 240)):
+        engine = _DeterministicMarkerEngine(color=color)
+        with engines_lock:
+            active_engines.append(engine)
+        return engine
+
+    monkeypatch.setattr(annotate_mod, "create_engine", make_engine)
 
     # 1. 首次 skeleton 提交 fsync 期间取消：在 ValidateVideos 后快照初转原始 MP4，验证取消后逐字节零变动
     seg_cancel = _write_test_recording_pair(tmp_path / "cancel_run", "20261214_100000_000001", 8)
@@ -487,6 +608,10 @@ def test_real_8frame_dual_pipeline_fsync_cancel_keeps_raw_and_normal_matches_h26
         raw_snapshots["side"],
         updates_cancel,
     )
+    assert pool_cancel.idle
+    assert active_engines and all(engine.closed for engine in active_engines)
+    _assert_no_leaked_finalizer_threads(baseline_threads)
+    active_engines.clear()
 
     # 2. 正常完成（显式跨秒）：并行与顺序成片的帧数、尺寸、帧率、全部解码 BGR 帧及裸 H.264 码流 100% 一致
     outputs: dict[str, dict[str, tuple[int, int, int, float, str, str]]] = {}
@@ -504,7 +629,12 @@ def test_real_8frame_dual_pipeline_fsync_cancel_keeps_raw_and_normal_matches_h26
             assert pool_ok.wait_idle(30.0)
         finally:
             pool_ok.close(5.0)
-        assert _terminal_updates(ok_updates)[-1].status == "skipped"
+        ok_terms = _terminal_updates(ok_updates)
+        assert len(ok_terms) == 1 and ok_terms[0].status == "skipped"
+        assert pool_ok.idle
+        assert active_engines and all(engine.closed for engine in active_engines)
+        _assert_no_leaked_finalizer_threads(baseline_threads)
+        active_engines.clear()
         ok_dir = seg_ok.directory
         assert ok_dir is not None
         assert sorted(p.name for p in ok_dir.iterdir()) == ["front.mp4", "result.json", "side.mp4"]
@@ -540,16 +670,22 @@ def test_real_8frame_dual_pipeline_fsync_cancel_keeps_raw_and_normal_matches_h26
     monkeypatch.setattr(
         annotate_mod,
         "create_engine",
-        lambda _spec: _DeterministicMarkerEngine(color=(240, 20, 20)),
+        lambda spec: make_engine(spec, color=(240, 20, 20)),
     )
     monkeypatch.setattr(pair_extract, "process_available_cpus", lambda: 8)
     seg_alt = _write_test_recording_pair(tmp_path / "ok_alt", "20261214_100000_000003", 8)
     plan_alt = build_segment_plan(seg_alt, PlanSettings(record_skeleton=True, auto_compare=False))
-    pool_alt = SegmentFinalizer()
+    alt_updates: list[SegmentUpdate] = []
+    pool_alt = SegmentFinalizer(on_update=alt_updates.append)
     try:
         assert pool_alt.submit(seg_alt, plan_alt) and pool_alt.wait_idle(30.0)
     finally:
         pool_alt.close(5.0)
+    alt_terms = _terminal_updates(alt_updates)
+    assert len(alt_terms) == 1 and alt_terms[0].status == "skipped"
+    assert pool_alt.idle
+    assert active_engines and all(engine.closed for engine in active_engines)
+    _assert_no_leaked_finalizer_threads(baseline_threads)
     assert seg_alt.directory is not None
     alt_sig = _h264_video_signature(seg_alt.directory / "front.mp4")
     front_sig = outputs["parallel"]["front"]

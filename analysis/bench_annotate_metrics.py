@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""S5 标注帧率基准的统计与产物：运行环境采集、逐帧耗时的分位数与冷启动指标、CSV 列表与写出。
+"""S5 标注帧率基准的统计、运行结果汇总与产物：环境采集、耗时指标、退出码映射与 CSV 写出。
 
 只供 ``analysis/bench_annotate_fps.py`` 使用，不进入生产入口。
 """
@@ -10,8 +10,10 @@ import platform
 import re
 import subprocess
 import sys
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
+from types import MappingProxyType
 from typing import Any
 
 import cv2
@@ -209,3 +211,112 @@ def timing_metrics(
 
 def write_csv(path: Path, records: list[dict[str, Any]]) -> None:
     write_dict_csv(path, records, CSV_COLUMNS, extrasaction="ignore")
+
+
+RUN_STATUS_EXIT_CODES: Mapping[str, int] = MappingProxyType(
+    {
+        "ok": 0,
+        "env_only": 0,
+        "partial_skipped": 1,
+        "skipped": 1,
+        "partial_failure": 1,
+        "failed": 1,
+        "empty": 1,
+    }
+)
+
+
+@dataclass(frozen=True)
+class BenchRunSummary:
+    report_status: str
+    run_status: str
+    exit_code: int
+    records_total: int
+    ok_count: int
+    skipped_count: int
+    error_count: int
+    unknown_count: int = 0
+    env_only: bool = False
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "report_status": self.report_status,
+            "run_status": self.run_status,
+            "exit_code": self.exit_code,
+            "env_only": self.env_only,
+            "records_total": self.records_total,
+            "ok_count": self.ok_count,
+            "skipped_count": self.skipped_count,
+            "error_count": self.error_count,
+            "unknown_count": self.unknown_count,
+        }
+
+    def payload_fields(self) -> dict[str, Any]:
+        return {
+            "status": self.run_status,
+            "report_status": self.report_status,
+            "run_status": self.run_status,
+            "exit_code": self.exit_code,
+            "summary": self.to_dict(),
+        }
+
+
+def summarize_bench_run(
+    records: Iterable[Mapping[str, Any]] = (),
+    *,
+    env_only: bool = False,
+) -> BenchRunSummary:
+    if type(env_only) is not bool:
+        raise TypeError("env_only must be a bool")
+    if isinstance(records, (str, bytes, Mapping)):
+        raise TypeError("records must be an iterable of mappings")
+    items = list(records)
+    if env_only:
+        if items:
+            raise ValueError("env_only run must not contain benchmark records")
+        return BenchRunSummary(
+            report_status="ok",
+            run_status="env_only",
+            exit_code=RUN_STATUS_EXIT_CODES["env_only"],
+            records_total=0,
+            ok_count=0,
+            skipped_count=0,
+            error_count=0,
+            unknown_count=0,
+            env_only=True,
+        )
+
+    ok_count = skipped_count = error_count = unknown_count = 0
+    for rec in items:
+        status = rec.get("status") if isinstance(rec, Mapping) else None
+        if status == "ok":
+            ok_count += 1
+        elif status == "skipped":
+            skipped_count += 1
+        elif status == "error":
+            error_count += 1
+        else:
+            unknown_count += 1
+
+    records_total = len(items)
+    failed_count = error_count + unknown_count
+    if records_total == 0:
+        run_status = "empty"
+    elif failed_count > 0:
+        run_status = "partial_failure" if ok_count > 0 else "failed"
+    elif skipped_count > 0:
+        run_status = "partial_skipped" if ok_count > 0 else "skipped"
+    else:
+        run_status = "ok"
+
+    return BenchRunSummary(
+        report_status="ok",
+        run_status=run_status,
+        exit_code=RUN_STATUS_EXIT_CODES[run_status],
+        records_total=records_total,
+        ok_count=ok_count,
+        skipped_count=skipped_count,
+        error_count=error_count,
+        unknown_count=unknown_count,
+        env_only=False,
+    )
