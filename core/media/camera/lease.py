@@ -85,17 +85,22 @@ class LeaseClaimMixin:
                 raise CameraWarmupError("camera warmup pair generation changed before claim")
             if stop_event is not None and stop_event.is_set():
                 raise CameraWarmupStopped("camera warmup was stopped")
+            if any(slot.claimed for slot in expected):
+                raise CameraWarmupError("camera warmup pair is already being claimed")
             claim_error = None
+            retired_on_error: list[WarmupSlot] = []
             if not all(self._ready_for_claim(slot) for slot in expected):
                 claim_error = CameraWarmupError("camera warmup pair is not transferable")
+                retired_on_error = self._detach_matching_locked(expected, expected_claim_token=None)
             else:
                 for slot in expected:
                     slot.claim_token = claim_token
                     slot.stop_event.set()
-            self._condition.notify_all()
+                self._condition.notify_all()
 
         if claim_error is not None:
-            self._cancel_expected(expected)
+            for slot in retired_on_error:
+                self._detach_slot(slot)
             raise claim_error
 
         try:
@@ -114,98 +119,39 @@ class LeaseClaimMixin:
                     raise CameraWarmupStopped("camera warmup was stopped")
                 if (
                     self._closed
-                    or not all(self._slots[slot.role] is slot for slot in expected)
+                    or not all(self._slot_is_current(slot) for slot in expected)
                     or not all(self._completed_claim(slot, claim_token) for slot in expected)
                 ):
                     raise CameraWarmupError("camera warmup pair changed while being claimed")
                 leases = []
                 for slot in expected:
-                    self._slots[slot.role] = None
-                    self._generations[slot.role] += 1
-                    slot.claim_token = None
-                    slot.leased = True
-                    # lease 期间仍计为设备占用，直到会话释放成功。
-                    self._retired[id(slot)] = slot
-                    leases.append(CameraLease(self, slot, slot.cap))
+                    cap = slot.cap
+                    self._detach_active_slot_locked(
+                        slot, leased=True, expected_claim_token=claim_token
+                    )
+                    leases.append(CameraLease(self, slot, cap))
                 self._condition.notify_all()
         except BaseException:
-            self._abort_claim(expected, claim_token)
+            self._exit_matching_slots(expected, expected_claim_token=claim_token)
             raise
         for slot in expected:
             self._emit("lease", slot)
         return tuple(leases)
 
     def return_lease(self, slot: WarmupSlot, cap: Any) -> None:
-        with self._condition:
-            if slot.released and not slot.leased:
-                return
-        released = self._release_once(slot, cap)
-        with self._condition:
-            slot.leased = False
-            if released:
-                slot.cap = None
-                self._retired.pop(id(slot), None)
-            else:
-                # 释放失败：所有权回到池并隔离，同编号重开前按间隔重试释放。
-                slot.cap = cap
-                self._retired[id(slot)] = slot
-            self._condition.notify_all()
+        released, error = self._release_once(slot, cap, from_lease=True)
         if not released:
             raise CameraWarmupError(
                 f"摄像头 {slot.index} 释放失败，已隔离；重新开始时会再次尝试释放"
-            ) from slot.error
+            ) from error
 
     def restore_lease(self, old: WarmupSlot, cap: Any) -> bool:
         """租约转回预热 reader：只在池未关闭、该角色没有新的预热声明、设备无其他占用时接收。"""
-        with self._condition:
-            if (
-                self._closed
-                or not old.leased
-                or old.released
-                or self._slots[old.role] is not None
-                or self._busy_slot_locked(old.index, exclude=old) is not None
-            ):
-                return False
-            slot = self._new_slot_locked(old.role, old.spec)
-            slot.cap = cap
-            # 句柄移交新 slot；旧 slot 视为已释放，之后的 lease.release() 不再碰设备。
-            old.leased, old.released, old.cap = False, True, None
-            self._retired.pop(id(old), None)
-            self._slots[old.role] = slot
-            try:
-                slot.thread.start()
-            except BaseException:
-                self._slots[old.role] = None
-                self._generations[old.role] += 1
-                old.leased, old.released, old.cap = True, False, cap
-                self._retired[id(old)] = old
-                slot.cap = None
-                return False
-            finally:
-                self._condition.notify_all()
+        slot = self._restore_lease_slot(old, cap)
+        if slot is None:
+            return False
         self._emit("restore", slot)
         return True
-
-    def _abort_claim(
-        self,
-        expected: tuple[WarmupSlot, ...],
-        claim_token: object,
-    ) -> None:
-        retired: list[WarmupSlot] = []
-        with self._condition:
-            for slot in expected:
-                if slot.claim_token is claim_token:
-                    slot.claim_token = None
-                if self._slots[slot.role] is slot:
-                    self._slots[slot.role] = None
-                    self._generations[slot.role] += 1
-                    self._retire_locked(slot)
-                    retired.append(slot)
-            self._condition.notify_all()
-        # Completed readers are released by the reaper; blocked readers release
-        # their own capture after open/read returns and observes the detached slot.
-        for slot in retired:
-            self._detach_slot(slot)
 
     @staticmethod
     def _ready_for_claim(slot: WarmupSlot) -> bool:

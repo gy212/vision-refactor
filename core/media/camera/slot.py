@@ -1,5 +1,6 @@
 # -*- coding: utf-8 -*-
 """``WarmupSlot``：摄像头池里一个角色的 reader 槽位状态（规格、代号、句柄、最新帧、占用与释放标记），由 ``pool.py`` 拆出。"""
+
 from __future__ import annotations
 
 import threading
@@ -27,6 +28,8 @@ class WarmupSlot:
     reaper_started: bool = False
     # 会话持有 lease 期间只能由 lease.release() 释放，池不得代为释放。
     leased: bool = False
+    # 受池锁保护：某线程已抢占释放权，禁止并发移交或重复释放。
+    releasing: bool = False
     release_attempted_at: float | None = None
     open_started_at: float | None = None
 
