@@ -11,18 +11,26 @@ from core.reporting.evidence import (
 from core.reporting.evidence_frames import (
     DEFAULT_ESTIMATED_FRAME_BYTES,
     DEFAULT_RAW_FRAME_BUDGET_BYTES,
+    CheckViewSelector,
     RawFrameCache,
     RawFrameKey,
     VideoFrameReadTask,
     VideoIdentity,
+    collect_check_frame_targets,
+    freeze_raw_frame,
     iter_planned_evidence_frames,
+    order_remaining_checks,
     plan_chunked_video_reads,
     plan_video_frame_reads,
     resolve_record_identity,
     resolve_video_identity,
     resolve_view_video_path,
 )
-from core.reporting.evidence_prefetch import CheckViewSelector, EvidenceFramePrefetcher
+from core.reporting.evidence_prefetch import (
+    EvidenceFramePrefetcher,
+    FrameDeliveryCallback,
+    FrameRequestResult,
+)
 from core.reporting.evidence_selection import EvidenceSelection, evidence_caption, select_evidence
 from core.reporting.exam_checks import summarize_template_review_status
 from core.reporting.exam_model import build_exam_report_model
@@ -36,11 +44,17 @@ from core.reporting.html import (
 from core.reporting.issue_groups import group_action_issues
 from core.reporting.measurement_display import (
     CheckMeasurementView,
+    attach_check_measurement_display,
     build_check_measurement_view,
     format_check_detail_text,
+    format_measurement_view_text,
 )
 from core.reporting.practice_model import (
+    PRACTICE_LEGACY_BACKEND_DESC,
+    PRACTICE_MEDIAPIPE_BACKEND_DESC,
+    build_practice_header,
     build_report_model,
+    describe_practice_backend,
     get_headline_summary,
     group_checks_by_reason,
 )
@@ -58,12 +72,19 @@ from core.reporting.practice_types import (
     PhaseTimelineItem,
     ReportHeader,
     StatusCounts,
+    clean_text,
+    format_export_datetime,
     format_local_datetime,
     parse_nonneg_int,
 )
 from core.reporting.renderers import ReportRenderer, practice_report_renderers
 from core.reporting.saved_results import custom_threshold_summary
-from core.reporting.text import format_fusion, format_report, render_report_text
+from core.reporting.text import (
+    build_and_format_report,
+    format_fusion,
+    format_report,
+    render_report_text,
+)
 from core.reporting.timing_diagnostics import format_timing_diagnostics
 
 __all__ = [
@@ -74,11 +95,15 @@ __all__ = [
     "DEFAULT_RAW_FRAME_BUDGET_BYTES",
     "EvidenceFramePrefetcher",
     "ExamScoreSummary",
+    "FrameDeliveryCallback",
+    "FrameRequestResult",
     "GroupedReason",
     "HeadlineSummary",
     "NormalizedCheck",
     "NormalizedReportModel",
     "PhaseTimelineItem",
+    "PRACTICE_LEGACY_BACKEND_DESC",
+    "PRACTICE_MEDIAPIPE_BACKEND_DESC",
     "EvidenceSelection",
     "REVIEW_LABELS",
     "RawFrameCache",
@@ -92,25 +117,35 @@ __all__ = [
     "VideoFrameReadTask",
     "VideoIdentity",
     "annotate_evidence_frame",
+    "attach_check_measurement_display",
+    "build_and_format_report",
     "build_check_measurement_view",
     "build_exam_report_model",
+    "build_practice_header",
     "build_report_model",
+    "clean_text",
+    "collect_check_frame_targets",
     "custom_threshold_summary",
+    "describe_practice_backend",
     "desensitize_paths",
     "export_exam_html",
     "extract_evidence_frame",
     "evidence_caption",
     "format_check_detail_text",
+    "format_export_datetime",
     "format_fusion",
     "format_local_datetime",
+    "format_measurement_view_text",
     "format_report",
     "format_timing_diagnostics",
     "frame_to_data_uri",
+    "freeze_raw_frame",
     "get_headline_summary",
     "group_action_issues",
     "group_checks_by_reason",
     "iter_evidence_raw_frames",
     "iter_planned_evidence_frames",
+    "order_remaining_checks",
     "parse_nonneg_int",
     "plan_chunked_video_reads",
     "plan_video_frame_reads",

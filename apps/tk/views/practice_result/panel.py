@@ -64,6 +64,7 @@ class FeedbackResultPanel(ttk.Frame):
         on_review_toggle: ReviewCallback | None = None,
         on_switch_to_preview: Callable[[], None] | None = None,
         history_root: Path | None = None,
+        post: Callable[[Callable[[], Any]], Any] | None = None,
         **kwargs: Any,
     ) -> None:
         super().__init__(parent, **kwargs)
@@ -72,6 +73,7 @@ class FeedbackResultPanel(ttk.Frame):
         self.on_view_history = on_view_history
         self.on_review_toggle = on_review_toggle
         self.history_root = history_root
+        self._post = post
 
         self._mode = "practice"
         self._record: dict | None = None
@@ -175,7 +177,7 @@ class FeedbackResultPanel(ttk.Frame):
         split.rowconfigure(0, weight=1)
         self.check_list = CheckList(split, self.select_status, self._on_tree_select)
         self.check_list.frame.grid(row=0, column=0, sticky="nsew", padx=(0, 4))
-        self.evidence = EvidenceView(split)
+        self.evidence = EvidenceView(split, post=self._post)
         self.evidence.frame.grid(row=0, column=1, sticky="nsew", padx=(4, 0))
         self.review_box = ReviewBox(self.evidence.frame, self.review)
 
@@ -430,8 +432,13 @@ class FeedbackResultPanel(ttk.Frame):
     def zoom_evidence(self, view: str | None = None) -> Any:
         """放大查看当前检查项的证据帧。"""
         win = self.evidence.zoom_view(view)
-        if win is None:
-            messagebox.showinfo("放大看图", "当前检查项暂无可放大的有效证据画面。", parent=self)
+        if win is None and not self.evidence.has_pending_zoom():
+            msg = (
+                "证据画面正在加载，请稍候再放大查看。"
+                if self.evidence.is_loading_frames()
+                else "当前检查项暂无可放大的有效证据画面。"
+            )
+            messagebox.showinfo("放大看图", msg, parent=self)
         return win
 
     def practice_again(self) -> None:

@@ -5,26 +5,24 @@ from __future__ import annotations
 
 from collections.abc import Callable
 import html
-import re
 from typing import Any
 
-from core.reporting.practice_types import ReportHeader, finite_float
-
-WIN_UNC_PATH_RE = re.compile(
-    r"(?:[A-Za-z]:[\\/]|\\\\)(?:[^\\/\r\n\"\'<>,;，。]+[\\/])*(?:[^\\/\r\n\"\'<>,;，。]*\.[a-zA-Z0-9_]+|[^ \t\\/\r\n\"\'<>,;，。]+)"
+from core.reporting.practice_types import (
+    UNIX_PATH_RE,
+    WIN_UNC_PATH_RE,
+    ReportHeader,
+    desensitize_paths,
+    finite_float,
 )
-UNIX_PATH_RE = re.compile(
-    r"/(?:home|Users)/(?:[^\\/\r\n\"\'<>,;，。]+[\\/])*(?:[^\\/\r\n\"\'<>,;，。]*\.[a-zA-Z0-9_]+|[^ \t\\/\r\n\"\'<>,;，。]+)"
-)
 
-
-def desensitize_paths(text: str) -> str:
-    """Strip or replace Windows and Unix absolute filesystem paths to avoid machine leaks."""
-    if not isinstance(text, str):
-        return text
-    cleaned = WIN_UNC_PATH_RE.sub("[已脱敏路径]", text)
-    cleaned = UNIX_PATH_RE.sub("[已脱敏路径]", cleaned)
-    return cleaned
+__all__ = [
+    "UNIX_PATH_RE",
+    "WIN_UNC_PATH_RE",
+    "desensitize_paths",
+    "format_custom_threshold_section",
+    "safe_clean",
+    "safe_float",
+]
 
 
 def safe_clean(val: Any, default: str = "") -> str:

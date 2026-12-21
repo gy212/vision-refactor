@@ -131,40 +131,45 @@ def build_records(root: Path) -> dict[str, dict]:
     evidence = [_evidence(v, f) for f in range(6) for v in ("front", "side")]
     for ev in evidence:
         ev["phase"] = "motion"
-    with_video = _with_video(
-        make_synthetic_record(checks=checks, evidence=evidence), root
-    )
+    with_video = _with_video(make_synthetic_record(checks=checks, evidence=evidence), root)
     clean = make_synthetic_record(
         checks=[make_synthetic_check(status="not_observed")], action="stance"
     )
     broken = make_synthetic_record()
-    broken["result"]["checks"] = [
-        {"id": "x", "status": "candidate", "review": "revoked"}
-    ]
+    broken["result"]["checks"] = [{"id": "x", "status": "candidate", "review": "revoked"}]
     return {"with_video": with_video, "clean": clean, "revoked_only": broken}
+
+
+def _settle_panel(panel) -> None:
+    if hasattr(panel, "evidence") and hasattr(panel.evidence, "wait_prefetch_idle"):
+        assert panel.evidence.wait_prefetch_idle(timeout=5.0)
+    panel.update_idletasks()
 
 
 def drive(panel, record: dict, *, select_phase, select_status, select_check) -> list:
     """固定交互序列，返回每一步之后的快照。"""
     steps = []
     panel.set_record(record)
+    _settle_panel(panel)
     steps.append(["loaded", snapshot(panel)])
     for phase in ["start", "motion", "finish", "end", "segment", None]:
         select_phase(phase)
+        _settle_panel(panel)
         steps.append([f"phase:{phase}", snapshot(panel)])
     for status in ["candidate", "not_observed", "unable", "revoked", "all"]:
         select_status(status)
+        _settle_panel(panel)
         steps.append([f"status:{status}", snapshot(panel)])
     for iid in list(panel.check_tree.get_children()):
         select_check(iid)
+        _settle_panel(panel)
         steps.append([f"check:{iid}", snapshot(panel)])
     panel.clear()
+    _settle_panel(panel)
     steps.append(["cleared", snapshot(panel)])
     return steps
 
 
 def digest(snap: list) -> str:
     """快照的摘要；基准只存摘要，失败时报告第一处不一致的步骤。"""
-    return hashlib.sha256(
-        json.dumps(snap, ensure_ascii=False, sort_keys=True).encode()
-    ).hexdigest()
+    return hashlib.sha256(json.dumps(snap, ensure_ascii=False, sort_keys=True).encode()).hexdigest()

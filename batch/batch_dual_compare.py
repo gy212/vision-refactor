@@ -25,12 +25,12 @@ from batch.backend_options import (
 )
 from batch.body_core_compare import run_body_core_batch
 from batch.pose33_outputs import (
-    ERROR_JOINT_FIELDS,
-    ERROR_RULE_FIELDS,
+    Pose33PublishedOutputs,
     joint_error_rows,
     pose33_summary_row,
+    publish_pose33_outputs,
     rule_error_rows,
-    write_pose33_jsonl,
+    write_pose33_jsonl as write_pose33_jsonl,
 )
 from batch.raw_skeleton_staging import RawSkeletonStager, stage_student_raw
 from core.evaluation import (
@@ -41,7 +41,7 @@ from core.evaluation import (
     STANCES,
     is_static_action,
 )
-from core.foundation import outputs_dir, write_dict_csv
+from core.foundation import outputs_dir
 from core.media import iter_videos
 from core.pose import ParallelFlag, can_parallel_pose_pair, extract_pose_raw, pose_cache
 from core.services import compare_dual, create_template_pair
@@ -413,39 +413,23 @@ def _parallel_flag(
     return True
 
 
-def _write_pose33_reports(
+def _print_pose33_saved(
     out_dir: Path,
-    results: list,
-    *,
     templates: tuple[Path, Path],
-    jsonl_path: Path,
-    enable_error_analysis: bool,
-    enable_rules: bool,
+    published: Pose33PublishedOutputs,
+    *,
     export_raw_enabled: bool,
 ) -> None:
-    csv_path = out_dir / "compare_results.csv"
-    write_dict_csv(csv_path, [r[1] for r in results])
-    if enable_error_analysis and enable_rules:
-        write_dict_csv(
-            out_dir / "error_rules.csv",
-            [x for r in results for x in r[2]],
-            list(ERROR_RULE_FIELDS),
-        )
-    if enable_error_analysis:
-        write_dict_csv(
-            out_dir / "error_joints.csv",
-            [x for r in results for x in r[3]],
-            list(ERROR_JOINT_FIELDS),
-        )
     print(f"Saved templates: {templates[0]} , {templates[1]}")
-    print(f"Saved results:   {csv_path}")
-    print(f"Saved jsonl:     {jsonl_path}")
+    if published.csv_path is not None:
+        print(f"Saved results:   {published.csv_path}")
+    print(f"Saved jsonl:     {published.jsonl_path}")
     if export_raw_enabled:
         print(f"Saved skeleton:  {out_dir / 'skeleton'}")
-    if enable_error_analysis and enable_rules:
-        print(f"Saved error rules: {out_dir / 'error_rules.csv'}")
-    if enable_error_analysis:
-        print(f"Saved error joints: {out_dir / 'error_joints.csv'}")
+    if published.error_rules_path is not None:
+        print(f"Saved error rules: {published.error_rules_path}")
+    if published.error_joints_path is not None:
+        print(f"Saved error joints: {published.error_joints_path}")
 
 
 def run_pose33_batch(
@@ -521,26 +505,24 @@ def run_pose33_batch(
         )
         if run_stop.is_set():
             raise InterruptedError("批处理任务已取消")
-        jsonl_path = out_dir / "compare_results.jsonl"
-        write_pose33_jsonl(jsonl_path, results)
-        if stager is not None:
-            if run_stop.is_set():
-                raise InterruptedError("批处理任务已取消")
-            all_staged = [*std_staged, *(pair for r in results for pair in r[5])]
-            stager.commit_in_order(all_staged)
+        staged_skeletons = (
+            stager.resolve_in_order([*std_staged, *(pair for r in results for pair in r[5])])
+            if stager is not None
+            else []
+        )
+        published = publish_pose33_outputs(
+            out_dir,
+            results,
+            enable_error_analysis=enable_error_analysis,
+            enable_rules=bool(args.rules),
+            staged_skeletons=staged_skeletons,
+            stop_evt=run_stop,
+        )
     finally:
         if stager is not None:
             stager.cleanup()
 
-    _write_pose33_reports(
-        out_dir,
-        results,
-        templates=templates,
-        jsonl_path=jsonl_path,
-        enable_error_analysis=enable_error_analysis,
-        enable_rules=bool(args.rules),
-        export_raw_enabled=export_raw_enabled,
-    )
+    _print_pose33_saved(out_dir, templates, published, export_raw_enabled=export_raw_enabled)
 
 
 def main() -> None:
