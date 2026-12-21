@@ -16,8 +16,8 @@ from core.foundation.paths import templates_dir
 from core.foundation.signal import masked_motion_energy
 from core.foundation.tasks import Cancelled, from_stopped
 from core.pose.engine import EngineSpec
-from core.pose.extract import FORMAL, extract_pose_sequence, formal_engine, pose_cache
-from core.pose.features import ProgressCb, extract_features
+from core.pose.extract import FORMAL, ProgressFn, extract_pose_sequence, formal_engine, pose_cache
+from core.pose.features import ProgressCb
 from core.pose.layouts import POSE33_V3
 from core.pose.normalize import (
     AXIS_ORIENTATION_KEY,
@@ -25,6 +25,7 @@ from core.pose.normalize import (
     normalize_pose_xy_v3,
 )
 from core.pose.pair_extract import ParallelFlag, can_parallel_pose_pair, extract_pose_pair
+from core.pose.sequence import PoseSequence
 from core.pose.validity import DEFAULT_VALID_CONF_THR, MEDIAPIPE_VALIDITY_POLICY
 from core.services.preview import export_match_preview
 from core.services.template_quality import (
@@ -37,9 +38,6 @@ from core.services.template_quality import (
     validate_frame_bounds,
     validate_pair_frame_ranges,
 )
-
-_DEFAULT_EXTRACT_FEATURES = extract_features
-_DEFAULT_EXTRACT_POSE_SEQUENCE = extract_pose_sequence
 
 
 @dataclass(frozen=True)
@@ -72,53 +70,44 @@ class _StagedTemplate:
     fps: float
 
 
-def _extract_pose_and_features(
+def _progress_adapter(progress_cb: ProgressCb | None) -> ProgressFn | None:
+    if progress_cb is None:
+        return None
+    return lambda done, total: progress_cb("提取骨架特征", done, total)
+
+
+def _validate_pose_sequence(pose_seq: PoseSequence) -> PoseSequence:
+    if pose_seq.decoded_count == 0 or len(pose_seq) == 0:
+        raise RuntimeError("视频为空或无法读取帧")
+    return pose_seq
+
+
+def _extract_pose_sequence(
     video_path: Path,
     *,
     pose_variant: str,
     decode_threads: int | None = None,
     progress_cb: ProgressCb | None = None,
     stop_evt: Event | None = None,
-) -> tuple[object | None, np.ndarray, np.ndarray | None, float]:
-    """单次顺序提取姿态序列、pose33_v3 特征与逐关节有效掩码；支持测试替身对 ``extract_features`` 的 monkeypatch。"""
-    if extract_features is not _DEFAULT_EXTRACT_FEATURES:
-        feats, fps, _view = extract_features(
-            video_path,
-            pose_variant=pose_variant,
-            workers=1,
-            normalizer=normalize_pose_xy_v3,
-            progress_cb=progress_cb,
-            stop_evt=stop_evt,
-        )
-        arr = np.asarray(feats, dtype=np.float32)
-        if arr.ndim != 3 or arr.shape[0] <= 0:
-            raise RuntimeError("视频为空或无法读取帧")
-        return None, arr, None, float(fps)
-
-    def progress(done: int, total: int) -> None:
-        if progress_cb is not None:
-            progress_cb("提取骨架特征", done, total)
-
+) -> PoseSequence:
+    """单次顺序提取姿态序列（固定 ``workers=1``）。"""
     cancel = from_stopped(stop_evt.is_set) if stop_evt is not None else None
-    extra = {"decode_threads": decode_threads} if decode_threads is not None else {}
+    progress = _progress_adapter(progress_cb)
     try:
         pose_seq = extract_pose_sequence(
             video_path,
             formal_engine(pose_variant),
             FORMAL,
             workers=1,
+            decode_threads=decode_threads,
             cancel=cancel,
             progress=progress,
-            **extra,
         )
         if cancel is not None:
             cancel.raise_if_cancelled()
     except Cancelled:
         raise InterruptedError("姿态特征提取已取消") from None
-    if pose_seq.decoded_count == 0 or len(pose_seq) == 0:
-        raise RuntimeError("视频为空或无法读取帧")
-    feats, valid_mask = pose_seq.features_with_mask(normalize_pose_xy_v3, tuple(POSE33_V3.shape))
-    return pose_seq, feats.copy(), valid_mask.copy(), float(pose_seq.meta.fps)
+    return _validate_pose_sequence(pose_seq)
 
 
 def _resolve_crop_range(
@@ -188,33 +177,29 @@ def _build_template_meta(
     }
 
 
-def _prepare_template_payload(
+def _prepare_template_payload_from_sequence(
     video_path: Path,
+    pose_seq: PoseSequence,
     *,
     pose_variant: str,
     start: int | None = None,
     end: int | None = None,
     auto_crop: bool = True,
     validate_quality: bool = True,
-    decode_threads: int | None = None,
     bounds_fn=None,
-    progress_cb: ProgressCb | None = None,
-    stop_evt: Event | None = None,
-) -> tuple[np.ndarray, np.ndarray | None, dict, TemplateQualityReport, int, int, float]:
-    pose_seq, features, valid_mask, fps = _extract_pose_and_features(
-        video_path,
-        pose_variant=pose_variant,
-        decode_threads=decode_threads,
-        progress_cb=progress_cb,
-        stop_evt=stop_evt,
-    )
+) -> tuple[np.ndarray, np.ndarray, dict, TemplateQualityReport, int, int, float]:
+    feats, valid_mask = pose_seq.features_with_mask(normalize_pose_xy_v3, tuple(POSE33_V3.shape))
+    # 独立拷贝，防止同源双路共享 PoseSequence 缓冲或污染内部缓存
+    features = feats.copy()
+    full_mask = valid_mask.copy()
+    fps = float(pose_seq.meta.fps)
     if bounds_fn is not None:
-        start, end = bounds_fn(int(features.shape[0]), float(fps))
+        start, end = bounds_fn(int(features.shape[0]), fps)
     start_i, end_i, analysis, crop_selection = _resolve_crop_range(
-        features, fps=fps, start=start, end=end, auto_crop=auto_crop, valid_mask=valid_mask
+        features, fps=fps, start=start, end=end, auto_crop=auto_crop, valid_mask=full_mask
     )
     seg_feats = features[start_i : end_i + 1]
-    seg_mask = None if valid_mask is None else valid_mask[start_i : end_i + 1].copy()
+    seg_mask = full_mask[start_i : end_i + 1].copy()
     quality = assess_template_quality(
         pose_seq,
         seg_feats,
@@ -234,7 +219,7 @@ def _prepare_template_payload(
         analysis=analysis,
         quality=quality,
     )
-    return seg_feats, seg_mask, meta, quality, start_i, end_i, float(fps)
+    return seg_feats, seg_mask, meta, quality, start_i, end_i, fps
 
 
 def create_template_from_video(
@@ -262,15 +247,22 @@ def create_template_from_video(
     if not overwrite and resolved_out.exists():
         raise FileExistsError(f"模板文件已存在：{resolved_out}")
 
-    seg_feats, seg_mask, meta, quality, start_i, end_i, fps = _prepare_template_payload(
+    pose_seq = _extract_pose_sequence(
         video_path,
         pose_variant=pose_variant,
-        start=start,
-        end=end,
-        auto_crop=auto_crop,
-        validate_quality=validate_quality,
         progress_cb=progress_cb,
         stop_evt=stop_evt,
+    )
+    seg_feats, seg_mask, meta, quality, start_i, end_i, fps = (
+        _prepare_template_payload_from_sequence(
+            video_path,
+            pose_seq,
+            pose_variant=pose_variant,
+            start=start,
+            end=end,
+            auto_crop=auto_crop,
+            validate_quality=validate_quality,
+        )
     )
     results = _commit_staged_pair(
         [
@@ -409,7 +401,7 @@ def _commit_staged_pair(
     ]
 
 
-def _warm_template_pair(
+def _extract_template_sequences(
     videos: Mapping[str, str | Path],
     *,
     pose_variant: str,
@@ -417,38 +409,44 @@ def _warm_template_pair(
     decode_threads: int | None,
     progress_cb: ProgressCb | None,
     stop_evt: Event | None,
-) -> None:
-    """双路建库在 ``pose_cache`` 内复用 ``extract_pose_pair`` 顺序提点，资源紧张时退回串行。"""
-    if (
-        len(videos) != 2
-        or extract_features is not _DEFAULT_EXTRACT_FEATURES
-        or extract_pose_sequence is not _DEFAULT_EXTRACT_POSE_SEQUENCE
-    ):
-        return
-    paths = [Path(raw) for raw in videos.values()]
-    progress = (
-        (lambda done, total: progress_cb("提取骨架特征", done, total))
-        if progress_cb is not None
-        else None
-    )
-    cancel = from_stopped(stop_evt.is_set) if stop_evt is not None else None
-    effective_parallel: ParallelFlag = can_parallel_pose_pair() if parallel is None else parallel
-    extra = {"decode_threads": decode_threads} if decode_threads is not None else {}
-    try:
-        extract_pose_pair(
-            paths[0],
-            paths[1],
-            formal_engine(pose_variant),
-            FORMAL,
-            parallel=effective_parallel,
-            cancel=cancel,
-            progress=progress,
-            **extra,
+) -> dict[str, PoseSequence]:
+    """双路建库直接消费 ``extract_pose_pair`` 返回值，其余按序逐路提取。"""
+    items = [(view, Path(raw)) for view, raw in videos.items()]
+    if len(items) == 2:
+        progress = _progress_adapter(progress_cb)
+        cancel = from_stopped(stop_evt.is_set) if stop_evt is not None else None
+        effective_parallel: ParallelFlag = (
+            can_parallel_pose_pair() if parallel is None else parallel
         )
-        if cancel is not None:
-            cancel.raise_if_cancelled()
-    except Cancelled:
-        raise InterruptedError("姿态特征提取已取消") from None
+        try:
+            seq0, seq1 = extract_pose_pair(
+                items[0][1],
+                items[1][1],
+                formal_engine(pose_variant),
+                FORMAL,
+                parallel=effective_parallel,
+                decode_threads=decode_threads,
+                cancel=cancel,
+                progress=progress,
+            )
+            if cancel is not None:
+                cancel.raise_if_cancelled()
+        except Cancelled:
+            raise InterruptedError("姿态特征提取已取消") from None
+        return {
+            items[0][0]: _validate_pose_sequence(seq0),
+            items[1][0]: _validate_pose_sequence(seq1),
+        }
+    return {
+        view: _extract_pose_sequence(
+            video_path,
+            pose_variant=pose_variant,
+            decode_threads=decode_threads,
+            progress_cb=progress_cb,
+            stop_evt=stop_evt,
+        )
+        for view, video_path in items
+    }
 
 
 def create_template_pair(
@@ -490,7 +488,7 @@ def create_template_pair(
     use_auto_crop = bool(auto_crop and start_s is None and end_s is None and frame_ranges is None)
     staged: list[_StagedTemplate] = []
     with pose_cache():
-        _warm_template_pair(
+        sequences = _extract_template_sequences(
             videos,
             pose_variant=pose_variant,
             parallel=parallel,
@@ -502,9 +500,10 @@ def create_template_pair(
             if stop_evt is not None and stop_evt.is_set():
                 raise InterruptedError("姿态特征提取已取消")
             video_path = Path(raw_video)
-
-            def _bounds(n_frames: int, fps: float, v: str = view) -> tuple[int, int]:
-                return _pair_frame_bounds(
+            bounds_fn = (
+                None
+                if use_auto_crop
+                else lambda n_frames, fps, v=view: _pair_frame_bounds(
                     view=v,
                     n_frames=n_frames,
                     fps=fps,
@@ -512,31 +511,16 @@ def create_template_pair(
                     end_s=end_s,
                     frame_ranges=frame_ranges,
                 )
-
-            seg_feats, seg_mask, meta, quality, start_i, end_i, fps = _prepare_template_payload(
+            )
+            payload = _prepare_template_payload_from_sequence(
                 video_path,
+                sequences[view],
                 pose_variant=pose_variant,
                 auto_crop=use_auto_crop,
                 validate_quality=validate_quality,
-                decode_threads=decode_threads,
-                bounds_fn=None if use_auto_crop else _bounds,
-                progress_cb=progress_cb,
-                stop_evt=stop_evt,
+                bounds_fn=bounds_fn,
             )
-            staged.append(
-                _StagedTemplate(
-                    view=view,
-                    video_path=video_path,
-                    target=paths[view],
-                    seg_feats=seg_feats,
-                    seg_valid_mask=seg_mask,
-                    meta=meta,
-                    quality=quality,
-                    start_i=start_i,
-                    end_i=end_i,
-                    fps=fps,
-                )
-            )
+            staged.append(_StagedTemplate(view, video_path, paths[view], *payload))
 
     return _commit_staged_pair(
         staged,

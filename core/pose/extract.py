@@ -11,10 +11,11 @@
 
 from __future__ import annotations
 
-import contextvars
+import os
 import threading
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager, nullcontext
+from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
@@ -92,80 +93,153 @@ def practice_engine(pose_variant: str) -> EngineSpec:
 # 作用域缓存
 # --------------------------------------------------------------------------- #
 
-_CACHE: contextvars.ContextVar[dict | None] = contextvars.ContextVar("pose_cache", default=None)
+
+@dataclass(frozen=True)
+class PoseCacheKey:
+    """单次姿态提取请求的规范缓存键（忽略 decode.end 与 decode_threads）。"""
+
+    file_id: tuple[object, ...]
+    engine: EngineSpec
+    profile_name: str
+    decode: DecodeOptions
+    lazy_engine: bool
+    tracking: tuple[object, ...]
+
+    @property
+    def is_sequential(self) -> bool:
+        return self.tracking == ("sequential",)
 
 
-@contextmanager
-def pose_cache(*, isolated: bool = False) -> Iterator[None]:
-    """作用域内缓存提取结果；离开作用域即丢弃。只对当前线程（上下文）生效。
+@dataclass(frozen=True)
+class PoseCacheEntry:
+    """作用域缓存中的单条姿态序列记录及其读帧终点与 EOF 边界。"""
 
-    默认可重入：已在作用域内时沿用外层缓存，评分函数自带的作用域不会切断调用方更大范围的复用；
-    传 ``isolated=True`` 时强制开启独立作用域，退出即释放且不写入外层缓存（批处理单任务隔离用）。
-    """
-    if not isolated and _CACHE.get() is not None:
-        yield
-        return
-    store: dict = {}
-    token = _CACHE.set(store)
+    end: int | None
+    reached_eof: bool
+    sequence: PoseSequence
+
+
+def file_cache_key(video: Path | str) -> tuple[object, ...]:
+    """返回视频规范身份键：真文件走 inode，无 inode 回退规范路径，缺失走虚拟键。"""
+    path = Path(str(video))
     try:
-        yield
-    finally:
-        _CACHE.reset(token)
-        store.clear()
-
-
-def current_pose_cache() -> dict | None:
-    """返回当前线程（上下文）的作用域姿态缓存；不在 ``pose_cache`` 作用域内时返回 None。"""
-    return _CACHE.get()
-
-
-def file_cache_key(video: Path) -> tuple:
-    try:
-        st = video.stat()
-        return (str(video.resolve()), st.st_size, st.st_mtime_ns, st.st_ino)
+        st = path.stat()
     except OSError:
-        return (str(video), None, None, None)
+        return ("virtual", str(path))
+    if st.st_ino:
+        return ("inode", int(st.st_dev), int(st.st_ino), int(st.st_size), int(st.st_mtime_ns))
+    return ("path", os.path.normcase(str(path.resolve())), int(st.st_size), int(st.st_mtime_ns))
+
+
+def same_video_source(first: Path | str, second: Path | str) -> bool:
+    """判断两路输入是否指向同一物理文件或同一虚拟回放源。"""
+    p1, p2 = Path(str(first)), Path(str(second))
+    return str(p1) == str(p2) or file_cache_key(p1) == file_cache_key(p2)
 
 
 def pose_cache_key(
-    video: Path, engine: EngineSpec, profile: ExtractionProfile, workers: int
-) -> tuple:
+    video: Path | str, engine: EngineSpec, profile: ExtractionProfile, workers: int
+) -> PoseCacheKey:
     decode = replace(profile.decode, end=None, decode_threads=None)
     tracking = ("segmented", workers) if workers > 1 else ("sequential",)
-    return (file_cache_key(video), engine, profile.name, decode, profile.lazy_engine, tracking)
+    return PoseCacheKey(
+        file_cache_key(video), engine, profile.name, decode, profile.lazy_engine, tracking
+    )
 
 
-def _prefix_safe(decode) -> bool:
-    """前缀复用只在"第 t 行 = 第 t 帧"成立时安全：从 0 开始、不抽帧、不定位、不缩放（FORMAL 这类读法）。
-
-    其余读法（``start>0``、抽帧、``seek``、缩放）行号与帧号不再一一对应，``prefix(end)`` 截的是
-    "前 end+1 行"而不是"读到第 end 帧"，这类请求只认终点相同的命中（见 ``pose_cache_lookup``）。
-    """
+def _prefix_safe(decode: DecodeOptions) -> bool:
+    """仅从 0 开始、不抽帧、不定位、不缩放时"第 t 行 = 第 t 帧"，允许前缀复用。"""
     return (
         decode.start == 0 and not decode.sample_fps and not decode.seek and decode.max_edge is None
     )
 
 
-def pose_cache_lookup(store: dict, key: tuple, end: int | None) -> PoseSequence | None:
-    """顺序跟踪是因果的：读到更远（或读到结尾）的结果截前缀即等于只读到 ``end`` 的结果。
+class PoseCache:
+    """当前线程（ContextVar）的作用域姿态缓存：唯一管理条目读写、前缀/EOF 边界与退出清理。"""
 
-    ``reached_eof`` 必须由 ``VideoSource.exhausted`` 判定（读不到帧才算结尾），不能从行数反推：
-    分段结果的行数等于容器帧数但末尾可能是未解码的占位行；抽帧结果的行数远小于帧号，行数巧合
-    等于 ``end`` 不代表读到了第 ``end`` 帧。
+    def __init__(self) -> None:
+        self._entries: dict[PoseCacheKey, list[PoseCacheEntry]] = {}
+
+    def lookup(self, key: PoseCacheKey, end: int | None) -> PoseSequence | None:
+        """先查精确终点/EOF 命中，再对因果顺序且 ``end >= 0`` 的请求做安全前缀切片。"""
+        bucket = self._entries.get(key)
+        if not bucket:
+            return None
+        for entry in bucket:
+            if entry.end == end or (end is None and entry.reached_eof):
+                return entry.sequence
+        if key.is_sequential and _prefix_safe(key.decode) and end is not None and end >= 0:
+            for entry in bucket:
+                if entry.reached_eof or (entry.end is not None and entry.end >= end):
+                    return entry.sequence.prefix(end)
+        return None
+
+    def store(
+        self,
+        key: PoseCacheKey,
+        sequence: PoseSequence,
+        *,
+        end: int | None,
+        reached_eof: bool,
+    ) -> None:
+        """按 ``(end, reached_eof, id(sequence))`` 幂等写入缓存条目。"""
+        bucket = self._entries.setdefault(key, [])
+        sig = (end, reached_eof, id(sequence))
+        if any((entry.end, entry.reached_eof, id(entry.sequence)) == sig for entry in bucket):
+            return
+        bucket.append(PoseCacheEntry(end=end, reached_eof=reached_eof, sequence=sequence))
+
+    def find_complete(self, video: Path | str) -> PoseSequence | None:
+        """按视频规范键查找非空完整序列，优先从头未抽帧条目。"""
+        file_id = file_cache_key(video)
+        fallback: PoseSequence | None = None
+        for key, bucket in self._entries.items():
+            if key.file_id != file_id:
+                continue
+            prefer = key.decode.start == 0 and not key.decode.sample_fps
+            for entry in bucket:
+                if (entry.reached_eof or entry.end is None) and len(entry.sequence) > 0:
+                    if prefer:
+                        return entry.sequence
+                    if fallback is None:
+                        fallback = entry.sequence
+        return fallback
+
+    def clear(self) -> None:
+        """清空全部缓存条目，断开对 ``PoseSequence`` 的引用。"""
+        self._entries.clear()
+
+    def __len__(self) -> int:
+        return sum(len(bucket) for bucket in self._entries.values())
+
+    def __bool__(self) -> bool:
+        return bool(self._entries)
+
+
+_CACHE: ContextVar[PoseCache | None] = ContextVar("pose_cache", default=None)
+
+
+@contextmanager
+def pose_cache(*, isolated: bool = False) -> Iterator[None]:
+    """作用域内缓存提取结果，离开即清空；仅对当前线程（上下文）生效。
+
+    默认可重入（沿用外层）；``isolated=True`` 强制开启独立作用域且退出即释放。
     """
-    decode = key[3]  # pose_cache_key 里 replace(profile.decode, end=None) 之后的 DecodeOptions
-    sequential = key[-1][0] == "sequential"
-    safe_prefix = sequential and _prefix_safe(decode)
-    for cached_end, reached_eof, seq in store.get(key, ()):
-        if cached_end == end or (end is None and reached_eof):
-            return seq
-        if (
-            safe_prefix
-            and end is not None
-            and (reached_eof or (cached_end is not None and cached_end >= end))
-        ):
-            return seq.prefix(end)
-    return None
+    if not isolated and _CACHE.get() is not None:
+        yield
+        return
+    cache = PoseCache()
+    token = _CACHE.set(cache)
+    try:
+        yield
+    finally:
+        _CACHE.reset(token)
+        cache.clear()
+
+
+def current_pose_cache() -> PoseCache | None:
+    """返回当前线程（上下文）的作用域姿态缓存；不在 ``pose_cache`` 作用域内时返回 None。"""
+    return _CACHE.get()
 
 
 def resolve_engine_factory(
@@ -263,6 +337,8 @@ def extract_sequential(
         finally:
             if pipe is not None:
                 _close(pipe)
+        if cancel is not None:
+            cancel.raise_if_cancelled()
         meta = _meta(
             source.meta,
             engine,
@@ -442,20 +518,19 @@ def extract_pose_sequence(
     engine_factory: EngineFactory | None = None,
     on_frame: FrameHook | None = None,
 ) -> PoseSequence:
-    """解码并逐帧推理，返回 ``PoseSequence``。取消时抛 ``Cancelled``；视频打不开抛 ``VideoOpenError``。
+    """解码并逐帧推理，返回 ``PoseSequence``。取消抛 ``Cancelled``；打不开抛 ``VideoOpenError``。
 
-    ``workers > 1`` 且容器给出帧数、且 ``profile.decode`` 的 ``start``/``end``/``sample_fps`` 都是默认值时
-    分段并行（``tracking="segmented"``）；否则顺序跟踪——分段方案按分段边界定位读取，无法保持这些选项
-    的语义（§6.3 实现补充）。``engine_factory`` 用于注入假引擎（测试、练习分析的 ``pipeline_factory``）；
-    注入时不走缓存。``on_frame`` 在每帧推理后拿到解码帧与关键点（如边提取边写骨架视频，免得再解码一遍）；
-    给了它就顺序跟踪、不走缓存，保证每帧都回调。模型目录只解析一次再交给各段的引擎（冻结包首次运行时
-    避免多个分段线程各自解析、同时播种模型）。
+    ``workers > 1`` 仅在已知帧数且 ``start``/``end``/``sample_fps`` 为默认值时分段并行，否则顺序跟踪。
+    注入 ``engine_factory`` 或 ``on_frame`` 时绕过缓存（``on_frame`` 强制顺序跟踪并逐帧回调）。
+    模型目录在调用线程单次解析后再交给各段引擎。
     """
+    if cancel is not None:
+        cancel.raise_if_cancelled()
     video = Path(str(video))
     effective_profile = profile_with_decode_threads(profile, decode_threads)
     workers = 1 if on_frame is not None else max(1, int(workers))
     factory = resolve_engine_factory(engine, effective_profile, engine_factory)
-    store = _CACHE.get() if engine_factory is None and on_frame is None else None
+    cache = _CACHE.get() if engine_factory is None and on_frame is None else None
     source_meta = None
     if workers > 1 and _segmentable(effective_profile.decode):
         source_meta = probe_video(video)
@@ -463,9 +538,9 @@ def extract_pose_sequence(
             workers = 1  # 帧数未知无法分段，退回顺序跟踪
     else:
         workers = 1  # start/end/sample_fps 非默认值，分段保不住语义，退回顺序跟踪
-    key = pose_cache_key(video, engine, effective_profile, workers) if store is not None else None
-    if store is not None:
-        hit = pose_cache_lookup(store, key, effective_profile.decode.end)
+    key = pose_cache_key(video, engine, effective_profile, workers) if cache is not None else None
+    if cache is not None and key is not None:
+        hit = cache.lookup(key, effective_profile.decode.end)
         if hit is not None:
             return hit
     if workers > 1:
@@ -477,6 +552,8 @@ def extract_pose_sequence(
         seq, reached_eof = extract_sequential(
             video, engine, effective_profile, factory, cancel, progress, on_frame
         )
-    if store is not None:
-        store.setdefault(key, []).append((effective_profile.decode.end, reached_eof, seq))
+    if cache is not None and key is not None:
+        if cancel is not None:
+            cancel.raise_if_cancelled()
+        cache.store(key, seq, end=effective_profile.decode.end, reached_eof=reached_eof)
     return seq
