@@ -652,7 +652,8 @@ def test_practice_export_entries_write_html_only(root, monkeypatch, tmp_path, en
         controls.open_history()
         controls.history_window.history_tree.selection_set(record["id"])
         controls.history_window.select_record()
-        controls.export()
+        controls.history_window.export_selected()
+        assert controls.current == other_record
     else:
         controls.set_current(record)
         controls.export_button.invoke()
