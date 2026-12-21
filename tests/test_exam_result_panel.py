@@ -652,6 +652,7 @@ def test_feedback_result_panel_exam_mode_full_workflow_and_practice_roundtrip(
             on_back=lambda: back_calls.append(True),
             video_paths={"front": video_front},
         )
+        assert panel.evidence.wait_prefetch_idle(timeout=5.0)
 
         # 1) 顶部概览与诊断：含成绩数据，严禁出现练习“不打分/不产生扣分”文案
         visible_texts = "\n".join(_walk_texts(panel, only_packed=True))

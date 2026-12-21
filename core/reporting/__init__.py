@@ -11,18 +11,26 @@ from core.reporting.evidence import (
 from core.reporting.evidence_frames import (
     DEFAULT_ESTIMATED_FRAME_BYTES,
     DEFAULT_RAW_FRAME_BUDGET_BYTES,
+    CheckViewSelector,
     RawFrameCache,
     RawFrameKey,
     VideoFrameReadTask,
     VideoIdentity,
+    collect_check_frame_targets,
+    freeze_raw_frame,
     iter_planned_evidence_frames,
+    order_remaining_checks,
     plan_chunked_video_reads,
     plan_video_frame_reads,
     resolve_record_identity,
     resolve_video_identity,
     resolve_view_video_path,
 )
-from core.reporting.evidence_prefetch import CheckViewSelector, EvidenceFramePrefetcher
+from core.reporting.evidence_prefetch import (
+    EvidenceFramePrefetcher,
+    FrameDeliveryCallback,
+    FrameRequestResult,
+)
 from core.reporting.evidence_selection import EvidenceSelection, evidence_caption, select_evidence
 from core.reporting.exam_checks import summarize_template_review_status
 from core.reporting.exam_model import build_exam_report_model
@@ -87,6 +95,8 @@ __all__ = [
     "DEFAULT_RAW_FRAME_BUDGET_BYTES",
     "EvidenceFramePrefetcher",
     "ExamScoreSummary",
+    "FrameDeliveryCallback",
+    "FrameRequestResult",
     "GroupedReason",
     "HeadlineSummary",
     "NormalizedCheck",
@@ -114,6 +124,7 @@ __all__ = [
     "build_practice_header",
     "build_report_model",
     "clean_text",
+    "collect_check_frame_targets",
     "custom_threshold_summary",
     "describe_practice_backend",
     "desensitize_paths",
@@ -128,11 +139,13 @@ __all__ = [
     "format_report",
     "format_timing_diagnostics",
     "frame_to_data_uri",
+    "freeze_raw_frame",
     "get_headline_summary",
     "group_action_issues",
     "group_checks_by_reason",
     "iter_evidence_raw_frames",
     "iter_planned_evidence_frames",
+    "order_remaining_checks",
     "parse_nonneg_int",
     "plan_chunked_video_reads",
     "plan_video_frame_reads",

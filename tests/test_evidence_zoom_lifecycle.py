@@ -331,6 +331,7 @@ def _load_frames(view: Any, rec_dir: Path, rec_id: str) -> None:
     record = _practice_record(rec_id, rec_id)
     model = build_report_model(record)
     view.load_frames(record, model.all_checks[0], model.evidence_catalog, rec_dir)
+    assert view.wait_prefetch_idle(timeout=5.0)
 
 
 def _tcl_images(root: Any) -> set[str]:
@@ -491,6 +492,7 @@ def test_headless_multi_window_partial_close_and_record_switch(
             video_paths={"front": d3 / "front.avi", "side": d3 / "side.avi"},
             video_dir=d3,
         )
+        assert panel.evidence.wait_prefetch_idle(timeout=5.0)
         gc.collect()
         assert not p2a.winfo_exists() and not p2b.winfo_exists()
         assert panel.evidence.zoom_window_count == 0
