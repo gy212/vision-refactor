@@ -1,14 +1,14 @@
 # -*- coding: utf-8 -*-
 """证据原始帧的统一读取计划、单趟批量解码与字节预算缓存，供 HTML 导出、历史窗与桌面结果页共用。
 
-按视频路径聚合唯一非负帧号并升序交由 L1 ``iter_frames_at`` 单趟解码；提供按字节预算分批规划
-与按 ``(记录身份, 视频身份, 帧号)`` 隔离的只读原帧 LRU 缓存，不涉及任何 Tk 图像对象。
+按视频路径聚合唯一非负帧号并升序交由 L1 ``iter_frames_at`` 单趟解码；提供按字节预算分批规划、
+目标收集与剩余检查项排序及按 ``(记录身份, 视频身份, 帧号)`` 隔离的只读原帧 LRU 缓存，不涉及任何线程、锁或 Tk 对象。
 """
 
 from __future__ import annotations
 
 from collections import OrderedDict
-from collections.abc import Iterable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -18,13 +18,18 @@ import numpy as np
 from core.foundation.tasks import CancelToken
 from core.media.segment_layout import SegmentLayout
 from core.reporting.evidence import iter_evidence_raw_frames, resolve_explicit_video_path
-from core.reporting.practice_types import parse_nonneg_int
+from core.reporting.evidence_selection import EvidenceSelection
+from core.reporting.practice_types import NormalizedCheck, parse_nonneg_int
 
 DEFAULT_RAW_FRAME_BUDGET_BYTES = 128 * 1024 * 1024  # 128 MiB 原帧字节预算
 DEFAULT_ESTIMATED_FRAME_BYTES = 1920 * 1080 * 3  # 未知分辨率时按 1080p BGR 估算
 
 VideoIdentity = tuple[str, int, int]
 RawFrameKey = tuple[str, VideoIdentity, int]
+CheckViewSelector = Callable[
+    [NormalizedCheck, Mapping[str, Mapping[str, Any]]],
+    Mapping[str, EvidenceSelection],
+]
 
 
 @dataclass(frozen=True)
@@ -192,6 +197,80 @@ def iter_planned_evidence_frames(
             task.video_path, task.frame_indices, cancel=cancel
         ):
             yield task.video_path, pos, raw_bgr
+
+
+def freeze_raw_frame(frame: np.ndarray) -> np.ndarray:
+    """将刚解码的独占帧就地置为只读，避免入缓存时额外拷贝。"""
+    if isinstance(frame, np.ndarray) and frame.flags.writeable and frame.base is None:
+        frame.setflags(write=False)
+    return frame
+
+
+def order_remaining_checks(
+    checks: Sequence[NormalizedCheck],
+    current_check_id: str | None,
+    *,
+    wrap: bool = True,
+) -> list[NormalizedCheck]:
+    """按当前浏览位置排列其余检查项；``wrap=False`` 时仅向后延续不回卷。"""
+    if not current_check_id:
+        return list(checks) if wrap else []
+    for idx, check in enumerate(checks):
+        if check.id == current_check_id:
+            if wrap:
+                return [*checks[idx + 1 :], *checks[:idx]]
+            return list(checks[idx + 1 :])
+    if not wrap:
+        return []
+    return [check for check in checks if check.id != current_check_id]
+
+
+def collect_check_frame_targets(
+    record: Mapping[str, Any],
+    checks: Sequence[NormalizedCheck],
+    catalog: Mapping[str, Mapping[str, Any]],
+    video_dir: Path | None,
+    *,
+    views: Sequence[str],
+    select_views: CheckViewSelector,
+    video_paths: Mapping[str, Path | str] | None = None,
+    cache_prefix: str = "",
+    current_check_id: str | None = None,
+    wrap: bool = True,
+) -> tuple[list[tuple[Path, int]], dict[tuple[Path, int], RawFrameKey]]:
+    """无锁提取其余检查项的去重 ``(视频路径, 帧号)`` 列表及对应 ``RawFrameKey`` 映射。"""
+    record_identity = resolve_record_identity(record, cache_prefix)
+    resolved_paths: dict[str, Path | None] = {}
+    identities: dict[Path, VideoIdentity] = {}
+    ordered_pairs: list[tuple[Path, int]] = []
+    key_by_target: dict[tuple[Path, int], RawFrameKey] = {}
+    seen_pairs: set[tuple[Path, int]] = set()
+    for check in order_remaining_checks(checks, current_check_id, wrap=wrap):
+        picked = select_views(check, catalog)
+        for view in views:
+            selected = picked.get(view)
+            ev = catalog.get(selected.ref) if selected is not None else None
+            if ev is None:
+                continue
+            frame_idx = parse_nonneg_int(ev.get("frame", 0))
+            if frame_idx is None:
+                continue
+            if view not in resolved_paths:
+                resolved_paths[view] = resolve_view_video_path(
+                    record, view, video_dir, video_paths=video_paths
+                )
+            video_path = resolved_paths[view]
+            if video_path is None:
+                continue
+            pair = (video_path, frame_idx)
+            if pair in seen_pairs:
+                continue
+            if video_path not in identities:
+                identities[video_path] = resolve_video_identity(video_path)
+            seen_pairs.add(pair)
+            ordered_pairs.append(pair)
+            key_by_target[pair] = (record_identity, identities[video_path], frame_idx)
+    return ordered_pairs, key_by_target
 
 
 class RawFrameCache:
