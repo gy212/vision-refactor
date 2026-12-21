@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import csv
 import json
 import sys
 from pathlib import Path
@@ -472,3 +473,280 @@ def _frame_with_shift(shift: float) -> FrameResult:
             synthetic=False,
         )
     return FrameResult(pose33=tuple(landmarks), meta={"num_persons": 1})
+
+
+_LEGACY_TOP_KEYS = {
+    "generated_at",
+    "environment",
+    "status",
+    "requested_device",
+    "include_mediapipe_gpu",
+    "mediapipe_only",
+    "warmup_frames",
+    "samples_total",
+    "records",
+}
+_SUMMARY_TOP_KEYS = {"status", "report_status", "run_status", "exit_code", "summary"}
+_STUB_ENV = {"python": "test", "opencv": "test", "torch_cuda_available": False}
+
+
+def _stub_env(monkeypatch) -> None:
+    monkeypatch.setattr(bench_annotate_fps, "collect_env", lambda: dict(_STUB_ENV))
+
+
+def _write_samples(tmp_path: Path, samples: list[dict[str, object]]) -> Path:
+    path = tmp_path / "samples.json"
+    path.write_text(json.dumps({"samples": samples}), encoding="utf-8")
+    return path
+
+
+def _run_main(tmp_path: Path, samples_path: Path, *extra: str) -> tuple[int, Path]:
+    out_dir = tmp_path / "out"
+    args = ["--samples", str(samples_path), "--asset-root", str(tmp_path), "--out", str(out_dir)]
+    return bench_annotate_fps.main([*args, *extra]), out_dir
+
+
+def _assert_summary(
+    payload: dict[str, object],
+    run_status: str,
+    exit_code: int,
+    *,
+    counts: tuple[int, int, int, int, int],
+    env_only: bool = False,
+) -> None:
+    total, ok, skipped, error, unknown = counts
+    assert payload["report_status"] == "ok"
+    assert payload["status"] == payload["run_status"] == run_status
+    assert payload["exit_code"] == exit_code and type(payload["exit_code"]) is int
+    assert payload["summary"] == {
+        "report_status": "ok",
+        "run_status": run_status,
+        "exit_code": exit_code,
+        "env_only": env_only,
+        "records_total": total,
+        "ok_count": ok,
+        "skipped_count": skipped,
+        "error_count": error,
+        "unknown_count": unknown,
+    }
+    assert ok + skipped + error + unknown == total
+
+
+@pytest.mark.parametrize(
+    ("records", "env_only", "expected_status", "expected_exit", "counts"),
+    [
+        ([{"status": "ok"}, {"status": "ok"}], False, "ok", 0, (2, 2, 0, 0, 0)),
+        ([{"status": "ok"}, {"status": "skipped"}], False, "partial_skipped", 1, (2, 1, 1, 0, 0)),
+        ([{"status": "skipped"}, {"status": "skipped"}], False, "skipped", 1, (2, 0, 2, 0, 0)),
+        ([{"status": "ok"}, {"status": "error"}], False, "partial_failure", 1, (2, 1, 0, 1, 0)),
+        (
+            [{"status": "ok"}, {"status": "error"}, {"status": "skipped"}],
+            False,
+            "partial_failure",
+            1,
+            (3, 1, 1, 1, 0),
+        ),
+        ([{"status": "error"}, {"status": "error"}], False, "failed", 1, (2, 0, 0, 2, 0)),
+        ([{"status": "error"}, {"status": "skipped"}], False, "failed", 1, (2, 0, 1, 1, 0)),
+        ([], False, "empty", 1, (0, 0, 0, 0, 0)),
+        ([], True, "env_only", 0, (0, 0, 0, 0, 0)),
+        ([{"status": "weird"}, {}], False, "failed", 1, (2, 0, 0, 0, 2)),
+        (
+            [{"status": "ok"}, {"status": "weird"}, {}],
+            False,
+            "partial_failure",
+            1,
+            (3, 1, 0, 0, 2),
+        ),
+    ],
+)
+def test_summarize_bench_run_status_and_counts(
+    records, env_only, expected_status, expected_exit, counts
+):
+    summary = bench_annotate_metrics.summarize_bench_run((r for r in records), env_only=env_only)
+    assert isinstance(summary, bench_annotate_metrics.BenchRunSummary)
+    assert bench_annotate_metrics.RUN_STATUS_EXIT_CODES[expected_status] == expected_exit
+    _assert_summary(
+        summary.payload_fields(), expected_status, expected_exit, counts=counts, env_only=env_only
+    )
+    for key in (
+        "exit_code",
+        "records_total",
+        "ok_count",
+        "skipped_count",
+        "error_count",
+        "unknown_count",
+    ):
+        assert type(summary.to_dict()[key]) is int
+
+
+def test_summarize_bench_run_rejects_invalid_inputs_and_exit_map_is_immutable():
+    with pytest.raises(ValueError):
+        bench_annotate_metrics.summarize_bench_run([{"status": "ok"}], env_only=True)
+    for bad_records, bad_env_only in (
+        ((), 1),
+        ({"status": "ok"}, False),
+        ("ok", False),
+        (b"ok", False),
+    ):
+        with pytest.raises(TypeError):
+            bench_annotate_metrics.summarize_bench_run(bad_records, env_only=bad_env_only)
+    with pytest.raises(TypeError):
+        bench_annotate_metrics.RUN_STATUS_EXIT_CODES["ok"] = 2
+
+
+def test_main_all_ok_writes_consistent_summary_and_csv(tmp_path, monkeypatch):
+    _stub_env(monkeypatch)
+    (tmp_path / "ok.mp4").write_bytes(b"placeholder")
+    samples_path = _write_samples(tmp_path, [{"id": "ok", "path": "ok.mp4"}])
+    monkeypatch.setattr(
+        bench_annotate_fps,
+        "bench_sample",
+        lambda sample, case, **_kw: {
+            **bench_annotate_cases.case_record(sample, case, status="ok", error=""),
+            "frames": 1,
+            "timed_frames": 1,
+        },
+    )
+    rc, out_dir = _run_main(tmp_path, samples_path, "--mediapipe-only")
+    assert rc == 0
+    payload = json.loads((out_dir / "annotate_fps_gpu_recheck.json").read_text(encoding="utf-8"))
+    assert _LEGACY_TOP_KEYS | _SUMMARY_TOP_KEYS <= payload.keys()
+    assert not (_SUMMARY_TOP_KEYS & payload["environment"].keys())
+    assert json.loads((out_dir / "gpu_recheck_env.json").read_text(encoding="utf-8")) == _STUB_ENV
+    _assert_summary(payload, "ok", 0, counts=(2, 2, 0, 0, 0))
+    with (out_dir / "annotate_fps_gpu_recheck.csv").open(encoding="utf-8-sig", newline="") as fh:
+        reader = csv.DictReader(fh)
+        rows = list(reader)
+    assert tuple(reader.fieldnames or ()) == bench_annotate_metrics.CSV_COLUMNS
+    assert len(rows) == 2 and {row["status"] for row in rows} == {"ok"}
+
+
+@pytest.mark.parametrize(
+    ("mode", "expected_err"),
+    [("missing_video", "video_missing"), ("runner_exception", "Missing model")],
+)
+def test_main_partial_failure_missing_and_exception(tmp_path, monkeypatch, mode, expected_err):
+    _stub_env(monkeypatch)
+    (tmp_path / "a.mp4").write_bytes(b"placeholder")
+    if mode == "runner_exception":
+        (tmp_path / "b.mp4").write_bytes(b"placeholder")
+    samples_path = _write_samples(
+        tmp_path, [{"id": "a", "path": "a.mp4"}, {"id": "b", "path": "b.mp4"}]
+    )
+
+    def fake_bench_sample(sample, case, **_kw):
+        if mode == "runner_exception" and sample.sample_id == "b":
+            raise FileNotFoundError("Missing model")
+        return bench_annotate_cases.case_record(sample, case, status="ok", error="")
+
+    monkeypatch.setattr(bench_annotate_fps, "bench_sample", fake_bench_sample)
+    rc, out_dir = _run_main(tmp_path, samples_path, "--mediapipe-only")
+    assert rc == 1
+    payload = json.loads((out_dir / "annotate_fps_gpu_recheck.json").read_text(encoding="utf-8"))
+    _assert_summary(payload, "partial_failure", 1, counts=(4, 2, 0, 2, 0))
+    errors = [rec for rec in payload["records"] if rec["status"] == "error"]
+    assert len(errors) == 2 and all(expected_err in rec["error"] for rec in errors)
+    required = {
+        "sample_id",
+        "video",
+        "case",
+        "backend",
+        "hands",
+        "device",
+        "delegate",
+        "imgsz",
+        "half",
+        "adapter_warmup",
+        "warmup_shape",
+        "status",
+        "error",
+    }
+    assert all(required <= rec.keys() for rec in errors)
+
+
+@pytest.mark.parametrize(
+    ("filename", "content", "expected_err"),
+    [("missing.mp4", None, "video_missing"), ("corrupt.mp4", b"not a video", "Cannot open video:")],
+)
+def test_main_all_failed_missing_and_corrupt_video(
+    tmp_path, monkeypatch, filename, content, expected_err
+):
+    _stub_env(monkeypatch)
+    if content is not None:
+        (tmp_path / filename).write_bytes(content)
+    samples_path = _write_samples(tmp_path, [{"id": "bad", "path": filename}])
+    rc, out_dir = _run_main(tmp_path, samples_path, "--mediapipe-only")
+    assert rc == 1
+    payload = json.loads((out_dir / "annotate_fps_gpu_recheck.json").read_text(encoding="utf-8"))
+    _assert_summary(payload, "failed", 1, counts=(2, 0, 0, 2, 0))
+    assert all(
+        rec["status"] == "error" and expected_err in rec["error"] for rec in payload["records"]
+    )
+
+
+@pytest.mark.parametrize("full_skip", [False, True])
+def test_main_env_skipped_partial_and_full(tmp_path, monkeypatch, full_skip):
+    _stub_env(monkeypatch)
+    (tmp_path / "a.mp4").write_bytes(b"placeholder")
+    samples_path = _write_samples(tmp_path, [{"id": "a", "path": "a.mp4"}])
+    if full_skip:
+        cuda_case = bench_annotate_cases.BenchCase(
+            "yolo_cuda", "yolo", False, "cuda", "pytorch", requires_cuda=True
+        )
+        monkeypatch.setattr(bench_annotate_fps, "default_cases", lambda *_a, **_kw: [cuda_case])
+    monkeypatch.setattr(
+        bench_annotate_fps,
+        "bench_sample",
+        lambda sample, case, **_kw: bench_annotate_cases.case_record(
+            sample, case, status="ok", error=""
+        ),
+    )
+    rc, out_dir = _run_main(tmp_path, samples_path, "--device", "cuda")
+    assert rc == 1
+    payload = json.loads((out_dir / "annotate_fps_gpu_recheck.json").read_text(encoding="utf-8"))
+    expected = ("skipped", (1, 0, 1, 0, 0)) if full_skip else ("partial_skipped", (10, 4, 6, 0, 0))
+    _assert_summary(payload, expected[0], 1, counts=expected[1])
+    skipped = [rec for rec in payload["records"] if rec["status"] == "skipped"]
+    assert all(rec["error"] == "torch_cuda_unavailable" for rec in skipped)
+
+
+def test_main_empty_samples_returns_failure(tmp_path, monkeypatch):
+    _stub_env(monkeypatch)
+    rc, out_dir = _run_main(tmp_path, _write_samples(tmp_path, []))
+    assert rc == 1
+    payload = json.loads((out_dir / "annotate_fps_gpu_recheck.json").read_text(encoding="utf-8"))
+    assert payload["samples_total"] == 0 and payload["records"] == []
+    _assert_summary(payload, "empty", 1, counts=(0, 0, 0, 0, 0))
+
+
+@pytest.mark.parametrize("preexisting", [False, True])
+def test_main_env_only_writes_summary_without_touching_reports(tmp_path, monkeypatch, preexisting):
+    _stub_env(monkeypatch)
+    out_dir = tmp_path / "out"
+    json_path = out_dir / "annotate_fps_gpu_recheck.json"
+    csv_path = out_dir / "annotate_fps_gpu_recheck.csv"
+    if preexisting:
+        out_dir.mkdir()
+        json_path.write_bytes(b'{"old": 1}')
+        csv_path.write_bytes(b"old,csv\n")
+    rc = bench_annotate_fps.main(["--out", str(out_dir), "--env-only"])
+    assert rc == 0
+    env_payload = json.loads((out_dir / "gpu_recheck_env.json").read_text(encoding="utf-8"))
+    assert all(env_payload[k] == v for k, v in _STUB_ENV.items())
+    _assert_summary(env_payload, "env_only", 0, counts=(0, 0, 0, 0, 0), env_only=True)
+    if preexisting:
+        assert json_path.read_bytes() == b'{"old": 1}' and csv_path.read_bytes() == b"old,csv\n"
+    else:
+        assert not json_path.exists() and not csv_path.exists()
+
+
+def test_main_invalid_args_and_missing_manifest(tmp_path, monkeypatch):
+    out_dir = tmp_path / "out"
+    with pytest.raises(SystemExit) as exc:
+        bench_annotate_fps.main(["--out", str(out_dir), "--pose-variant", "invalid"])
+    assert exc.value.code == 2 and not out_dir.exists()
+    _stub_env(monkeypatch)
+    with pytest.raises(FileNotFoundError):
+        bench_annotate_fps.main(["--samples", str(tmp_path / "nope.json"), "--out", str(out_dir)])
+    assert not (out_dir / "annotate_fps_gpu_recheck.json").exists()
