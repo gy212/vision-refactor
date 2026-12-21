@@ -24,7 +24,7 @@ from typing import Any
 from core.foundation.atomic_io import atomic_write_json
 from core.foundation.jsonable import to_jsonable
 from core.foundation.tasks import Cancelled, CancelToken, TaskGroup
-from core.media.segment_layout import SegmentLayout
+from core.media.segment_layout import DirectoryKey, SegmentLayout
 from core.recording.segment_types import FinishedSegment
 from core.recording.steps import (
     TERMINAL_STATUSES,
@@ -145,7 +145,16 @@ class _Lane:
             if self._running:
                 return
             self._running = True
-        self._tasks.spawn(self.name, self._drain, owner="segment-finalizer", daemon=self._daemon)
+        try:
+            self._tasks.spawn(
+                self.name, self._drain, owner="segment-finalizer", daemon=self._daemon
+            )
+        except BaseException:
+            with self._lock:
+                if job in self._queue:
+                    self._queue.remove(job)
+                self._running = False
+            raise
 
     @property
     def idle(self) -> bool:
@@ -163,7 +172,14 @@ class _Lane:
                     self._running = False
                     return
                 job = self._queue.popleft()
-            self._run(job)
+            try:
+                self._run(job)
+            except BaseException:
+                with self._lock:
+                    self._running = False
+                raise
+            finally:
+                del job
 
 
 class SegmentFinalizer:
@@ -192,8 +208,9 @@ class SegmentFinalizer:
         self._lock = threading.RLock()
         self._persistence_lock = threading.Lock()
         self._transcode_gate = TranscodeGate()
+        # 轻量去重/终态表仅保存标量标识；_jobs 仅存放在途任务，结束后立即注销释放对象。
         self._submitted: set[str] = set()
-        self._dir_owners: dict[Any, str] = {}
+        self._dir_owners: set[DirectoryKey] = set()
         self._jobs: dict[str, _Job] = {}
         self._closing_cancelled: set[str] = set()
         self._terminal: dict[str, SegmentStatus] = {}
@@ -223,34 +240,32 @@ class SegmentFinalizer:
         with self._lock:
             if self._closed and not plan.finish_on_close:
                 return False
-            if segment.segment_id in self._submitted or any(
-                key in self._dir_owners for key in keys
-            ):
+            if segment.segment_id in self._submitted or not self._dir_owners.isdisjoint(keys):
                 return False
             job = _Job(segment, plan, utc_timestamp(), CancelToken())
             job.ctx = self._context(job)
             self._submitted.add(segment.segment_id)
-            for key in keys:
-                self._dir_owners[key] = segment.segment_id
+            self._dir_owners.update(keys)
             self._jobs[segment.segment_id] = job
-            self._lane_for(job, "io").put(job)
+            try:
+                self._lane_for(job, "io").put(job)
+            except BaseException:
+                self._submitted.discard(segment.segment_id)
+                self._dir_owners.difference_update(keys)
+                self._retire_job(job)
+                raise
         return True
 
     def cancel_all(self) -> None:
         """取消尚未终态的任务（``finish_on_close`` 的除外）并拒绝之后的提交；不等待。"""
         with self._lock:
             self._closed = True
-            victims = [
-                job
-                for sid, job in self._jobs.items()
-                if sid not in self._terminal
-                and not job.plan.finish_on_close
-                and not job.commit_protected
-            ]
-            self._closing_cancelled.update(job.segment.segment_id for job in victims)
-        for job in victims:
-            job.stop_evt.set()
-            job.token.cancel("app_close")
+            for sid, job in self._jobs.items():
+                if sid in self._terminal or job.plan.finish_on_close or job.commit_protected:
+                    continue
+                self._closing_cancelled.add(sid)
+                job.stop_evt.set()
+                job.token.cancel("app_close")
         self._transcode_gate.notify()
 
     def close(self, timeout: float) -> bool:
@@ -269,7 +284,8 @@ class SegmentFinalizer:
 
     @property
     def idle(self) -> bool:
-        return all(lane.idle for lane in self._lanes.values())
+        with self._lock:
+            return not self._jobs and all(lane.idle for lane in self._lanes.values())
 
     def close_budget_s(self) -> float:
         """尚未终态的任务里最大的关窗预算（如考试裁剪）。"""
@@ -279,6 +295,7 @@ class SegmentFinalizer:
 
     # ------------------------------------------------------------------ 执行
     def _advance(self, job: _Job, lane: str) -> None:
+        handed_off = False
         try:
             if not job.started:
                 job.started = True
@@ -292,32 +309,51 @@ class SegmentFinalizer:
             steps = job.plan.steps
             while job.index < len(steps):
                 step = steps[job.index]
+                if not job.commit_protected and self._has_cancel_signal(job):
+                    raise Cancelled(job.token.reason)
                 if step.lane != lane and not job.commit_protected:
                     self._lane_for(job, step.lane).put(job)
+                    handed_off = True
                     return
-                if not job.commit_protected and (job.token.cancelled or job.stop_evt.is_set()):
-                    raise Cancelled(job.token.reason)
                 outcome = step.run(job.ctx, job.token)
                 job.index += 1
                 if outcome is not None:
                     self._finish(job, outcome)
                     return
             if job.plan.result is not None:
+                if not job.commit_protected and self._has_cancel_signal(job):
+                    raise Cancelled(job.token.reason)
                 self._finish(job, Terminal("completed", "后台处理完成"))
         except (Cancelled, InterruptedError):
             self._publish_cancelled(job)
         except PostprocessError as exc:
-            if self._is_closing_cancelled(job):
-                self._publish_cancelled(job)
-            else:
-                self._publish_terminal_safely(job, "failed", str(exc), exc.code)
+            self._publish_failure(job, str(exc), exc.code)
         except Exception as exc:  # noqa: BLE001 - 后台任务必须失败隔离
-            if self._is_closing_cancelled(job):
-                self._publish_cancelled(job)
-            else:
-                self._publish_terminal_safely(
-                    job, "failed", f"后台比对失败：{exc}", "compare_failed"
-                )
+            self._publish_failure(job, f"后台比对失败：{exc}", "compare_failed")
+        finally:
+            if not handed_off:
+                self._retire_job(job)
+
+    def _retire_job(self, job: _Job) -> None:
+        sid = job.segment.segment_id
+        with self._lock:
+            if self._jobs.get(sid) is job:
+                del self._jobs[sid]
+        job.ctx = None
+
+    def _has_cancel_signal(self, job: _Job) -> bool:
+        with self._lock:
+            return (
+                job.segment.segment_id in self._closing_cancelled
+                or job.token.cancelled
+                or job.stop_evt.is_set()
+            )
+
+    def _publish_failure(self, job: _Job, message: str, code: str) -> None:
+        if self._is_closing_cancelled(job):
+            self._publish_cancelled(job)
+        else:
+            self._publish_terminal_safely(job, "failed", message, code)
 
     def _lane_for(self, job: _Job, lane: str) -> _Lane:
         if lane == "io":
@@ -348,13 +384,7 @@ class SegmentFinalizer:
         登记 ``commit_protected``，确保后续关窗不再将已提交产物误写为 ``cancelled/app_closing``。
         """
         with self._lock:
-            sid = job.segment.segment_id
-            if (
-                sid in self._closing_cancelled
-                or sid in self._terminal
-                or job.token.cancelled
-                or job.stop_evt.is_set()
-            ):
+            if job.segment.segment_id in self._terminal or self._has_cancel_signal(job):
                 raise Cancelled(job.token.reason or "app_close")
             if _only_terminal_gate_remains(job):
                 job.commit_protected = True
@@ -446,7 +476,9 @@ class SegmentFinalizer:
     ) -> None:
         if job.plan.result is None or job.segment.directory is None:
             if (
-                job.plan.result is None and status == "failed"
+                job.plan.result is None
+                and status == "failed"
+                and self._mark_terminal_once(job.segment.segment_id, status)
             ):  # 单摄不写结果 JSON，只把失败告诉订阅者（D-26）
                 self._notify(
                     SegmentUpdate(job.segment.segment_id, status, message, error_code=error_code)
@@ -505,8 +537,17 @@ class SegmentFinalizer:
         except Exception as exc:  # noqa: BLE001 - 持久化失败不得杀死执行线
             self._notify_write_failure(job, exc)
 
+    def _mark_terminal_once(self, segment_id: str, status: SegmentStatus) -> bool:
+        with self._lock:
+            if segment_id in self._terminal:
+                return False
+            self._terminal[segment_id] = status
+            return True
+
     def _notify_write_failure(self, job: _Job, exc: BaseException) -> None:
-        if job.plan.result is None:
+        if job.plan.result is None or not self._mark_terminal_once(
+            job.segment.segment_id, "failed"
+        ):
             return
         self._notify(
             SegmentUpdate(
