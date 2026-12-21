@@ -15,7 +15,6 @@ reader 线程、设备释放与隔离重试见 :mod:`slot_lifecycle`，参数校
 
 from __future__ import annotations
 
-import logging
 import threading
 import time
 from typing import Any, Callable, Final, Mapping
@@ -36,9 +35,8 @@ from core.media.camera.spec import (
 )
 from core.media.frames import CapturedFrame
 
-_logger = logging.getLogger(__name__)
-
 _RELEASE_RETRY_INTERVAL_S: Final = 1.0
+_ANY_CLAIM_TOKEN: Final = object()
 
 CameraLog = Callable[[dict], None]
 
@@ -108,10 +106,8 @@ class CameraPool(LeaseClaimMixin, SlotLifecycle, PoolArgumentChecks):
             slot = self._slots[role]
             if slot is None or (generation is not None and slot.generation != generation):
                 return
-            self._slots[role] = None
-            self._generations[role] += 1
-            slot.claim_token = None
-            self._retire_locked(slot)
+            if not self._detach_active_slot_locked(slot):
+                return
             self._condition.notify_all()
         self._emit("cancel", slot)
         self._detach_slot(slot)
@@ -249,24 +245,26 @@ class CameraPool(LeaseClaimMixin, SlotLifecycle, PoolArgumentChecks):
         so a blocked read returns and the session can release them.
         """
 
+        leased_or_releasing: list[WarmupSlot] = []
+        to_interrupt: list[WarmupSlot] = []
         with self._condition:
             if not self._closed:
                 self._closed = True
                 for role in ROLES:
                     slot = self._slots[role]
-                    self._slots[role] = None
-                    self._generations[role] += 1
                     if slot is not None:
-                        slot.claim_token = None
-                        self._retire_locked(slot)
-            slots = list(self._retired.values())
+                        self._detach_active_slot_locked(slot)
+                    else:
+                        self._generations[role] += 1
+            for slot in self._retired.values():
+                if slot.leased or slot.releasing:
+                    leased_or_releasing.append(slot)
+                else:
+                    to_interrupt.append(slot)
             self._condition.notify_all()
-        for slot in slots:
-            if slot.leased:
-                self._request_capture_interrupt(slot)
-        self._interrupt_slots(
-            [slot for slot in slots if not slot.leased], timeout=self._join_timeout
-        )
+        for slot in leased_or_releasing:
+            self._request_capture_interrupt(slot)
+        self._interrupt_slots(to_interrupt, timeout=self._join_timeout)
 
     def __enter__(self) -> "CameraPool":
         return self
@@ -306,10 +304,7 @@ class CameraPool(LeaseClaimMixin, SlotLifecycle, PoolArgumentChecks):
                 if current is not None and spec is not None and self._reusable(current, spec):
                     continue
                 if current is not None:
-                    self._slots[role] = None
-                    if spec is None:
-                        self._generations[role] += 1
-                    self._retire_locked(current)
+                    self._detach_active_slot_locked(current, advance_generation=(spec is None))
                     previous.append(current)
                 if spec is not None:
                     slot = self._new_slot_locked(role, spec)
@@ -322,14 +317,11 @@ class CameraPool(LeaseClaimMixin, SlotLifecycle, PoolArgumentChecks):
                     start_error = exc
                     for role in desired:
                         current = self._slots[role]
-                        if current is None:
-                            continue
-                        self._slots[role] = None
-                        self._generations[role] += 1
-                        self._retire_locked(current)
-                        rollback.append(current)
+                        if current is not None and self._detach_active_slot_locked(current):
+                            rollback.append(current)
                     break
-            self._condition.notify_all()
+            if previous or created or rollback:
+                self._condition.notify_all()
 
         # 旧 generation 已脱离，不等待可能阻塞的旧 open；它返回后由 reader 自行释放。
         for slot in previous:
@@ -363,7 +355,7 @@ class CameraPool(LeaseClaimMixin, SlotLifecycle, PoolArgumentChecks):
         try:
             return self._wait_expected(expected, timeout, stop_event)
         except BaseException:
-            self._cancel_expected(expected)
+            self._exit_matching_slots(expected, expected_claim_token=None)
             raise
 
     def _wait_expected(
@@ -402,19 +394,157 @@ class CameraPool(LeaseClaimMixin, SlotLifecycle, PoolArgumentChecks):
                     raise CameraWarmupTimeout("timed out waiting for cameras to warm" + detail)
                 self._condition.wait(min(remaining, self._stop_poll_interval))
 
-    def _cancel_expected(self, expected: tuple[WarmupSlot, ...]) -> None:
+    def _detach_active_slot_locked(
+        self,
+        slot: WarmupSlot,
+        *,
+        advance_generation: bool = True,
+        leased: bool = False,
+        expected_claim_token: object = _ANY_CLAIM_TOKEN,
+    ) -> bool:
+        """持 self._condition 将仍在活动表且满足令牌前提的 slot 迁出至退役或租约表。"""
+        if self._slots[slot.role] is not slot:
+            return False
+        if (
+            expected_claim_token is not _ANY_CLAIM_TOKEN
+            and slot.claim_token is not expected_claim_token
+        ):
+            return False
+        self._slots[slot.role] = None
+        if advance_generation:
+            self._generations[slot.role] += 1
+        slot.claim_token = None
+        if leased:
+            slot.leased = True
+        else:
+            slot.stop_event.set()
+        self._retired[id(slot)] = slot
+        return True
+
+    def _detach_matching_locked(
+        self,
+        expected: tuple[WarmupSlot, ...],
+        *,
+        expected_claim_token: object = None,
+    ) -> list[WarmupSlot]:
+        """持 self._condition 批量退出仍匹配的槽位；仅在发生实际变更时通知等待者。"""
         retired: list[WarmupSlot] = []
-        with self._condition:
-            for slot in expected:
-                if self._slots[slot.role] is slot:
-                    self._slots[slot.role] = None
-                    self._generations[slot.role] += 1
-                    slot.claim_token = None
-                    self._retire_locked(slot)
-                    retired.append(slot)
+        changed = False
+        is_token = expected_claim_token not in (None, _ANY_CLAIM_TOKEN)
+        for slot in expected:
+            if self._detach_active_slot_locked(slot, expected_claim_token=expected_claim_token):
+                retired.append(slot)
+                changed = True
+            elif is_token and slot.claim_token is expected_claim_token:
+                slot.claim_token = None
+                changed = True
+        if changed:
             self._condition.notify_all()
+        return retired
+
+    def _exit_matching_slots(
+        self,
+        expected: tuple[WarmupSlot, ...],
+        *,
+        expected_claim_token: object = None,
+    ) -> list[WarmupSlot]:
+        """统一执行受锁匹配退出与锁外异步回收，供等待取消与中止接管共用。"""
+        with self._condition:
+            retired = self._detach_matching_locked(
+                expected, expected_claim_token=expected_claim_token
+            )
         for slot in retired:
             self._detach_slot(slot)
+        return retired
+
+    def _acquire_release_slot(
+        self,
+        slot: WarmupSlot,
+        cap: Any | None = None,
+        *,
+        from_lease: bool = False,
+    ) -> Any:
+        """受锁抢占单次释放权；返回句柄或 _RELEASE_SKIP / _STILL_LEASED / _RELEASE_IN_FLIGHT。"""
+        with self._condition:
+            if from_lease:
+                while slot.releasing:
+                    self._condition.wait()
+                if slot.released and not slot.leased:
+                    return self._RELEASE_SKIP
+                slot.leased = False
+            else:
+                if slot.leased:
+                    return self._STILL_LEASED
+                if slot.releasing:
+                    return self._RELEASE_IN_FLIGHT
+            target = cap if cap is not None else slot.cap
+            if slot.released or target is None:
+                if from_lease and target is None:
+                    slot.released = True
+                if self._retired.pop(id(slot), None) is not None:
+                    self._condition.notify_all()
+                return self._RELEASE_SKIP
+            slot.releasing = True
+            return target
+
+    def _finish_release(
+        self,
+        slot: WarmupSlot,
+        cap: Any,
+        *,
+        succeeded: bool,
+        failed_exc: BaseException | None = None,
+    ) -> BaseException | None:
+        """放开 release_lock 后受锁结算：单源更新 released/cap/error/_retired 并复位 releasing。"""
+        with self._condition:
+            slot.releasing = False
+            if succeeded:
+                slot.released = True
+                if slot.cap is cap:
+                    slot.cap = None
+                if not slot.leased:
+                    self._retired.pop(id(slot), None)
+                error = None
+            else:
+                if failed_exc is not None:
+                    slot.error = CameraWarmupError(
+                        f"{slot.role} camera {slot.index} release failed: {failed_exc}"
+                    )
+                slot.release_attempted_at = self._clock()
+                if slot.cap is None:
+                    slot.cap = cap
+                self._retired[id(slot)] = slot
+                error = slot.error
+            self._condition.notify_all()
+            return error
+
+    def _restore_lease_slot(self, old: WarmupSlot, cap: Any) -> WarmupSlot | None:
+        """受锁将租约交回预热 reader：先启新线程再提交交接，启动失败零状态回滚。"""
+        with self._condition:
+            if (
+                self._closed
+                or not old.leased
+                or old.released
+                or old.releasing
+                or old.cap is not cap
+                or self._slots[old.role] is not None
+                or self._busy_slot_locked(old.index, exclude=old) is not None
+            ):
+                return None
+            slot = self._new_slot_locked(old.role, old.spec)
+            slot.cap = cap
+            try:
+                slot.thread.start()
+            except BaseException:
+                slot.cap = None
+                return None
+            old.leased = False
+            old.released = True
+            old.cap = None
+            self._retired.pop(id(old), None)
+            self._slots[old.role] = slot
+            self._condition.notify_all()
+            return slot
 
     def _new_slot_locked(self, role: str, spec: CaptureSpec) -> WarmupSlot:
         self._generations[role] += 1
@@ -447,29 +577,6 @@ class CameraPool(LeaseClaimMixin, SlotLifecycle, PoolArgumentChecks):
 
     def _slot_is_current(self, slot: WarmupSlot) -> bool:
         return not self._closed and self._slots[slot.role] is slot
-
-    def _emit(self, event: str, slot: WarmupSlot, **fields: Any) -> None:
-        if self._log is None:
-            return
-        payload = {
-            "event": event,
-            "role": slot.role,
-            "index": slot.index,
-            "requested": f"{slot.spec.width}x{slot.spec.height}",
-            "generation": slot.generation,
-            **fields,
-        }
-        try:
-            self._log(payload)
-        except Exception:
-            _logger.debug("摄像头池事件日志回调失败：%s", event, exc_info=True)
-
-    @staticmethod
-    def _frame_size(frame: Any) -> str | None:
-        shape = getattr(frame, "shape", None)
-        if not shape or len(shape) < 2:
-            return None
-        return f"{int(shape[1])}x{int(shape[0])}"
 
     def _ensure_open(self) -> None:
         if self._closed:

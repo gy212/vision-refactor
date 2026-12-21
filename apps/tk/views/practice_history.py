@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """个人练习历史窗口：按学号列出未到期记录、逐项检查与依据、教师复核、证据帧查看与补充分析。
 
-记录读写经 ``PracticeAnalysis``（历史存储与分析任务）；当前选中的记录经 ``PracticeControls.set_current`` 同步。
+记录读写经 ``PracticeAnalysis``（历史存储与分析任务）；窗口独立持有当前浏览选中的 ``selected_record``。
 """
 
 from __future__ import annotations
@@ -29,6 +29,7 @@ from core.reporting import (
     select_evidence,
 )
 
+from apps.tk.controllers.practice_analysis import same_record_id
 from apps.tk.views.widgets import focus_window, window_exists
 
 _RETENTION_NOTE = (
@@ -63,11 +64,12 @@ def check_detail_text(record: Mapping[str, Any], check: Mapping[str, Any]) -> st
 
 
 class HistoryWindow:
-    """``controls`` 提供 ``analysis``、``identity()``、``set_current``、``show_result``、``export``、``reanalyze``。"""
+    """``controls`` 提供 ``analysis``、``identity()``、``review_record``、``export``、``reanalyze``。"""
 
     def __init__(self, root: Any, controls: Any) -> None:
         self.controls = controls
         self.analysis = controls.analysis
+        self.selected_record: dict | None = None
         window = self.window = Toplevel(root)
         window.title("个人练习历史与教师复核")
         window.geometry("1040x760")
@@ -92,7 +94,7 @@ class HistoryWindow:
         ttk.Button(buttons, text="补充分析所选记录", command=self.reanalyze_selected).pack(
             side="left", padx=8
         )
-        ttk.Button(buttons, text="导出当前记录", command=controls.export).pack(side="left")
+        ttk.Button(buttons, text="导出当前记录", command=self.export_selected).pack(side="left")
         ttk.Button(buttons, text="查看证据帧", command=self.show_evidence).pack(side="left", padx=5)
         ttk.Label(window, text=_RETENTION_NOTE, wraplength=990).pack(anchor="w", padx=12)
         self._build_checks(window)
@@ -152,12 +154,51 @@ class HistoryWindow:
         if self.exists():
             self.window.destroy()
 
+    @staticmethod
+    def _history_row_values(record: Mapping[str, Any]) -> tuple[str, str, str]:
+        return (
+            format_local_datetime(str(record.get("createdAt") or "")),
+            ACTIONS[record["action"]],
+            record["result"]["summary"],
+        )
+
+    def _render_record(self, record: dict, *, preserve_check_id: str | None = None) -> None:
+        self.selected_record = record
+        self.check_tree.delete(*self.check_tree.get_children())
+        checks = record["result"]["checks"]
+        for check in checks:
+            clean_name = str(check.get("name") or "未命名检查项").removesuffix("（试用）")
+            self.check_tree.insert(
+                "",
+                "end",
+                iid=check["id"],
+                values=(
+                    check["segmentLabel"] + " / " + check["phaseLabel"],
+                    check["bodyPart"],
+                    clean_name,
+                    check_state_text(check),
+                ),
+            )
+        matched = (
+            next((c for c in checks if c["id"] == preserve_check_id), None)
+            if preserve_check_id is not None
+            else None
+        )
+        if matched is not None:
+            self.check_tree.selection_set(preserve_check_id)
+            self._detail(check_detail_text(record, matched))
+        else:
+            self._detail(format_report(record))
+
     def refresh(self) -> None:
         if not self.exists() or self.analysis.busy:
             return
         try:
             student_id = self.controls.identity()["studentId"]
             records = self.analysis.history().list(student_id)
+            prev_check_sel = self.check_tree.selection()
+            prev_check_id = prev_check_sel[0] if prev_check_sel else None
+            prev_record_id = self.selected_record.get("id") if self.selected_record else None
             self.history_title.configure(text=f"学号：{student_id} · {len(records)} 条未到期记录")
             self.history_tree.delete(*self.history_tree.get_children())
             for record in records:
@@ -165,19 +206,27 @@ class HistoryWindow:
                     "",
                     "end",
                     iid=record["id"],
-                    values=(
-                        format_local_datetime(str(record.get("createdAt") or "")),
-                        ACTIONS[record["action"]],
-                        record["result"]["summary"],
-                    ),
+                    values=self._history_row_values(record),
                 )
-            self.check_tree.delete(*self.check_tree.get_children())
-            self._detail("")
             current = self.analysis.current
-            if current and any(r["id"] == current["id"] for r in records):
-                self.history_tree.selection_set(current["id"])
+            target_id = prev_record_id
+            if target_id is None and current:
+                target_id = current["id"]
+            matched = (
+                next((r for r in records if r["id"] == target_id), None)
+                if target_id is not None
+                else None
+            )
+            if matched is not None:
+                self._render_record(
+                    matched,
+                    preserve_check_id=prev_check_id if target_id == prev_record_id else None,
+                )
+                self.history_tree.selection_set(matched["id"])
             else:
-                self.controls.set_current(None)
+                self.selected_record = None
+                self.check_tree.delete(*self.check_tree.get_children())
+                self._detail("")
         except (OSError, ValueError) as exc:
             if self.exists():
                 messagebox.showerror("读取历史失败", str(exc), parent=self.window)
@@ -186,30 +235,31 @@ class HistoryWindow:
         if not self.exists() or self.analysis.busy:
             return
         selection = self.history_tree.selection()
-        if not selection:
+        if not selection or same_record_id(self.selected_record, {"id": selection[0]}):
             return
         try:
             record = self.analysis.history().get(selection[0])
-            self.check_tree.delete(*self.check_tree.get_children())
-            for check in record["result"]["checks"]:
-                clean_name = str(check.get("name") or "未命名检查项").removesuffix("（试用）")
-                self.check_tree.insert(
-                    "",
-                    "end",
-                    iid=check["id"],
-                    values=(
-                        check["segmentLabel"] + " / " + check["phaseLabel"],
-                        check["bodyPart"],
-                        clean_name,
-                        check_state_text(check),
-                    ),
-                )
-            self._detail(format_report(record))
-            self.controls.show_result(format_report(record))
-            self.controls.set_current(record)
+            self._render_record(record)
         except (OSError, ValueError) as exc:
             if self.exists():
                 messagebox.showerror("读取记录失败", str(exc), parent=self.window)
+
+    def apply_record(self, record: dict) -> None:
+        """用已保存的新修订就地更新历史列表摘要与当前同 ID 选中详情，零额外读盘。"""
+        if not self.exists():
+            return
+        record_id = record.get("id")
+        if isinstance(record_id, str) and record_id in self.history_tree.get_children():
+            self.history_tree.item(record_id, values=self._history_row_values(record))
+        if not same_record_id(self.selected_record, record):
+            return
+        selection = self.check_tree.selection()
+        prev_check_id = selection[0] if selection else None
+        self._render_record(record, preserve_check_id=prev_check_id)
+
+    def export_selected(self) -> None:
+        if self.selected_record is not None:
+            self.controls.export(self.selected_record)
 
     def _detail(self, text: str) -> None:
         self.detail.configure(state="normal")
@@ -219,34 +269,33 @@ class HistoryWindow:
 
     def _selected_check(self) -> dict | None:
         selection = self.check_tree.selection()
-        current = self.analysis.current
-        if not current or not selection:
+        selected = self.selected_record
+        if not selected or not selection:
             return None
-        return next(c for c in current["result"]["checks"] if c["id"] == selection[0])
+        return next((c for c in selected["result"]["checks"] if c["id"] == selection[0]), None)
 
     def select_check(self, _event: object = None) -> None:
         check = self._selected_check()
-        if check is not None:
-            self._detail(check_detail_text(self.analysis.current, check))
+        if check is not None and self.selected_record is not None:
+            self._detail(check_detail_text(self.selected_record, check))
 
     def review(self, decision: str) -> None:
-        current = self.analysis.current
+        selected = self.selected_record
         if (
             not self.exists()
             or self.analysis.busy
-            or not current
+            or not selected
             or not self.check_tree.selection()
         ):
             return
         try:
-            self.analysis.current = self.analysis.history().review(
-                current["id"],
+            self.controls.review_record(
+                selected["id"],
                 self.check_tree.selection()[0],
                 decision,
                 self.teacher.get(),
                 self.review_reason.get(),
             )
-            self.select_record()
         except (OSError, ValueError) as exc:
             if self.exists():
                 messagebox.showerror("复核失败", str(exc), parent=self.window)
@@ -257,12 +306,13 @@ class HistoryWindow:
 
     def show_evidence(self) -> None:
         check = self._selected_check()
-        if check is not None:
+        selected = self.selected_record
+        if check is not None and selected is not None:
             EvidenceWindow(
                 self.window.master,
-                self.analysis.current,
+                selected,
                 check,
-                (self.analysis.history().root / self.analysis.current["id"]).resolve(),
+                (self.analysis.history().root / selected["id"]).resolve(),
             )
 
 

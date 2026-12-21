@@ -47,7 +47,7 @@ class MainWindow:
         root: Any,
         *,
         post: Callable[[Callable[[], Any]], Any],
-        record_dir: Path,
+        record_dir: Path | None = None,
         templates: tuple[Iterable[Path], Iterable[Path]],
         history_root: Path | None = None,
     ) -> None:

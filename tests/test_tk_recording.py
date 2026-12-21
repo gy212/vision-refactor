@@ -16,6 +16,7 @@ pytest.importorskip("tkinter")
 
 from apps.tk.controllers import recording as recording_mod  # noqa: E402
 from apps.tk.views.recording_panel import RECORD_BTN_TEXT  # noqa: E402
+from core.foundation import PreferenceStore, load_record_dir, save_record_dir
 from core.recording import ProcessingPlan, SegmentFinalizer, SegmentMeta, SegmentUpdate
 from core.recording import recorder as recording_recorder
 from core.recording import steps as recording_steps
@@ -649,3 +650,71 @@ def test_record_button_recovers_after_a_failed_segment_drains(root, tmp_path, mo
     state["value"] = "idle"
     app.recording.refresh_status()
     assert _text(panel.record_btn) == "开始录制" and _state(panel.record_btn) == "normal"
+
+
+# ---------------------------------------------------------------- 录制根目录单一来源（#123）
+def _saved_dir_app(root, directory: Path):
+    save_record_dir(directory)
+    app = build_app(root, live=FakeLive("running"))
+    app.flags.recording_ready = True
+    app.flags.dual_active = True
+    bind_recording(app, FinalizerDouble())
+    app.recording.service.begin_session({"front": (4, 3), "side": (4, 3)}, 30.0)
+    return app
+
+
+def test_cleared_record_dir_keeps_query_and_recording_aligned(root, tmp_path):
+    dir_a = tmp_path / "dir_a"
+    dir_a.mkdir()
+    app = _saved_dir_app(root, dir_a)
+    app.window.recording.record_dir_var.set("")
+    assert app.recording.record_dir() == dir_a
+    app.recording.toggle()
+    snapshot = app.recording.service.snapshot()
+    assert snapshot.segment.meta.base_dir == dir_a
+    assert snapshot.segment.directory.parent.parent == dir_a
+    assert app.window.recording.record_dir_var.get() == str(dir_a)
+    assert load_record_dir() == dir_a
+
+
+def test_choose_record_dir_updates_confirmed_root_and_cancel_leaves_prefs_untouched(
+    root, tmp_path, monkeypatch
+):
+    dir_a, dir_b = tmp_path / "dir_a", tmp_path / "dir_b"
+    dir_a.mkdir()
+    dir_b.mkdir()
+    app = _saved_dir_app(root, dir_a)
+    monkeypatch.setattr(app.window.recording, "ask_record_dir", lambda _initial: str(dir_b))
+    app.recording.choose_record_dir()
+    app.window.recording.record_dir_var.set("")
+    assert app.recording.record_dir() == dir_b
+    app.recording.toggle()
+    snapshot = app.recording.service.snapshot()
+    assert snapshot.segment.meta.base_dir == dir_b
+    assert snapshot.segment.directory.parent.parent == dir_b
+    assert load_record_dir() == dir_b
+
+    prefs_file = PreferenceStore().path()
+    before = prefs_file.read_bytes()
+    monkeypatch.setattr(app.window.recording, "ask_record_dir", lambda _initial: "")
+    app.recording.choose_record_dir()
+    assert prefs_file.read_bytes() == before
+    assert app.recording.record_dir() == dir_b
+
+
+def test_record_dir_entry_return_commits_existing_dir_for_restart(root, tmp_path):
+    dir_a, dir_b = tmp_path / "dir_a", tmp_path / "dir_b"
+    dir_a.mkdir()
+    dir_b.mkdir()
+    app = _saved_dir_app(root, dir_a)
+    entry = app.window.recording.record_dir_entry
+    app.window.recording.record_dir_var.set(f"  {dir_b}  ")
+    root.update_idletasks()
+    entry.focus_set()
+    entry.event_generate("<Return>")
+    root.update_idletasks()
+    assert app.window.recording.record_dir_var.get() == str(dir_b)
+    assert app.recording.record_base_dir == dir_b
+    assert load_record_dir() == dir_b
+    app.window.recording.record_dir_var.set("")
+    assert app.recording.record_dir() == dir_b

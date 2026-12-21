@@ -7,30 +7,15 @@ from collections.abc import Mapping
 from copy import deepcopy
 from typing import Any
 
-from core.evaluation import unit_score_to_percent
-from core.workflows.exam.boundary import collect_similarity_warnings
-from core.workflows.exam.records import ExamResultRow
+from core.workflows.exam.boundary import (
+    extract_action_scores,
+    parse_finite_int,
+    parse_unit_score,
+)
+from core.workflows.exam.records import ExamResultRow, build_exam_scoring_row_fields
 from core.workflows.exam.scorebook import ExamScorebook
 
 _PROCESSING_STATUSES = frozenset({"queued", "transcoding", "validating", "comparing"})
-
-
-def _action_scores_from_update(
-    update: Any, scoring_dict: Mapping[str, Any] | None
-) -> dict[str, float]:
-    action_scores = {
-        str(d.get("name")): float(d["score"])
-        for d in getattr(update, "action_scores", ()) or ()
-        if d.get("name") and d.get("score") is not None
-    }
-    if not action_scores and scoring_dict is not None:
-        for act in scoring_dict.get("actions") or ():
-            if not isinstance(act, Mapping):
-                continue
-            key = str(act.get("action_label") or act.get("action") or "")
-            if key and act.get("final_score") is not None:
-                action_scores[key] = float(act["final_score"])
-    return action_scores
 
 
 def apply_segment_update(scorebook: ExamScorebook, update: Any) -> ExamResultRow | None:
@@ -43,59 +28,33 @@ def apply_segment_update(scorebook: ExamScorebook, update: Any) -> ExamResultRow
     )
     side_vp = str(getattr(update, "side_video_path", "") or getattr(update, "side_video", "") or "")
     if update.status == "completed":
-        front_score = (
-            float(update.front_score) if getattr(update, "front_score", None) is not None else None
-        )
-        side_score = (
-            float(update.side_score) if getattr(update, "side_score", None) is not None else None
+        front_score = parse_unit_score(getattr(update, "front_score", None))
+        side_score = parse_unit_score(getattr(update, "side_score", None))
+        explicit_actions = extract_action_scores(
+            getattr(update, "action_scores", None), score_key="score"
         )
         raw_scoring = getattr(update, "exam_scoring", None)
         if isinstance(raw_scoring, Mapping):
             scoring_dict = deepcopy(dict(raw_scoring))
-            raw_c_score = scoring_dict.get("combined_score")
-            combined_score = None if raw_c_score is None else float(raw_c_score)
-            raw_pct = scoring_dict.get("combined_percent")
-            if raw_pct is not None:
-                combined_percent: int | None = int(raw_pct)
-            elif combined_score is not None:
-                combined_percent = unit_score_to_percent(combined_score)
-            else:
-                combined_percent = None
-            extra_warnings = collect_similarity_warnings(scoring_dict, row.warnings)
+            summary_fields = build_exam_scoring_row_fields(
+                scoring_dict,
+                existing_warnings=row.warnings,
+                action_scores=explicit_actions or None,
+            )
             scorebook.update_row(
                 row,
                 status="completed",
                 front_score=front_score,
                 side_score=side_score,
-                combined_score=combined_score,
-                combined_percent=combined_percent,
-                action_scores=_action_scores_from_update(update, scoring_dict),
-                scoring_mode=str(scoring_dict.get("scoring_mode") or ""),
-                similarity_score=(
-                    float(scoring_dict["similarity_score"])
-                    if scoring_dict.get("similarity_score") is not None
-                    else None
-                ),
-                rule_score=(
-                    float(scoring_dict["rule_score"])
-                    if scoring_dict.get("rule_score") is not None
-                    else None
-                ),
-                violation_count=int(scoring_dict.get("violation_count") or 0),
-                pass_count=int(scoring_dict.get("pass_count") or 0),
-                unable_count=int(scoring_dict.get("unable_count") or 0),
-                needs_review_count=int(scoring_dict.get("needs_review_count") or 0),
-                total_deduction_points=float(scoring_dict.get("total_deduction_points") or 0.0),
-                exam_scoring=scoring_dict,
-                warnings=extra_warnings,
                 front_video_path=front_vp,
                 side_video_path=side_vp,
                 error_code=None,
                 error_message=None,
+                **summary_fields,
             )
         else:
             raw_pct = getattr(update, "combined_percent", None)
-            combined_pct = None if raw_pct is None else int(raw_pct)
+            combined_pct = parse_finite_int(raw_pct, min_val=0, max_val=100)
             scorebook.update_row(
                 row,
                 status="completed",
@@ -103,7 +62,7 @@ def apply_segment_update(scorebook: ExamScorebook, update: Any) -> ExamResultRow
                 side_score=side_score,
                 combined_percent=combined_pct,
                 combined_score=None if combined_pct is None else float(combined_pct) / 100.0,
-                action_scores=_action_scores_from_update(update, None),
+                action_scores=explicit_actions,
                 front_video_path=front_vp,
                 side_video_path=side_vp,
                 error_code=None,

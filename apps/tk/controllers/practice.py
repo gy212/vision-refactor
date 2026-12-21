@@ -26,6 +26,7 @@ from core.workflows import (
 )
 
 from apps.tk.controllers.flags import LiveFlags
+from apps.tk.controllers.practice_analysis import same_record_id
 from apps.tk.controllers.practice_checks import validate_action_checks
 from apps.tk.controllers.session_config import (
     OccupancyPort,
@@ -75,6 +76,7 @@ class PracticeController:
         self.practice: PracticeSession | None = None
         self.announcer: Any = None
         self._roi_editing = False
+        self.analysis_controls.on_record_updated = self.on_record_updated
 
     @property
     def analysis_controls(self) -> Any:
@@ -306,6 +308,7 @@ class PracticeController:
         pass
 
     def show_result(self, record: dict) -> None:
+        self.analysis_controls.publish_record(record)
         self.show_result_view(record)
 
     def refresh_rows(self) -> None:
@@ -342,7 +345,7 @@ class PracticeController:
         token, student_id = request["token"], request["student_id"]
 
         def on_saved(record: dict) -> None:
-            self.dispatch("record_saved", record_id=record["id"])
+            self.dispatch("record_saved", record_id=record["id"], token=token)
             self.analysis_saved(token=token, student_id=student_id, record=record)
 
         return self.analysis_controls.analyze_recording(
@@ -352,6 +355,7 @@ class PracticeController:
             record_id=request["record_id"],
             on_saved=on_saved,
             token=token,
+            defer_publish=True,
         )
 
     # ------------------------------------------------------------------ 结果页
@@ -373,18 +377,21 @@ class PracticeController:
     def review(
         self, record_id: str, check_id: str, decision: str, teacher: str, reason: str
     ) -> None:
-        """教师在结果页切换复核状态并即时刷新结果页。"""
-        if self.flags.closing:
+        """教师在结果页复核并统一同步同 ID 视图。"""
+        if self.flags.closing or self.analysis_controls.busy:
             return
         try:
-            updated = self.analysis_controls.history().review(
-                record_id, check_id, decision, teacher, reason
-            )
-            if self.flags.closing:
-                return
-            if self.practice is not None:
-                self.practice.current_record = updated
-            self.window.result_panel.set_record(updated)
+            self.analysis_controls.review_record(record_id, check_id, decision, teacher, reason)
         except Exception as exc:
             if not self.flags.closing:
                 messagebox.showerror("复核失败", str(exc), parent=self.window.root)
+
+    def on_record_updated(self, record: dict) -> None:
+        """复核或补充分析产生新修订后，仅同步同 ID 的会话与练习结果页。"""
+        if self.flags.closing:
+            return
+        if self.practice is not None:
+            self.dispatch("record_updated", record=record)
+        panel = self.window.result_panel
+        if panel.mode == "practice" and same_record_id(panel.record, record):
+            panel.set_record(record)

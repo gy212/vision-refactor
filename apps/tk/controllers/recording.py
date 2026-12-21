@@ -14,7 +14,7 @@ from pathlib import Path
 from tkinter import messagebox
 from typing import Any
 
-from core.foundation import outputs_dir, save_record_dir
+from core.foundation import save_record_dir
 from core.recording import (
     STOP_WAIT_S,
     BeginError,
@@ -29,6 +29,7 @@ from core.recording import (
 )
 from core.workflows import ModeManager, PreflightContext, SegmentIntent, WorkflowHost
 
+from apps.tk.controllers import record_dir as rec_dir
 from apps.tk.controllers.flags import LiveFlags
 from apps.tk.controllers.recording_status import (
     auto_compare_hint,
@@ -65,7 +66,7 @@ class RecordingController:
         self._session_live = session_live
         self._exam_open = exam_open
         # worker 的 path_provider 不读 Tk 变量：主线程在初始化与开录时把目录缓存为普通 Path
-        self.record_base_dir = Path(record_dir)
+        self.record_base_dir = rec_dir.init(view.recording, record_dir)
         self.service: RecordingService | None = None
         self.latest_segment_id: str | None = None
         self.pending_errors: list[str] = []  # 会话关闭前转存、尚未提示的单摄写错误
@@ -161,11 +162,9 @@ class RecordingController:
         两路写出首帧或开录失败后在 Tk 线程处理结果并交给 ``on_confirm``（D-27）。"""
         if not self._accepting():
             return None
-        typed = self.view.recording.record_dir_var.get().strip()
-        # 空串多为 Tk 读取时序异常而非"要默认目录"：保持上次缓存的目录，不把持久化路径覆盖成默认
-        if typed:
-            self.record_base_dir = Path(typed)
-        save_record_dir(self.record_base_dir)
+        self.record_base_dir = rec_dir.confirm_begin(
+            self.view.recording, self.record_base_dir, save=save_record_dir
+        )
         intent = intent or SegmentIntent()
         if intent.auto_compare is None:
             intent = replace(intent, auto_compare=self.modes.segment_auto_compare)
@@ -303,19 +302,21 @@ class RecordingController:
         self.view.recording.auto_compare_hint_var.set(auto_compare_hint(on))
 
     # ------------------------------------------------------------------ 保存目录
+    def commit_record_dir(self) -> Path:
+        """手填已存在目录后更新已确认根目录与偏好；空值、非法或未创建路径保持原样。"""
+        self.record_base_dir = rec_dir.commit_typed(
+            self.view.recording, self.record_base_dir, self.flags, save=save_record_dir
+        )
+        return self.record_base_dir
+
     def choose_record_dir(self) -> None:
-        if self.flags.closing or not self.view.recording.is_open():
-            return
-        current = self.view.recording.record_dir_var.get().strip()
-        chosen = self.view.recording.ask_record_dir(current or str(outputs_dir()))
-        if not chosen or self.flags.closing or not self.view.recording.is_open():
-            return
-        self.view.recording.record_dir_var.set(chosen)
-        save_record_dir(chosen)
+        self.record_base_dir = rec_dir.choose(
+            self.view.recording, self.record_base_dir, self.flags, save=save_record_dir
+        )
 
     def record_dir(self) -> Path:
-        """考试场次目录的父目录：录制保存目录，未填时回落 outputs。"""
-        return Path(self.view.recording.record_dir_var.get().strip() or str(outputs_dir()))
+        """录制根目录（供考试、基准、制模共用）；空值或非法输入沿用已确认目录。"""
+        return rec_dir.query(self.view.recording, self.record_base_dir)
 
     # ------------------------------------------------------------------ 录后处理
     def plan(self, segment: FinishedSegment) -> ProcessingPlan | None:
