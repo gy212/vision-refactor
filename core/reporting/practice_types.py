@@ -8,8 +8,19 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 import math
 from numbers import Integral, Real
+import re
 from types import MappingProxyType
 from typing import Any
+
+WIN_UNC_PATH_RE = re.compile(
+    r"(?:[A-Za-z]:[\\/]|\\\\)(?:[^\\/\r\n\"\'<>,;，。]+[\\/])*(?:[^\\/\r\n\"\'<>,;，。]*\.[a-zA-Z0-9_]+|[^ \t\\/\r\n\"\'<>,;，。]+)"
+)
+UNIX_PATH_RE = re.compile(
+    r"/(?:home|Users)/(?:[^\\/\r\n\"\'<>,;，。]+[\\/])*(?:[^\\/\r\n\"\'<>,;，。]*\.[a-zA-Z0-9_]+|[^ \t\\/\r\n\"\'<>,;，。]+)"
+)
+EXAM_REVIEW_STATUSES = frozenset(
+    {"pending", "confirmed", "revoked", "adjudicated_violation", "adjudicated_pass"}
+)
 
 STATUS_LABELS: Mapping[str, str] = MappingProxyType(
     {
@@ -156,6 +167,8 @@ class ReportHeader:
     revision: int
     rule_version: str
     backend_description: str
+    expires_at_utc: str = ""
+    expires_at_local: str = "时间未记录"
     student_class: str = ""
     exam_run_id: str = ""
     attempt_index: int = 1
@@ -308,6 +321,11 @@ class NormalizedReportModel:
     report_mode: str = "practice"
     exam_score_summary: ExamScoreSummary | None = None
     action_sections: tuple[ActionReportSection, ...] = ()
+    saved_summary: str = ""
+    skipped_checks_note: str = ""
+    fusion_method: str = ""
+    pose_variant: str = ""
+    phase_windows: dict[str, Any] = field(default_factory=dict)
 
     @property
     def checks(self) -> list[NormalizedCheck]:
@@ -363,27 +381,88 @@ def parse_nonneg_int(value: object) -> int | None:
     return None
 
 
-def format_local_datetime(iso_str: str) -> str:
-    """Convert UTC ISO 8601 string to local time formatted string."""
-    if not iso_str:
-        return "时间未记录"
+def clean_text(value: Any, default: str = "", *, allow_empty: bool = False) -> str:
+    """仅接受非空白字符串并去首尾空白；拒绝 ``None``、布尔及非 ``str`` 脏值。"""
+    if not isinstance(value, str):
+        return "" if allow_empty else default
+    cleaned = value.strip()
+    if cleaned:
+        return cleaned
+    return "" if allow_empty else default
+
+
+def desensitize_paths(text: str) -> str:
+    """Strip or replace Windows and Unix absolute filesystem paths to avoid machine leaks."""
+    if not isinstance(text, str):
+        return text
+    cleaned = WIN_UNC_PATH_RE.sub("[已脱敏路径]", text)
+    return UNIX_PATH_RE.sub("[已脱敏路径]", cleaned)
+
+
+def normalize_exam_review_mapping(
+    raw_review: Mapping[str, Any], machine_status: str
+) -> tuple[str, dict[str, Any] | None]:
+    """统一归一考试复核映射并返回 ``(复核状态码, 审计日志或 None)``。"""
+    code = str(
+        raw_review.get("status") or raw_review.get("after") or raw_review.get("decision") or ""
+    )
+    if code not in EXAM_REVIEW_STATUSES:
+        verdict = str(raw_review.get("verdict") or "")
+        verdict_map = {
+            "violation": "confirmed" if machine_status == "violation" else "adjudicated_violation",
+            "pass": "revoked" if machine_status == "violation" else "adjudicated_pass",
+        }
+        code = verdict_map.get(verdict, "pending")
+    note = str(raw_review.get("note") or raw_review.get("reason") or "")
+    teacher = str(raw_review.get("reviewer") or raw_review.get("teacher") or "考官")
+    at = str(raw_review.get("at") or raw_review.get("updated_at") or "")
+    entry = (
+        {"after": code, "teacher": teacher, "reason": note, "at": at}
+        if (code != "pending" or note or at)
+        else None
+    )
+    return code, entry
+
+
+def _format_local_dt(dt: datetime) -> str:
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
     try:
-        dt = datetime.fromisoformat(iso_str)
-        if dt.tzinfo is None:
-            dt = dt.replace(tzinfo=timezone.utc)
         local_dt = dt.astimezone()
         offset = local_dt.utcoffset()
         hours = int(offset.total_seconds() // 3600) if offset else 0
         tz_str = f"UTC{hours:+d}" if hours != 0 else "UTC"
         return local_dt.strftime("%Y-%m-%d %H:%M:%S") + f" ({tz_str})"
-    except (TypeError, ValueError, OverflowError, OSError):
-        return str(iso_str)
+    except (OverflowError, OSError, ValueError):
+        return dt.isoformat()
+
+
+def format_local_datetime(iso_str: Any) -> str:
+    """Convert UTC ISO 8601 string to local time formatted string."""
+    cleaned = clean_text(iso_str)
+    if not cleaned:
+        return "时间未记录"
+    try:
+        dt = datetime.fromisoformat(cleaned)
+    except (TypeError, ValueError):
+        return cleaned
+    return _format_local_dt(dt)
+
+
+def format_export_datetime(value: datetime | str | None) -> str:
+    """格式化导出生成时间；缺省、布尔、非 ``(datetime, str)`` 或纯空白返回空串。"""
+    if value is None or isinstance(value, bool) or not isinstance(value, (datetime, str)):
+        return ""
+    if isinstance(value, datetime):
+        return _format_local_dt(value)
+    cleaned = clean_text(value)
+    return format_local_datetime(cleaned) if cleaned else ""
 
 
 def audit_log_parts(audit: Mapping[str, Any]) -> tuple[str, str, str, str]:
     """提取单条复核记录的 ``(时间, 复核人, 裁定标签, 备注原因)``。"""
-    decision = AUDIT_LABELS.get(str(audit.get("after") or ""), "已记录")
-    when = format_local_datetime(str(audit.get("at") or ""))
-    teacher = str(audit.get("teacher") or "")
-    reason = str(audit.get("reason") or "")
+    decision = AUDIT_LABELS.get(clean_text(audit.get("after")), "已记录")
+    when = format_local_datetime(audit.get("at"))
+    teacher = clean_text(audit.get("teacher"))
+    reason = clean_text(audit.get("reason"))
     return when, teacher, decision, reason

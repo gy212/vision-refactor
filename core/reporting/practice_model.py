@@ -6,14 +6,17 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field, replace
+from collections.abc import Mapping
+from dataclasses import dataclass, field
 from typing import Any
 
+from core.evaluation.action_catalog import SEGMENT_LABELS
 from core.evaluation.rules.sanda_v5 import (
     ACTIONS,
     PHASES,
     STANCES,
 )
+from core.reporting import measurement_display
 from core.reporting.issue_groups import group_checks_by_reason
 from core.reporting.practice_types import (
     REVIEW_LABELS,
@@ -23,6 +26,7 @@ from core.reporting.practice_types import (
     NormalizedReportModel,
     ReportHeader,
     StatusCounts,
+    clean_text,
     format_local_datetime,
     parse_nonneg_int,
 )
@@ -32,11 +36,12 @@ from core.reporting.saved_results import (
     saved_checks,
     skipped_checks_note,
 )
-from core.reporting.measurement_display import (
-    build_check_measurement_view,
-    format_check_detail_text,
-)
 from core.reporting.timing_diagnostics import build_phase_timeline
+
+PRACTICE_MEDIAPIPE_BACKEND_DESC = (
+    "MediaPipe关键点规则检查；二维投影与工程阈值待标定，不作为正式成绩。"
+)
+PRACTICE_LEGACY_BACKEND_DESC = "旧版规则检查记录；可重新分析生成MediaPipe规则结果。"
 
 _RERECORD_HINT = " 请重新录制：全身及拳脚入画、光线充足、减少遮挡，保留开始和结束实战式。"
 _PRACTICE_STATUSES = frozenset({"candidate", "not_observed", "unable"})
@@ -169,83 +174,105 @@ def get_headline_summary(
     )
 
 
-def _text_or(value: Any, default: str) -> str:
-    return default if value is None else str(value)
+def describe_practice_backend(result: Any) -> str:
+    """根据保存结果的 ``backend`` 返回统一来源说明；缺失或脏值绝不伪造 MediaPipe。"""
+    if isinstance(result, Mapping):
+        raw = result.get("backend")
+        if isinstance(raw, str) and raw.strip() == "mediapipe":
+            return PRACTICE_MEDIAPIPE_BACKEND_DESC
+    return PRACTICE_LEGACY_BACKEND_DESC
 
 
-def _build_header(record: dict, result: dict) -> ReportHeader:
-    """记录头：学员、动作、时间、版本与分析后端说明。"""
-    action = str(record.get("action") or "stance")
-    stance = str(record.get("stance") or "left")
-    created_at_utc = str(record.get("createdAt") or "")
+def build_practice_header(
+    record: Mapping[str, Any], result: Mapping[str, Any] | None = None
+) -> ReportHeader:
+    """统一构造练习记录头元数据；清洗字符串脏值、缺失来源与保存期限。"""
+    if result is not None:
+        res = result if isinstance(result, Mapping) else {}
+    else:
+        raw_res = record.get("result")
+        res = raw_res if isinstance(raw_res, Mapping) else {}
+    action = clean_text(record.get("action")) or clean_text(res.get("action")) or "stance"
+    stance = clean_text(record.get("stance")) or clean_text(res.get("stance")) or "left"
+    created_at_utc = clean_text(record.get("createdAt"))
+    expires_at_utc = clean_text(record.get("expiresAt"))
     parsed_revision = parse_nonneg_int(record.get("revision", 1))
     revision = parsed_revision if parsed_revision is not None and parsed_revision >= 1 else 1
-    backend = result.get("backend", "mediapipe")
-    backend_desc = (
-        "MediaPipe关键点规则检查；二维投影与工程阈值待标定，不作为正式成绩。"
-        if backend == "mediapipe"
-        else "旧版规则检查记录；可重新分析生成MediaPipe规则结果。"
-    )
-    threshold_note, threshold_items = custom_threshold_summary(result.get("config"))
+    threshold_note, threshold_items = custom_threshold_summary(res.get("config"))
     return ReportHeader(
-        student_id=_text_or(record.get("studentId"), "未登记学号"),
-        student_name=_text_or(record.get("studentName"), ""),
+        student_id=clean_text(record.get("studentId"), "未登记学号"),
+        student_name=clean_text(record.get("studentName"), "", allow_empty=True),
         action=action,
         action_label=ACTIONS.get(action, action),
         stance=stance,
         stance_label=STANCES.get(stance, stance),
         created_at_utc=created_at_utc,
         created_at_local=format_local_datetime(created_at_utc),
-        record_id=_text_or(record.get("id"), "0" * 32),
+        expires_at_utc=expires_at_utc,
+        expires_at_local=format_local_datetime(expires_at_utc),
+        record_id=clean_text(record.get("id"), "0" * 32),
         revision=revision,
-        rule_version=_text_or(result.get("ruleVersion"), "sanda-feedback-mediapipe-legacy"),
-        backend_description=backend_desc,
+        rule_version=clean_text(res.get("ruleVersion"), "未记录"),
+        backend_description=describe_practice_backend(res),
         custom_threshold_note=threshold_note,
         custom_threshold_items=threshold_items,
     )
 
 
-def _review_map(result: dict) -> dict[str, list[dict]]:
+def _review_map(result: Mapping[str, Any]) -> dict[str, list[dict]]:
     review_map: dict[str, list[dict]] = {}
     review_history = result.get("reviewHistory", [])
     if isinstance(review_history, list):
         for entry in review_history:
-            if isinstance(entry, dict) and "checkId" in entry:
+            if isinstance(entry, dict) and isinstance(entry.get("checkId"), str):
                 review_map.setdefault(entry["checkId"], []).append(entry)
     return review_map
 
 
 def _normalize_check(cid: str, c: dict, audit_logs: list[dict]) -> NormalizedCheck:
-    """单个检查项归一：状态与复核取值兜底、原因回退、测量摘要。"""
-    status = c.get("status")
-    if status not in _PRACTICE_STATUSES:
-        status = "unable"
-    review = c.get("review", "pending")
-    if review not in {"pending", "confirmed", "revoked"}:
-        review = "pending"
-    blocked_reason = c.get("blockedReason", "")
-    reason = c.get("reason", "") or blocked_reason or "旧版记录未提供此信息"
+    """单个检查项归一：状态与复核取值兜底、原因回退、单次构建测量摘要。"""
+    raw_status = c.get("status")
+    status = (
+        raw_status if isinstance(raw_status, str) and raw_status in _PRACTICE_STATUSES else "unable"
+    )
+    raw_review = c.get("review")
+    review = (
+        raw_review
+        if isinstance(raw_review, str) and raw_review in {"pending", "confirmed", "revoked"}
+        else "pending"
+    )
+    reason = (
+        clean_text(c.get("reason")) or clean_text(c.get("blockedReason")) or "旧版记录未提供此信息"
+    )
     measurements = c.get("measurements", [])
     if not isinstance(measurements, list):
         measurements = []
     fusion = c.get("fusion")
     if not isinstance(fusion, dict):
         fusion = None
-    segment = str(c.get("segment") or "stance")
-    phase = str(c.get("phase") or "motion")
+    parts = cid.split(":") if ":" in cid else []
+    raw_seg = clean_text(c.get("segment")) or (clean_text(parts[0]) if len(parts) >= 2 else "")
+    raw_phase = clean_text(c.get("phase")) or (clean_text(parts[1]) if len(parts) >= 2 else "")
+    segment = raw_seg or "stance"
+    phase = raw_phase or "motion"
+    name = clean_text(
+        clean_text(c.get("name"), "未命名检查项").removesuffix("（试用）"), "未命名检查项"
+    )
     check = NormalizedCheck(
         id=cid,
-        code=str(c.get("code") or ""),
-        name=_text_or(c.get("name"), "未命名检查项").removesuffix("（试用）"),
-        body_part=_text_or(c.get("bodyPart"), "未指定部位"),
+        code=clean_text(c.get("code")),
+        name=name,
+        body_part=clean_text(c.get("bodyPart"), "未指定部位"),
         segment=segment,
-        segment_label=str(
-            c.get("segmentLabel") or ACTIONS.get(c.get("segment", ""), c.get("segment", ""))
+        segment_label=(
+            clean_text(c.get("segmentLabel"))
+            or SEGMENT_LABELS.get(raw_seg)
+            or ACTIONS.get(raw_seg, raw_seg)
         ),
         phase=phase,
-        phase_label=str(c.get("phaseLabel") or PHASES.get(c.get("phase", ""), c.get("phase", ""))),
-        standard=str(c.get("standard") or ""),
-        source=str(c.get("source") or ""),
+        phase_label=clean_text(c.get("phaseLabel")) or PHASES.get(raw_phase, raw_phase),
+        standard=clean_text(c.get("standard")),
+        source=clean_text(c.get("source")),
         status=status,
         status_display=STATUS_LABELS[status],
         review=review,
@@ -258,16 +285,9 @@ def _normalize_check(cid: str, c: dict, audit_logs: list[dict]) -> NormalizedChe
         measurements=measurements,
         fusion=fusion,
         audit_logs=audit_logs,
-        view=str(c.get("view") or ""),
+        view=clean_text(c.get("view")),
     )
-    mview = build_check_measurement_view(check)
-    return replace(
-        check,
-        essential_lines=mview.essential_lines,
-        detail_lines=mview.detail_lines,
-        audit_lines=mview.audit_lines,
-        measurements_summary=format_check_detail_text(check),
-    )
+    return measurement_display.attach_check_measurement_display(check)
 
 
 @dataclass
@@ -298,23 +318,22 @@ class _Buckets:
         )
 
 
-def _dict_field(result: dict, key: str) -> dict:
+def _dict_field(result: Mapping[str, Any], key: str) -> dict:
     value = result.get(key)
     return value if isinstance(value, dict) else {}
 
 
-def build_report_model(record: dict) -> NormalizedReportModel:
+def build_report_model(record: Mapping[str, Any]) -> NormalizedReportModel:
     """Pure reduction pipeline: normalizes record into immutable presentation model."""
-    result = record.get("result")
-    if not isinstance(result, dict):
-        result = {}
-    header = _build_header(record, result)
+    raw_result = record.get("result")
+    result: Mapping[str, Any] = raw_result if isinstance(raw_result, Mapping) else {}
+    header = build_practice_header(record, result)
     needs_rerecord = bool(result.get("needsRerecord", False))
 
     dedup: dict[str, dict] = {}
     for c in saved_checks(result):  # 按 id 去重，后出现者覆盖
         cid = c.get("id")
-        if cid:
+        if isinstance(cid, str) and cid.strip():
             dedup[cid] = c
     review_map = _review_map(result)
     all_checks = [_normalize_check(cid, c, review_map.get(cid, [])) for cid, c in dedup.items()]
@@ -325,8 +344,9 @@ def build_report_model(record: dict) -> NormalizedReportModel:
     assert counts.verify_conservation(), f"Conservation invariant violated: {counts}"
 
     headline = get_headline_summary(counts, all_checks, needs_rerecord)
-    if not all_checks and result.get("summary"):
-        headline.subtitle = f"保存的摘要：{result['summary']} {headline.subtitle}"
+    summary_text = clean_text(result.get("summary"))
+    if not all_checks and summary_text:
+        headline.subtitle = f"保存的摘要：{summary_text} {headline.subtitle}"
     repetitions = _dict_field(result, "repetitions")
     if repetitions and repetitions["detected"] != repetitions["expected"]:
         # Tk 与 HTML 共用此横幅；只写原始 summary 不会进入结果页。
@@ -335,20 +355,22 @@ def build_report_model(record: dict) -> NormalizedReportModel:
         )
     if repetitions.get("incompleteRecovery"):
         headline.subtitle += " 存在打出后保持的动作，尚未观察到收回。"
-    skipped_note = skipped_checks_note(result, len(all_checks))
+    skipped_note = skipped_checks_note(dict(result), len(all_checks))
     if skipped_note:
         headline.subtitle += f" {skipped_note}"
 
     evidence_catalog: dict[str, dict] = {}
-    for ev in result.get("evidence", []):
-        if isinstance(ev, dict) and "id" in ev:
+    raw_evidence = result.get("evidence")
+    for ev in raw_evidence if isinstance(raw_evidence, list) else ():
+        if isinstance(ev, dict) and isinstance(ev.get("id"), str):
             evidence_catalog[ev["id"]] = ev
+    phase_windows = _dict_field(result, "phaseWindows")
 
     return NormalizedReportModel(
         header=header,
         headline=headline,
         counts=counts,
-        phases=build_phase_timeline(header.action, all_checks, _dict_field(result, "phaseWindows")),
+        phases=build_phase_timeline(header.action, all_checks, phase_windows),
         candidate_groups=group_checks_by_reason(buckets.candidate),
         candidate_checks=buckets.candidate,
         revoked_checks=buckets.revoked,
@@ -360,4 +382,9 @@ def build_report_model(record: dict) -> NormalizedReportModel:
         capture=_dict_field(result, "capture"),
         alignment=_dict_field(result, "alignment"),
         needs_rerecord=needs_rerecord,
+        saved_summary=summary_text,
+        skipped_checks_note=skipped_note,
+        fusion_method=clean_text(result.get("fusionMethod")),
+        pose_variant=clean_text(result.get("poseVariant")),
+        phase_windows=phase_windows,
     )

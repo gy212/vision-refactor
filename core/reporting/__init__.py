@@ -36,11 +36,17 @@ from core.reporting.html import (
 from core.reporting.issue_groups import group_action_issues
 from core.reporting.measurement_display import (
     CheckMeasurementView,
+    attach_check_measurement_display,
     build_check_measurement_view,
     format_check_detail_text,
+    format_measurement_view_text,
 )
 from core.reporting.practice_model import (
+    PRACTICE_LEGACY_BACKEND_DESC,
+    PRACTICE_MEDIAPIPE_BACKEND_DESC,
+    build_practice_header,
     build_report_model,
+    describe_practice_backend,
     get_headline_summary,
     group_checks_by_reason,
 )
@@ -58,12 +64,19 @@ from core.reporting.practice_types import (
     PhaseTimelineItem,
     ReportHeader,
     StatusCounts,
+    clean_text,
+    format_export_datetime,
     format_local_datetime,
     parse_nonneg_int,
 )
 from core.reporting.renderers import ReportRenderer, practice_report_renderers
 from core.reporting.saved_results import custom_threshold_summary
-from core.reporting.text import format_fusion, format_report, render_report_text
+from core.reporting.text import (
+    build_and_format_report,
+    format_fusion,
+    format_report,
+    render_report_text,
+)
 from core.reporting.timing_diagnostics import format_timing_diagnostics
 
 __all__ = [
@@ -79,6 +92,8 @@ __all__ = [
     "NormalizedCheck",
     "NormalizedReportModel",
     "PhaseTimelineItem",
+    "PRACTICE_LEGACY_BACKEND_DESC",
+    "PRACTICE_MEDIAPIPE_BACKEND_DESC",
     "EvidenceSelection",
     "REVIEW_LABELS",
     "RawFrameCache",
@@ -92,17 +107,24 @@ __all__ = [
     "VideoFrameReadTask",
     "VideoIdentity",
     "annotate_evidence_frame",
+    "attach_check_measurement_display",
+    "build_and_format_report",
     "build_check_measurement_view",
     "build_exam_report_model",
+    "build_practice_header",
     "build_report_model",
+    "clean_text",
     "custom_threshold_summary",
+    "describe_practice_backend",
     "desensitize_paths",
     "export_exam_html",
     "extract_evidence_frame",
     "evidence_caption",
     "format_check_detail_text",
+    "format_export_datetime",
     "format_fusion",
     "format_local_datetime",
+    "format_measurement_view_text",
     "format_report",
     "format_timing_diagnostics",
     "frame_to_data_uri",
