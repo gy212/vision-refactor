@@ -5,10 +5,7 @@ from __future__ import annotations
 from dataclasses import replace
 
 from core.media.segment_layout import VIEW_LABELS
-from core.reporting.measurement_display import (
-    build_check_measurement_view,
-    format_check_detail_text,
-)
+from core.reporting import measurement_display
 from core.reporting.practice_types import REVIEW_LABELS, GroupedReason, NormalizedCheck
 
 _ATTACK_SEGMENTS = frozenset(
@@ -81,7 +78,12 @@ def _merged_review(group: list[NormalizedCheck]) -> tuple[str, str]:
     return "pending", ""
 
 
-def group_action_issues(checks: list[NormalizedCheck], action: str) -> list[NormalizedCheck]:
+def group_action_issues(
+    checks: list[NormalizedCheck],
+    action: str,
+    *,
+    use_attached: bool = False,
+) -> list[NormalizedCheck]:
     """按动作段合并过程与发力端的公共护手、公共姿态或低鞭腿同类提醒，不改变逐项判断和计数。"""
     del action
     groups: dict[tuple[str, ...], list[NormalizedCheck]] = {}
@@ -117,14 +119,9 @@ def group_action_issues(checks: list[NormalizedCheck], action: str) -> list[Norm
             deduction_points=sum(c.deduction_points for c in group),
             applied_deduction=sum(c.applied_deduction for c in group),
         )
-        mview = build_check_measurement_view(merged)
         result.append(
-            replace(
-                merged,
-                essential_lines=mview.essential_lines,
-                detail_lines=mview.detail_lines,
-                audit_lines=mview.audit_lines,
-                measurements_summary=format_check_detail_text(merged),
-            )
+            measurement_display.attach_check_measurement_display(merged, use_attached=True)
+            if use_attached
+            else measurement_display.attach_check_measurement_display(merged)
         )
     return result

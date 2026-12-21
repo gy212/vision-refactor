@@ -8,7 +8,8 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping
+from collections.abc import Mapping, Sequence
+from datetime import datetime
 import logging
 from functools import lru_cache
 from pathlib import Path
@@ -34,25 +35,17 @@ from core.reporting.evidence_selection import (
     select_evidence,
 )
 from core.reporting.html.exam_sections import exam_template_fields
-from core.reporting.html.icons import status_icon
 from core.reporting.html import sanitize
-from core.reporting.html.measurement_tabs import (
-    check_has_details,
-    make_tab_id_allocator,
-    render_incomplete_row,
-    render_issue_details,
-    render_revoked_row,
-    render_unmeasured_pass_row,
-)
+from core.reporting.html.measurement_tabs import make_tab_id_allocator
+from core.reporting.html.practice_sections import practice_template_fields
 from core.reporting.html.sanitize import safe_clean, safe_float
-from core.reporting.html.timeline import generate_phase_timeline_svg
 from core.reporting.issue_groups import group_action_issues
 from core.reporting.timing_diagnostics import format_timing_diagnostics
 from core.reporting.practice_model import build_report_model
 from core.reporting.practice_types import (
-    REVIEW_LABELS,
     NormalizedCheck,
     NormalizedReportModel,
+    format_export_datetime,
     parse_nonneg_int,
 )
 
@@ -261,43 +254,6 @@ class _EvidenceEmbedder:
             self._prepared[selected] = self.data_uri(selected)
 
 
-def _count_pills(model: NormalizedReportModel) -> str:
-    counts = model.counts
-    pills = [
-        (
-            "count-pill pill-candidate",
-            f"{status_icon('candidate', 16)} 发现疑似问题：<strong>{counts.candidate_count}</strong>项",
-        ),
-        (
-            "count-pill pill-not-observed",
-            f"{status_icon('not_observed', 16)} 已检查未发现：<strong>{counts.not_observed_count}</strong>项",
-        ),
-        (
-            "count-pill pill-unable",
-            f"{status_icon('unable', 16)} 暂无法判断：<strong>{counts.unable_count}</strong>项",
-        ),
-    ]
-    lines = [_fill("count_pill", css_class=cls, content=content) for cls, content in pills]
-    # 没有撤销项时保留一个空行，与旧版逐行拼接的输出逐字节一致
-    lines.append(
-        _fill(
-            "count_pill",
-            css_class="count-pill pill-revoked",
-            content=f"{status_icon('revoked', 16)} {REVIEW_LABELS['revoked']}：<strong>{counts.revoked_count}</strong>项",
-        )
-        if counts.revoked_count > 0
-        else ""
-    )
-    lines.append(
-        _fill(
-            "count_pill",
-            css_class="count-pill",
-            content=f"检查项总计：<strong>{counts.total_checks}</strong>项 (守恒)",
-        )
-    )
-    return "\n".join(lines)
-
-
 def _evidence_grid(check: NormalizedCheck, embedder: _EvidenceEmbedder) -> str:
     boxes = []
     for selected in select_evidence(check, embedder.catalog):
@@ -309,123 +265,6 @@ def _evidence_grid(check: NormalizedCheck, embedder: _EvidenceEmbedder) -> str:
     return _fill("evidence_grid", boxes="\n".join(boxes))
 
 
-def _issue_card(
-    idx: int,
-    check: NormalizedCheck,
-    embedder: _EvidenceEmbedder,
-    next_tab_id: Callable[[], str],
-) -> str:
-    extras = []
-    if check.evidence_refs:
-        extras.append(_evidence_grid(check, embedder))
-    if check_has_details(check):
-        extras.append(render_issue_details(check, fill_fn=_fill, next_tab_id=next_tab_id))
-    review_badge = (
-        f'<span class="issue-tag tag-confirmed">{REVIEW_LABELS["confirmed"]}</span>'
-        if check.review == "confirmed"
-        else '<span class="issue-tag tag-pending">待教师复核</span>'
-    )
-    return _fill(
-        "issue_card",
-        icon=status_icon("candidate", 18),
-        index=idx,
-        segment=safe_clean(check.segment_label),
-        phase=safe_clean(check.phase_label),
-        name=safe_clean(check.name),
-        review_badge=review_badge,
-        standard=safe_clean(check.standard or "无特定标准文本"),
-        body_part=safe_clean(check.body_part),
-        reason=safe_clean(check.reason),
-        extras="".join(f"\n{block}" for block in extras),
-    )
-
-
-def _candidate_section(
-    model: NormalizedReportModel,
-    embedder: _EvidenceEmbedder,
-    next_tab_id: Callable[[], str],
-) -> str:
-    issues = group_action_issues(model.candidate_checks, model.header.action)
-    cards = (
-        "\n".join(_issue_card(i, c, embedder, next_tab_id) for i, c in enumerate(issues, 1))
-        if issues
-        else _fill("no_candidates")
-    )
-    raw_count = len(model.candidate_checks)
-    count_text = (
-        f"{len(issues)} 组 / 含 {raw_count} 项" if len(issues) != raw_count else f"{len(issues)}项"
-    )
-    return _fill("candidate_section", count=count_text, cards=cards)
-
-
-def _row_names(c: NormalizedCheck) -> dict[str, str]:
-    return {
-        "segment": safe_clean(c.segment_label),
-        "phase": safe_clean(c.phase_label),
-        "name": safe_clean(c.name),
-    }
-
-
-def _status_sections(
-    model: NormalizedReportModel,
-    embedder: _EvidenceEmbedder,
-    next_tab_id: Callable[[], str],
-) -> list[str]:
-    """暂无法判断、已检查未发现、教师已撤销三个折叠区，各自只在有项目时输出。"""
-    sections = []
-    if model.unable_checks:
-        rows = [
-            render_incomplete_row(
-                c,
-                fill_fn=_fill,
-                evidence_grid_fn=lambda chk: _evidence_grid(chk, embedder),
-                next_tab_id=next_tab_id,
-                exam_mode=False,
-            )
-            for c in model.unable_checks
-        ]
-        sections.append(
-            _fill(
-                "incomplete_section",
-                open="open" if not model.candidate_checks else "",
-                count=len(model.unable_checks),
-                rows="\n".join(rows),
-            )
-        )
-    if model.not_observed_checks:
-        rows = [
-            render_unmeasured_pass_row(
-                c,
-                evidence_grid_fn=lambda chk: _evidence_grid(chk, embedder),
-                next_tab_id=next_tab_id,
-                exam_mode=False,
-            )
-            if has_unmeasured_instances(c.measurements)
-            else _fill(
-                "not_observed_row",
-                icon=status_icon("not_observed", 14),
-                **_row_names(c),
-            )
-            for c in model.not_observed_checks
-        ]
-        sections.append(
-            _fill(
-                "not_observed_section",
-                count=len(model.not_observed_checks),
-                rows="\n".join(rows),
-            )
-        )
-    if model.revoked_checks:
-        rows = [
-            render_revoked_row(c, fill_fn=_fill, status_text="已由教师撤销")
-            for c in model.revoked_checks
-        ]
-        sections.append(
-            _fill("revoked_section", count=len(model.revoked_checks), rows="\n".join(rows))
-        )
-    return sections
-
-
 def _diagnostics_section(model: NormalizedReportModel) -> str:
     lines = []
     is_multi_exam = model.report_mode == "exam" and len(model.action_sections) > 1
@@ -433,13 +272,13 @@ def _diagnostics_section(model: NormalizedReportModel) -> str:
     for view, name in VIEW_LABELS.items():
         label = f"{name}录像"
         diag = model.diagnostics.get(view)
-        cap = model.capture.get(view, {})
+        cap = model.capture.get(view)
+        diag = diag if isinstance(diag, Mapping) else {}
+        cap = cap if isinstance(cap, Mapping) else {}
         if not diag and not cap:
             if not omit_empty:
                 lines.append(f"<div>{label}：无元数据</div>")
             continue
-        diag = diag if isinstance(diag, Mapping) else {}
-        cap = cap if isinstance(cap, Mapping) else {}
         parts: list[str] = []
         if cap:
             fps_val = safe_float(cap.get("sourceFps"), 0.0)
@@ -469,63 +308,56 @@ def _diagnostics_section(model: NormalizedReportModel) -> str:
     )
 
 
-def _prepare_embedder(model: NormalizedReportModel, embedder: _EvidenceEmbedder) -> None:
+def _group_report_issues(
+    model: NormalizedReportModel, *, use_attached: bool
+) -> tuple[list[NormalizedCheck], tuple[list[NormalizedCheck], ...], frozenset[int]]:
     if model.report_mode == "exam" and model.action_sections:
-        issues = [
-            grouped
-            for sec in model.action_sections
-            for grouped in group_action_issues(
-                [c for c in sec.checks if c.status == "violation"], sec.action
+        sections: list[list[NormalizedCheck]] = []
+        raw_ids: set[int] = set()
+        for sec in model.action_sections:
+            violations = [c for c in sec.checks if c.status == "violation"]
+            raw_ids.update(id(c) for c in violations)
+            sections.append(
+                group_action_issues(violations, sec.action, use_attached=True)
+                if use_attached
+                else group_action_issues(violations, sec.action)
             )
-        ]
-    else:
-        issues = group_action_issues(model.candidate_checks, model.header.action)
+        all_grouped = [issue for grp in sections for issue in grp]
+        freshly_merged = frozenset(id(issue) for issue in all_grouped if id(issue) not in raw_ids)
+        return all_grouped, tuple(sections), freshly_merged
+    source_checks = (
+        [c for c in model.all_checks if c.status == "violation"]
+        if model.report_mode == "exam"
+        else model.candidate_checks
+    )
+    raw_ids = {id(c) for c in source_checks}
+    grouped = (
+        group_action_issues(source_checks, model.header.action, use_attached=True)
+        if use_attached
+        else group_action_issues(source_checks, model.header.action)
+    )
+    freshly_merged = frozenset(id(issue) for issue in grouped if id(issue) not in raw_ids)
+    sections_tuple = (grouped,) if model.report_mode == "exam" else ()
+    return grouped, sections_tuple, freshly_merged
+
+
+def _prepare_embedder(
+    model: NormalizedReportModel,
+    embedder: _EvidenceEmbedder,
+    *,
+    grouped_issues: Sequence[NormalizedCheck],
+) -> None:
     unmeasured_passed = [
         c for c in model.not_observed_checks if has_unmeasured_instances(c.measurements)
     ]
     selections = [
         selected
-        for check in [*issues, *model.unable_checks, *unmeasured_passed]
+        for check in [*grouped_issues, *model.unable_checks, *unmeasured_passed]
         for selected in select_evidence(check, embedder.catalog)
     ]
     if embedder.max_images is not None:
         selections = prioritize_evidence(selections)
     embedder.prepare(selections)
-
-
-def _practice_template_fields(
-    model: NormalizedReportModel,
-    embedder: _EvidenceEmbedder,
-    next_tab_id: Callable[[], str],
-) -> dict[str, object]:
-    header = model.header
-    student_id = safe_clean(header.student_id, "未登记学号")
-    svg = generate_phase_timeline_svg(model.phases, model.counts)
-    sections = [
-        _candidate_section(model, embedder, next_tab_id),
-        *_status_sections(model, embedder, next_tab_id),
-        _diagnostics_section(model),
-    ]
-    return {
-        "page_title": f"学生练习分析报告 - {student_id}",
-        "extra_css": "",
-        "report_heading": "散打学生练习分析图文报告",
-        "student_label": "学员",
-        "header_extra": "",
-        "revision_line": f"记录版本：Rev {header.revision}",
-        "score_summary_section": "",
-        "count_pills": _count_pills(model),
-        "timeline_section": (
-            "    <!-- Diagram-Design Action Phase Timeline -->\n"
-            '    <section class="timeline-section">\n'
-            '      <div class="section-title">动作阶段时序流向图</div>\n'
-            f"      {svg}\n"
-            "    </section>"
-        ),
-        "sections": "\n".join(sections),
-        "footer_id_text": f"记录ID：{safe_clean(header.record_id)}",
-        "footer_disclaimer": "声明：本报告由规则与几何算法辅助生成，不计算成绩分值，评定结论需由专业教师核实。",
-    }
 
 
 def render_model_html(
@@ -536,13 +368,18 @@ def render_model_html(
     video_paths: Mapping[str, Path | str] | None = None,
     max_image_edge: int = 480,
     max_images: int | None = None,
+    generated_at: datetime | str | None = None,
+    use_attached_views: bool = False,
 ) -> str:
     """将练习或考试共享报告模型渲染为 100% 离线自包含单文件 HTML。"""
     header = model.header
     embedder = _EvidenceEmbedder(
         record or {}, model, history_root, max_image_edge, max_images, video_paths=video_paths
     )
-    _prepare_embedder(model, embedder)
+    all_grouped, exam_sections_grouped, freshly_merged_ids = _group_report_issues(
+        model, use_attached=use_attached_views
+    )
+    _prepare_embedder(model, embedder, grouped_issues=all_grouped)
     student_id = safe_clean(header.student_id, "未登记学号")
     student_display = (
         f"{student_id} · {safe_clean(header.student_name)}" if header.student_name else student_id
@@ -555,14 +392,29 @@ def render_model_html(
             evidence_grid_fn=lambda c: _evidence_grid(c, embedder),
             diagnostics_section_html=_diagnostics_section(model),
             next_tab_id=next_tab_id,
+            grouped_violations_by_section=exam_sections_grouped,
+            use_attached_views=use_attached_views,
+            freshly_merged_ids=freshly_merged_ids,
         )
     else:
-        mode_fields = _practice_template_fields(model, embedder, next_tab_id)
+        mode_fields = practice_template_fields(
+            model,
+            fill_fn=_fill,
+            evidence_grid_fn=lambda c: _evidence_grid(c, embedder),
+            diagnostics_section_html=_diagnostics_section(model),
+            next_tab_id=next_tab_id,
+            grouped_issues=all_grouped,
+            use_attached_views=use_attached_views,
+            freshly_merged_ids=freshly_merged_ids,
+        )
+    gen_display = format_export_datetime(generated_at)
+    footer_generated_part = f"报告生成时间：{safe_clean(gen_display)} · " if gen_display else ""
     return _fill(
         "report",
         student_display=student_display,
         action_display=f"{safe_clean(header.action_label)} · {safe_clean(header.stance_label)}",
-        time_display=safe_clean(header.created_at_local),
+        recorded_time_display=safe_clean(header.created_at_local),
+        footer_generated_part=footer_generated_part,
         rule_version=safe_clean(header.rule_version),
         headline_class=f"banner-{model.headline.status_tone}",
         headline_title=safe_clean(model.headline.title),
@@ -578,6 +430,7 @@ def render_html_report(
     history_root: Path | None = None,
     max_image_edge: int = 480,
     max_images: int | None = None,
+    generated_at: datetime | str | None = None,
 ) -> str:
     """Render 100% offline, self-contained single-file HTML graphic report."""
     return render_model_html(
@@ -586,4 +439,6 @@ def render_html_report(
         history_root=history_root,
         max_image_edge=max_image_edge,
         max_images=max_images,
+        generated_at=generated_at,
+        use_attached_views=True,
     )

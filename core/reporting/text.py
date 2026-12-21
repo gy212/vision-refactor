@@ -3,28 +3,48 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
+import re
 from typing import Any
 
 from core.evaluation.action_catalog import SEGMENT_LABELS
 from core.evaluation.rules.instance_coverage import has_unmeasured_instances
-from core.evaluation.rules.sanda_v5 import ACTIONS, PHASES, STANCES, STATE_LABELS
+from core.evaluation.rules.sanda_v5 import PHASES
 from core.media import VIEW_LABELS
+from core.reporting import practice_model
 from core.reporting.exam_model import build_exam_report_model
 from core.reporting.measurement_display import format_check_detail_text
 from core.reporting.practice_types import (
-    REVIEW_LABELS,
     ActionReportSection,
     NormalizedCheck,
     NormalizedReportModel,
-)
-from core.reporting.saved_results import (
-    MISSING_CHECKS_NOTE,
-    custom_threshold_summary,
-    saved_checks,
-    skipped_checks_note,
+    clean_text,
+    finite_float,
+    parse_nonneg_int,
 )
 from core.reporting.timing_diagnostics import format_timing_diagnostics
+
+_DIAGNOSTIC_JOINTS = {
+    0: "鼻",
+    9: "左口角",
+    10: "右口角",
+    11: "左肩",
+    12: "右肩",
+    13: "左肘",
+    14: "右肘",
+    15: "左腕",
+    16: "右腕",
+    23: "左髋",
+    24: "右髋",
+    25: "左膝",
+    26: "右膝",
+    27: "左踝",
+    28: "右踝",
+    29: "左跟",
+    30: "右跟",
+    31: "左脚尖",
+    32: "右脚尖",
+}
 
 
 def format_fusion(check: Mapping[str, Any] | NormalizedCheck) -> str:
@@ -40,177 +60,115 @@ def _append_check_entry(
     reason: str,
     check: Mapping[str, Any] | NormalizedCheck,
     indent: str = "  ",
+    use_attached_summary: bool = False,
 ) -> None:
     lines.append(header)
     if standard:
         lines.append(f"{indent}标准：{standard}")
     if reason:
         lines.append(f"{indent}依据：{reason}")
-    detail_text = format_check_detail_text(check)
+    if use_attached_summary and isinstance(check, NormalizedCheck):
+        detail_text = check.measurements_summary
+    else:
+        detail_text = format_check_detail_text(check)
     if detail_text:
         lines.extend(f"{indent}{sub_line}" for sub_line in detail_text.splitlines())
 
 
-def _append_practice_dict_sections(
-    lines: list[str], checks: list[dict], result: Mapping[str, Any]
-) -> None:
-    issues = [
-        c for c in checks if _effective_status(c) == "candidate" and c.get("review") != "revoked"
-    ]
-    lines += ["", "动作问题："]
-    for i, c in enumerate(issues, 1):
-        state = REVIEW_LABELS["confirmed"] if c.get("review") == "confirmed" else "待教师确认"
-        seg_label, phase_label, body_part = _check_labels(c)
-        _append_check_entry(
-            lines,
-            f"{i}. {seg_label} / {phase_label} / {body_part}：{_check_name(c)}（{state}）",
-            standard=str(c.get("standard") or "").strip(),
-            reason=str(c.get("reason") or c.get("blockedReason") or "").strip(),
-            check=_attach_audit_logs(c, result),
-        )
-    if not issues:
-        lines.append("当前没有未撤销的候选问题；不代表所有项目均合格。")
-
-    bucket_specs = (
-        (
-            "未完成判断的项目：",
-            [c for c in checks if _effective_status(c) == "unable"],
-            "",
-            "暂无法判断",
-        ),
-        (
-            "已撤销的候选项目：",
-            [
-                c
-                for c in checks
-                if _effective_status(c) == "candidate" and c.get("review") == "revoked"
-            ],
-            "[已撤销] ",
-            "",
-        ),
-    )
-    for title, bucket, prefix, default_reason in bucket_specs:
-        if not bucket:
-            continue
-        lines += ["", title]
-        for c in bucket:
-            seg_label, phase_label, body_part = _check_labels(c)
-            _append_check_entry(
-                lines,
-                f"- {prefix}{seg_label} / {phase_label} / {body_part}：{_check_name(c)}",
-                standard=str(c.get("standard") or "").strip(),
-                reason=str(c.get("reason") or c.get("blockedReason") or default_reason).strip(),
-                check=_attach_audit_logs(c, result),
-            )
-
-    if result.get("needsRerecord"):
-        lines += [
-            "",
-            "请重新录制：全身及拳脚入画、光线充足、减少遮挡，保留开始和结束实战式。",
-        ]
-    not_observed = [c for c in checks if _effective_status(c) == "not_observed"]
-    if result.get("fusionMethod") or not_observed:
-        lines += ["", "已检查未发现的问题项（不代表全部动作合格）："]
-        for c in not_observed:
-            seg_label, phase_label, _ = _check_labels(c)
-            _append_check_entry(
-                lines,
-                f"- {seg_label} / {phase_label}：{_check_name(c)}",
-                standard=str(c.get("standard") or "").strip(),
-                reason=str(c.get("reason") or "").strip(),
-                check=_attach_audit_logs(c, result),
-            )
+def _format_capture_line(label: str, capture: Any) -> str | None:
+    if not isinstance(capture, Mapping) or not capture:
+        return None
+    head_parts: list[str] = []
+    width = parse_nonneg_int(capture.get("width"))
+    height = parse_nonneg_int(capture.get("height"))
+    if width is not None and height is not None:
+        head_parts.append(f"录像{width}×{height}")
+    fps = finite_float(capture.get("sourceFps"), allow_str=True)
+    if fps is not None:
+        head_parts.append(f"{fps:.2f}fps（文件标称帧率）")
+    segments: list[str] = []
+    if head_parts:
+        segments.append(" / ".join(head_parts))
+    analyzed = parse_nonneg_int(capture.get("analyzedFrames"))
+    source_frames = parse_nonneg_int(capture.get("sourceFrames"))
+    if analyzed is not None and source_frames is not None:
+        segments.append(f"分析{analyzed}/{source_frames}帧")
+    inf_w = parse_nonneg_int(capture.get("inferenceWidth"))
+    inf_h = parse_nonneg_int(capture.get("inferenceHeight"))
+    if inf_w is not None and inf_h is not None:
+        segments.append(f"推理输入{inf_w}×{inf_h}")
+    seconds = finite_float(capture.get("analysisSeconds"), allow_str=True)
+    if seconds is not None:
+        segments.append(f"耗时{seconds:.1f}秒")
+    return f"{label}：{'，'.join(segments)}" if segments else None
 
 
-def _attach_audit_logs(check: dict, result: Mapping[str, Any]) -> Mapping[str, Any]:
-    cid = check.get("id")
-    history = result.get("reviewHistory")
-    if not cid or not isinstance(history, list):
-        return check
-    logs = [e for e in history if isinstance(e, Mapping) and e.get("checkId") == cid]
-    return {**check, "audit_logs": logs} if logs else check
-
-
-def _effective_status(check: dict) -> str:
-    """将不在当前三态标签中的历史旧状态统一归入 ``unable``。"""
-    status = check.get("status")
-    return status if status in STATE_LABELS else "unable"
-
-
-def _check_name(check: dict) -> str:
-    return str(check.get("name") or "未命名检查项").removesuffix("（试用）")
-
-
-def _check_labels(check: dict) -> tuple[str, str, str]:
-    parts = str(check.get("id") or "").split(":")
-    seg = check.get("segment") or (parts[0] if parts else "")
-    phase = check.get("phase") or (parts[1] if len(parts) > 1 else "")
-    seg_label = check.get("segmentLabel") or SEGMENT_LABELS.get(seg) or ACTIONS.get(seg, seg)
-    phase_label = check.get("phaseLabel") or PHASES.get(phase, phase)
-    body_part = check.get("bodyPart") or "全身"
-    return seg_label, phase_label, body_part
-
-
-def _diagnostic_lines(result: dict) -> list[str]:
-    """格式化录像采集、身体可见程度与动作时段的诊断说明。"""
+def _format_phase_window_lines(raw_windows: Any) -> list[str]:
+    if not isinstance(raw_windows, Sequence) or isinstance(raw_windows, (str, bytes)):
+        return []
     lines: list[str] = []
-    lines += [
+    for item in raw_windows:
+        if not isinstance(item, Mapping):
+            continue
+        raw_ranges = item.get("ranges")
+        if not isinstance(raw_ranges, Sequence) or isinstance(raw_ranges, (str, bytes)):
+            continue
+        spans: list[str] = []
+        for pair in raw_ranges:
+            if isinstance(pair, Sequence) and not isinstance(pair, (str, bytes)) and len(pair) >= 2:
+                lo = finite_float(pair[0])
+                hi = finite_float(pair[1])
+                if lo is not None and hi is not None:
+                    spans.append(f"{lo:.2f}～{hi:.2f}s")
+        if not spans:
+            continue
+        seg = clean_text(item.get("segment"))
+        phase = clean_text(item.get("phase"))
+        seg_label = SEGMENT_LABELS.get(seg, seg)
+        phase_label = PHASES.get(phase, phase)
+        lines.append(f"  {seg_label}/{phase_label}：{'、'.join(spans)}")
+    return lines
+
+
+def _diagnostic_lines(model: NormalizedReportModel) -> list[str]:
+    """格式化录像采集、身体可见程度与动作时段的诊断说明（缺失或脏子键安全降级）。"""
+    lines = [
         "",
-        f"采集与分段诊断（离线分析模型：{result.get('poseVariant', '未知')} / CPU）：",
+        f"采集与分段诊断（离线分析模型：{model.pose_variant or '未知'} / CPU）：",
     ]
-    joints = {
-        0: "鼻",
-        9: "左口角",
-        10: "右口角",
-        11: "左肩",
-        12: "右肩",
-        13: "左肘",
-        14: "右肘",
-        15: "左腕",
-        16: "右腕",
-        23: "左髋",
-        24: "右髋",
-        25: "左膝",
-        26: "右膝",
-        27: "左踝",
-        28: "右踝",
-        29: "左跟",
-        30: "右跟",
-        31: "左脚尖",
-        32: "右脚尖",
-    }
     for view, label in VIEW_LABELS.items():
-        diagnostic = result["diagnostics"].get(view)
-        if not diagnostic:
+        diagnostic = model.diagnostics.get(view)
+        if not isinstance(diagnostic, Mapping) or not diagnostic:
             lines.append(label + "：缺少录像")
             continue
-        capture = result.get("capture", {}).get(view, {})
-        if capture:
-            lines.append(
-                f"{label}：录像{capture['width']}×{capture['height']} / {capture['sourceFps']:.2f}fps（文件标称帧率），"
-                f"分析{capture['analyzedFrames']}/{capture['sourceFrames']}帧，推理输入{capture['inferenceWidth']}×{capture['inferenceHeight']}，"
-                f"耗时{capture['analysisSeconds']:.1f}秒"
-            )
-        source = diagnostic.get("phaseSource", "own_view")
+        cap_line = _format_capture_line(label, model.capture.get(view))
+        if cap_line:
+            lines.append(cap_line)
+        source = clean_text(diagnostic.get("phaseSource"), "own_view")
         if source == "own_view":
             source_label = "本视角检测"
         else:
             source_view = "正面" if source.startswith("front") else "侧面"
             source_label = f"{source_view}提供同步时间段，各自测量"
-        lines.append(
-            f"{label}：可见肩髋链{diagnostic['bodyValidFrames']}/{diagnostic['totalFrames']}帧；{source_label}；本路检测：{diagnostic['reason']}"
-        )
-        ratios = diagnostic["jointValidRatios"]
-        lines.append(
-            "关键点有效比例："
-            + "、".join(f"{name}{ratios[index]:.0%}" for index, name in joints.items())
-        )
-        for phase in result.get("phaseWindows", {}).get(view, []):
-            spans = "、".join(f"{lo:.2f}～{hi:.2f}s" for lo, hi in phase["ranges"])
-            lines.append(
-                f"  {SEGMENT_LABELS.get(phase['segment'], phase['segment'])}/{PHASES[phase['phase']]}：{spans}"
-            )
-    lines.extend(format_timing_diagnostics(result["diagnostics"], result.get("alignment", {})))
+        diag_parts: list[str] = []
+        body_valid = parse_nonneg_int(diagnostic.get("bodyValidFrames"))
+        total_frames = parse_nonneg_int(diagnostic.get("totalFrames"))
+        if body_valid is not None and total_frames is not None:
+            diag_parts.append(f"可见肩髋链{body_valid}/{total_frames}帧")
+        reason = clean_text(diagnostic.get("reason"), "未记录")
+        diag_parts.extend([source_label, f"本路检测：{reason}"])
+        lines.append(f"{label}：{'；'.join(diag_parts)}")
+        ratios = diagnostic.get("jointValidRatios")
+        if isinstance(ratios, Sequence) and not isinstance(ratios, (str, bytes)):
+            ratio_items = [
+                f"{name}{val:.0%}"
+                for index, name in _DIAGNOSTIC_JOINTS.items()
+                if index < len(ratios) and (val := finite_float(ratios[index])) is not None
+            ]
+            if ratio_items:
+                lines.append("关键点有效比例：" + "、".join(ratio_items))
+        lines.extend(_format_phase_window_lines(model.phase_windows.get(view)))
+    lines.extend(format_timing_diagnostics(model.diagnostics, model.alignment))
     return lines
 
 
@@ -221,49 +179,6 @@ def _append_custom_threshold_lines(lines: list[str], note: str, items: tuple[str
     lines.extend(f"  - {item}" for item in items)
 
 
-def format_report(record: dict) -> str:
-    result = record.get("result") or {}
-    checks = saved_checks(result)
-    action = result.get("action", record.get("action", ""))
-    stance = result.get("stance", record.get("stance", ""))
-    method = (
-        "MediaPipe关键点规则检查；二维投影与工程阈值仍需教师标定，不作为正式成绩。"
-        if result.get("backend") == "mediapipe"
-        else "旧版结果；可重新分析生成MediaPipe规则检查结果。"
-    )
-    lines = [
-        "散打动作问题说明（不打分）",
-        f"学生：{record.get('studentId', '未登记学号')} {record.get('studentName', '')}",
-        f"动作：{ACTIONS.get(action, action)}；{STANCES.get(stance, stance)}",
-        f"记录时间：{record.get('createdAt', '未记录')}；保存至：{record.get('expiresAt', '未记录')}",
-        f"规则版本：{result.get('ruleVersion', '未记录')}",
-        method,
-    ]
-    threshold_note, threshold_items = custom_threshold_summary(
-        result.get("config") if isinstance(result, Mapping) else None
-    )
-    _append_custom_threshold_lines(lines, threshold_note, threshold_items)
-    lines.extend(["", result.get("summary", "")])
-    if not checks:
-        lines.append(MISSING_CHECKS_NOTE)
-    enabled_n = len({c["id"] for c in checks if c.get("id")})
-    skipped_note = skipped_checks_note(result, enabled_n)
-    if skipped_note:
-        lines.append(f"检查项范围：{skipped_note}")
-    if result.get("fusionMethod"):
-        lines += [
-            "分析方式：正侧面按动作/检查项及有效帧比例加权；仅适用单视角公式的项目单独注明。",
-            "；".join(
-                f"{label}：{sum(_effective_status(c) == status for c in checks)}项"
-                for status, label in STATE_LABELS.items()
-            ),
-        ]
-    if result.get("diagnostics"):
-        lines += _diagnostic_lines(result)
-    _append_practice_dict_sections(lines, checks, result)
-    return "\n".join(lines) + "\n"
-
-
 def _fmt_pts(points: float) -> str:
     return f"{points:.1f}".rstrip("0").rstrip(".")
 
@@ -272,7 +187,9 @@ def _fmt_opt_score(score: float | None, *, fallback: str) -> str:
     return fallback if score is None else f"{score:.1f} 分"
 
 
-def _append_exam_action_lines(lines: list[str], index: int, sec: ActionReportSection) -> None:
+def _append_exam_action_lines(
+    lines: list[str], index: int, sec: ActionReportSection, *, use_attached_summary: bool
+) -> None:
     sim_fallback = "不可用（无法判定）" if sec.similarity_unavailable else "免模板"
     sim_str = _fmt_opt_score(sec.similarity_percent, fallback=sim_fallback)
     rule_str = _fmt_opt_score(sec.rule_percent, fallback="—")
@@ -304,6 +221,7 @@ def _append_exam_action_lines(lines: list[str], index: int, sec: ActionReportSec
             reason=c.reason,
             check=c,
             indent="    ",
+            use_attached_summary=use_attached_summary,
         )
     for c in unable:
         review_tag = " · 待复核" if c.needs_review else ""
@@ -315,6 +233,7 @@ def _append_exam_action_lines(lines: list[str], index: int, sec: ActionReportSec
             reason=c.reason,
             check=c,
             indent="    ",
+            use_attached_summary=use_attached_summary,
         )
     for c in revoked:
         _append_check_entry(
@@ -325,6 +244,7 @@ def _append_exam_action_lines(lines: list[str], index: int, sec: ActionReportSec
             reason=c.reason,
             check=c,
             indent="    ",
+            use_attached_summary=use_attached_summary,
         )
     if passed:
         adjudicated = [c for c in passed if c.review_display]
@@ -347,13 +267,16 @@ def _append_exam_action_lines(lines: list[str], index: int, sec: ActionReportSec
                 reason=c.reason,
                 check=c,
                 indent="      ",
+                use_attached_summary=use_attached_summary,
             )
     if sec.timing_diagnostics:
         lines.append("  动作时序诊断：")
         lines.extend(f"    {line}" for line in sec.timing_diagnostics)
 
 
-def _format_exam_model_text(model: NormalizedReportModel) -> str:
+def _format_exam_model_text(
+    model: NormalizedReportModel, *, use_attached_summary: bool = False
+) -> str:
     h = model.header
     student_line = f"考生：{h.student_id}" + (f" {h.student_name}" if h.student_name else "")
     if h.student_class:
@@ -397,13 +320,17 @@ def _format_exam_model_text(model: NormalizedReportModel) -> str:
 
     if model.action_sections:
         for idx, sec in enumerate(model.action_sections, 1):
-            _append_exam_action_lines(lines, idx, sec)
+            _append_exam_action_lines(lines, idx, sec, use_attached_summary=use_attached_summary)
     elif model.all_checks:
-        _append_synthetic_exam_checks(lines, model.all_checks)
+        _append_synthetic_exam_checks(
+            lines, model.all_checks, use_attached_summary=use_attached_summary
+        )
     return "\n".join(lines) + "\n"
 
 
-def _append_synthetic_exam_checks(lines: list[str], checks: list[NormalizedCheck]) -> None:
+def _append_synthetic_exam_checks(
+    lines: list[str], checks: list[NormalizedCheck], *, use_attached_summary: bool
+) -> None:
     lines.append("")
     for c in checks:
         _append_check_entry(
@@ -412,71 +339,136 @@ def _append_synthetic_exam_checks(lines: list[str], checks: list[NormalizedCheck
             standard=c.standard,
             reason=c.reason,
             check=c,
+            use_attached_summary=use_attached_summary,
         )
 
 
-def _format_practice_model_text(model: NormalizedReportModel) -> str:
+_REP_MISMATCH_RE = re.compile(r"检测到 [^。\s]+ 次动作，应做 [^。\s]+ 次")
+
+
+def _dedup_practice_subtitle(model: NormalizedReportModel, *, saved_summary: str) -> str:
+    """剔除已在保存摘要或检查项范围行中展示的重复提示，保留 HTML/结果页原副标题口径。"""
+    subtitle = model.headline.subtitle
+    if model.skipped_checks_note and model.skipped_checks_note in subtitle:
+        subtitle = subtitle.replace(model.skipped_checks_note, "")
+    if saved_summary:
+        for match in _REP_MISMATCH_RE.findall(subtitle):
+            if match in saved_summary:
+                subtitle = subtitle.replace(f"{match}。", "").replace(match, "")
+        inc_text = practice_model.INCOMPLETE_RECOVERY_TEXT
+        if inc_text in saved_summary:
+            subtitle = subtitle.replace(f"{inc_text}。", "").replace(inc_text, "")
+    return re.sub(r"\s{2,}", " ", subtitle).strip()
+
+
+def _format_practice_model_text(
+    model: NormalizedReportModel, *, use_attached_summary: bool = False
+) -> str:
     h = model.header
     c = model.counts
     lines = [
         "散打动作问题说明（不打分）",
         f"学生：{h.student_id} {h.student_name}".strip(),
         f"动作：{h.action_label}；{h.stance_label}",
-        f"记录时间：{h.created_at_local}；记录版本：Rev {h.revision}",
+        f"记录时间：{h.created_at_local}；保存至：{h.expires_at_local}；记录版本：Rev {h.revision}",
         f"规则版本：{h.rule_version}",
         h.backend_description,
     ]
     _append_custom_threshold_lines(lines, h.custom_threshold_note, h.custom_threshold_items)
-    lines.extend(
-        [
-            "",
-            model.headline.title,
-            model.headline.subtitle,
-            f"统计：疑似问题 {c.candidate_count} 项；未见异常 {c.not_observed_count} 项；"
-            f"暂无法判断 {c.unable_count} 项；已撤销 {c.revoked_count} 项",
-        ]
+    lines.append("")
+    saved_summary = model.saved_summary if model.all_checks else ""
+    if saved_summary:
+        lines.append(saved_summary)
+    subtitle = _dedup_practice_subtitle(model, saved_summary=saved_summary)
+    lines.append(model.headline.title)
+    if subtitle:
+        lines.append(subtitle)
+    if model.skipped_checks_note:
+        lines.append(f"检查项范围：{model.skipped_checks_note}")
+    if model.fusion_method:
+        lines.append(
+            "分析方式：正侧面按动作/检查项及有效帧比例加权；仅适用单视角公式的项目单独注明。"
+        )
+    lines.append(
+        f"统计：疑似问题 {c.candidate_count} 项；未见异常 {c.not_observed_count} 项；"
+        f"暂无法判断 {c.unable_count} 项；已撤销 {c.revoked_count} 项"
     )
-    if model.candidate_checks:
-        lines += ["", "动作问题："]
-        for i, item in enumerate(model.candidate_checks, 1):
-            state = item.review_display or "待教师确认"
-            _append_check_entry(
-                lines,
-                f"{i}. {item.segment_label} / {item.phase_label} / {item.body_part}：{item.name}（{state}）",
-                standard=item.standard,
-                reason=item.reason,
-                check=item,
-            )
-    for title, bucket, prefix, with_part in (
-        ("未完成判断的项目：", model.unable_checks, "", True),
-        ("已撤销的候选项目：", model.revoked_checks, "[已撤销] ", True),
-        ("已检查未发现的问题项（不代表全部动作合格）：", model.not_observed_checks, "", False),
+    if model.diagnostics:
+        lines.extend(_diagnostic_lines(model))
+    lines += ["", "动作问题："]
+    for i, item in enumerate(model.candidate_checks, 1):
+        state = item.review_display or "待教师确认"
+        _append_check_entry(
+            lines,
+            f"{i}. {item.segment_label} / {item.phase_label} / {item.body_part}：{item.name}（{state}）",
+            standard=item.standard,
+            reason=item.reason,
+            check=item,
+            use_attached_summary=use_attached_summary,
+        )
+    if not model.candidate_checks:
+        lines.append("当前没有未撤销的候选问题；不代表所有项目均合格。")
+    for title, bucket, prefix in (
+        ("未完成判断的项目：", model.unable_checks, ""),
+        ("已撤销的候选项目：", model.revoked_checks, "[已撤销] "),
     ):
         if not bucket:
             continue
         lines += ["", title]
         for item in bucket:
-            part = f" / {item.body_part}" if with_part else ""
             _append_check_entry(
                 lines,
-                f"- {prefix}{item.segment_label} / {item.phase_label}{part}：{item.name}",
+                f"- {prefix}{item.segment_label} / {item.phase_label} / {item.body_part}：{item.name}",
                 standard=item.standard,
                 reason=item.reason,
                 check=item,
+                use_attached_summary=use_attached_summary,
+            )
+    if model.needs_rerecord and practice_model.RERECORD_HINT not in subtitle:
+        lines += ["", practice_model.RERECORD_HINT]
+    if model.fusion_method or model.not_observed_checks:
+        lines += ["", "已检查未发现的问题项（不代表全部动作合格）："]
+        for item in model.not_observed_checks:
+            _append_check_entry(
+                lines,
+                f"- {item.segment_label} / {item.phase_label}：{item.name}",
+                standard=item.standard,
+                reason=item.reason,
+                check=item,
+                use_attached_summary=use_attached_summary,
             )
     return "\n".join(lines) + "\n"
+
+
+def build_and_format_report(record: Mapping[str, Any]) -> tuple[NormalizedReportModel, str]:
+    """单次构建练习报告模型并复用预构测量摘要生成纯文本报告，供多入口共享。"""
+    model = practice_model.build_report_model(dict(record))
+    return model, _format_practice_model_text(model, use_attached_summary=True)
+
+
+def format_report(
+    record: Mapping[str, Any] | NormalizedReportModel,
+    *,
+    use_attached_summary: bool = False,
+) -> str:
+    """格式化练习纯文本报告；默认不复用缓存摘要以兼容外部 ``replace`` 更新。"""
+    if isinstance(record, NormalizedReportModel):
+        return _format_practice_model_text(record, use_attached_summary=use_attached_summary)
+    return build_and_format_report(record)[1]
 
 
 def render_report_text(source: NormalizedReportModel | Mapping[str, Any]) -> str:
     """统一纯文本报告入口：支持练习记录字典、考试评分字典或共享 ``NormalizedReportModel``。"""
     if isinstance(source, NormalizedReportModel):
         return (
-            _format_exam_model_text(source)
+            _format_exam_model_text(source, use_attached_summary=False)
             if source.report_mode == "exam"
-            else _format_practice_model_text(source)
+            else _format_practice_model_text(source, use_attached_summary=False)
         )
     if isinstance(source, Mapping):
         if "actions" in source or "scoring_mode" in source:
-            return _format_exam_model_text(build_exam_report_model(source))
-        return format_report(dict(source))
+            return _format_exam_model_text(
+                build_exam_report_model(source), use_attached_summary=True
+            )
+        return format_report(source)
     raise TypeError("source 必须是 NormalizedReportModel 或 Mapping 类型")

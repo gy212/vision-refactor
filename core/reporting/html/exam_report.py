@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -30,10 +31,12 @@ def render_exam_html(
     exam_config: Mapping[str, Any] | ExamScoringConfig | None = None,
     max_image_edge: int = 480,
     max_images: int | None = None,
+    generated_at: datetime | str | None = None,
 ) -> str:
     """将考试报告模型或 ``exam_scoring`` 结果渲染为离线自包含单文件 HTML。"""
     if isinstance(source, NormalizedReportModel):
         model = source
+        use_attached_views = False
     elif isinstance(source, Mapping):
         model = build_exam_report_model(
             source,
@@ -47,6 +50,7 @@ def render_exam_html(
             backend_description=backend_description,
             exam_config=exam_config,
         )
+        use_attached_views = True
     else:
         raise TypeError("source 必须是 NormalizedReportModel 或 exam_scoring Mapping")
     return render_model_html(
@@ -55,6 +59,8 @@ def render_exam_html(
         video_paths=video_paths,
         max_image_edge=max_image_edge,
         max_images=max_images,
+        generated_at=generated_at,
+        use_attached_views=use_attached_views,
     )
 
 
@@ -75,6 +81,7 @@ def export_exam_html(
     exam_config: Mapping[str, Any] | ExamScoringConfig | None = None,
     max_image_edge: int = 480,
     max_images: int | None = None,
+    generated_at: datetime | str | None = None,
 ) -> Path:
     """将考试 HTML 图文报告原子导出到本地 ``.html`` / ``.htm`` 文件。"""
     dest = Path(destination)
@@ -89,6 +96,7 @@ def export_exam_html(
         ):
             raise ValueError("导出路径不能覆盖原视频文件")
     dest.parent.mkdir(parents=True, exist_ok=True)
+    effective_generated_at = datetime.now(timezone.utc) if generated_at is None else generated_at
     html_text = render_exam_html(
         source,
         video_paths=video_paths,
@@ -104,6 +112,7 @@ def export_exam_html(
         exam_config=exam_config,
         max_image_edge=max_image_edge,
         max_images=max_images,
+        generated_at=effective_generated_at,
     )
     atomic_write_text(dest, html_text, encoding="utf-8")
     return dest

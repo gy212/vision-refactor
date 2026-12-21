@@ -656,7 +656,7 @@ def test_format_report_handles_unknown_status_missing_labels_and_timeline_empty_
     )
     assert "（试用）" not in text
     assert "未完成判断的项目" in text
-    assert "后手摆拳 / 动作过程 / 全身：非手护位偏低" in text
+    assert "后手摆拳 / 动作过程 / 未指定部位：非手护位偏低" in text
     assert "依据：旧状态提示" in text
 
     svg = generate_phase_timeline_svg(

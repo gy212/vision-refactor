@@ -11,17 +11,20 @@ from pathlib import Path
 from tkinter import StringVar, Text, Toplevel, messagebox, ttk
 from typing import Any
 
-from core.evaluation import ACTIONS, STATE_LABELS
+from core.evaluation import STATE_LABELS
 from core.media import SegmentLayout
 from core.reporting import (
     REVIEW_LABELS,
     EvidenceSelection,
     NormalizedCheck,
+    NormalizedReportModel,
     annotate_evidence_frame,
+    build_and_format_report,
+    build_practice_header,
     build_report_model,
+    clean_text,
     evidence_caption,
     format_check_detail_text,
-    format_local_datetime,
     format_report,
     iter_planned_evidence_frames,
     parse_nonneg_int,
@@ -37,19 +40,35 @@ _RETENTION_NOTE = (
 )
 
 
-def check_state_text(check: dict) -> str:
+def check_state_text(check: Mapping[str, Any] | NormalizedCheck) -> str:
+    if isinstance(check, NormalizedCheck):
+        default_label = STATE_LABELS.get(check.status, STATE_LABELS["unable"])
+        return REVIEW_LABELS.get(check.review, default_label)
     default_label = STATE_LABELS.get(check.get("status"), STATE_LABELS["unable"])
     return REVIEW_LABELS.get(check.get("review"), default_label)
 
 
-def check_detail_text(record: Mapping[str, Any], check: Mapping[str, Any]) -> str:
+def check_detail_text(
+    record: Mapping[str, Any],
+    check: Mapping[str, Any] | NormalizedCheck,
+    *,
+    model: NormalizedReportModel | None = None,
+) -> str:
     """检查项的标准、出处、依据、分层测量数据与本地时间复核记录（复用公共报告模型）。"""
-    norm_check, _ = _resolve_model_and_check(record, check)
+    if isinstance(check, NormalizedCheck):
+        norm_check = check
+        measurement_block = (
+            check.measurements_summary
+            if model is not None
+            else format_check_detail_text(check, include_detail=True)
+        )
+    else:
+        norm_check, _ = _resolve_model_and_check(record, check, model=model)
+        measurement_block = norm_check.measurements_summary
     name = norm_check.name or "未命名检查项"
     standard = norm_check.standard or "未记录"
     source = norm_check.source or "未记录"
     reason = norm_check.reason or "暂无法判断"
-    measurement_block = format_check_detail_text(norm_check, include_detail=True)
     lines = [
         name,
         f"标准：{standard}",
@@ -70,6 +89,8 @@ class HistoryWindow:
         self.controls = controls
         self.analysis = controls.analysis
         self.selected_record: dict | None = None
+        self._selected_model: NormalizedReportModel | None = None
+        self._rendered_check_id: str | None = None
         window = self.window = Toplevel(root)
         window.title("个人练习历史与教师复核")
         window.geometry("1040x760")
@@ -156,39 +177,54 @@ class HistoryWindow:
 
     @staticmethod
     def _history_row_values(record: Mapping[str, Any]) -> tuple[str, str, str]:
-        return (
-            format_local_datetime(str(record.get("createdAt") or "")),
-            ACTIONS[record["action"]],
-            record["result"]["summary"],
+        header = build_practice_header(record)
+        raw_result = record.get("result")
+        saved_summary = (
+            clean_text(raw_result.get("summary")) if isinstance(raw_result, Mapping) else ""
         )
+        return (header.created_at_local, header.action_label, saved_summary)
 
-    def _render_record(self, record: dict, *, preserve_check_id: str | None = None) -> None:
-        self.selected_record = record
-        self.check_tree.delete(*self.check_tree.get_children())
-        checks = record["result"]["checks"]
-        for check in checks:
-            clean_name = str(check.get("name") or "未命名检查项").removesuffix("（试用）")
+    def _populate_check_tree(self, model: NormalizedReportModel) -> None:
+        for norm_check in model.all_checks:
             self.check_tree.insert(
                 "",
                 "end",
-                iid=check["id"],
+                iid=norm_check.id,
                 values=(
-                    check["segmentLabel"] + " / " + check["phaseLabel"],
-                    check["bodyPart"],
-                    clean_name,
-                    check_state_text(check),
+                    f"{norm_check.segment_label} / {norm_check.phase_label}",
+                    norm_check.body_part,
+                    norm_check.name,
+                    check_state_text(norm_check),
                 ),
             )
-        matched = (
-            next((c for c in checks if c["id"] == preserve_check_id), None)
-            if preserve_check_id is not None
-            else None
+
+    def _render_record(self, record: dict, *, preserve_check_id: str | None = None) -> None:
+        if preserve_check_id is None:
+            model, report_text = build_and_format_report(record)
+            self.selected_record = record
+            self._selected_model = model
+            self._rendered_check_id = None
+            self.check_tree.delete(*self.check_tree.get_children())
+            self._populate_check_tree(model)
+            self._detail(report_text)
+            return
+        model = build_report_model(record)
+        matched = next((c for c in model.all_checks if c.id == preserve_check_id), None)
+        detail_text = (
+            check_detail_text(record, matched, model=model)
+            if matched is not None
+            else format_report(model, use_attached_summary=True)
         )
+        self.selected_record = record
+        self._selected_model = model
+        self.check_tree.delete(*self.check_tree.get_children())
+        self._populate_check_tree(model)
         if matched is not None:
+            self._rendered_check_id = preserve_check_id
             self.check_tree.selection_set(preserve_check_id)
-            self._detail(check_detail_text(record, matched))
         else:
-            self._detail(format_report(record))
+            self._rendered_check_id = None
+        self._detail(detail_text)
 
     def refresh(self) -> None:
         if not self.exists() or self.analysis.busy:
@@ -225,6 +261,8 @@ class HistoryWindow:
                 self.history_tree.selection_set(matched["id"])
             else:
                 self.selected_record = None
+                self._selected_model = None
+                self._rendered_check_id = None
                 self.check_tree.delete(*self.check_tree.get_children())
                 self._detail("")
         except (OSError, ValueError) as exc:
@@ -267,17 +305,28 @@ class HistoryWindow:
         self.detail.insert("1.0", text)
         self.detail.configure(state="disabled")
 
-    def _selected_check(self) -> dict | None:
+    def _selected_check(self) -> NormalizedCheck | None:
         selection = self.check_tree.selection()
-        selected = self.selected_record
-        if not selected or not selection:
+        if not selection or self._selected_model is None:
             return None
-        return next((c for c in selected["result"]["checks"] if c["id"] == selection[0]), None)
+        return next((c for c in self._selected_model.all_checks if c.id == selection[0]), None)
 
     def select_check(self, _event: object = None) -> None:
-        check = self._selected_check()
-        if check is not None and self.selected_record is not None:
-            self._detail(check_detail_text(self.selected_record, check))
+        selection = self.check_tree.selection()
+        if not selection or self._selected_model is None or self.selected_record is None:
+            self._rendered_check_id = None
+            return
+        check_id = selection[0]
+        if check_id == self._rendered_check_id:
+            return
+        norm_check = next((c for c in self._selected_model.all_checks if c.id == check_id), None)
+        if norm_check is None:
+            self._rendered_check_id = None
+            return
+        self._rendered_check_id = check_id
+        self._detail(
+            check_detail_text(self.selected_record, norm_check, model=self._selected_model)
+        )
 
     def review(self, decision: str) -> None:
         selected = self.selected_record
@@ -313,23 +362,30 @@ class HistoryWindow:
                 selected,
                 check,
                 (self.analysis.history().root / selected["id"]).resolve(),
+                model=self._selected_model,
             )
 
 
 def _resolve_model_and_check(
-    record: Mapping[str, Any], check: Mapping[str, Any]
+    record: Mapping[str, Any],
+    check: Mapping[str, Any] | NormalizedCheck,
+    *,
+    model: NormalizedReportModel | None = None,
 ) -> tuple[NormalizedCheck, dict[str, dict]]:
-    """通过公共报告模型归一检查项与证据目录（兼容缺少 id/checks 的旧测试载荷）。"""
+    """通过公共报告模型归一检查项与证据目录（兼容缺少 id/checks 的旧测试载荷与已构模型）。"""
+    if isinstance(check, NormalizedCheck):
+        built = model if model is not None else build_report_model(dict(record))
+        return check, built.evidence_catalog
     check_id = check.get("id")
     raw_result = record.get("result")
     result = dict(raw_result) if isinstance(raw_result, Mapping) else {}
     raw_checks = result.get("checks")
-    if isinstance(raw_checks, list) and check_id:
-        model = build_report_model(dict(record))
-        found = next((c for c in model.all_checks if c.id == check_id), None)
+    if isinstance(raw_checks, list) and clean_text(check_id):
+        built = model if model is not None else build_report_model(dict(record))
+        found = next((c for c in built.all_checks if c.id == check_id), None)
         if found is not None:
-            return found, model.evidence_catalog
-    fallback_id = str(check_id or "__selected__")
+            return found, built.evidence_catalog
+    fallback_id = clean_text(check_id, "__selected__")
     synthetic = {
         **dict(record),
         "result": {
@@ -337,11 +393,11 @@ def _resolve_model_and_check(
             "checks": [{**dict(check), "id": fallback_id}],
         },
     }
-    model = build_report_model(synthetic)
-    return model.all_checks[0], model.evidence_catalog
+    built = build_report_model(synthetic)
+    return built.all_checks[0], built.evidence_catalog
 
 
-def _resolve_history_video(directory: Path, record: dict, view: str) -> Path | None:
+def _resolve_history_video(directory: Path, record: Mapping[str, Any], view: str) -> Path | None:
     videos = record.get("videos")
     name = videos.get(view) if isinstance(videos, dict) else None
     if not isinstance(name, str) or not name:
@@ -352,7 +408,7 @@ def _resolve_history_video(directory: Path, record: dict, view: str) -> Path | N
 def _prefetch_history_frames(
     selections: list[EvidenceSelection],
     catalog: dict[str, dict],
-    record: dict,
+    record: Mapping[str, Any],
     directory: Path,
 ) -> tuple[dict[tuple[Path, int], Any], dict[str, Path | None]]:
     """按视频路径聚合所需帧号后升序单趟顺序抽帧，避免随机寻帧偏移与重复打开视频。"""
@@ -402,8 +458,16 @@ def _grid_slots(selections: list[EvidenceSelection]) -> list[tuple[int, int, Evi
 class EvidenceWindow:
     """检查项的证据帧：复用公共报告模型选图、顺序抽帧并高亮测量关节。"""
 
-    def __init__(self, root: Any, record: dict, check: dict, directory: Path) -> None:
-        norm_check, catalog = _resolve_model_and_check(record, check)
+    def __init__(
+        self,
+        root: Any,
+        record: Mapping[str, Any],
+        check: Mapping[str, Any] | NormalizedCheck,
+        directory: Path,
+        *,
+        model: NormalizedReportModel | None = None,
+    ) -> None:
+        norm_check, catalog = _resolve_model_and_check(record, check, model=model)
         selections = [sel for sel in select_evidence(norm_check, catalog) if sel.ref in catalog]
         window = self.window = Toplevel(root)
         window.title("证据帧 · " + (norm_check.name or "未命名检查项"))
