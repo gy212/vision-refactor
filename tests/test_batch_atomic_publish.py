@@ -174,8 +174,8 @@ def _patch_bc(mp: pytest.MonkeyPatch, *, score: float = 0.65) -> None:
     from core import evaluation, services
     from core.pose import backends
 
-    def fake_tpl(_v, *, backend, pose_variant, out_path, yolo_model):
-        del yolo_model
+    def fake_tpl(_v, *, backend, pose_variant, out_path, yolo_model, decode_threads=None):
+        del yolo_model, decode_threads
         meta = {
             **yolo_batch_meta({"model_name": "fake.pt"}),
             "backend": backend,

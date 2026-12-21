@@ -8,7 +8,6 @@
 from __future__ import annotations
 
 from collections.abc import Callable
-import inspect
 from pathlib import Path
 from threading import Event
 from typing import Any
@@ -98,21 +97,6 @@ def _body_core_yolo_model(backend: str) -> tuple[str | None, Path | None]:
     return DEFAULT_YOLO26L_MODEL_NAME, models_dir() / DEFAULT_YOLO26L_MODEL_NAME
 
 
-def _optional_kwargs(fn: Callable[..., Any], **kwargs: Any) -> dict[str, Any]:
-    """仅透传非 None 且目标函数签名可接受的可选关键字参数，兼容既有测试桩函数。"""
-    wanted = {k: v for k, v in kwargs.items() if v is not None}
-    if not wanted:
-        return {}
-    try:
-        params = tuple(inspect.signature(fn).parameters.values())
-    except (TypeError, ValueError):
-        return wanted
-    if any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params):
-        return wanted
-    names = {p.name for p in params}
-    return {k: v for k, v in wanted.items() if k in names}
-
-
 def _body_core_templates(
     args,
     backend: str,
@@ -132,7 +116,6 @@ def _body_core_templates(
         if stop_evt is not None and stop_evt.is_set():
             raise InterruptedError("批处理任务已取消")
         dt = decode_threads() if callable(decode_threads) else decode_threads
-        extra = _optional_kwargs(create_body_core_template, decode_threads=dt)
         built.append(
             create_body_core_template(
                 video,
@@ -144,7 +127,7 @@ def _body_core_templates(
                     / f"standard_{view}_{backend}_{FEATURE_LAYOUT_BODY_CORE}.npz"
                 ),
                 yolo_model=yolo_model,
-                **extra,
+                decode_threads=dt,
             )
         )
     return tuple(built)
@@ -167,14 +150,14 @@ def _body_core_student(
 
     if stop_evt is not None and stop_evt.is_set():
         raise InterruptedError("批处理任务已取消")
-    extra = _optional_kwargs(
-        extract_body_core_features,
-        decode_threads=decode_threads,
-        should_stop=stop_evt.is_set if stop_evt is not None else None,
-    )
     try:
         precomputed = extract_body_core_features(
-            v, backend=backend, pose_variant=args.pose, yolo_model=yolo_model, **extra
+            v,
+            backend=backend,
+            pose_variant=args.pose,
+            yolo_model=yolo_model,
+            decode_threads=decode_threads,
+            should_stop=stop_evt.is_set if stop_evt is not None else None,
         )
         if stop_evt is not None and stop_evt.is_set():
             raise InterruptedError("批处理任务已取消")

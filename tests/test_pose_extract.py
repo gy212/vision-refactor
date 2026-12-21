@@ -495,7 +495,7 @@ def test_pose_cache_isolated_scope_does_not_leak_or_share_outer_store(counted_re
         seq_ref = weakref.ref(extract_pose_sequence(STUDENT, spec, FORMAL))
         assert leaked_store_ref and seq_ref() is not None
     gc.collect()
-    assert leaked_store_ref == {}
+    assert not leaked_store_ref and len(leaked_store_ref) == 0
     assert seq_ref() is None
 
 
