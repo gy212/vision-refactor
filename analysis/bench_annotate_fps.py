@@ -40,7 +40,13 @@ from analysis.bench_annotate_cases import (
     infer_yolo_delegate,
     load_samples,
 )
-from analysis.bench_annotate_metrics import FrameLoopStats, collect_env, timing_metrics, write_csv
+from analysis.bench_annotate_metrics import (
+    FrameLoopStats,
+    collect_env,
+    summarize_bench_run,
+    timing_metrics,
+    write_csv,
+)
 from analysis.bench_annotate_yolo import YoloPreviewAnnotator, empty_yolo_metrics
 from core.foundation import models_dir as repo_models_dir
 from core.media import VideoOpenError, open_video
@@ -406,16 +412,22 @@ def main(argv: list[str] | None = None) -> int:
 
     env = collect_env()
     env_path = out_dir / "gpu_recheck_env.json"
+    if args.env_only:
+        summary = summarize_bench_run(env_only=True)
+        env_payload = {**env, **summary.payload_fields()}
+        env_path.write_text(json.dumps(env_payload, ensure_ascii=False, indent=2), encoding="utf-8")
+        print(f"[bench] environment written: {env_path}")
+        return summary.exit_code
+
     env_path.write_text(json.dumps(env, ensure_ascii=False, indent=2), encoding="utf-8")
     print(f"[bench] environment written: {env_path}")
-    if args.env_only:
-        return 0
 
     samples, records = _bench_all(args, env)
+    summary = summarize_bench_run(records)
     payload = {
         "generated_at": time.strftime("%Y-%m-%d %H:%M:%S"),
         "environment": env,
-        "status": "ok",
+        **summary.payload_fields(),
         "requested_device": args.device,
         "include_mediapipe_gpu": bool(args.include_mediapipe_gpu),
         "mediapipe_only": bool(args.mediapipe_only),
@@ -429,7 +441,7 @@ def main(argv: list[str] | None = None) -> int:
     write_csv(csv_path, records)
     print(f"[bench] written: {json_path}")
     print(f"[bench] written: {csv_path}")
-    return 0 if all(rec.get("status") == "ok" for rec in records) else 1
+    return summary.exit_code
 
 
 if __name__ == "__main__":
