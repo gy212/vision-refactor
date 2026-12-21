@@ -14,6 +14,7 @@ from apps.tk.controllers import cameras as cameras_mod
 from apps.tk.controllers.cameras import NO_SECOND_CAMERA, CameraController
 from apps.tk.controllers.flags import LiveFlags
 from apps.tk.controllers.session_config import UiState, session_config
+from apps.tk.input_source import InputRequest
 from core.foundation import CameraEndpointPref, CameraSelectionPref
 from core.live import LiveControls, SessionEvent, SessionOutcome
 from core.media import (
@@ -501,16 +502,10 @@ def test_failed_enumeration_restores_both_combos_when_idle(monkeypatch):
 
 
 def test_session_config_freezes_device_ids_into_capture_specs():
-    state = UiState(
-        source="1",
-        source2="0",
-        pose_variant="full",
-        workers=2,
-        enable_hands=False,
-        camera_names=((1, "USB Cam"), (0, "USB Cam")),
-        camera_device_ids=((1, r"\\?\USB#FRONT"), (0, r"\\?\USB#SIDE")),
-    )
-    cfg = session_config(state)
+    pri = CameraDevice(label="Front", index=1, name="USB Cam", device_id=r"\\?\USB#FRONT")
+    sec = CameraDevice(label="Side", index=0, name="USB Cam", device_id=r"\\?\USB#SIDE")
+    req = InputRequest.camera(pri, sec)
+    cfg = session_config(UiState(req, pose_variant="full", workers=2, enable_hands=False))
     assert cfg.cameras[PRIMARY].device_id == r"\\?\usb#front"
     assert cfg.cameras[SECONDARY].device_id == r"\\?\usb#side"
 

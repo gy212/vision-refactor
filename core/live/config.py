@@ -23,6 +23,7 @@ PresenceProbe = Callable[[object, Roi], bool | tuple[bool, bool]]
 
 DEFAULT_ROI: Roi = (0.2, 0.1, 0.8, 0.95)
 NOMINAL_CAMERA_FPS = 30.0
+SourceKind = Literal["camera", "video"]
 
 
 @dataclass(frozen=True)
@@ -48,10 +49,18 @@ class SessionConfig:
     nominal_fps: float = NOMINAL_CAMERA_FPS
     latest_frame: bool = False  # 采集与推理分线程、推理只取最新帧（CLI 的 latest-frame 冒烟）
     limit_frames: int | None = None  # 最多采集这么多帧（冒烟用）
+    source_kind: SourceKind | None = None
 
     def __post_init__(self) -> None:
         if (self.cameras is None) == (self.video_path is None):
             raise ValueError("SessionConfig needs exactly one of cameras / video_path")
+        inferred: SourceKind = "video" if self.video_path is not None else "camera"
+        if self.source_kind is None:
+            object.__setattr__(self, "source_kind", inferred)
+        elif self.source_kind != inferred:
+            raise ValueError(
+                f"SessionConfig source_kind={self.source_kind!r} does not match {inferred!r}"
+            )
         if self.cameras is not None and (
             PRIMARY not in self.cameras or set(self.cameras) - set(ROLES)
         ):
@@ -59,7 +68,7 @@ class SessionConfig:
 
     @property
     def is_file(self) -> bool:
-        return self.video_path is not None
+        return self.source_kind == "video"
 
     @property
     def roles(self) -> tuple[str, ...]:
@@ -110,6 +119,7 @@ def camera_session(
         occupancy=dual and not skeleton,
         hud=hud,
         hud_hint=hud == "cli" or not parallel,
+        source_kind="camera",
     )
 
 
@@ -123,8 +133,13 @@ def video_session(
     delegate: str = "cpu",
 ) -> SessionConfig:
     """视频文件会话：始终推理（逐帧 ``annotate``），不平滑、不做在线识别；多 worker 时并行保序。"""
+    if isinstance(path, str) and not path.strip():
+        raise ValueError("video_path must be non-empty")
+    target = Path(path)
+    if target == Path(".") or not str(target).strip():
+        raise ValueError("video_path must be non-empty")
     return SessionConfig(
-        video_path=Path(path),
+        video_path=target,
         pose_variant=pose_variant,
         enable_hands=enable_hands,
         delegate=delegate,
@@ -133,6 +148,7 @@ def video_session(
         record_hud=hud == "cli" or workers <= 1,  # Tk 并行视频录原始帧；CLI 导出一直带 HUD
         hud=hud,
         hud_hint=hud == "cli" or workers <= 1,
+        source_kind="video",
     )
 
 
@@ -208,6 +224,7 @@ __all__ = [
     "PresenceProbe",
     "Roi",
     "SessionConfig",
+    "SourceKind",
     "Versioned",
     "camera_session",
     "video_session",

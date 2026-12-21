@@ -16,7 +16,7 @@ import pytest
 from core.evaluation import ExamScoringConfig, recalculate_exam_scores
 from core.foundation import PRACTICE_DISABLED_CHECKS, PreferenceStore
 from core.live import LiveControls
-from core.media import PRIMARY, SECONDARY
+from core.media import PRIMARY, SECONDARY, CameraDevice
 from core.recording import FinishedSegment, ScoreExamPool, SegmentMeta, SegmentRef, ViewRecording
 from core.workflows import (
     ExamCandidate,
@@ -706,17 +706,23 @@ def test_p1_5_p1_22_p1_23_p1_24_manual_isolation_dual_rollback_close_discard_and
         )
         assert err == "侧摄未就绪" and ep.session.phase == "aborted"
 
-    # 2b) [P1-22] cameras.dual_selection_problem() 拦截正/侧选择同一摄像头（含同名或同索引别名）
+    # 2b) [P1-22] cameras.dual_selection_problem() 拦截同索引别名与同 device_id 冲突
     with headless_tk.modules("apps.tk.controllers.cameras") as ((cam_mod,), _tcl_error):
-        fake_cam = SimpleNamespace(
-            view=SimpleNamespace(
-                camera_choice=_VarStub("Cam 0"), camera_choice_2=_VarStub("Cam 0 (alias)")
-            ),
-            secondary_label=lambda: "Cam 0 (alias)",
-            index_for=lambda _label: 0,
+        from apps.tk.controllers.flags import LiveFlags
+
+        view = SimpleNamespace(camera_choice=_VarStub("C0"), camera_choice_2=_VarStub("A"))
+        cam = cam_mod.CameraController(
+            view,
+            SimpleNamespace(),
+            modes=ModeManager(),
+            flags=LiveFlags(),
+            post=lambda fn: fn(),
+            session_active=lambda: False,
+            set_status=lambda _s: None,
         )
-        prob = cam_mod.CameraController.dual_selection_problem(fake_cam, role_label="考试模式")
-        assert prob is not None and "不同的摄像头" in prob
+        for p, s, a, b in ((0, 0, None, None), (0, 1, r"\\?\usb#a", r" \\?\USB#A ")):
+            cam.entries = [CameraDevice("C0", p, device_id=a), CameraDevice("A", s, device_id=b)]
+            assert "不同的摄像头" in (cam.dual_selection_problem(role_label="考试模式") or "")
 
     # 3) [P1-23] 关窗 prepare_for_app_close 在 session_stopped 抛异常时仍记录告警并强制 discard 录制
     with _history_stack(monkeypatch, headless_tk, tmp_path) as env:

@@ -13,10 +13,11 @@ from typing import Any
 
 from core.foundation import EXAM_ROI, EXAM_ROI_ROTATE, PreferenceStore
 from core.live import LiveControls, SessionConfig, camera_session, video_session
-from core.media import PRIMARY, SECONDARY, CaptureSpec
+from core.media import PRIMARY
 from core.workflows import NORMAL
 
 from apps.tk.controllers.shared_settings import commit_shared_roi, format_roi_summary
+from apps.tk.input_source import InputRequest
 
 ROTATIONS = (0, 90, 180, 270)
 
@@ -47,11 +48,10 @@ def next_rotation_cw(degrees: int) -> int:
 class UiState:
     """开始时冻结的界面设置；模式要求经 ``ModeManager.session_settings`` 叠加在它上面。"""
 
-    source: str
+    input_request: InputRequest
     pose_variant: str
     workers: int
     enable_hands: bool
-    source2: str | None = None
     online_match_enabled: bool = True
     rotate: int = 0
     rotate2: int = 0
@@ -59,37 +59,20 @@ class UiState:
     auto_compare: bool = True  # 双摄录制结束后是否自动比对；False 为仅录制
     capture_size: tuple[int, int] = NORMAL.requirements.fmt.size
     capture_policy: str = NORMAL.requirements.fmt.policy  # 驱动给不出请求尺寸时的处理（D-6、D-17）
-    camera_names: tuple[tuple[int, str], ...] = ()  # 按编号记下的设备名（V-3）
-    camera_device_ids: tuple[tuple[int, str], ...] = ()  # 按编号记下的规范化硬件标识
-
-
-def session_spec(state: UiState, source: str) -> CaptureSpec:
-    width, height = state.capture_size
-    idx = int(source)
-    return CaptureSpec(
-        idx,
-        int(width),
-        int(height),
-        expected_name=dict(state.camera_names).get(idx),
-        policy=state.capture_policy,
-        device_id=dict(state.camera_device_ids).get(idx),
-    )
 
 
 def session_config(state: UiState) -> SessionConfig:
     """把冻结的界面状态换成会话配置；四种循环的差异由设计文档 §8.2 的表决定。"""
-    if not state.source.isdigit():
+    request = state.input_request
+    if request.is_file:
         return video_session(
-            state.source,
+            request.video_path,
             pose_variant=state.pose_variant,
             enable_hands=state.enable_hands,
             workers=state.workers,
         )
-    cameras = {PRIMARY: session_spec(state, state.source)}
-    if state.source2:
-        cameras[SECONDARY] = session_spec(state, state.source2)
     return camera_session(
-        cameras,
+        request.capture_specs(size=state.capture_size, policy=state.capture_policy),
         pose_variant=state.pose_variant,
         enable_hands=state.enable_hands,
         workers=state.workers,
