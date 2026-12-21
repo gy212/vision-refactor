@@ -9,13 +9,6 @@ import time
 from typing import Any
 
 from core.evaluation import ExamScoringConfig, validate_exam_scoring_config
-from core.foundation import (
-    EXAM_EMPTY_HOLD_S,
-    EXAM_ENTER_STABLE_S,
-    EXAM_INTER_STUDENT_GAP_S,
-    EXAM_MIN_RECORD_S,
-    EXAM_POST_CALL_GUARD_S,
-)
 from core.workflows import (
     IDLE_PHASES,
     ExamResultRow,
@@ -37,6 +30,7 @@ from apps.tk.controllers.exam_display import (
     scoring_mode_label,
     session_banner_text,
 )
+from apps.tk.controllers.shared_settings import read_timing_config, roi_problem
 
 RETESTABLE = frozenset({"completed", "failed", "skipped", "superseded", "cancelled"})
 
@@ -55,21 +49,8 @@ NO_SELECTION_TEXT = (
 )
 
 
-def session_config(prefs: dict) -> ExamSessionConfig:
-    return ExamSessionConfig(
-        post_call_guard_s=EXAM_POST_CALL_GUARD_S.read(prefs),
-        inter_student_gap_s=EXAM_INTER_STUDENT_GAP_S.read(prefs),
-        enter_stable_s=EXAM_ENTER_STABLE_S.read(prefs),
-        empty_hold_s=EXAM_EMPTY_HOLD_S.read(prefs),
-        min_record_s=EXAM_MIN_RECORD_S.read(prefs),
-    )
-
-
-def roi_problem(roi: Sequence[float]) -> str | None:
-    """ROI 须满足 0≤x0<x1≤1 且 0≤y0<y1≤1；不满足时返回提示。"""
-    if not (0.0 <= roi[0] < roi[2] <= 1.0 and 0.0 <= roi[1] < roi[3] <= 1.0):
-        return "须满足 0≤x0<x1≤1 且 0≤y0<y1≤1"
-    return None
+def session_config(prefs: Mapping[str, Any]) -> ExamSessionConfig:
+    return read_timing_config(prefs)
 
 
 def start_refusal(session: ExamSession) -> str | None:
