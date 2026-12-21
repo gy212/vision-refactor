@@ -449,11 +449,16 @@ def test_real_tk_panel_background_analysis_history_and_identity_switch(tmp_path)
         assert not controls.busy and busy == [True, False]
         assert messages and "动作问题说明" in messages[-1]
         controls.open_history()
-        root.update()
-        assert len(controls.history_window.history_tree.get_children()) == 1
-        controls.history_window.history_tree.selection_set(controls.current["id"])
-        root.update()
-        assert controls.history_window.check_tree.get_children()
+        hist, deadline = controls.history_window, time.monotonic() + 5
+        while not hist.history_tree.get_children() and time.monotonic() < deadline:
+            root.update()
+            time.sleep(0.01)
+        assert len(hist.history_tree.get_children()) == 1
+        hist.history_tree.selection_set(controls.current["id"])
+        while not hist.check_tree.get_children() and time.monotonic() < deadline:
+            root.update()
+            time.sleep(0.01)
+        assert hist.check_tree.get_children()
         controls.student_id.set("002")
         assert controls.current is None and str(controls.export_button.cget("state")) == "disabled"
     finally:
@@ -849,13 +854,16 @@ def test_real_tk_evidence_frames_and_model_choice(tmp_path, monkeypatch):
         saved = controls.history().add(controls.identity(), source, side, analyzer=fake_analyzer)
         controls.set_current(saved)
         controls.open_history()
-        root.update()
-        controls.history_window.history_tree.selection_set(saved["id"])
-        root.update()
-        controls.history_window.check_tree.selection_set(
-            _check(saved["result"], "stance_width")["id"]
-        )
-        controls.history_window.show_evidence()
+        hist, deadline = controls.history_window, time.monotonic() + 5
+        while not hist.history_tree.get_children() and time.monotonic() < deadline:
+            root.update()
+            time.sleep(0.01)
+        hist.history_tree.selection_set(saved["id"])
+        while hist.selected_record is None and time.monotonic() < deadline:
+            root.update()
+            time.sleep(0.01)
+        hist.check_tree.selection_set(_check(saved["result"], "stance_width")["id"])
+        hist.show_evidence()
         root.update()
         window = next(
             w

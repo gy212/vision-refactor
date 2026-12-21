@@ -673,17 +673,31 @@ def test_practice_history_check_detail_and_local_timestamps(monkeypatch):
         assert "实际权重：正面 60% / 侧面 40%；问题支持度 100%" in dual_text
 
         # HistoryWindow.refresh() 列表时间统一转为本地时间
+        from core.foundation import TaskGroup
+
         record["result"]["summary"] = "发现疑似问题"
+        posts: list[Any] = []
         fake_store = SimpleNamespace(list=lambda _sid: [record], get=lambda _rid: record)
         controls = SimpleNamespace(
             identity=lambda: {"studentId": "001"},
             analysis=SimpleNamespace(busy=False, current=None, history=lambda: fake_store),
+            post=posts.append,
+            io_tasks=TaskGroup("test-history"),
+            next_history_owner=lambda: "practice-history-test",
+            exporting=False,
             export=lambda: None,
             reanalyze=lambda _rid: None,
             set_current=lambda _rec: None,
             show_result=lambda _txt: None,
         )
         win = hist_mod.HistoryWindow(root_box, controls)
-        row_values = win.history_tree.item(record["id"], "values")
-        assert row_values[0] == format_local_datetime("2026-10-01T10:00:00Z")
-        assert "2026-10-01T10:00:00Z" not in row_values[0] and " UTC" not in row_values[0]
+        try:
+            assert win.wait_idle(5.0)
+            while posts:
+                posts.pop(0)()
+            row_values = win.history_tree.item(record["id"], "values")
+            assert row_values[0] == format_local_datetime("2026-10-01T10:00:00Z")
+            assert "2026-10-01T10:00:00Z" not in row_values[0] and " UTC" not in row_values[0]
+        finally:
+            win.destroy()
+            win.wait_idle(2.0)

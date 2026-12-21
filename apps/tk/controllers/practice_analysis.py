@@ -234,6 +234,7 @@ class PracticeAnalysis:
         self.closed = True
         self.epoch.advance()
         self.stop_event.set()
+        self._tasks.cancel(reason="app_close")
 
     def _finish(
         self,
