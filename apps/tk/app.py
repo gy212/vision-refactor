@@ -40,10 +40,7 @@ class DesktopApp:
         self.scorebooks = ScorebookRegistry()
         self.workflows = WorkflowHost(self.scorebooks)
         self.controls = LiveControls()
-        record_dir = load_record_dir()
-        win = self.window = MainWindow(
-            root, post=self.ui.post, record_dir=record_dir, templates=load_template_pools()
-        )
+        win = self.window = MainWindow(root, post=self.ui.post, templates=load_template_pools())
         shared = dict(modes=self.modes, flags=self.flags, post=self.ui.post)
         self.exam = ExamHostAdapter(
             root,
@@ -65,7 +62,7 @@ class DesktopApp:
             workflows=self.workflows,
             session_live=lambda: self.session.live_now(),
             exam_open=lambda: self.exam.exam_panel is not None,
-            record_dir=record_dir,
+            record_dir=load_record_dir(),
             **shared,
         )
         self.recording.build_service()
@@ -120,6 +117,7 @@ class DesktopApp:
             auto_scale=r.auto_scale_moved,
             auto_changed=r.auto_changed,
             choose_dir=r.choose_record_dir,
+            commit_dir=r.commit_record_dir,
             build_templates=self.open_template_builder,
         )
         r.pools.sync_status()

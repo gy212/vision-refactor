@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import json
+import os
 import threading
 from pathlib import Path
 
@@ -11,9 +12,13 @@ import pytest
 
 from core.foundation import (
     load_practice_disabled_checks,
+    load_record_dir,
+    parse_record_dir,
     paths,
     prefs,
+    resolve_record_dir,
     save_practice_disabled_checks,
+    save_record_dir,
 )
 from core.foundation.prefs import (
     CAMERA_SELECTION,
@@ -30,6 +35,7 @@ from core.foundation.prefs import (
     EXAM_SIMILARITY_WEIGHT,
     EXAM_STANCE,
     PRACTICE_DISABLED_CHECKS,
+    RECORD_DIR,
     CameraEndpointPref,
     CameraSelectionPref,
     PreferenceStore,
@@ -168,7 +174,7 @@ def test_prefs_path_is_resolved_on_every_call(tmp_path, monkeypatch):
     assert json.loads(second.read_text(encoding="utf-8"))["camera_selection"]["primary_index"] == 2
 
 
-def test_isolation_covers_all_keys_and_leaves_repo_prefs_untouched():
+def test_isolation_covers_all_keys_and_leaves_repo_prefs_untouched(tmp_path):
     """conftest 隔离下读写摄像头选择、模板池、考试 ROI，仓库根的 user_prefs.json 不被改动。"""
     real = paths.repo_root() / "user_prefs.json"
     before = real.read_bytes() if real.exists() else None
@@ -180,7 +186,7 @@ def test_isolation_covers_all_keys_and_leaves_repo_prefs_untouched():
     save_camera_selection(expected_selection)
     save_template_pools(front=["D:/f.npz"], side=["D:/s.npz"])
     PreferenceStore().update({EXAM_ROI: (0.1, 0.1, 0.9, 0.9), EXAM_ROSTER_PATH: "D:/r.xlsx"})
-    prefs.save_record_dir("D:/rec")
+    prefs.save_record_dir(tmp_path / "rec")
 
     assert load_camera_selection() == expected_selection
     assert load_template_pools() == ([Path("D:/f.npz")], [Path("D:/s.npz")])
@@ -429,3 +435,157 @@ def test_camera_selection_backward_compatible_with_legacy_indices_and_roundtrip(
     assert normalize_camera_device_id(123) is None
     with pytest.raises(TypeError):
         store.set(CAMERA_SELECTION, (0, 1))  # type: ignore[arg-type]
+
+
+def test_parse_record_dir_valid_and_invalid_classes(tmp_path):
+    existing = tmp_path / "records"
+    existing.mkdir()
+    child = existing / "nested" / "pending"
+    blocked = tmp_path / "file.txt"
+    blocked.write_text("x", encoding="utf-8")
+
+    assert parse_record_dir(existing) == existing
+    assert parse_record_dir(f"  {existing}  ") == existing
+    assert parse_record_dir(child) == child
+    assert parse_record_dir(Path(".")) == Path(".")
+    if os.name == "nt":
+        extended_pending = rf"\\?\{tmp_path}\pending"
+        assert parse_record_dir(extended_pending) == Path(extended_pending)
+
+    for bad in (
+        None,
+        "",
+        "   ",
+        123,
+        True,
+        ["x"],
+        "bad\x00dir",
+        "bad\rdir",
+        "bad\ndir",
+        "bad\tdir",
+        "bad<dir>",
+        'bad"dir',
+        "bad|dir",
+        "bad?dir",
+        "bad*dir",
+        r"\\?\D:\bad?dir",
+        r"\\?",
+        r"\\?\UNC",
+        "foo:bar",
+        "D:/a:b",
+        "D:",
+        "D:sub",
+        blocked,
+        blocked / "sub",
+    ):
+        assert parse_record_dir(bad) is None, f"expected None for {bad!r}"
+
+
+def test_parse_record_dir_synthetic_windows_paths_isolated(monkeypatch):
+    synthetic = (
+        r"D:\recordings",
+        r"\\?\D:\rec",
+        r"\\?\UNC\server\share\rec",
+    )
+    missing_calls: list[str] = []
+
+    def missing_lstat(self: Path):
+        missing_calls.append(str(self))
+        raise FileNotFoundError(2, "No such file or directory", str(self))
+
+    with monkeypatch.context() as mp:
+        mp.setattr(Path, "lstat", missing_lstat)
+        parsed = [parse_record_dir(raw) for raw in synthetic]
+    assert parsed == [Path(raw) for raw in synthetic]
+    assert all(str(Path(raw)) in missing_calls for raw in synthetic)
+
+    def network_down_lstat(self: Path):
+        raise OSError(1222, "The network is not present or not started", str(self))
+
+    with monkeypatch.context() as mp:
+        mp.setattr(Path, "lstat", network_down_lstat)
+        candidate_err = [parse_record_dir(raw) for raw in synthetic]
+    assert candidate_err == [None, None, None]
+
+    parent_err_calls: list[str] = []
+
+    def parent_network_down_lstat(self: Path):
+        parent_err_calls.append(str(self))
+        if len(parent_err_calls) == 1:
+            raise FileNotFoundError(2, "No such file or directory", str(self))
+        raise OSError(1222, "The network is not present or not started", str(self))
+
+    with monkeypatch.context() as mp:
+        mp.setattr(Path, "lstat", parent_network_down_lstat)
+        parent_err = parse_record_dir(r"\\?\UNC\server\share\rec")
+    assert parent_err is None
+    assert len(parent_err_calls) == 2
+
+
+def test_parse_record_dir_symlinks(tmp_path):
+    target_dir = tmp_path / "target_dir"
+    target_dir.mkdir()
+    target_file = tmp_path / "target_file.txt"
+    target_file.write_text("x", encoding="utf-8")
+    link_dir = tmp_path / "link_dir"
+    link_file = tmp_path / "link_file"
+    broken = tmp_path / "broken_link"
+    try:
+        link_dir.symlink_to(target_dir, target_is_directory=True)
+        link_file.symlink_to(target_file)
+        broken.symlink_to(tmp_path / "missing_target")
+    except (OSError, NotImplementedError):
+        pytest.skip("无符号链接创建权限")
+
+    assert parse_record_dir(link_dir) == link_dir
+    assert parse_record_dir(link_file) is None
+    assert parse_record_dir(broken) is None
+    assert parse_record_dir(broken / "sub") is None
+
+
+def test_resolve_record_dir_fallback_and_lazy_factory(tmp_path):
+    existing = tmp_path / "ok"
+    existing.mkdir()
+    fallback_dir = tmp_path / "fallback"
+    calls = 0
+
+    def make_fallback() -> Path:
+        nonlocal calls
+        calls += 1
+        return fallback_dir
+
+    assert resolve_record_dir(existing, make_fallback) == (existing, True)
+    assert calls == 0
+    assert resolve_record_dir("", make_fallback) == (fallback_dir, False)
+    assert calls == 1
+    assert resolve_record_dir("bad<dir>", fallback_dir) == (fallback_dir, False)
+
+
+def test_record_dir_pref_roundtrip_and_invalid_non_overwrite(tmp_path):
+    real = paths.repo_root() / "user_prefs.json"
+    before = real.read_bytes() if real.exists() else None
+    dir_a = tmp_path / "dir_a"
+    dir_a.mkdir()
+    missing = tmp_path / "missing"
+    blocked = tmp_path / "blocked.txt"
+    blocked.write_text("x", encoding="utf-8")
+    prefs_file = PreferenceStore().path()
+    _write(prefs_file, {"keep_me": {"n": 1}})
+
+    save_record_dir(f"  {dir_a}  ")
+    data = json.loads(prefs_file.read_text(encoding="utf-8"))
+    assert data == {"keep_me": {"n": 1}, "record_dir": str(dir_a)}
+    assert PreferenceStore().get(RECORD_DIR) == str(dir_a)
+    assert load_record_dir() == dir_a
+
+    save_record_dir("   ")
+    save_record_dir(blocked)
+    assert json.loads(prefs_file.read_text(encoding="utf-8"))["record_dir"] == str(dir_a)
+    assert load_record_dir() == dir_a
+
+    for bad_saved in (123, "", "   ", str(missing), str(blocked)):
+        _write(prefs_file, {"keep_me": {"n": 1}, "record_dir": bad_saved})
+        assert load_record_dir() == paths.outputs_dir()
+
+    after = real.read_bytes() if real.exists() else None
+    assert after == before
