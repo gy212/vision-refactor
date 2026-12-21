@@ -5,12 +5,15 @@ from __future__ import annotations
 
 from collections.abc import Callable, Iterable, Mapping, Sequence
 import json
+import logging
 from pathlib import Path
 from threading import Event
 from types import TracebackType
 from typing import Any, Literal
 
 from core.foundation import atomic_commit_staged, temporary_sibling, to_jsonable, write_dict_csv
+
+_logger = logging.getLogger(__name__)
 
 
 def write_jsonl_records(
@@ -131,4 +134,7 @@ class BatchPublishGroup:
         self._temps.clear()
         self._pairs.clear()
         for path in dict.fromkeys(paths):
-            path.unlink(missing_ok=True)
+            try:
+                path.unlink(missing_ok=True)
+            except OSError as exc:
+                _logger.warning("清理批处理临时文件失败（%s）：%s", path, exc)

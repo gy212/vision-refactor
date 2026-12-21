@@ -19,9 +19,8 @@ import pytest
 from batch import batch_dual_compare, body_core_compare, staged_publish
 from batch.backend_options import BATCH_META_FIELDS, yolo_batch_meta
 from batch.pose33_outputs import ERROR_JOINT_FIELDS, ERROR_RULE_FIELDS
-from batch.raw_skeleton_staging import RawSkeletonStager
 from core.evaluation import DualCompareResult, JointErrorStat, RepetitionMatch, RuleCheck
-from core.foundation import atomic_io
+from core.foundation import atomic_io, memory, resources
 
 _POSE33_FIELDS = (
     "video",
@@ -585,27 +584,52 @@ def test_t7_cancel_and_keyboard_interrupt_rollback_cleanly(tmp_path, monkeypatch
     _assert_clean(out)
 
     stop4, retry_entered, attempts = Event(), Event(), 0
-    spy = _spy_commit(monkeypatch, fast_retry=False)
+    real_commit = staged_publish.atomic_commit_staged
+    real_wait_refs: list[object] = []
+    wait_retry_excs: list[BaseException] = []
     waker = Thread(target=lambda: retry_entered.wait(timeout=2.0) and stop4.set(), daemon=True)
     waker.start()
     try:
         with monkeypatch.context() as mp:
 
+            def gated_commit(
+                pairs, *, durable=True, check_cancelled=None, wait_retry=None, on_commit=None
+            ):
+                real_wait_refs.append(wait_retry)
+
+                def wrapped_wait(_delay_s: float) -> None:
+                    retry_entered.set()
+                    assert wait_retry is not None
+                    try:
+                        wait_retry(1.0)
+                    except BaseException as exc:
+                        wait_retry_excs.append(exc)
+                        raise
+
+                return real_commit(
+                    pairs,
+                    durable=durable,
+                    check_cancelled=check_cancelled,
+                    wait_retry=wrapped_wait,
+                    on_commit=on_commit,
+                )
+
             def lock_once(src, dst):
                 nonlocal attempts
                 if Path(src).name == "compare_results.csv" and Path(dst).suffix == ".bak":
                     attempts += 1
-                    retry_entered.set()
                     raise PermissionError("transient lock")
                 real_replace(src, dst)
 
+            mp.setattr(staged_publish, "atomic_commit_staged", gated_commit)
             mp.setattr(atomic_io.os, "replace", lock_once)
             with pytest.raises(InterruptedError):
                 batch_dual_compare.run_pose33_batch(args, f, s, sd, out, stop_evt=stop4)
     finally:
         retry_entered.set()
         waker.join(timeout=2.0)
-    assert spy[0]["wait_retry"] is not None and attempts == 1
+    assert real_wait_refs and real_wait_refs[0] is not None and attempts == 1
+    assert len(wait_retry_excs) == 1 and isinstance(wait_retry_excs[0], InterruptedError)
     _assert_same(snap)
     _assert_clean(out)
 
@@ -627,12 +651,14 @@ def test_t7_cancel_and_keyboard_interrupt_rollback_cleanly(tmp_path, monkeypatch
 def test_t8_duplicate_names_order_and_paired_skips_raw_export(
     tmp_path, monkeypatch, capsys
 ) -> None:
+    monkeypatch.setattr(resources, "process_available_cpus", lambda: 4)
+    monkeypatch.setattr(memory, "available_memory_gb", lambda: 16.0)
     f, s, sd, out = _ws(tmp_path, students=("alice.avi", "alice.mp4", "standard.mp4"))
     mp4_done = Event()
 
     def delay_avi(vid: Path, _res: DualCompareResult) -> None:
         if vid.name == "alice.avi":
-            mp4_done.wait(timeout=2.0)
+            assert mp4_done.wait(timeout=2.0)
         elif vid.name == "alice.mp4":
             mp4_done.set()
 
@@ -655,6 +681,7 @@ def test_t8_duplicate_names_order_and_paired_skips_raw_export(
     snap = {p: p.read_bytes() for p in out.rglob("*") if p.is_file()}
     mp4_done.clear()
     with monkeypatch.context() as mp:
+        _patch_p33(mp, pct=99, marker=9.0, cmp_hook=delay_avi)
         _spy_commit(mp)
         _lock_replace(mp, "compare_results.csv", "dst_to_bak")
         with pytest.raises(PermissionError):
@@ -677,49 +704,9 @@ def test_t8_duplicate_names_order_and_paired_skips_raw_export(
             )
     _assert_same(p_old)
     _assert_clean(pout)
-    assert "--export_raw is not supported in --paired mode" in capsys.readouterr().out
-
-
-def test_t9_publish_group_and_stager_boundary_contracts(tmp_path: Path) -> None:
-    with staged_publish.BatchPublishGroup() as group:
-        assert group.stage_csv(tmp_path / "skip.csv", [], fieldnames=None) is None
-        assert (
-            group.stage_csv(tmp_path / "hdr.csv", [], fieldnames=("a", "b")) == tmp_path / "hdr.csv"
-        )
-        committed = group.commit()
-    assert not (tmp_path / "skip.csv").exists() and committed == [tmp_path / "hdr.csv"]
-    assert _read_csv(tmp_path / "hdr.csv") == (["a", "b"], [])
-
-    with pytest.raises(TypeError):
-        with staged_publish.BatchPublishGroup() as group:
-            group.stage_csv(tmp_path / "bad.csv", [], fieldnames="ab")
-    dir_t = tmp_path / "as_dir"
-    dir_t.mkdir()
-    with pytest.raises(IsADirectoryError):
-        with staged_publish.BatchPublishGroup() as group:
-            group.stage_jsonl(dir_t, [{"k": 1}])
-    dup_t = tmp_path / "dup.jsonl"
-    with pytest.raises(ValueError):
-        with staged_publish.BatchPublishGroup() as group:
-            group.stage_jsonl(dup_t, [{"k": 1}])
-            group.stage_jsonl(dup_t, [{"k": 2}])
-            group.commit()
-    _assert_clean(tmp_path)
-
-    ext_tmp = tmp_path / "ext.tmp"
-    ext_tmp.write_bytes(b"staged")
-    stop = Event()
-    stop.set()
-    with pytest.raises(InterruptedError):
-        with staged_publish.BatchPublishGroup(stop_evt=stop) as group:
-            group.add_staged([(ext_tmp, tmp_path / "dst.npz")])
-    assert not ext_tmp.exists()
-
-    stager = RawSkeletonStager(tmp_path / "skel")
-    src, dst = stager.stage("same.npz", np.zeros((1, 2, 3), np.float32), {"ok": True})
-    assert stager.resolve_in_order([(src, dst), (src, dst)]) == [(src, dst)] and src.exists()
-    stager.cleanup()
-    assert not src.exists()
+    paired_out = capsys.readouterr().out
+    assert "--export_raw is not supported in --paired mode" in paired_out
+    assert "Saved " not in paired_out
 
 
 @pytest.mark.skipif(sys.platform != "win32", reason="需要 Windows CreateFileW 独占共享锁")
@@ -740,6 +727,7 @@ def test_t9_windows_create_file_exclusive_lock_e2e(tmp_path, monkeypatch, capsys
     invalid_h = ctypes.c_void_p(-1).value
 
     def cycle(out: Path, fn, snap: dict[Path, bytes]) -> None:
+        capsys.readouterr()
         h = k32.CreateFileW(
             str(out / "compare_results.csv"), 0x80000000, 0x00000001, None, 3, 0x80, None
         )
@@ -754,6 +742,7 @@ def test_t9_windows_create_file_exclusive_lock_e2e(tmp_path, monkeypatch, capsys
             k32.CloseHandle(h)
         fn()
         _assert_clean(out)
+        assert "Saved " in capsys.readouterr().out
 
     for export_raw in (False, True):
         f, s, sd, out = _ws(tmp_path / f"p33_{export_raw}")

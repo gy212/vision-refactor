@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Sequence
+import logging
 import os
 from pathlib import Path
 import threading
@@ -15,6 +16,14 @@ from core.foundation import temporary_sibling
 from core.pose import extract_pose_raw
 
 ExtractRawFn = Callable[..., tuple[np.ndarray, dict[str, Any]]]
+_logger = logging.getLogger(__name__)
+
+
+def _unlink_temp(path: Path, action: str) -> None:
+    try:
+        path.unlink(missing_ok=True)
+    except OSError as exc:
+        _logger.warning("%s（%s）：%s", action, path, exc)
 
 
 def save_raw_npz(path: Path, arr: np.ndarray, meta: dict[str, Any]) -> None:
@@ -55,7 +64,7 @@ class RawSkeletonStager:
                 old_key = os.path.normcase(str(old_src.resolve(strict=False)))
                 new_key = os.path.normcase(str(src.resolve(strict=False)))
                 if old_key != new_key:
-                    old_src.unlink(missing_ok=True)
+                    _unlink_temp(old_src, "清理被覆盖的旧原始骨架临时文件失败")
             else:
                 order.append(key)
             chosen[key] = (src, dst)
@@ -67,7 +76,7 @@ class RawSkeletonStager:
             paths = list(self._created)
             self._created.clear()
         for path in dict.fromkeys(paths):
-            path.unlink(missing_ok=True)
+            _unlink_temp(path, "清理原始骨架临时文件失败")
 
 
 def stage_student_raw(
