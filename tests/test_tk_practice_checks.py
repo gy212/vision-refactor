@@ -509,7 +509,11 @@ def test_practice_controller_judge_blocks_zero_checks_and_exit_closes_dialogs(
         for item in group.items
     )
 
-    block = PracticeBlock(root, root=root, post=lambda cb: cb())
+    from apps.tk import UiDispatcher
+
+    dispatcher = UiDispatcher(root)
+    dispatcher.start()
+    block = PracticeBlock(root, root=root, post=dispatcher.post)
     block.controls.analysis.store = HistoryStore(
         tmp_path / "history", renderers=practice_report_renderers()
     )
@@ -599,4 +603,6 @@ def test_practice_controller_judge_blocks_zero_checks_and_exit_closes_dialogs(
         assert block.controls.history_window is None
     finally:
         block.controls.close()
+        block.controls.wait_background_idle(2.0)
+        dispatcher.destroy()
         root.destroy()

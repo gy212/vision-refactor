@@ -124,8 +124,7 @@ def test_t6_history_independence_cross_review_reanalyze_and_exam_isolation(
     h.store.reset_counts()
     detail_before = hist.detail.get("1.0", "end")
     hist.refresh()
-    assert hist.history_tree.drain_events() >= 1
-    hist.check_tree.drain_events()
+    assert h.drain_history() >= 1
     assert (hist.selected_record["id"], hist.check_tree.selection()) == (rec2["id"], (CAND_ID,))
     assert hist.detail.get("1.0", "end") == detail_before
     assert h.store.get_calls == []
@@ -155,7 +154,7 @@ def test_t6_history_independence_cross_review_reanalyze_and_exam_isolation(
         mp.setattr(h.controls, "export", lambda rec=None: export_calls.append(rec))
         mp.setattr(h.store, "list", lambda _sid: [])
         hist.refresh()
-        hist.history_tree.drain_events()
+        h.drain_history()
         assert hist.selected_record is None and h.controls.current["id"] == rec1["id"]
         hist.export_selected()
         assert export_calls == []
@@ -182,8 +181,7 @@ def test_history_refresh_async_select_preserves_focus_updates_revision_and_switc
 
     h.store.reset_counts()
     hist.refresh()
-    assert hist.history_tree.drain_events() >= 1
-    hist.check_tree.drain_events()
+    assert h.drain_history() >= 1
     assert hist.check_tree.selection() == (CAND_ID,)
     assert hist.detail.get("1.0", "end") == detail_before
     assert h.store.get_calls == []
@@ -191,8 +189,7 @@ def test_history_refresh_async_select_preserves_focus_updates_revision_and_switc
     h.store.review(rec1["id"], CAND_ID, "confirmed", "周老师", "磁盘新修订")
     h.store.reset_counts()
     hist.refresh()
-    assert hist.history_tree.drain_events() >= 1
-    hist.check_tree.drain_events()
+    assert h.drain_history() >= 1
     assert hist.selected_record["id"] == rec1["id"] and hist.selected_record["revision"] == 2
     assert hist.check_tree.selection() == (CAND_ID,)
     assert "已确认" in hist.detail.get("1.0", "end")
@@ -201,6 +198,7 @@ def test_history_refresh_async_select_preserves_focus_updates_revision_and_switc
     h.store.reset_counts()
     hist.history_tree.selection_set(rec2["id"])
     assert hist.history_tree.drain_events() == 1
+    h.drain_history()
     assert h.store.get_calls == [rec2["id"]]
     assert hist.selected_record["id"] == rec2["id"]
     assert hist.check_tree.selection() == ()
@@ -210,7 +208,7 @@ def test_history_refresh_async_select_preserves_focus_updates_revision_and_switc
     with monkeypatch.context() as mp:
         mp.setattr(h.store, "list", lambda _sid: [rec1])
         hist.refresh()
-        assert hist.history_tree.drain_events() >= 1
+        assert h.drain_history() >= 1
         assert hist.selected_record is None
         assert hist.check_tree.selection() == ()
         assert hist.detail.get("1.0", "end") == ""

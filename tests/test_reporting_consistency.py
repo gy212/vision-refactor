@@ -485,6 +485,7 @@ def test_history_window_single_model_format_and_focus_roundtrip(
         h.set_identity("001", "学员甲")
         rec = h.add_stored_record("001", "学员甲", "计次摘要", tag="spy_rec")
         h.controls.open_history()
+        h.drain_history()
         hist = h.controls.history_window
         assert hist is not None
 
@@ -522,7 +523,7 @@ def test_history_window_single_model_format_and_focus_roundtrip(
         monkeypatch.setattr(measurement_display, "build_check_measurement_view", spy_view)
 
         hist.history_tree.selection_set(rec["id"])
-        hist.history_tree.drain_events()
+        h.drain_history()
         assert counts["build_and_format"] == 1
         assert counts["build_model"] == 1
         assert counts["view"] == len(rec["result"]["checks"])
@@ -544,8 +545,7 @@ def test_history_window_single_model_format_and_focus_roundtrip(
 
         counts.update(build_model=0, build_and_format=0, detail_text=0, view=0)
         hist.refresh()
-        hist.history_tree.drain_events()
-        hist.check_tree.drain_events()
+        h.drain_history()
         assert counts["build_model"] == 1
         assert counts["build_and_format"] == 0
         assert counts["detail_text"] == 1
@@ -553,8 +553,7 @@ def test_history_window_single_model_format_and_focus_roundtrip(
 
         monkeypatch.setattr(h.store, "list", lambda _sid: [])
         hist.refresh()
-        hist.history_tree.drain_events()
-        hist.check_tree.drain_events()
+        h.drain_history()
         assert hist.selected_record is None
         assert hist.detail.get("1.0", "end") == ""
 
@@ -724,10 +723,11 @@ def test_history_check_detail_and_lost_focus_fallback_reuse_model(
         assert "空白编号项" in ws_detail
 
         h.controls.open_history()
+        h.drain_history()
         hist = h.controls.history_window
         assert hist is not None
         hist.history_tree.selection_set(rec["id"])
-        hist.history_tree.drain_events()
+        h.drain_history()
         hist.check_tree.selection_set(CAND_ID)
         hist.check_tree.drain_events()
 
@@ -741,8 +741,7 @@ def test_history_check_detail_and_lost_focus_fallback_reuse_model(
 
         counts.update(build_model=0, view=0)
         hist.refresh()
-        hist.history_tree.drain_events()
-        hist.check_tree.drain_events()
+        h.drain_history()
         assert counts["build_model"] == 1
         assert counts["view"] == len(updated["result"]["checks"])
         assert hist.check_tree.selection() == ()

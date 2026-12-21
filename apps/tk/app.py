@@ -281,7 +281,10 @@ class DesktopApp:
         try:
             self.recording.release_for_close()
         finally:
-            self.cameras.close()
+            try:
+                self.cameras.close()
+            finally:
+                self.practice.wait_background_idle(1.5)
 
     def _flush_for_close(self) -> None:
         """第 6 步：最后一次应用后台投递的比对更新，再把所有考试台账落盘关闭。"""

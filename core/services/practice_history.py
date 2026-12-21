@@ -7,8 +7,11 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping
+import copy
 from datetime import datetime, timedelta, timezone
 import json
+import logging
+import os
 from pathlib import Path
 import re
 import shutil
@@ -16,12 +19,18 @@ import threading
 from uuid import uuid4
 
 from core.evaluation import ACTIONS, STANCES, analyze_practice
+from core.foundation import CancelToken
 from core.foundation.atomic_io import atomic_write_json, atomic_write_text
 from core.media.segment_layout import VIDEO_SUFFIXES
 
 
 _RECORD_ID_RE = re.compile(r"[0-9a-f]{32}")
 _MANIFEST_NAME = "record.json"
+_logger = logging.getLogger(__name__)
+
+
+def _canonical_path(path: Path | str) -> str:
+    return os.path.normcase(str(Path(path).resolve()))
 
 
 def _parse_created_at(value: object) -> datetime:
@@ -76,6 +85,48 @@ class HistoryStore:
         self.renderers = dict(renderers or {})
         # ponytail: 一个桌面进程共享此锁；多进程同时使用时改为SQLite事务。
         self._lock = threading.RLock()
+        self._pinned_records: dict[str, int] = {}
+        self._deferred_prune: set[str] = set()
+        self._active_export_targets: set[str] = set()
+
+    def _pin_record_locked(self, record_id: str) -> None:
+        self._pinned_records[record_id] = self._pinned_records.get(record_id, 0) + 1
+
+    def _prune_if_unpinned_locked(self, record_id: str) -> None:
+        if self._pinned_records.get(record_id, 0) > 0:
+            self._deferred_prune.add(record_id)
+            return
+        self._remove_managed_dir(record_id)
+        self._deferred_prune.discard(record_id)
+
+    def _unpin_and_try_prune_locked(self, record_id: str) -> None:
+        count = self._pinned_records.get(record_id, 0)
+        if count <= 1:
+            self._pinned_records.pop(record_id, None)
+        else:
+            self._pinned_records[record_id] = count - 1
+            return
+        if record_id not in self._deferred_prune:
+            return
+        try:
+            self._remove_managed_dir(record_id)
+        except OSError as exc:
+            _logger.warning(
+                "延迟清理过期历史记录失败（将在后续清理中重试）：%s (%s)",
+                record_id,
+                exc,
+            )
+        else:
+            self._deferred_prune.discard(record_id)
+
+    def _release_pin(self, record_id: str) -> None:
+        with self._lock:
+            self._unpin_and_try_prune_locked(record_id)
+
+    def _release_export_resources(self, record_id: str, dest_key: str) -> None:
+        with self._lock:
+            self._active_export_targets.discard(dest_key)
+            self._unpin_and_try_prune_locked(record_id)
 
     def _directory(self, record_id: str) -> Path:
         if not isinstance(record_id, str) or not _RECORD_ID_RE.fullmatch(record_id):
@@ -152,6 +203,8 @@ class HistoryStore:
     ) -> list[tuple[datetime, str, dict]]:
         now = self.clock()
         matched: list[tuple[datetime, str, dict]] = []
+        for rid in sorted(self._deferred_prune):
+            self._prune_if_unpinned_locked(rid)
         for path in sorted(self.root.iterdir(), key=lambda item: item.name):
             if not _RECORD_ID_RE.fullmatch(path.name):
                 continue
@@ -161,8 +214,8 @@ class HistoryStore:
             if not manifest.is_symlink() and not manifest.is_file():
                 continue
             record, expires_at, created_at = self._read_entry(path.name)
-            if expires_at <= now:
-                self._remove_managed_dir(record["id"])
+            if expires_at <= now or record["id"] in self._deferred_prune:
+                self._prune_if_unpinned_locked(record["id"])
                 continue
             if match is not None and match(record):
                 matched.append((created_at, record["id"], record))
@@ -193,8 +246,8 @@ class HistoryStore:
     def get(self, record_id: str) -> dict:
         with self._lock:
             record, expires_at, _ = self._read_entry(record_id)
-            if expires_at <= self.clock():
-                self._remove_managed_dir(record["id"])
+            if expires_at <= self.clock() or record["id"] in self._deferred_prune:
+                self._prune_if_unpinned_locked(record["id"])
                 raise ValueError("记录已超过两周保留期")
             if record.get("status") != "ready":
                 raise ValueError("该记录的分析尚未完成")
@@ -271,37 +324,42 @@ class HistoryStore:
     def reanalyze(
         self, record_id: str, *, stopped=lambda: False, analyzer=analyze_practice
     ) -> dict:
-        record = self.get(record_id)
-        directory = self._directory(record_id)
-        videos = {}
-        for view, name in record["videos"].items():
-            path = directory / name
-            if path.resolve().parent != directory or path.is_symlink():
-                raise ValueError("历史视频路径越界")
-            if path.is_file():
-                videos[view] = path
-        if not videos:
-            raise ValueError("历史原视频已不存在，无法补充分析；请重新录制")
-        result = analyzer(
-            record["action"],
-            record["stance"],
-            videos.get("front"),
-            videos.get("side"),
-            stopped=stopped,
-        )
         with self._lock:
-            current = self.get(record_id)
-            if stopped():
-                raise InterruptedError("分析已取消")
-            if current["revision"] != record["revision"]:
-                raise ValueError("分析期间记录已被复核，请重新打开记录后再试")
-            current["previousResults"].append(
-                {"replacedAt": self.clock().isoformat(), "result": current["result"]}
+            record = self.get(record_id)
+            self._pin_record_locked(record_id)
+        try:
+            directory = self._directory(record_id)
+            videos = {}
+            for view, name in record["videos"].items():
+                path = directory / name
+                if path.resolve().parent != directory or path.is_symlink():
+                    raise ValueError("历史视频路径越界")
+                if path.is_file():
+                    videos[view] = path
+            if not videos:
+                raise ValueError("历史原视频已不存在，无法补充分析；请重新录制")
+            result = analyzer(
+                record["action"],
+                record["stance"],
+                videos.get("front"),
+                videos.get("side"),
+                stopped=stopped,
             )
-            current["result"] = result
-            current["revision"] += 1
-            self._write(current)
-            return current
+            with self._lock:
+                current = self.get(record_id)
+                if stopped():
+                    raise InterruptedError("分析已取消")
+                if current["revision"] != record["revision"]:
+                    raise ValueError("分析期间记录已被复核，请重新打开记录后再试")
+                current["previousResults"].append(
+                    {"replacedAt": self.clock().isoformat(), "result": current["result"]}
+                )
+                current["result"] = result
+                current["revision"] += 1
+                self._write(current)
+                return current
+        finally:
+            self._release_pin(record_id)
 
     def review(
         self, record_id: str, check_id: str, decision: str, teacher: str, reason: str
@@ -336,19 +394,68 @@ class HistoryStore:
             self._write(record)
             return record
 
-    def export(self, record_id: str, destination: Path) -> Path:
+    def _prepare_export_locked(
+        self,
+        record_id: str,
+        destination: Path,
+        *,
+        expected_revision: int | None,
+        cancel_token: CancelToken | None,
+    ) -> tuple[dict, Path, str, Callable[[dict, Path], str]]:
+        if cancel_token is not None:
+            cancel_token.raise_if_cancelled()
+        record = copy.deepcopy(self.get(record_id))
+        if expected_revision is not None:
+            current_rev = record.get("revision")
+            if (
+                isinstance(expected_revision, bool)
+                or isinstance(current_rev, bool)
+                or current_rev != expected_revision
+            ):
+                raise ValueError(
+                    f"历史记录已更新（当前修订 Rev {current_rev}，目标 Rev {expected_revision}），请重新导出"
+                )
+        resolved = Path(destination).resolve()
+        ext = resolved.suffix.lower()
+        if ext not in {".html", ".htm"}:
+            raise ValueError("请选择 .html 图文报告文件")
+        if resolved == self.root or self.root in resolved.parents:
+            raise ValueError("请将导出报告保存在受管历史目录之外")
+        dest_key = _canonical_path(resolved)
+        if dest_key in {_canonical_path(p) for p in record["sourcePaths"].values()}:
+            raise ValueError("不能覆盖原视频")
+        renderer = self.renderers.get(ext)
+        if renderer is None:
+            raise ValueError(f"未配置 {ext} 报告的生成方式")
+        if dest_key in self._active_export_targets:
+            raise ValueError("该目标文件正在导出中，请稍候或选择其他路径")
+        self._active_export_targets.add(dest_key)
+        self._pin_record_locked(record_id)
+        return record, resolved, dest_key, renderer
+
+    def export(
+        self,
+        record_id: str,
+        destination: Path,
+        *,
+        expected_revision: int | None = None,
+        cancel_token: CancelToken | None = None,
+    ) -> Path:
+        """锁内固定快照与导出目标并登记 pin，锁外渲染并原子落盘，收尾统一释放并尝试延迟清理。"""
         with self._lock:
-            record = self.get(record_id)
-            destination = Path(destination).resolve()
-            ext = destination.suffix.lower()
-            if ext not in {".html", ".htm"}:
-                raise ValueError("请选择 .html 图文报告文件")
-            if destination == self.root or self.root in destination.parents:
-                raise ValueError("请将导出报告保存在受管历史目录之外")
-            if str(destination) in record["sourcePaths"].values():
-                raise ValueError("不能覆盖原视频")
-            if ext not in self.renderers:
-                raise ValueError(f"未配置 {ext} 报告的生成方式")
-            text = self.renderers[ext](record, self.root)
-            atomic_write_text(destination, text)
-            return destination
+            record, resolved, dest_key, renderer = self._prepare_export_locked(
+                record_id,
+                destination,
+                expected_revision=expected_revision,
+                cancel_token=cancel_token,
+            )
+        try:
+            if cancel_token is not None:
+                cancel_token.raise_if_cancelled()
+            text = renderer(record, self.root)
+            if cancel_token is not None:
+                cancel_token.raise_if_cancelled()
+            atomic_write_text(resolved, text)
+            return resolved
+        finally:
+            self._release_export_resources(record_id, dest_key)

@@ -386,12 +386,33 @@ class PracticeHarness:
         assert self.controller.practice and self.controller.practice.phase == "ready_to_judge"
         return front, side
 
+    def drain_history(self, timeout: float = 5.0) -> int:
+        hist = self.controls.history_window
+        if hist is None:
+            return 0
+        history_events = 0
+        for _ in range(10):
+            assert hist.wait_idle(timeout), "等待历史窗口后台任务超时"
+            posts = self.drain_posts()
+            if not hist.exists():
+                break
+            h_ev = hist.history_tree.drain_events()
+            c_ev = hist.check_tree.drain_events()
+            history_events += h_ev
+            if posts == 0 and h_ev == 0 and c_ev == 0:
+                break
+        return history_events
+
+    def drain_export(self, timeout: float = 5.0) -> None:
+        assert self.controls.wait_export_idle(timeout), "等待报告导出超时"
+        self.drain_posts()
+
     def open_and_select_history(self, record_id: str) -> Any:
         self.controls.open_history()
+        self.drain_history()
         hist = self.controls.history_window
         hist.history_tree.selection_set(record_id)
-        hist.history_tree.drain_events()
-        hist.check_tree.drain_events()
+        self.drain_history()
         return hist
 
     def run_and_drain(
@@ -432,6 +453,7 @@ class PracticeHarness:
             self.controls.history_window.export_selected()
         else:
             raise ValueError(entry)
+        self.drain_export()
         assert target.is_file(), f"{entry} 未导出 HTML：{target}"
         return target.read_text(encoding="utf-8")
 
