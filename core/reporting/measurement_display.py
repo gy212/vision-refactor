@@ -475,20 +475,19 @@ def _build_audit_lines(audit_logs: Sequence[Mapping[str, Any]]) -> tuple[str, ..
     return tuple(lines)
 
 
-def _member_view(member: NormalizedCheck) -> CheckMeasurementView:
-    if not (member.measurements or member.fusion or member.audit_logs) and (
-        member.essential_lines or member.detail_lines or member.audit_lines
+def _member_view(member: NormalizedCheck, use_attached: bool = False) -> CheckMeasurementView:
+    if use_attached or (
+        not (member.measurements or member.fusion or member.audit_logs)
+        and (member.essential_lines or member.detail_lines or member.audit_lines)
     ):
-        return CheckMeasurementView(
-            essential_lines=member.essential_lines,
-            detail_lines=member.detail_lines,
-            audit_lines=member.audit_lines,
-        )
+        return CheckMeasurementView(member.essential_lines, member.detail_lines, member.audit_lines)
     return _build_single_view(member)
 
 
-def _merge_member_views(members: Sequence[NormalizedCheck]) -> CheckMeasurementView:
-    member_views = [(m.phase_label or m.phase, _member_view(m)) for m in members]
+def _merge_member_views(
+    members: Sequence[NormalizedCheck], use_attached: bool = False
+) -> CheckMeasurementView:
+    member_views = [(m.phase_label or m.phase, _member_view(m, use_attached)) for m in members]
     essential: list[str] = []
     for phase_label, view in member_views:
         if view.essential_lines:
@@ -542,10 +541,16 @@ def _build_single_view(check: Mapping[str, Any] | NormalizedCheck) -> CheckMeasu
 
 def build_check_measurement_view(
     check: Mapping[str, Any] | NormalizedCheck,
+    *,
+    use_attached: bool = False,
 ) -> CheckMeasurementView:
     """将单条或合并检查项构建为必要测量数据、详细数据与复核记录三层视图。"""
     if isinstance(check, NormalizedCheck):
-        return _merge_member_views(check.members) if check.members else _member_view(check)
+        return (
+            _merge_member_views(check.members, use_attached)
+            if check.members
+            else _member_view(check, use_attached)
+        )
     return _build_single_view(check)
 
 
@@ -577,9 +582,15 @@ def format_check_detail_text(
     return format_measurement_view_text(resolved, include_detail=include_detail)
 
 
-def attach_check_measurement_display(check: NormalizedCheck) -> NormalizedCheck:
+def attach_check_measurement_display(
+    check: NormalizedCheck, *, use_attached: bool = False
+) -> NormalizedCheck:
     """单次构建检查项测量视图并同步回填分层展示行与文本摘要。"""
-    view = build_check_measurement_view(check)
+    view = (
+        build_check_measurement_view(check, use_attached=True)
+        if use_attached
+        else build_check_measurement_view(check)
+    )
     return replace(
         check,
         essential_lines=view.essential_lines,

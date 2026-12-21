@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 from datetime import datetime, timezone
 from pathlib import Path
 import re
@@ -16,6 +17,7 @@ from core.reporting import (
     export_exam_html,
     format_export_datetime,
     format_local_datetime,
+    issue_groups,
     measurement_display,
     practice_report_renderers,
     practice_types,
@@ -23,7 +25,7 @@ from core.reporting import (
     render_html_report,
     render_model_html,
 )
-from core.reporting.html import sanitize
+from core.reporting.html import exam_sections, practice_sections, renderer, sanitize
 from core.reporting.html.measurement_tabs import (
     check_has_details,
     make_tab_id_allocator,
@@ -222,3 +224,221 @@ def test_issue_cards_build_measurement_view_once_in_practice_and_exam_html(
     )
     assert "measurement-tabs" in detail_html
     assert len(calls) == 1
+
+
+def _mergeable_practice_record() -> dict[str, Any]:
+    sample_meas = [
+        {
+            "view": "front",
+            "validFrames": 5,
+            "totalFrames": 10,
+            "values": [
+                {"name": "肘距", "unit": "倍上身长", "median": 0.12, "min": 0.10, "max": 0.20}
+            ],
+        }
+    ]
+    return {
+        "id": "e" * 32,
+        "studentId": "001",
+        "action": "front_straight",
+        "stance": "left",
+        "createdAt": _RECORDED_ISO,
+        "result": {
+            "backend": "mediapipe",
+            "checks": [
+                {
+                    "id": "front_straight:motion:front:guard_elbow",
+                    "code": "guard_elbow",
+                    "name": "护手肘抬高",
+                    "bodyPart": "护手肘",
+                    "segment": "front_straight",
+                    "segmentLabel": "前手直拳",
+                    "phase": "motion",
+                    "phaseLabel": "动作过程",
+                    "status": "candidate",
+                    "review": "pending",
+                    "reason": "偏高1",
+                    "measurements": sample_meas,
+                },
+                {
+                    "id": "front_straight:finish:front:guard_elbow",
+                    "code": "guard_elbow",
+                    "name": "护手肘抬高",
+                    "bodyPart": "护手肘",
+                    "segment": "front_straight",
+                    "segmentLabel": "前手直拳",
+                    "phase": "finish",
+                    "phaseLabel": "结束瞬间",
+                    "status": "candidate",
+                    "review": "pending",
+                    "reason": "偏高2",
+                    "measurements": sample_meas,
+                },
+            ],
+        },
+    }
+
+
+def _mergeable_exam_scoring() -> dict[str, Any]:
+    sample_meas = [
+        {
+            "view": "front",
+            "validFrames": 5,
+            "totalFrames": 10,
+            "values": [{"name": "值", "unit": "度", "median": 10.0, "min": 8.0, "max": 12.0}],
+        }
+    ]
+    checks = [
+        _make_exam_check(
+            "front_straight:motion:front:guard_elbow",
+            phase="motion",
+            body_part="护手肘",
+            name="护手肘抬高",
+            machine_status="violation",
+            effective_status="violation",
+            deduction_points=2.0,
+            applied_deduction=2.0,
+        ),
+        _make_exam_check(
+            "front_straight:finish:front:guard_elbow",
+            phase="finish",
+            body_part="护手肘",
+            name="护手肘抬高",
+            machine_status="violation",
+            effective_status="violation",
+            deduction_points=2.0,
+            applied_deduction=2.0,
+        ),
+        _make_exam_check(
+            "stance:start:front:stance_knee",
+            phase="start",
+            body_part="双膝",
+            name="膝角",
+            machine_status="unable",
+            effective_status="unable",
+        ),
+        _make_exam_check(
+            "stance:end:front:stance_head",
+            phase="end",
+            body_part="头部",
+            name="低头",
+            machine_status="violation",
+            effective_status="pass",
+            review={
+                "status": "revoked",
+                "teacher": "李考官",
+                "reason": "误判",
+                "at": _RECORDED_ISO,
+            },
+            deduction_points=3.0,
+            applied_deduction=0.0,
+        ),
+        _make_exam_check(
+            "stance:start:front:stance_pass",
+            phase="start",
+            body_part="重心",
+            name="重心稳定",
+            machine_status="pass",
+            effective_status="pass",
+            review={
+                "status": "adjudicated_pass",
+                "teacher": "张考官",
+                "reason": "复核通过",
+                "at": _RECORDED_ISO,
+            },
+            deduction_points=0.0,
+            applied_deduction=0.0,
+        ),
+    ]
+    for chk, (code, seg) in zip(
+        checks,
+        [
+            ("guard_elbow", "front_straight"),
+            ("guard_elbow", "front_straight"),
+            ("stance_knee", "stance"),
+            ("stance_head", "stance"),
+            ("stance_pass", "stance"),
+        ],
+        strict=True,
+    ):
+        chk["code"] = code
+        chk["segment"] = seg
+        chk["measurements"] = sample_meas
+    return _make_single_exam_scoring(
+        scoring_mode="rules_only", checks=checks, similarity_score=None
+    )
+
+
+def test_full_html_render_groups_once_and_reuses_attached_views(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """完整练习与考试 HTML 渲染仅分组一次，并复用已附着视图避免卡片与三态行重算。"""
+    group_calls: list[str] = []
+    view_calls: list[str] = []
+    orig_group = issue_groups.group_action_issues
+    orig_view = measurement_display.build_check_measurement_view
+
+    def spy_group(source: str):
+        def _wrapped(*args: Any, **kwargs: Any) -> Any:
+            group_calls.append(source)
+            return orig_group(*args, **kwargs)
+
+        return _wrapped
+
+    def spy_view(*args: Any, **kwargs: Any) -> Any:
+        check = args[0] if args else kwargs.get("check")
+        view_calls.append(getattr(check, "id", ""))
+        return orig_view(*args, **kwargs)
+
+    monkeypatch.setattr(renderer, "group_action_issues", spy_group("renderer"))
+    monkeypatch.setattr(practice_sections, "group_action_issues", spy_group("practice_sections"))
+    monkeypatch.setattr(exam_sections, "group_action_issues", spy_group("exam_sections"))
+    monkeypatch.setattr(measurement_display, "build_check_measurement_view", spy_view)
+
+    full_rec = _practice_record()
+    group_calls.clear()
+    view_calls.clear()
+    render_html_report(full_rec)
+    assert group_calls == ["renderer"]
+    assert len(view_calls) == len(full_rec["result"]["checks"])
+
+    merge_rec = _mergeable_practice_record()
+    group_calls.clear()
+    view_calls.clear()
+    merge_html = render_html_report(merge_rec)
+    assert "护手肘抬高" in merge_html
+    assert group_calls == ["renderer"]
+    assert len(view_calls) == len(merge_rec["result"]["checks"]) + 1
+
+    exam_scoring = _mergeable_exam_scoring()
+    group_calls.clear()
+    view_calls.clear()
+    exam_html = render_exam_html(exam_scoring)
+    assert "李考官" in exam_html and "张考官" in exam_html
+    assert group_calls == ["renderer"]
+    assert len(view_calls) == len(exam_scoring["actions"][0]["checks"]) + 1
+
+    external_model = build_report_model(merge_rec)
+    patched = replace(
+        external_model.candidate_checks[0],
+        audit_logs=[
+            {
+                "checkId": external_model.candidate_checks[0].id,
+                "at": _RECORDED_ISO,
+                "teacher": "孙老师",
+                "after": "confirmed",
+                "reason": "更新合并审计",
+            }
+        ],
+    )
+    replaced_model = replace(
+        external_model,
+        candidate_checks=[patched, external_model.candidate_checks[1]],
+        all_checks=[patched, external_model.all_checks[1]],
+    )
+    group_calls.clear()
+    view_calls.clear()
+    replaced_html = render_model_html(replaced_model)
+    assert "更新合并审计" in replaced_html and "孙老师" in replaced_html
+    assert group_calls == ["renderer"]
+    assert len(view_calls) == 1

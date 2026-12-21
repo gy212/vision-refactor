@@ -8,7 +8,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from datetime import datetime
 import logging
 from functools import lru_cache
@@ -272,13 +272,13 @@ def _diagnostics_section(model: NormalizedReportModel) -> str:
     for view, name in VIEW_LABELS.items():
         label = f"{name}录像"
         diag = model.diagnostics.get(view)
-        cap = model.capture.get(view, {})
+        cap = model.capture.get(view)
+        diag = diag if isinstance(diag, Mapping) else {}
+        cap = cap if isinstance(cap, Mapping) else {}
         if not diag and not cap:
             if not omit_empty:
                 lines.append(f"<div>{label}：无元数据</div>")
             continue
-        diag = diag if isinstance(diag, Mapping) else {}
-        cap = cap if isinstance(cap, Mapping) else {}
         parts: list[str] = []
         if cap:
             fps_val = safe_float(cap.get("sourceFps"), 0.0)
@@ -308,23 +308,51 @@ def _diagnostics_section(model: NormalizedReportModel) -> str:
     )
 
 
-def _prepare_embedder(model: NormalizedReportModel, embedder: _EvidenceEmbedder) -> None:
+def _group_report_issues(
+    model: NormalizedReportModel, *, use_attached: bool
+) -> tuple[list[NormalizedCheck], tuple[list[NormalizedCheck], ...], frozenset[int]]:
     if model.report_mode == "exam" and model.action_sections:
-        issues = [
-            grouped
-            for sec in model.action_sections
-            for grouped in group_action_issues(
-                [c for c in sec.checks if c.status == "violation"], sec.action
+        sections: list[list[NormalizedCheck]] = []
+        raw_ids: set[int] = set()
+        for sec in model.action_sections:
+            violations = [c for c in sec.checks if c.status == "violation"]
+            raw_ids.update(id(c) for c in violations)
+            sections.append(
+                group_action_issues(violations, sec.action, use_attached=True)
+                if use_attached
+                else group_action_issues(violations, sec.action)
             )
-        ]
-    else:
-        issues = group_action_issues(model.candidate_checks, model.header.action)
+        all_grouped = [issue for grp in sections for issue in grp]
+        freshly_merged = frozenset(id(issue) for issue in all_grouped if id(issue) not in raw_ids)
+        return all_grouped, tuple(sections), freshly_merged
+    source_checks = (
+        [c for c in model.all_checks if c.status == "violation"]
+        if model.report_mode == "exam"
+        else model.candidate_checks
+    )
+    raw_ids = {id(c) for c in source_checks}
+    grouped = (
+        group_action_issues(source_checks, model.header.action, use_attached=True)
+        if use_attached
+        else group_action_issues(source_checks, model.header.action)
+    )
+    freshly_merged = frozenset(id(issue) for issue in grouped if id(issue) not in raw_ids)
+    sections_tuple = (grouped,) if model.report_mode == "exam" else ()
+    return grouped, sections_tuple, freshly_merged
+
+
+def _prepare_embedder(
+    model: NormalizedReportModel,
+    embedder: _EvidenceEmbedder,
+    *,
+    grouped_issues: Sequence[NormalizedCheck],
+) -> None:
     unmeasured_passed = [
         c for c in model.not_observed_checks if has_unmeasured_instances(c.measurements)
     ]
     selections = [
         selected
-        for check in [*issues, *model.unable_checks, *unmeasured_passed]
+        for check in [*grouped_issues, *model.unable_checks, *unmeasured_passed]
         for selected in select_evidence(check, embedder.catalog)
     ]
     if embedder.max_images is not None:
@@ -341,28 +369,44 @@ def render_model_html(
     max_image_edge: int = 480,
     max_images: int | None = None,
     generated_at: datetime | str | None = None,
+    use_attached_views: bool = False,
 ) -> str:
     """将练习或考试共享报告模型渲染为 100% 离线自包含单文件 HTML。"""
     header = model.header
     embedder = _EvidenceEmbedder(
         record or {}, model, history_root, max_image_edge, max_images, video_paths=video_paths
     )
-    _prepare_embedder(model, embedder)
+    all_grouped, exam_sections_grouped, freshly_merged_ids = _group_report_issues(
+        model, use_attached=use_attached_views
+    )
+    _prepare_embedder(model, embedder, grouped_issues=all_grouped)
     student_id = safe_clean(header.student_id, "未登记学号")
     student_display = (
         f"{student_id} · {safe_clean(header.student_name)}" if header.student_name else student_id
     )
     next_tab_id = make_tab_id_allocator()
-    fields_builder = (
-        exam_template_fields if model.report_mode == "exam" else practice_template_fields
-    )
-    mode_fields = fields_builder(
-        model,
-        fill_fn=_fill,
-        evidence_grid_fn=lambda c: _evidence_grid(c, embedder),
-        diagnostics_section_html=_diagnostics_section(model),
-        next_tab_id=next_tab_id,
-    )
+    if model.report_mode == "exam":
+        mode_fields = exam_template_fields(
+            model,
+            fill_fn=_fill,
+            evidence_grid_fn=lambda c: _evidence_grid(c, embedder),
+            diagnostics_section_html=_diagnostics_section(model),
+            next_tab_id=next_tab_id,
+            grouped_violations_by_section=exam_sections_grouped,
+            use_attached_views=use_attached_views,
+            freshly_merged_ids=freshly_merged_ids,
+        )
+    else:
+        mode_fields = practice_template_fields(
+            model,
+            fill_fn=_fill,
+            evidence_grid_fn=lambda c: _evidence_grid(c, embedder),
+            diagnostics_section_html=_diagnostics_section(model),
+            next_tab_id=next_tab_id,
+            grouped_issues=all_grouped,
+            use_attached_views=use_attached_views,
+            freshly_merged_ids=freshly_merged_ids,
+        )
     gen_display = format_export_datetime(generated_at)
     footer_generated_part = f"报告生成时间：{safe_clean(gen_display)} · " if gen_display else ""
     return _fill(
@@ -396,4 +440,5 @@ def render_html_report(
         max_image_edge=max_image_edge,
         max_images=max_images,
         generated_at=generated_at,
+        use_attached_views=True,
     )

@@ -23,6 +23,19 @@ def make_tab_id_allocator() -> Callable[[], str]:
     return _next_id
 
 
+def resolve_check_view(
+    check: NormalizedCheck, *, use_attached: bool = False
+) -> CheckMeasurementView:
+    """按需直接复用已附着测量展示行，或重新构建检查项测量视图。"""
+    if use_attached:
+        return CheckMeasurementView(
+            essential_lines=check.essential_lines,
+            detail_lines=check.detail_lines,
+            audit_lines=check.audit_lines,
+        )
+    return measurement_display.build_check_measurement_view(check)
+
+
 def check_has_details(
     check: NormalizedCheck,
     view: CheckMeasurementView | None = None,
@@ -174,9 +187,10 @@ def render_incomplete_row(
     evidence_grid_fn: Callable[[NormalizedCheck], str],
     next_tab_id: Callable[[], str],
     exam_mode: bool = False,
+    use_attached_view: bool = False,
 ) -> str:
     """渲染压平后的单层「暂无法判断」条目：标题、状态、标准、具体原因、截图及直接内嵌测量子页。"""
-    view = measurement_display.build_check_measurement_view(check)
+    view = resolve_check_view(check, use_attached=use_attached_view)
     status_html = f'<span class="issue-tag tag-unable">{safe_clean(check.status_display)}</span>'
     if exam_mode and check.needs_review:
         status_html += '<span class="issue-tag tag-review-needed">待复核</span>'
@@ -218,9 +232,10 @@ def render_unmeasured_pass_row(
     evidence_grid_fn: Callable[[NormalizedCheck], str],
     next_tab_id: Callable[[], str],
     exam_mode: bool = False,
+    use_attached_view: bool = False,
 ) -> str:
     """渲染含缺测轮次的未见异常/通过检查项，展示实测与缺测依据、诊断图及测量子页。"""
-    view = measurement_display.build_check_measurement_view(check)
+    view = resolve_check_view(check, use_attached=use_attached_view)
     icon_name = "pass" if exam_mode else "not_observed"
     if exam_mode and check.review_display:
         badge = f'<span class="issue-tag tag-adjudicated-pass">{safe_clean(check.review_display)}</span>'
@@ -258,9 +273,13 @@ def render_revoked_row(
     *,
     fill_fn: Callable[..., str],
     status_text: str,
+    use_attached_view: bool = False,
 ) -> str:
     """渲染练习与考试共用的「已撤销」检查项行，并还原格式化复核历史记录。"""
-    audit_html = render_audit_block(check, extra_class="row-audit-block", indent="              ")
+    view = resolve_check_view(check, use_attached=use_attached_view)
+    audit_html = render_audit_block(
+        check, extra_class="row-audit-block", indent="              ", view=view
+    )
     extras = f"\n{audit_html}" if audit_html else ""
     return fill_fn(
         "revoked_row",

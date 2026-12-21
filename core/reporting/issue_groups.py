@@ -78,7 +78,12 @@ def _merged_review(group: list[NormalizedCheck]) -> tuple[str, str]:
     return "pending", ""
 
 
-def group_action_issues(checks: list[NormalizedCheck], action: str) -> list[NormalizedCheck]:
+def group_action_issues(
+    checks: list[NormalizedCheck],
+    action: str,
+    *,
+    use_attached: bool = False,
+) -> list[NormalizedCheck]:
     """按动作段合并过程与发力端的公共护手、公共姿态或低鞭腿同类提醒，不改变逐项判断和计数。"""
     del action
     groups: dict[tuple[str, ...], list[NormalizedCheck]] = {}
@@ -114,5 +119,9 @@ def group_action_issues(checks: list[NormalizedCheck], action: str) -> list[Norm
             deduction_points=sum(c.deduction_points for c in group),
             applied_deduction=sum(c.applied_deduction for c in group),
         )
-        result.append(measurement_display.attach_check_measurement_display(merged))
+        result.append(
+            measurement_display.attach_check_measurement_display(merged, use_attached=True)
+            if use_attached
+            else measurement_display.attach_check_measurement_display(merged)
+        )
     return result

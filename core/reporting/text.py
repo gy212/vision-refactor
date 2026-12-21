@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
+import re
 from typing import Any
 
 from core.evaluation.action_catalog import SEGMENT_LABELS
@@ -342,6 +343,24 @@ def _append_synthetic_exam_checks(
         )
 
 
+_REP_MISMATCH_RE = re.compile(r"检测到 [^。\s]+ 次动作，应做 [^。\s]+ 次")
+
+
+def _dedup_practice_subtitle(model: NormalizedReportModel, *, saved_summary: str) -> str:
+    """剔除已在保存摘要或检查项范围行中展示的重复提示，保留 HTML/结果页原副标题口径。"""
+    subtitle = model.headline.subtitle
+    if model.skipped_checks_note and model.skipped_checks_note in subtitle:
+        subtitle = subtitle.replace(model.skipped_checks_note, "")
+    if saved_summary:
+        for match in _REP_MISMATCH_RE.findall(subtitle):
+            if match in saved_summary:
+                subtitle = subtitle.replace(f"{match}。", "").replace(match, "")
+        inc_text = practice_model.INCOMPLETE_RECOVERY_TEXT
+        if inc_text in saved_summary:
+            subtitle = subtitle.replace(f"{inc_text}。", "").replace(inc_text, "")
+    return re.sub(r"\s{2,}", " ", subtitle).strip()
+
+
 def _format_practice_model_text(
     model: NormalizedReportModel, *, use_attached_summary: bool = False
 ) -> str:
@@ -357,9 +376,13 @@ def _format_practice_model_text(
     ]
     _append_custom_threshold_lines(lines, h.custom_threshold_note, h.custom_threshold_items)
     lines.append("")
-    if model.all_checks and model.saved_summary:
-        lines.append(model.saved_summary)
-    lines.extend([model.headline.title, model.headline.subtitle])
+    saved_summary = model.saved_summary if model.all_checks else ""
+    if saved_summary:
+        lines.append(saved_summary)
+    subtitle = _dedup_practice_subtitle(model, saved_summary=saved_summary)
+    lines.append(model.headline.title)
+    if subtitle:
+        lines.append(subtitle)
     if model.skipped_checks_note:
         lines.append(f"检查项范围：{model.skipped_checks_note}")
     if model.fusion_method:
@@ -401,11 +424,8 @@ def _format_practice_model_text(
                 check=item,
                 use_attached_summary=use_attached_summary,
             )
-    if model.needs_rerecord:
-        lines += [
-            "",
-            "请重新录制：全身及拳脚入画、光线充足、减少遮挡，保留开始和结束实战式。",
-        ]
+    if model.needs_rerecord and practice_model.RERECORD_HINT not in subtitle:
+        lines += ["", practice_model.RERECORD_HINT]
     if model.fusion_method or model.not_observed_checks:
         lines += ["", "已检查未发现的问题项（不代表全部动作合格）："]
         for item in model.not_observed_checks:
@@ -426,10 +446,14 @@ def build_and_format_report(record: Mapping[str, Any]) -> tuple[NormalizedReport
     return model, _format_practice_model_text(model, use_attached_summary=True)
 
 
-def format_report(record: Mapping[str, Any] | NormalizedReportModel) -> str:
-    """格式化练习纯文本报告；传入已构模型时不复用缓存摘要以兼容外部 ``replace`` 更新。"""
+def format_report(
+    record: Mapping[str, Any] | NormalizedReportModel,
+    *,
+    use_attached_summary: bool = False,
+) -> str:
+    """格式化练习纯文本报告；默认不复用缓存摘要以兼容外部 ``replace`` 更新。"""
     if isinstance(record, NormalizedReportModel):
-        return _format_practice_model_text(record, use_attached_summary=False)
+        return _format_practice_model_text(record, use_attached_summary=use_attached_summary)
     return build_and_format_report(record)[1]
 
 

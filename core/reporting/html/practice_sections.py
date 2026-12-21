@@ -6,7 +6,6 @@ from __future__ import annotations
 from collections.abc import Callable
 
 from core.evaluation.rules.instance_coverage import has_unmeasured_instances
-from core.reporting import measurement_display
 from core.reporting.html.icons import status_icon
 from core.reporting.html.measurement_tabs import (
     check_has_details,
@@ -14,6 +13,7 @@ from core.reporting.html.measurement_tabs import (
     render_issue_details,
     render_revoked_row,
     render_unmeasured_pass_row,
+    resolve_check_view,
 )
 from core.reporting.html.sanitize import safe_clean
 from core.reporting.html.timeline import generate_phase_timeline_svg
@@ -69,11 +69,12 @@ def _issue_card(
     fill_fn: Callable[..., str],
     evidence_grid_fn: Callable[[NormalizedCheck], str],
     next_tab_id: Callable[[], str],
+    use_attached_view: bool = False,
 ) -> str:
     extras = []
     if check.evidence_refs:
         extras.append(evidence_grid_fn(check))
-    mview = measurement_display.build_check_measurement_view(check)
+    mview = resolve_check_view(check, use_attached=use_attached_view)
     if check_has_details(check, mview):
         extras.append(
             render_issue_details(
@@ -109,8 +110,15 @@ def _candidate_section(
     fill_fn: Callable[..., str],
     evidence_grid_fn: Callable[[NormalizedCheck], str],
     next_tab_id: Callable[[], str],
+    grouped_issues: list[NormalizedCheck] | None = None,
+    use_attached_views: bool = False,
+    freshly_merged_ids: frozenset[int] = frozenset(),
 ) -> str:
-    issues = group_action_issues(model.candidate_checks, model.header.action)
+    issues = (
+        group_action_issues(model.candidate_checks, model.header.action)
+        if grouped_issues is None
+        else grouped_issues
+    )
     cards = (
         "\n".join(
             _issue_card(
@@ -119,6 +127,7 @@ def _candidate_section(
                 fill_fn=fill_fn,
                 evidence_grid_fn=evidence_grid_fn,
                 next_tab_id=next_tab_id,
+                use_attached_view=use_attached_views or (id(c) in freshly_merged_ids),
             )
             for i, c in enumerate(issues, 1)
         )
@@ -146,6 +155,7 @@ def _status_sections(
     fill_fn: Callable[..., str],
     evidence_grid_fn: Callable[[NormalizedCheck], str],
     next_tab_id: Callable[[], str],
+    use_attached_views: bool = False,
 ) -> list[str]:
     """暂无法判断、已检查未发现、教师已撤销三个折叠区，各自只在有项目时输出。"""
     sections = []
@@ -157,6 +167,7 @@ def _status_sections(
                 evidence_grid_fn=evidence_grid_fn,
                 next_tab_id=next_tab_id,
                 exam_mode=False,
+                use_attached_view=use_attached_views,
             )
             for c in model.unable_checks
         ]
@@ -175,6 +186,7 @@ def _status_sections(
                 evidence_grid_fn=evidence_grid_fn,
                 next_tab_id=next_tab_id,
                 exam_mode=False,
+                use_attached_view=use_attached_views,
             )
             if has_unmeasured_instances(c.measurements)
             else fill_fn(
@@ -193,7 +205,12 @@ def _status_sections(
         )
     if model.revoked_checks:
         rows = [
-            render_revoked_row(c, fill_fn=fill_fn, status_text="已由教师撤销")
+            render_revoked_row(
+                c,
+                fill_fn=fill_fn,
+                status_text="已由教师撤销",
+                use_attached_view=use_attached_views,
+            )
             for c in model.revoked_checks
         ]
         sections.append(
@@ -209,6 +226,9 @@ def practice_template_fields(
     evidence_grid_fn: Callable[[NormalizedCheck], str],
     diagnostics_section_html: str,
     next_tab_id: Callable[[], str],
+    grouped_issues: list[NormalizedCheck] | None = None,
+    use_attached_views: bool = False,
+    freshly_merged_ids: frozenset[int] = frozenset(),
 ) -> dict[str, object]:
     """组装练习图文报告模板所需的全部占位符字典。"""
     header = model.header
@@ -220,12 +240,16 @@ def practice_template_fields(
             fill_fn=fill_fn,
             evidence_grid_fn=evidence_grid_fn,
             next_tab_id=next_tab_id,
+            grouped_issues=grouped_issues,
+            use_attached_views=use_attached_views,
+            freshly_merged_ids=freshly_merged_ids,
         ),
         *_status_sections(
             model,
             fill_fn=fill_fn,
             evidence_grid_fn=evidence_grid_fn,
             next_tab_id=next_tab_id,
+            use_attached_views=use_attached_views,
         ),
         diagnostics_section_html,
     ]

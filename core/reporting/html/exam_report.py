@@ -36,6 +36,7 @@ def render_exam_html(
     """将考试报告模型或 ``exam_scoring`` 结果渲染为离线自包含单文件 HTML。"""
     if isinstance(source, NormalizedReportModel):
         model = source
+        use_attached_views = False
     elif isinstance(source, Mapping):
         model = build_exam_report_model(
             source,
@@ -49,6 +50,7 @@ def render_exam_html(
             backend_description=backend_description,
             exam_config=exam_config,
         )
+        use_attached_views = True
     else:
         raise TypeError("source 必须是 NormalizedReportModel 或 exam_scoring Mapping")
     return render_model_html(
@@ -58,6 +60,7 @@ def render_exam_html(
         max_image_edge=max_image_edge,
         max_images=max_images,
         generated_at=generated_at,
+        use_attached_views=use_attached_views,
     )
 
 

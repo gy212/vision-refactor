@@ -43,7 +43,8 @@ PRACTICE_MEDIAPIPE_BACKEND_DESC = (
 )
 PRACTICE_LEGACY_BACKEND_DESC = "旧版规则检查记录；可重新分析生成MediaPipe规则结果。"
 
-_RERECORD_HINT = " 请重新录制：全身及拳脚入画、光线充足、减少遮挡，保留开始和结束实战式。"
+RERECORD_HINT = "请重新录制：全身及拳脚入画、光线充足、减少遮挡，保留开始和结束实战式。"
+INCOMPLETE_RECOVERY_TEXT = "存在打出后保持的动作，尚未观察到收回"
 _PRACTICE_STATUSES = frozenset({"candidate", "not_observed", "unable"})
 
 
@@ -59,7 +60,7 @@ def _headline(
 ) -> HeadlineSummary:
     """组装标题摘要；需要重录时在副标题后追加统一的重录提示。"""
     if rerecord_hint and needs_rerecord:
-        subtitle += _RERECORD_HINT
+        subtitle += f" {RERECORD_HINT}"
     return HeadlineSummary(
         title=title,
         subtitle=subtitle,
@@ -348,13 +349,18 @@ def build_report_model(record: Mapping[str, Any]) -> NormalizedReportModel:
     if not all_checks and summary_text:
         headline.subtitle = f"保存的摘要：{summary_text} {headline.subtitle}"
     repetitions = _dict_field(result, "repetitions")
-    if repetitions and repetitions["detected"] != repetitions["expected"]:
+    if (
+        repetitions
+        and "detected" in repetitions
+        and "expected" in repetitions
+        and repetitions["detected"] != repetitions["expected"]
+    ):
         # Tk 与 HTML 共用此横幅；只写原始 summary 不会进入结果页。
         headline.subtitle += (
             f" 检测到 {repetitions['detected']} 次动作，应做 {repetitions['expected']} 次。"
         )
     if repetitions.get("incompleteRecovery"):
-        headline.subtitle += " 存在打出后保持的动作，尚未观察到收回。"
+        headline.subtitle += f" {INCOMPLETE_RECOVERY_TEXT}。"
     skipped_note = skipped_checks_note(dict(result), len(all_checks))
     if skipped_note:
         headline.subtitle += f" {skipped_note}"

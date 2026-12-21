@@ -63,7 +63,7 @@ def check_detail_text(
             else format_check_detail_text(check, include_detail=True)
         )
     else:
-        norm_check, _ = _resolve_model_and_check(record, check)
+        norm_check, _ = _resolve_model_and_check(record, check, model=model)
         measurement_block = norm_check.measurements_summary
     name = norm_check.name or "未命名检查项"
     standard = norm_check.standard or "未记录"
@@ -199,26 +199,32 @@ class HistoryWindow:
             )
 
     def _render_record(self, record: dict, *, preserve_check_id: str | None = None) -> None:
-        self.selected_record = record
-        self.check_tree.delete(*self.check_tree.get_children())
         if preserve_check_id is None:
             model, report_text = build_and_format_report(record)
+            self.selected_record = record
             self._selected_model = model
             self._rendered_check_id = None
+            self.check_tree.delete(*self.check_tree.get_children())
             self._populate_check_tree(model)
             self._detail(report_text)
             return
         model = build_report_model(record)
-        self._selected_model = model
-        self._populate_check_tree(model)
         matched = next((c for c in model.all_checks if c.id == preserve_check_id), None)
+        detail_text = (
+            check_detail_text(record, matched, model=model)
+            if matched is not None
+            else format_report(model, use_attached_summary=True)
+        )
+        self.selected_record = record
+        self._selected_model = model
+        self.check_tree.delete(*self.check_tree.get_children())
+        self._populate_check_tree(model)
         if matched is not None:
             self._rendered_check_id = preserve_check_id
             self.check_tree.selection_set(preserve_check_id)
-            self._detail(check_detail_text(record, matched, model=model))
         else:
             self._rendered_check_id = None
-            self._detail(format_report(model))
+        self._detail(detail_text)
 
     def refresh(self) -> None:
         if not self.exists() or self.analysis.busy:
@@ -374,12 +380,12 @@ def _resolve_model_and_check(
     raw_result = record.get("result")
     result = dict(raw_result) if isinstance(raw_result, Mapping) else {}
     raw_checks = result.get("checks")
-    if isinstance(raw_checks, list) and check_id:
+    if isinstance(raw_checks, list) and clean_text(check_id):
         built = model if model is not None else build_report_model(dict(record))
         found = next((c for c in built.all_checks if c.id == check_id), None)
         if found is not None:
             return found, built.evidence_catalog
-    fallback_id = str(check_id or "__selected__")
+    fallback_id = clean_text(check_id, "__selected__")
     synthetic = {
         **dict(record),
         "result": {

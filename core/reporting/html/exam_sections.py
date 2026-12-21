@@ -3,12 +3,11 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 import math
 from string import Template
 
 from core.evaluation.rules.instance_coverage import has_unmeasured_instances
-from core.reporting import measurement_display
 from core.reporting.html.icons import status_icon
 from core.reporting.html.measurement_tabs import (
     check_has_details,
@@ -18,6 +17,7 @@ from core.reporting.html.measurement_tabs import (
     render_issue_details,
     render_revoked_row,
     render_unmeasured_pass_row,
+    resolve_check_view,
 )
 from core.reporting.html.sanitize import safe_clean
 from core.reporting.html.timeline import generate_phase_timeline_svg
@@ -170,15 +170,24 @@ def _render_violation_section(
     fill_fn: Callable[..., str],
     evidence_grid_fn: Callable[[NormalizedCheck], str],
     next_tab_id: Callable[[], str],
+    grouped_violations: list[NormalizedCheck] | None = None,
+    use_attached_views: bool = False,
+    freshly_merged_ids: frozenset[int] = frozenset(),
 ) -> str:
-    issues = group_action_issues(violations, action)
+    issues = (
+        group_action_issues(violations, action)
+        if grouped_violations is None
+        else grouped_violations
+    )
     if issues:
         cards = []
         for idx, check in enumerate(issues, 1):
             extras = []
             if check.evidence_refs:
                 extras.append(evidence_grid_fn(check))
-            mview = measurement_display.build_check_measurement_view(check)
+            mview = resolve_check_view(
+                check, use_attached=use_attached_views or (id(check) in freshly_merged_ids)
+            )
             if check_has_details(check, mview):
                 extras.append(
                     render_issue_details(
@@ -225,6 +234,7 @@ def _unable_section(
     fill_fn: Callable[..., str],
     evidence_grid_fn: Callable[[NormalizedCheck], str],
     next_tab_id: Callable[[], str],
+    use_attached_views: bool = False,
 ) -> str:
     rows = [
         render_incomplete_row(
@@ -233,6 +243,7 @@ def _unable_section(
             evidence_grid_fn=evidence_grid_fn,
             next_tab_id=next_tab_id,
             exam_mode=True,
+            use_attached_view=use_attached_views,
         )
         for c in unable
     ]
@@ -244,6 +255,7 @@ def _passed_section(
     *,
     evidence_grid_fn: Callable[[NormalizedCheck], str],
     next_tab_id: Callable[[], str],
+    use_attached_views: bool = False,
 ) -> str:
     rows = []
     for c in passed:
@@ -254,6 +266,7 @@ def _passed_section(
                     evidence_grid_fn=evidence_grid_fn,
                     next_tab_id=next_tab_id,
                     exam_mode=True,
+                    use_attached_view=use_attached_views,
                 )
             )
             continue
@@ -262,7 +275,12 @@ def _passed_section(
             if c.review_display
             else '<div style="color: var(--color-ok);">通过</div>'
         )
-        notes_html = render_audit_block(c, extra_class="row-audit-block", indent="              ")
+        notes_html = render_audit_block(
+            c,
+            extra_class="row-audit-block",
+            indent="              ",
+            view=resolve_check_view(c, use_attached=use_attached_views),
+        )
         row_style = ' style="flex-wrap: wrap;"' if notes_html else ""
         notes_suffix = f"\n{notes_html}" if notes_html else ""
         rows.append(
@@ -282,12 +300,18 @@ def _passed_section(
     )
 
 
-def _revoked_section(revoked: list[NormalizedCheck], *, fill_fn: Callable[..., str]) -> str:
+def _revoked_section(
+    revoked: list[NormalizedCheck],
+    *,
+    fill_fn: Callable[..., str],
+    use_attached_views: bool = False,
+) -> str:
     rows = [
         render_revoked_row(
             c,
             fill_fn=fill_fn,
             status_text=f"已撤销（原扣 -{_pts(c.deduction_points)}分 → 0分）",
+            use_attached_view=use_attached_views,
         )
         for c in revoked
     ]
@@ -311,6 +335,7 @@ def _render_exam_status_sections(
     fill_fn: Callable[..., str],
     evidence_grid_fn: Callable[[NormalizedCheck], str],
     next_tab_id: Callable[[], str],
+    use_attached_views: bool = False,
 ) -> list[str]:
     sections: list[str] = []
     if unable:
@@ -320,6 +345,7 @@ def _render_exam_status_sections(
                 fill_fn=fill_fn,
                 evidence_grid_fn=evidence_grid_fn,
                 next_tab_id=next_tab_id,
+                use_attached_views=use_attached_views,
             )
         )
     if passed:
@@ -328,10 +354,13 @@ def _render_exam_status_sections(
                 passed,
                 evidence_grid_fn=evidence_grid_fn,
                 next_tab_id=next_tab_id,
+                use_attached_views=use_attached_views,
             )
         )
     if revoked:
-        sections.append(_revoked_section(revoked, fill_fn=fill_fn))
+        sections.append(
+            _revoked_section(revoked, fill_fn=fill_fn, use_attached_views=use_attached_views)
+        )
     return sections
 
 
@@ -370,6 +399,9 @@ def _render_single_action_body(
     fill_fn: Callable[..., str],
     evidence_grid_fn: Callable[[NormalizedCheck], str],
     next_tab_id: Callable[[], str],
+    grouped_violations: list[NormalizedCheck] | None = None,
+    use_attached_views: bool = False,
+    freshly_merged_ids: frozenset[int] = frozenset(),
 ) -> list[str]:
     violations = [c for c in checks if c.status == "violation"]
     unable = [c for c in checks if c.status == "unable"]
@@ -382,6 +414,9 @@ def _render_single_action_body(
             fill_fn=fill_fn,
             evidence_grid_fn=evidence_grid_fn,
             next_tab_id=next_tab_id,
+            grouped_violations=grouped_violations,
+            use_attached_views=use_attached_views,
+            freshly_merged_ids=freshly_merged_ids,
         ),
         *_render_exam_status_sections(
             unable,
@@ -390,6 +425,7 @@ def _render_single_action_body(
             fill_fn=fill_fn,
             evidence_grid_fn=evidence_grid_fn,
             next_tab_id=next_tab_id,
+            use_attached_views=use_attached_views,
         ),
     ]
 
@@ -401,6 +437,9 @@ def render_exam_sections(
     evidence_grid_fn: Callable[[NormalizedCheck], str],
     diagnostics_section_html: str,
     next_tab_id: Callable[[], str] | None = None,
+    grouped_violations_by_section: Sequence[list[NormalizedCheck]] | None = None,
+    use_attached_views: bool = False,
+    freshly_merged_ids: frozenset[int] = frozenset(),
 ) -> list[str]:
     """渲染考试正文：单动作直接展开，多动作按动作分区并附子分与分段诊断。"""
     tab_id_fn = make_tab_id_allocator() if next_tab_id is None else next_tab_id
@@ -409,18 +448,32 @@ def render_exam_sections(
         checks = (
             list(model.action_sections[0].checks) if model.action_sections else model.all_checks
         )
+        grouped = (
+            grouped_violations_by_section[0]
+            if grouped_violations_by_section is not None and grouped_violations_by_section
+            else None
+        )
         blocks = _render_single_action_body(
             checks,
             action,
             fill_fn=fill_fn,
             evidence_grid_fn=evidence_grid_fn,
             next_tab_id=tab_id_fn,
+            grouped_violations=grouped,
+            use_attached_views=use_attached_views,
+            freshly_merged_ids=freshly_merged_ids,
         )
         blocks.append(diagnostics_section_html)
         return blocks
 
     blocks: list[str] = []
     for idx, sec in enumerate(model.action_sections, 1):
+        grouped = (
+            grouped_violations_by_section[idx - 1]
+            if grouped_violations_by_section is not None
+            and idx - 1 < len(grouped_violations_by_section)
+            else None
+        )
         sim_fallback = "不可用（无法判定）" if sec.similarity_unavailable else "免模板"
         sim_str = _opt_score(sec.similarity_percent, fallback=sim_fallback)
         rule_str = _opt_score(sec.rule_percent, fallback="—")
@@ -447,6 +500,9 @@ def render_exam_sections(
                 fill_fn=fill_fn,
                 evidence_grid_fn=evidence_grid_fn,
                 next_tab_id=tab_id_fn,
+                grouped_violations=grouped,
+                use_attached_views=use_attached_views,
+                freshly_merged_ids=freshly_merged_ids,
             ),
         ]
         if sec.timing_diagnostics:
@@ -482,6 +538,9 @@ def exam_template_fields(
     evidence_grid_fn: Callable[[NormalizedCheck], str],
     diagnostics_section_html: str,
     next_tab_id: Callable[[], str] | None = None,
+    grouped_violations_by_section: Sequence[list[NormalizedCheck]] | None = None,
+    use_attached_views: bool = False,
+    freshly_merged_ids: frozenset[int] = frozenset(),
 ) -> dict[str, object]:
     """组装考试图文报告模板所需的全部占位符字典。"""
     header = model.header
@@ -520,6 +579,9 @@ def exam_template_fields(
         evidence_grid_fn=evidence_grid_fn,
         diagnostics_section_html=diagnostics_section_html,
         next_tab_id=next_tab_id,
+        grouped_violations_by_section=grouped_violations_by_section,
+        use_attached_views=use_attached_views,
+        freshly_merged_ids=freshly_merged_ids,
     )
     return {
         "page_title": f"散打考试评定报告 - {student_id}",

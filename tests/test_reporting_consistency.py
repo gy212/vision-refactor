@@ -557,3 +557,194 @@ def test_history_window_single_model_format_and_focus_roundtrip(
         hist.check_tree.drain_events()
         assert hist.selected_record is None
         assert hist.detail.get("1.0", "end") == ""
+
+
+def test_practice_text_deduplicates_skip_rerecord_and_repetition_hints() -> None:
+    """纯文本报告中跳过项、重录提示与次数/未收回提示各出现 1 次，且不改横幅原口径。"""
+    rec_dup = {
+        "id": "d" * 32,
+        "studentId": "001",
+        "action": "front_straight",
+        "stance": "left",
+        "result": {
+            "backend": "mediapipe",
+            "needsRerecord": True,
+            "disabledCheckIds": ["stance:start:front:stance_knee"],
+            "totalCatalogChecks": 2,
+            "summary": "规则检查发现待教师确认的问题；检测到 1 次动作，应做 3 次",
+            "repetitions": {"detected": 1, "expected": 3},
+            "checks": [
+                {
+                    "id": "front_straight:motion:front:guard_elbow",
+                    "code": "guard_elbow",
+                    "name": "护手肘抬高",
+                    "bodyPart": "护手肘",
+                    "segment": "front_straight",
+                    "segmentLabel": "前手直拳",
+                    "phase": "motion",
+                    "phaseLabel": "动作过程",
+                    "status": "candidate",
+                    "review": "pending",
+                    "reason": "偏高",
+                }
+            ],
+        },
+    }
+    model = build_report_model(rec_dup)
+    txt = format_report(rec_dup)
+    assert txt == render_report_text(model)
+    assert txt.count("本次已按设置跳过") == 1
+    assert txt.count("请重新录制：") == 1
+    assert txt.count("检测到 1 次动作，应做 3 次") == 1
+    assert "本次已按设置跳过" in model.headline.subtitle
+    assert "请重新录制：" in model.headline.subtitle
+    assert "检测到 1 次动作，应做 3 次" in model.headline.subtitle
+
+    rec_held = deepcopy(rec_dup)
+    rec_held["result"]["summary"] = "存在打出后保持的动作，尚未观察到收回"
+    rec_held["result"]["repetitions"] = {"incompleteRecovery": True}
+    txt_held = format_report(rec_held)
+    assert txt_held.count("存在打出后保持的动作，尚未观察到收回") == 1
+
+    rec_no_checks = {
+        "id": "e" * 32,
+        "studentId": "001",
+        "action": "stance",
+        "stance": "left",
+        "result": {"backend": "mediapipe", "needsRerecord": True, "checks": []},
+    }
+    assert format_report(rec_no_checks).count("请重新录制：") == 1
+
+    rec_all_unable = {
+        "id": "f" * 32,
+        "studentId": "001",
+        "action": "stance",
+        "stance": "left",
+        "result": {
+            "backend": "mediapipe",
+            "needsRerecord": True,
+            "checks": [
+                {
+                    "id": "stance:start:front:stance_knee",
+                    "name": "双膝弯曲",
+                    "status": "unable",
+                    "reason": "缺关键点",
+                }
+            ],
+        },
+    }
+    assert format_report(rec_all_unable).count("请重新录制：") == 1
+
+    rec_all_revoked = deepcopy(rec_dup)
+    rec_all_revoked["result"]["summary"] = "待确认"
+    rec_all_revoked["result"]["repetitions"] = {}
+    rec_all_revoked["result"]["disabledCheckIds"] = []
+    rec_all_revoked["result"]["checks"][0]["review"] = "revoked"
+    assert format_report(rec_all_revoked).count("请重新录制：") == 1
+
+
+@pytest.mark.parametrize(
+    ("diagnostics", "alignment"),
+    [
+        ({"front": None, "side": {"reason": "正常"}}, {}),
+        (
+            {"front": "broken", "side": None},
+            {
+                "timingSource": "front",
+                "sourceSelection": None,
+                "eventCounts": None,
+                "unmatchedEvents": [{"view": "front", "index": 0, "segment": "stance"}],
+            },
+        ),
+    ],
+)
+def test_non_mapping_view_diagnostics_and_alignment_degrade_safely(
+    diagnostics: dict[str, Any], alignment: dict[str, Any]
+) -> None:
+    """单视角诊断或对齐子键非 Mapping 时，纯文本与 HTML 全部安全降级无异常。"""
+    rec = {
+        "id": "c" * 32,
+        "studentId": "001",
+        "action": "stance",
+        "stance": "left",
+        "result": {
+            "backend": "mediapipe",
+            "diagnostics": diagnostics,
+            "alignment": alignment,
+            "checks": [],
+        },
+    }
+    model = build_report_model(rec)
+    txt_rec = format_report(rec)
+    txt_model = render_report_text(model)
+    html = render_html_report(rec)
+    assert txt_rec == txt_model
+    assert "正面：缺少录像" in txt_rec
+    assert "正面录像：无元数据" in html
+
+
+def test_history_check_detail_and_lost_focus_fallback_reuse_model(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """dict 检查项传 model 零重算；刷新后原选中项消失回退全文仅构造 N 次视图。"""
+    with build_harness(tmp_path, monkeypatch) as h:
+        hist_mod = sys.modules["apps.tk.views.practice_history"]
+        h.set_identity("001", "学员甲")
+        rec = h.add_stored_record("001", "学员甲", "复用摘要", tag="reuse_rec")
+        prebuilt = build_report_model(rec)
+
+        counts = {"build_model": 0, "view": 0}
+        orig_model = practice_model.build_report_model
+        orig_hist_model = hist_mod.build_report_model
+        orig_view = measurement_display.build_check_measurement_view
+
+        def spy_model(*args: Any, **kwargs: Any) -> Any:
+            counts["build_model"] += 1
+            return orig_model(*args, **kwargs)
+
+        def spy_hist_model(*args: Any, **kwargs: Any) -> Any:
+            counts["build_model"] += 1
+            return orig_hist_model(*args, **kwargs)
+
+        def spy_view(*args: Any, **kwargs: Any) -> Any:
+            counts["view"] += 1
+            return orig_view(*args, **kwargs)
+
+        monkeypatch.setattr(practice_model, "build_report_model", spy_model)
+        monkeypatch.setattr(hist_mod, "build_report_model", spy_hist_model)
+        monkeypatch.setattr(measurement_display, "build_check_measurement_view", spy_view)
+
+        detail = hist_mod.check_detail_text(rec, rec["result"]["checks"][0], model=prebuilt)
+        assert "中性检查项甲" in detail
+        assert counts == {"build_model": 0, "view": 0}
+
+        ws_detail = hist_mod.check_detail_text(
+            rec, {"id": "   ", "name": "空白编号项", "status": "unable"}
+        )
+        assert "空白编号项" in ws_detail
+
+        h.controls.open_history()
+        hist = h.controls.history_window
+        assert hist is not None
+        hist.history_tree.selection_set(rec["id"])
+        hist.history_tree.drain_events()
+        hist.check_tree.selection_set(CAND_ID)
+        hist.check_tree.drain_events()
+
+        updated = deepcopy(rec)
+        replacement_check = deepcopy(rec["result"]["checks"][0])
+        replacement_check["id"] = "front_straight:finish:front:replaced"
+        replacement_check["name"] = "替换后检查项"
+        updated["result"]["checks"] = [replacement_check, deepcopy(rec["result"]["checks"][1])]
+        monkeypatch.setattr(h.store, "list", lambda _sid: [updated])
+        monkeypatch.setattr(h.store, "get", lambda _rid: updated)
+
+        counts.update(build_model=0, view=0)
+        hist.refresh()
+        hist.history_tree.drain_events()
+        hist.check_tree.drain_events()
+        assert counts["build_model"] == 1
+        assert counts["view"] == len(updated["result"]["checks"])
+        assert hist.check_tree.selection() == ()
+        assert "散打动作问题说明（不打分）" in hist.detail.get("1.0", "end")
+        assert "替换后检查项" in hist.detail.get("1.0", "end")
