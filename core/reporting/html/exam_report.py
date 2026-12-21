@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -30,6 +31,7 @@ def render_exam_html(
     exam_config: Mapping[str, Any] | ExamScoringConfig | None = None,
     max_image_edge: int = 480,
     max_images: int | None = None,
+    generated_at: datetime | str | None = None,
 ) -> str:
     """将考试报告模型或 ``exam_scoring`` 结果渲染为离线自包含单文件 HTML。"""
     if isinstance(source, NormalizedReportModel):
@@ -55,6 +57,7 @@ def render_exam_html(
         video_paths=video_paths,
         max_image_edge=max_image_edge,
         max_images=max_images,
+        generated_at=generated_at,
     )
 
 
@@ -75,6 +78,7 @@ def export_exam_html(
     exam_config: Mapping[str, Any] | ExamScoringConfig | None = None,
     max_image_edge: int = 480,
     max_images: int | None = None,
+    generated_at: datetime | str | None = None,
 ) -> Path:
     """将考试 HTML 图文报告原子导出到本地 ``.html`` / ``.htm`` 文件。"""
     dest = Path(destination)
@@ -89,6 +93,7 @@ def export_exam_html(
         ):
             raise ValueError("导出路径不能覆盖原视频文件")
     dest.parent.mkdir(parents=True, exist_ok=True)
+    effective_generated_at = datetime.now(timezone.utc) if generated_at is None else generated_at
     html_text = render_exam_html(
         source,
         video_paths=video_paths,
@@ -104,6 +109,7 @@ def export_exam_html(
         exam_config=exam_config,
         max_image_edge=max_image_edge,
         max_images=max_images,
+        generated_at=effective_generated_at,
     )
     atomic_write_text(dest, html_text, encoding="utf-8")
     return dest
