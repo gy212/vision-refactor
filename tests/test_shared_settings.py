@@ -318,7 +318,7 @@ def _seed_history_run(record_dir: Path, cfg: ExamScoringConfig, *, phase: str = 
         session_phase=phase,
     )
     book.load_candidates(roster)
-    save_exam_session(book, run_dir=run_dir, phase=phase)
+    save_exam_session(run_dir, book, phase=phase)
     return run_dir
 
 
@@ -442,10 +442,11 @@ def test_precision_preservation_explicit_edit_and_unsaved_start(
         assert ws.panel.setup.rule_pct_var.get() == "76.55"
 
         # 权重浮点尾噪收敛与基线保护
-        ws.panel.set_config(ExamScoringConfig(similarity_weight=0.29, rule_weight=0.71))
+        base = dict(actions=("stance",), scoring_mode="rules_only")
+        ws.panel.set_config(ExamScoringConfig(**base, similarity_weight=0.29, rule_weight=0.71))
         assert ws.panel.setup.sim_pct_var.get() == "29"
         assert ws.panel.setup.rule_pct_var.get() == "71"
-        ws.panel.set_config(ExamScoringConfig(similarity_weight=0.2345, rule_weight=0.7655))
+        ws.panel.set_config(ExamScoringConfig(**base, similarity_weight=0.2345, rule_weight=0.7655))
         ws.panel.setup.sim_pct_var.set("abc")
         ws.panel.setup.sim_entry.trigger("<FocusOut>")
         assert ws.panel.setup.get_config().similarity_weight == 0.2345
@@ -476,6 +477,7 @@ def test_precision_preservation_explicit_edit_and_unsaved_start(
         ws.ctrl.exam.session.load_roster([ExamCandidate(1, "001", "张三")])
         writes.clear()
         ws.ctrl.on_start()
+        assert ws.ctrl.exam.scorebook is not None
         assert writes == []
         assert store.get(EXAM_ROI)[0] == 0.2345
         assert ws.ctrl.exam.roi[0] == 0.2345
@@ -565,11 +567,11 @@ def test_os_error_zero_runtime_pollution_and_snapshot_isolation(
 
 
 def _make_practice_controller(
-    monkeypatch: pytest.MonkeyPatch, controls: LiveControls, preview: _SpyPreview
+    monkeypatch: pytest.MonkeyPatch,
+    practice_mod: Any,
+    controls: LiveControls,
+    preview: _SpyPreview,
 ) -> tuple[Any, list[str]]:
-    import apps.tk.controllers.practice as practice_mod
-    from apps.tk.controllers.practice import PracticeController
-
     errors: list[str] = []
     monkeypatch.setattr(
         practice_mod.messagebox, "showerror", lambda _t, m, **_k: errors.append(str(m))
@@ -597,7 +599,7 @@ def _make_practice_controller(
         show_preview_page=_noop,
         capture=SimpleNamespace(start_btn=FakeWidget(), stop_btn=FakeWidget()),
     )
-    ctrl = PracticeController(
+    ctrl = practice_mod.PracticeController(
         window,
         session=SimpleNamespace(
             active=lambda: False, start=_noop, stop=_noop, set_running_controls=_noop
@@ -629,70 +631,66 @@ def test_cross_mode_practice_exam_sync_and_restart_unknown_keys(
     practice_preview = _SpyPreview()
     controls = LiveControls()
     controls.rotation[PRIMARY].set(90)
-    p_ctrl, practice_errors = _make_practice_controller(monkeypatch, controls, practice_preview)
-
-    p_ctrl.enter()
-    p_ctrl.toggle_roi()
-    writes.clear()
-    practice_preview.drag_roi((0.2345, 0.1234, 0.8765, 0.9123))
-    assert len(writes) == 1
-    assert store.get(EXAM_ROI) == (0.2345, 0.1234, 0.8765, 0.9123)
-    assert store.get(EXAM_ROI_ROTATE) == 90
-
-    orig_update = PreferenceStore.update
-
-    def _fail_once(_self: PreferenceStore, _vals: dict[object, object], **_kw: object) -> None:
-        raise OSError("练习写失败")
-
-    monkeypatch.setattr(PreferenceStore, "update", _fail_once)
-    practice_preview.drag_roi((0.3, 0.3, 0.7, 0.7))
-    assert controls.occupancy.get().roi == (0.2345, 0.1234, 0.8765, 0.9123)
-    assert practice_preview.roi == (0.2345, 0.1234, 0.8765, 0.9123)
-    assert practice_errors and "练习写失败" in practice_errors[-1]
-    monkeypatch.setattr(PreferenceStore, "update", orig_update)
-    p_ctrl.exit()
-
-    cid0, cid1 = catalog_checks("left")[0]["id"], catalog_checks("left")[1]["id"]
-    save_practice_disabled_checks((cid0,))
-    with _workspace_stack(monkeypatch, headless_tk, tmp_path, store) as ws:
-        assert ws.ctrl.exam.roi == (0.2345, 0.1234, 0.8765, 0.9123)
-        assert ws.controls.rotation_of(PRIMARY) == 90
-        assert cid0 in ws.setup.load_config().disabled_checks
-
-        writes = _spy_pref_updates(monkeypatch)
-        ws.ctrl.on_open_rules()
-        dlg = ws.panel.checks_dialog
-        assert dlg is not None
-        dlg.vars[cid1].set(False)
-        assert dlg.default_deduction_var is not None
-        dlg.default_deduction_var.set("8.5")
-        dlg.deduction_vars[cid1].set("12")
-        assert dlg.save() is True
-        assert len(writes) == 1
-        assert load_practice_disabled_checks(store) == (cid0, cid1)
-        assert ws.checks_refreshed == [1]
-
+    with headless_tk.modules("apps.tk.controllers.practice") as ((practice_mod,), _tcl):
+        p_ctrl, practice_errors = _make_practice_controller(
+            monkeypatch, practice_mod, controls, practice_preview
+        )
+        p_ctrl.enter()
+        p_ctrl.toggle_roi()
         writes.clear()
-        ws.ctrl.on_toggle_roi(True)
-        ws.preview.drag_roi((0.18, 0.12, 0.82, 0.88))
+        practice_preview.drag_roi((0.2345, 0.1234, 0.8765, 0.9123))
         assert len(writes) == 1
+        assert store.get(EXAM_ROI) == (0.2345, 0.1234, 0.8765, 0.9123)
+        assert store.get(EXAM_ROI_ROTATE) == 90
+        orig_update = PreferenceStore.update
 
-    restarted = ExamSetupController(PreferenceStore(lambda: pref_file))
-    assert pref_file.name == "user_prefs.json"
-    raw = json.loads(pref_file.read_text(encoding="utf-8"))
-    assert raw["future_custom_key"] == {"v": [1, 2]}
-    assert raw["exam_roi_norm"] == [0.18, 0.12, 0.82, 0.88]
-    assert raw["exam_roi_rotate"] == 90
-    assert raw["practice_disabled_checks"] == [cid0, cid1]
-    assert raw["exam_default_deduction"] == 8.5
-    assert raw["exam_rule_deductions"] == {cid1: 12.0}
-    assert restarted.load_roi() == (0.18, 0.12, 0.82, 0.88)
+        def _fail_once(_self: PreferenceStore, _vals: dict[object, object], **_kw: object) -> None:
+            raise OSError("练习写失败")
 
-    p_ctrl.enter()
-    assert controls.occupancy.get().roi == (0.18, 0.12, 0.82, 0.88)
-    p_ctrl.exit()
-    with pytest.raises(ValueError):
-        save_shared_roi((True, 0.1, 0.8, 0.9), controls=controls, store=store)
+        monkeypatch.setattr(PreferenceStore, "update", _fail_once)
+        practice_preview.drag_roi((0.3, 0.3, 0.7, 0.7))
+        assert controls.occupancy.get().roi == (0.2345, 0.1234, 0.8765, 0.9123)
+        assert practice_preview.roi == (0.2345, 0.1234, 0.8765, 0.9123)
+        assert practice_errors and "练习写失败" in practice_errors[-1]
+        monkeypatch.setattr(PreferenceStore, "update", orig_update)
+        p_ctrl.exit()
+        cid0, cid1 = catalog_checks("left")[0]["id"], catalog_checks("left")[1]["id"]
+        save_practice_disabled_checks((cid0,))
+        with _workspace_stack(monkeypatch, headless_tk, tmp_path, store) as ws:
+            assert ws.ctrl.exam.roi == (0.2345, 0.1234, 0.8765, 0.9123)
+            assert ws.controls.rotation_of(PRIMARY) == 90
+            assert cid0 in ws.setup.load_config().disabled_checks
+            writes = _spy_pref_updates(monkeypatch)
+            ws.ctrl.on_open_rules()
+            dlg = ws.panel.checks_dialog
+            assert dlg is not None
+            dlg.vars[cid1].set(False)
+            assert dlg.default_deduction_var is not None
+            dlg.default_deduction_var.set("8.5")
+            dlg.deduction_vars[cid1].set("12")
+            assert dlg.save() is True
+            assert len(writes) == 1
+            assert load_practice_disabled_checks(store) == (cid0, cid1)
+            assert ws.checks_refreshed == [1]
+            writes.clear()
+            ws.ctrl.on_toggle_roi(True)
+            ws.preview.drag_roi((0.18, 0.12, 0.82, 0.88))
+            assert len(writes) == 1
+        restarted = ExamSetupController(PreferenceStore(lambda: pref_file))
+        assert pref_file.name == "user_prefs.json"
+        raw = json.loads(pref_file.read_text(encoding="utf-8"))
+        assert raw["future_custom_key"] == {"v": [1, 2]}
+        assert raw["exam_roi_norm"] == [0.18, 0.12, 0.82, 0.88]
+        assert raw["exam_roi_rotate"] == 90
+        assert raw["practice_disabled_checks"] == [cid0, cid1]
+        assert raw["exam_default_deduction"] == 8.5
+        assert raw["exam_rule_deductions"] == {cid1: 12.0}
+        assert restarted.load_roi() == (0.18, 0.12, 0.82, 0.88)
+        p_ctrl.enter()
+        assert controls.occupancy.get().roi == (0.18, 0.12, 0.82, 0.88)
+        p_ctrl.exit()
+        with pytest.raises(ValueError):
+            save_shared_roi((True, 0.1, 0.8, 0.9), controls=controls, store=store)
 
 
 def test_history_session_freeze_blocks_mutations_and_preserves_global_prefs(
