@@ -5,28 +5,23 @@ from __future__ import annotations
 
 from collections import Counter
 from collections.abc import Mapping, Sequence
-from dataclasses import replace
 from typing import Any
 
 from core.evaluation.action_catalog import ACTIONS, PHASES, SEGMENT_LABELS
 from core.evaluation.rules.instance_coverage import reconcile_measurement_instances
 from core.evaluation.rules.verdict_summary import summarize_check_verdict
 from core.media.segment_layout import VIEW_LABELS
-from core.reporting.measurement_display import (
-    build_check_measurement_view,
-    format_check_detail_text,
-)
+from core.reporting import measurement_display
 from core.reporting.practice_types import (
+    EXAM_REVIEW_STATUSES,
     REVIEW_LABELS,
     STATUS_LABELS,
     NormalizedCheck,
     finite_float,
+    normalize_exam_review_mapping,
 )
 
 _EXAM_STATUSES = frozenset({"violation", "pass", "unable"})
-_EXAM_REVIEWS = frozenset(
-    {"pending", "confirmed", "revoked", "adjudicated_violation", "adjudicated_pass"}
-)
 _SKIP_REASON_TEXT = {
     "missing_landmarks": "后端缺少所需关键点，暂无法判断",
     "insufficient_valid_frames": "有效帧不足，暂无法判断",
@@ -58,35 +53,17 @@ def collect_evidence_catalog(raw: Any, target: dict[str, dict]) -> list[str]:
     return refs
 
 
-def _infer_review_code(raw: Mapping[str, Any], machine_status: str) -> str:
-    candidate = str(raw.get("status") or raw.get("after") or raw.get("decision") or "")
-    if candidate in _EXAM_REVIEWS:
-        return candidate
-    verdict = str(raw.get("verdict") or "")
-    if verdict == "violation":
-        return "confirmed" if machine_status == "violation" else "adjudicated_violation"
-    if verdict == "pass":
-        return "revoked" if machine_status == "violation" else "adjudicated_pass"
-    return "pending"
-
-
 def _normalize_review(
     raw_review: Any, machine_status: str
 ) -> tuple[str, str, list[dict[str, Any]]]:
     if raw_review is None or raw_review == "":
         return "pending", "", []
     if isinstance(raw_review, str):
-        code = raw_review if raw_review in _EXAM_REVIEWS else "pending"
+        code = raw_review if raw_review in EXAM_REVIEW_STATUSES else "pending"
         return code, REVIEW_LABELS.get(code, ""), []
     if isinstance(raw_review, Mapping):
-        code = _infer_review_code(raw_review, machine_status)
-        audit_logs: list[dict[str, Any]] = []
-        note = str(raw_review.get("note") or raw_review.get("reason") or "")
-        teacher = str(raw_review.get("reviewer") or raw_review.get("teacher") or "考官")
-        at = str(raw_review.get("at") or raw_review.get("updated_at") or "")
-        if code != "pending" or note or at:
-            audit_logs.append({"after": code, "teacher": teacher, "reason": note, "at": at})
-        return code, REVIEW_LABELS.get(code, ""), audit_logs
+        code, entry = normalize_exam_review_mapping(raw_review, machine_status)
+        return code, REVIEW_LABELS.get(code, ""), [entry] if entry is not None else []
     return "pending", "", []
 
 
@@ -231,14 +208,7 @@ def normalize_exam_check(
         skip_reason=skip_reason,
         view=view,
     )
-    mview = build_check_measurement_view(normalized)
-    return replace(
-        normalized,
-        essential_lines=mview.essential_lines,
-        detail_lines=mview.detail_lines,
-        audit_lines=mview.audit_lines,
-        measurements_summary=format_check_detail_text(normalized),
-    )
+    return measurement_display.attach_check_measurement_display(normalized)
 
 
 def merge_note_texts(*items: str) -> str:

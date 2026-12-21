@@ -1,12 +1,15 @@
 # -*- coding: utf-8 -*-
-"""Pose33 批处理比对结果的表格行拼装、JSONL 与 CSV 写出。"""
+"""Pose33 批处理比对结果的表格行拼装、JSONL 与成组原子发布。"""
 
 from __future__ import annotations
 
-import json
+from collections.abc import Iterator, Sequence
+from dataclasses import dataclass
 from pathlib import Path
+from threading import Event
 from typing import Any
 
+from batch.staged_publish import BatchPublishGroup
 from core.foundation import to_jsonable
 
 ERROR_RULE_FIELDS: tuple[str, ...] = (
@@ -104,12 +107,76 @@ def pose33_summary_row(res, label: str) -> dict[str, Any]:
     }
 
 
-def write_pose33_jsonl(path: Path, results: list) -> None:
-    """将 pose33 批量比对结果按行写入 ``compare_results.jsonl``。"""
-    with path.open("w", encoding="utf-8") as jf:
-        for entry in results:
-            res, payload_extra = entry[0], entry[4]
-            payload = to_jsonable(res)
-            if payload_extra:
-                payload.update(payload_extra)
-            jf.write(json.dumps(payload, ensure_ascii=False) + "\n")
+@dataclass(frozen=True)
+class Pose33PublishedOutputs:
+    """单次 Pose33 批处理成组原子提交的最终产物路径。"""
+
+    csv_path: Path | None
+    jsonl_path: Path
+    error_rules_path: Path | None = None
+    error_joints_path: Path | None = None
+    skeleton_paths: tuple[Path, ...] = ()
+
+
+def pose33_jsonl_records(results: Sequence[Any]) -> Iterator[dict[str, Any]]:
+    """按输入顺序生成 Pose33 JSONL 记录字典（兼容 5/6 元组结果项）。"""
+    for entry in results:
+        res, payload_extra = entry[0], entry[4]
+        payload = to_jsonable(res)
+        if payload_extra:
+            payload.update(payload_extra)
+        yield payload
+
+
+def write_pose33_jsonl(path: Path, results: Sequence[Any]) -> None:
+    """将 pose33 批量比对结果按行原子写入 ``compare_results.jsonl``。"""
+    with BatchPublishGroup() as group:
+        group.stage_jsonl(path, pose33_jsonl_records(results))
+        group.commit()
+
+
+def publish_pose33_outputs(
+    out_dir: Path,
+    results: Sequence[Any],
+    *,
+    enable_error_analysis: bool,
+    enable_rules: bool,
+    staged_skeletons: Sequence[tuple[Path, Path]] = (),
+    stop_evt: Event | None = None,
+) -> Pose33PublishedOutputs:
+    """在单次事务中将骨架与全部请求报表暂存并成组原子提交。"""
+    skeleton_targets = tuple(Path(dst) for _src, dst in staged_skeletons)
+    published_rules: Path | None = None
+    published_joints: Path | None = None
+    with BatchPublishGroup(stop_evt=stop_evt) as group:
+        # 先排骨架与 JSONL，再排主 CSV，确保主 CSV 被占用时完整触发前序回滚。
+        if staged_skeletons:
+            group.add_staged(staged_skeletons)
+        published_jsonl = group.stage_jsonl(
+            out_dir / "compare_results.jsonl",
+            pose33_jsonl_records(results),
+        )
+        published_csv = group.stage_csv(
+            out_dir / "compare_results.csv",
+            [r[1] for r in results],
+        )
+        if enable_error_analysis and enable_rules:
+            published_rules = group.stage_csv(
+                out_dir / "error_rules.csv",
+                [x for r in results for x in r[2]],
+                ERROR_RULE_FIELDS,
+            )
+        if enable_error_analysis:
+            published_joints = group.stage_csv(
+                out_dir / "error_joints.csv",
+                [x for r in results for x in r[3]],
+                ERROR_JOINT_FIELDS,
+            )
+        group.commit()
+    return Pose33PublishedOutputs(
+        csv_path=published_csv,
+        jsonl_path=published_jsonl,
+        error_rules_path=published_rules,
+        error_joints_path=published_joints,
+        skeleton_paths=skeleton_targets,
+    )

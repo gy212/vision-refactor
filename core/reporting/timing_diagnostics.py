@@ -63,7 +63,10 @@ def _correspondence_lines(diagnostics: dict, alignment: dict) -> list[str]:
         borrowing = [
             VIEW_LABELS[name]
             for name, diagnostic in diagnostics.items()
-            if name in VIEW_LABELS and diagnostic.get("timingSource") == view and name != view
+            if name in VIEW_LABELS
+            and isinstance(diagnostic, Mapping)
+            and diagnostic.get("timingSource") == view
+            and name != view
         ]
         reason = (
             f"供{'、'.join(borrowing)}共用阶段时间，未作独立事件配对"
@@ -89,14 +92,18 @@ def _shared_timeline_lines(diagnostics: dict, alignment: dict) -> list[str]:
     """新结果只显示来源机位的一份动作记录，各检查共用它的时间。"""
     source = alignment["timingSource"]
     label = VIEW_LABELS[source]
-    data = diagnostics.get(source, {})
+    raw_data = diagnostics.get(source)
+    data = raw_data if isinstance(raw_data, Mapping) else {}
     events = data.get("eventDetails")
     lines = [f"动作次数和阶段时间统一来自{label}，各机位共用同一份识别结果。"]
-    selection = alignment.get("sourceSelection", {})
+    raw_selection = alignment.get("sourceSelection")
+    selection = raw_selection if isinstance(raw_selection, Mapping) else {}
     if selection.get("reason"):
         lines.append(f"来源选择：{selection['reason']}。")
-    counts = alignment.get("eventCounts", {}).get(source)
-    if counts is not None:
+    raw_counts = alignment.get("eventCounts")
+    event_counts = raw_counts if isinstance(raw_counts, Mapping) else {}
+    counts = event_counts.get(source)
+    if isinstance(counts, Mapping):
         lines.append(f"共用动作记录：{_count_text(counts) or '0次'}。")
     for number, event in enumerate(events or [], 1):
         lines.append(f"共用事件{number}：{_event_text(event)}")
@@ -127,9 +134,12 @@ def format_timing_diagnostics(diagnostics: dict, alignment: dict) -> list[str]:
         lines.extend(_shared_timeline_lines(diagnostics, alignment))
     else:
         # 历史记录仍按当时保存的独立观测解释，不用当前识别策略改写它。
-        counts = alignment.get("eventCounts", {})
+        raw_counts = alignment.get("eventCounts")
+        counts = raw_counts if isinstance(raw_counts, Mapping) else {}
         for view in VIEW_LABELS:
-            lines.extend(_view_lines(view, diagnostics.get(view, {}), counts))
+            raw_view = diagnostics.get(view)
+            view_diag = raw_view if isinstance(raw_view, Mapping) else {}
+            lines.extend(_view_lines(view, view_diag, counts))
     lines.extend(_correspondence_lines(diagnostics, alignment))
     return lines
 

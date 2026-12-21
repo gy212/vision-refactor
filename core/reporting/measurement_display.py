@@ -4,8 +4,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
-import re
+from dataclasses import dataclass, replace
 from typing import Any
 
 from core.evaluation.rules.instance_coverage import (
@@ -16,7 +15,9 @@ from core.media import VIEW_LABELS
 from core.reporting.practice_types import (
     NormalizedCheck,
     audit_log_parts,
+    desensitize_paths,
     finite_float,
+    normalize_exam_review_mapping,
     parse_nonneg_int,
 )
 
@@ -24,15 +25,6 @@ _ANGLE_UNITS = frozenset({"度", "°"})
 _COMPACT_UNITS = frozenset({"度", "°", "%"})
 _SHARED_DETAIL_PREFIXES = ("观察机位：", "视角权重：", "实际权重：", "问题支持度：", "判定口径：")
 _TRIVIAL_VERDICT_LABELS = frozenset({"", "实测中位", "超标轮次"})
-_EXAM_REVIEW_STATUSES = frozenset(
-    {"pending", "confirmed", "revoked", "adjudicated_violation", "adjudicated_pass"}
-)
-_WIN_PATH_RE = re.compile(
-    r"(?:[A-Za-z]:[\\/]|\\\\)(?:[^\\/\r\n\"\'<>,;，。]+[\\/])*(?:[^\\/\r\n\"\'<>,;，。]*\.[a-zA-Z0-9_]+|[^ \t\\/\r\n\"\'<>,;，。]+)"
-)
-_UNIX_PATH_RE = re.compile(
-    r"/(?:home|Users)/(?:[^\\/\r\n\"\'<>,;，。]+[\\/])*(?:[^\\/\r\n\"\'<>,;，。]*\.[a-zA-Z0-9_]+|[^ \t\\/\r\n\"\'<>,;，。]+)"
-)
 
 
 @dataclass(frozen=True)
@@ -42,10 +34,6 @@ class CheckMeasurementView:
     essential_lines: tuple[str, ...] = ()
     detail_lines: tuple[str, ...] = ()
     audit_lines: tuple[str, ...] = ()
-
-
-def _desensitize_text(text: str) -> str:
-    return _UNIX_PATH_RE.sub("[已脱敏路径]", _WIN_PATH_RE.sub("[已脱敏路径]", text))
 
 
 def _unit_suffix(unit: str) -> str:
@@ -92,25 +80,6 @@ def _rep_number(inst: Mapping[str, Any], fallback_idx: int) -> int:
     return rep_no if rep_no is not None and rep_no > 0 else fallback_idx
 
 
-def _exam_review_entry(raw_review: Mapping[str, Any], machine: str) -> dict[str, Any] | None:
-    code = str(
-        raw_review.get("status") or raw_review.get("after") or raw_review.get("decision") or ""
-    )
-    if code not in _EXAM_REVIEW_STATUSES:
-        verdict = str(raw_review.get("verdict") or "")
-        verdict_map = {
-            "violation": "confirmed" if machine == "violation" else "adjudicated_violation",
-            "pass": "revoked" if machine == "violation" else "adjudicated_pass",
-        }
-        code = verdict_map.get(verdict, "pending")
-    note = str(raw_review.get("note") or raw_review.get("reason") or "")
-    teacher = str(raw_review.get("reviewer") or raw_review.get("teacher") or "考官")
-    at = str(raw_review.get("at") or raw_review.get("updated_at") or "")
-    if code != "pending" or note or at:
-        return {"after": code, "teacher": teacher, "reason": note, "at": at}
-    return None
-
-
 def _extract_audit_logs(check: Mapping[str, Any] | NormalizedCheck) -> list[Mapping[str, Any]]:
     if isinstance(check, NormalizedCheck):
         return _mapping_seq(check.audit_logs)
@@ -126,7 +95,7 @@ def _extract_audit_logs(check: Mapping[str, Any] | NormalizedCheck) -> list[Mapp
             or check.get("status")
             or "unable"
         )
-        entry = _exam_review_entry(raw_review, machine)
+        _, entry = normalize_exam_review_mapping(raw_review, machine)
         return [entry] if entry is not None else []
     return []
 
@@ -499,27 +468,26 @@ def _build_audit_lines(audit_logs: Sequence[Mapping[str, Any]]) -> tuple[str, ..
     lines: list[str] = []
     for audit in audit_logs:
         when, teacher, decision, reason = audit_log_parts(audit)
-        clean_teacher = _desensitize_text(teacher).strip()
-        clean_reason = _desensitize_text(reason).strip() or "未填写"
+        clean_teacher = desensitize_paths(teacher).strip()
+        clean_reason = desensitize_paths(reason).strip() or "未填写"
         actor = f" 由 {clean_teacher}" if clean_teacher else ""
-        lines.append(f"{_desensitize_text(when)}{actor} 复核为「{decision}」；原因：{clean_reason}")
+        lines.append(f"{desensitize_paths(when)}{actor} 复核为「{decision}」；原因：{clean_reason}")
     return tuple(lines)
 
 
-def _member_view(member: NormalizedCheck) -> CheckMeasurementView:
-    if not (member.measurements or member.fusion or member.audit_logs) and (
-        member.essential_lines or member.detail_lines or member.audit_lines
+def _member_view(member: NormalizedCheck, use_attached: bool = False) -> CheckMeasurementView:
+    if use_attached or (
+        not (member.measurements or member.fusion or member.audit_logs)
+        and (member.essential_lines or member.detail_lines or member.audit_lines)
     ):
-        return CheckMeasurementView(
-            essential_lines=member.essential_lines,
-            detail_lines=member.detail_lines,
-            audit_lines=member.audit_lines,
-        )
+        return CheckMeasurementView(member.essential_lines, member.detail_lines, member.audit_lines)
     return _build_single_view(member)
 
 
-def _merge_member_views(members: Sequence[NormalizedCheck]) -> CheckMeasurementView:
-    member_views = [(m.phase_label or m.phase, _member_view(m)) for m in members]
+def _merge_member_views(
+    members: Sequence[NormalizedCheck], use_attached: bool = False
+) -> CheckMeasurementView:
+    member_views = [(m.phase_label or m.phase, _member_view(m, use_attached)) for m in members]
     essential: list[str] = []
     for phase_label, view in member_views:
         if view.essential_lines:
@@ -573,20 +541,21 @@ def _build_single_view(check: Mapping[str, Any] | NormalizedCheck) -> CheckMeasu
 
 def build_check_measurement_view(
     check: Mapping[str, Any] | NormalizedCheck,
+    *,
+    use_attached: bool = False,
 ) -> CheckMeasurementView:
     """将单条或合并检查项构建为必要测量数据、详细数据与复核记录三层视图。"""
     if isinstance(check, NormalizedCheck):
-        return _merge_member_views(check.members) if check.members else _member_view(check)
+        return (
+            _merge_member_views(check.members, use_attached)
+            if check.members
+            else _member_view(check, use_attached)
+        )
     return _build_single_view(check)
 
 
-def format_check_detail_text(
-    check: Mapping[str, Any] | NormalizedCheck,
-    *,
-    include_detail: bool = True,
-) -> str:
-    """将检查项分层测量视图格式化为纯文本块；``include_detail=False`` 时只输出必要测量数据。"""
-    view = build_check_measurement_view(check)
+def format_measurement_view_text(view: CheckMeasurementView, *, include_detail: bool = True) -> str:
+    """将已构建的分层测量视图格式化为纯文本块。"""
     blocks: list[str] = []
     if view.essential_lines:
         blocks.append("必要测量数据：\n" + "\n".join(f"  {line}" for line in view.essential_lines))
@@ -595,3 +564,37 @@ def format_check_detail_text(
     if include_detail and view.audit_lines:
         blocks.append("复核记录：\n" + "\n".join(f"  {line}" for line in view.audit_lines))
     return "\n".join(blocks)
+
+
+def format_check_detail_text(
+    check: Mapping[str, Any] | NormalizedCheck | CheckMeasurementView,
+    *,
+    include_detail: bool = True,
+    view: CheckMeasurementView | None = None,
+) -> str:
+    """将检查项分层测量视图格式化为纯文本块；``include_detail=False`` 时只输出必要测量数据。"""
+    if view is not None:
+        resolved = view
+    elif isinstance(check, CheckMeasurementView):
+        resolved = check
+    else:
+        resolved = build_check_measurement_view(check)
+    return format_measurement_view_text(resolved, include_detail=include_detail)
+
+
+def attach_check_measurement_display(
+    check: NormalizedCheck, *, use_attached: bool = False
+) -> NormalizedCheck:
+    """单次构建检查项测量视图并同步回填分层展示行与文本摘要。"""
+    view = (
+        build_check_measurement_view(check, use_attached=True)
+        if use_attached
+        else build_check_measurement_view(check)
+    )
+    return replace(
+        check,
+        essential_lines=view.essential_lines,
+        detail_lines=view.detail_lines,
+        audit_lines=view.audit_lines,
+        measurements_summary=format_measurement_view_text(view),
+    )
