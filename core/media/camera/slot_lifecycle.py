@@ -1,16 +1,17 @@
 # -*- coding: utf-8 -*-
-"""``SlotLifecycle``：摄像头池槽位的 reader 线程、设备释放与隔离重试，由 ``pool.py`` 按职责拆出（D-15）。
+"""``SlotLifecycle``：摄像头池槽位的 reader 线程、事件发派、设备释放与隔离重试。
 
-作为 :class:`~core.media.camera.pool.CameraPool` 的基类使用，方法依赖池在
-``__init__`` 里建立的 ``_condition``、``_slots``、``_retired``、``_clock`` 等状态，
-以及池上的 ``_emit``、``_slot_is_current`` 等方法；代码从 ``pool.py`` 原样搬来，逻辑不变。
+作为 :class:`~core.media.camera.pool.CameraPool` 的混入基类使用，方法依赖池在
+``__init__`` 里建立的 ``_condition``、``_slots``、``_retired``、``_clock``、``_log``
+等状态，以及池上的受锁状态转换原语（``_acquire_release_slot``、``_finish_release``、
+``_slot_is_current``）。
 """
 
 from __future__ import annotations
 
 import logging
 import threading
-from typing import Any
+from typing import Any, Final
 
 from core.media.camera.reader import read_stamped
 from core.media.camera.slot import WarmupSlot
@@ -21,10 +22,15 @@ _logger = logging.getLogger(__name__)
 
 
 class SlotLifecycle:
-    """池槽位的 reader 循环、等待旧 owner 释放、打开设备，以及停止、中断、回收与释放重试。"""
+    """池槽位的 reader 循环、等待旧 owner 释放、打开设备，以及事件发派、中断、回收与释放重试。"""
+
+    _RELEASE_SKIP: Final = object()
+    _STILL_LEASED: Final = object()
+    _RELEASE_IN_FLIGHT: Final = object()
 
     def _reader_loop(self, slot: WarmupSlot) -> None:
-        cap: Any | None = slot.cap  # 归还的租约带着已打开的设备（V-1），不再重新打开
+        with self._condition:
+            cap: Any | None = slot.cap  # 归还的租约带着已打开的设备（V-1），不再重新打开
         preserve_for_claim = False
         phase = "wait_release"
         try:
@@ -96,27 +102,20 @@ class SlotLifecycle:
                     cap is not None
                     and self._slot_is_current(slot)
                     and slot.claimed
+                    and slot.error is None
                     and slot.cap is cap
                 )
                 if not preserve_for_claim and slot.cap is cap:
                     slot.cap = None
                 self._condition.notify_all()
-            released = True
-            if cap is not None and not preserve_for_claim:
-                released = self._release_once(slot, cap)
             if not preserve_for_claim:
-                with self._condition:
-                    if released:
-                        self._retired.pop(id(slot), None)
-                    else:
-                        self._retired[id(slot)] = slot
-                    self._condition.notify_all()
+                self._release_once(slot, cap)
 
     def _await_device(self, slot: WarmupSlot) -> None:
         """在 reader 线程等待同编号旧 owner 真正释放；到期时重试释放隔离设备。"""
 
         while True:
-            retry: WarmupSlot | None = None
+            retry: tuple[WarmupSlot, Any] | None = None
             with self._condition:
                 if slot.stop_event.is_set() or not self._slot_is_current(slot):
                     raise CameraWarmupStopped("camera warmup was stopped")
@@ -125,17 +124,12 @@ class SlotLifecycle:
                     return
                 if self._release_retry_due_locked(busy):
                     busy.release_attempted_at = self._clock()
-                    retry = busy
+                    busy.releasing = True
+                    retry = (busy, busy.cap)
                 else:
                     self._condition.wait(self._stop_poll_interval)
             if retry is not None:
-                cap = retry.cap
-                if cap is not None and self._release_once(retry, cap):
-                    with self._condition:
-                        if retry.cap is cap:
-                            retry.cap = None
-                        self._retired.pop(id(retry), None)
-                        self._condition.notify_all()
+                self._release_once(retry[0], retry[1], preclaimed=True)
 
     def _open(self, slot: WarmupSlot) -> Any:
         kwargs: dict[str, Any] = {}
@@ -153,35 +147,39 @@ class SlotLifecycle:
             kwargs["policy"] = slot.spec.policy
         return self._capture_factory(slot.index, **kwargs)
 
-    def _retire_locked(self, slot: WarmupSlot) -> None:
-        slot.stop_event.set()
-        self._retired[id(slot)] = slot
-
-    def _release_once(self, slot: WarmupSlot, cap: Any) -> bool:
-        with slot.release_lock:
-            if slot.released:
-                return True
-            try:
-                cap.release()
-            except Exception as exc:
-                with self._condition:
-                    slot.error = CameraWarmupError(
-                        f"{slot.role} camera {slot.index} release failed: {exc}"
-                    )
-                    slot.release_attempted_at = self._clock()
-                    if slot.cap is None:
-                        slot.cap = cap
-                    self._retired[id(slot)] = slot
-                    self._condition.notify_all()
-                self._emit("release_failed", slot, error=str(exc))
-                return False
-            slot.released = True
-        with self._condition:
-            if slot.cap is cap:
-                slot.cap = None
-            self._condition.notify_all()
+    def _release_once(
+        self,
+        slot: WarmupSlot,
+        cap: Any | None = None,
+        *,
+        from_lease: bool = False,
+        preclaimed: bool = False,
+    ) -> tuple[bool, BaseException | None]:
+        if not preclaimed:
+            target = self._acquire_release_slot(slot, cap, from_lease=from_lease)
+            if target is self._RELEASE_SKIP:
+                return True, None
+            if target is self._STILL_LEASED or target is self._RELEASE_IN_FLIGHT:
+                return False, None
+            cap = target
+        succeeded = False
+        failed_exc: BaseException | None = None
+        error: BaseException | None = None
+        try:
+            with slot.release_lock:
+                try:
+                    cap.release()
+                except Exception as exc:
+                    failed_exc = exc
+                else:
+                    succeeded = True
+        finally:
+            error = self._finish_release(slot, cap, succeeded=succeeded, failed_exc=failed_exc)
+        if failed_exc is not None:
+            self._emit("release_failed", slot, error=str(failed_exc))
+            return False, error
         self._emit("released", slot)
-        return True
+        return True, None
 
     def _request_capture_interrupt(self, slot: WarmupSlot) -> None:
         with self._condition:
@@ -215,14 +213,8 @@ class SlotLifecycle:
 
         # Never release while the owner thread may still be inside open/read,
         # and never release a capture that a session currently leases.
-        if (thread is None or not thread.is_alive()) and not slot.leased:
-            with self._condition:
-                cap = slot.cap
-            released = True if cap is None else self._release_once(slot, cap)
-            if released:
-                with self._condition:
-                    self._retired.pop(id(slot), None)
-                    self._condition.notify_all()
+        if thread is None or not thread.is_alive():
+            self._release_once(slot, None)
 
     def _reap_slot_async(self, slot: WarmupSlot) -> None:
         """Finish a cancelled slot without blocking a UI caller."""
@@ -279,6 +271,7 @@ class SlotLifecycle:
         thread = slot.thread
         return bool(
             slot.leased
+            or slot.releasing
             or (thread is not None and thread.is_alive())
             or (slot.cap is not None and not slot.released)
         )
@@ -301,12 +294,35 @@ class SlotLifecycle:
 
     def _release_retry_due_locked(self, slot: WarmupSlot) -> bool:
         thread = slot.thread
-        if slot.leased or slot.cap is None or slot.released:
+        if slot.leased or slot.releasing or slot.cap is None or slot.released:
             return False
         if thread is not None and thread.is_alive():
             return False
         attempted = slot.release_attempted_at
         return attempted is None or (self._clock() - attempted >= self._release_retry_interval)
+
+    def _emit(self, event: str, slot: WarmupSlot, **fields: Any) -> None:
+        if self._log is None:
+            return
+        payload = {
+            "event": event,
+            "role": slot.role,
+            "index": slot.index,
+            "requested": f"{slot.spec.width}x{slot.spec.height}",
+            "generation": slot.generation,
+            **fields,
+        }
+        try:
+            self._log(payload)
+        except Exception:
+            _logger.debug("摄像头池事件日志回调失败：%s", event, exc_info=True)
+
+    @staticmethod
+    def _frame_size(frame: Any) -> str | None:
+        shape = getattr(frame, "shape", None)
+        if not shape or len(shape) < 2:
+            return None
+        return f"{int(shape[1])}x{int(shape[0])}"
 
 
 __all__ = ["SlotLifecycle"]
