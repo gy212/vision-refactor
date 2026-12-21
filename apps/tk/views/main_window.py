@@ -103,7 +103,10 @@ class MainWindow:
         # 「返回录制预览」只切视图、不重置片段；处理函数在 connect 时注入
         self._back_to_preview: Callable[[], None] = self.show_preview_page
         self.result_panel = FeedbackResultPanel(
-            outer, history_root=history_root, on_switch_to_preview=lambda: self._back_to_preview()
+            outer,
+            post=post,
+            history_root=history_root,
+            on_switch_to_preview=lambda: self._back_to_preview(),
         )
         self.result_panel.grid_remove()
 
