@@ -262,28 +262,30 @@ class TemplatePreviewSession:
         return out
 
     def _worker_loop(self, group_token: CancelToken) -> None:
+        exited_cleanly = False
         try:
             while True:
                 with self._lock:
+                    self._active_job = None
                     if self._closed or group_token.cancelled:
                         self._pending_job = None
-                        return
-                    job, self._pending_job = self._pending_job, None
+                        job = None
+                    else:
+                        job, self._pending_job = self._pending_job, None
                     if job is None:
+                        exited_cleanly = True
+                        self._worker_running = False
                         return
                     if not self._is_current_locked(job):
                         continue
                     self._active_job = job
-                try:
-                    self._execute_job(job)
-                finally:
-                    with self._lock:
-                        if self._active_job is job:
-                            self._active_job = None
+                self._execute_job(job)
         finally:
-            with self._lock:
-                self._active_job = None
-                self._worker_running = False
+            if not exited_cleanly:
+                with self._lock:
+                    self._active_job = None
+                    self._pending_job = None
+                    self._worker_running = False
 
     def _execute_job(self, job: _ConfirmJob) -> None:
         results: dict[str, PreviewFrame] = {}

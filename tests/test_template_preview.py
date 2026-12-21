@@ -10,12 +10,14 @@ import time
 from collections.abc import Iterable, Iterator
 from contextlib import contextmanager
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import cv2
 import numpy as np
 import pytest
 
+from apps.tk.controllers import template_preview as tp_mod
 from apps.tk.controllers.template_builder import TemplateBuilderController
 from apps.tk.controllers.template_preview import (
     NUDGE_DELTAS,
@@ -129,23 +131,17 @@ class _RecordingView:
     def __init__(self) -> None:
         self.previews: list[dict[str, PreviewFrame]] = []
 
-    def set_running(self, running: bool) -> None:
-        return None
+    def set_running(self, running: bool) -> None: ...
 
-    def set_status(self, text: str) -> None:
-        return None
+    def set_status(self, text: str) -> None: ...
 
-    def show_progress(self, stage: str, done: int, total: int) -> None:
-        return None
+    def show_progress(self, stage: str, done: int, total: int) -> None: ...
 
-    def on_generated(self, results: list[Any], summary: str) -> None:
-        return None
+    def on_generated(self, results: list[Any], summary: str) -> None: ...
 
-    def on_cancelled(self) -> None:
-        return None
+    def on_cancelled(self) -> None: ...
 
-    def on_failed(self, message: str) -> None:
-        return None
+    def on_failed(self, message: str) -> None: ...
 
     def on_preview_frames(self, frames: dict[str, PreviewFrame]) -> None:
         self.previews.append(dict(frames))
@@ -253,8 +249,7 @@ class _StubSource:
     def read_at(self, index: int) -> np.ndarray | None:
         return None if self.empty else _encode_frame(index)
 
-    def close(self) -> None:
-        return None
+    def close(self) -> None: ...
 
 
 class _MetaOverrideSource:
@@ -473,9 +468,8 @@ def test_t4_repeat_locate_cache_hit_and_inflight_dedup(media_samples: dict[str, 
             _wait_drain(ctrl, queue)
             assert len(view.previews) == 1 and _decode_frame(view.previews[0]["front"].bgr) == 49
             hit = ctrl.confirm_preview_frames(t49)["front"]
-            assert (
-                hit.status == "exact" and _decode_frame(hit.bgr) == 49 and len(gated.records) == 1
-            )
+            assert hit.status == "exact" and _decode_frame(hit.bgr) == 49
+            assert len(gated.records) == 1
         finally:
             gated.release_all()
 
@@ -603,38 +597,29 @@ def test_t7_decode_errors_generator_close_and_thread_cleanup(
     media_samples: dict[str, Path], tmp_path: Path, caplog: pytest.LogCaptureFixture
 ) -> None:
     vfr = media_samples["vfr_72"]
-    with _session_ctrl(open_source=lambda p: _StubSource(p, frame_count=72, empty=True)) as (
-        c1,
-        v1,
-        q1,
-    ):
+    with _session_ctrl(open_source=lambda p: _StubSource(p, frame_count=72, empty=True)) as s1:
+        c1, v1, q1 = s1
         c1.load_single_file(vfr, "front")
         assert c1.confirm_preview_frames(49.0 / 30.0)["front"].status == "confirming"
         _wait_drain(c1, q1)
-        assert (
-            v1.previews[-1]["front"].status == "exact"
-            and _decode_frame(v1.previews[-1]["front"].bgr) == 49
-        )
+        f1 = v1.previews[-1]["front"]
+        assert f1.status == "exact" and _decode_frame(f1.bgr) == 49
 
     with _session_ctrl(open_source=lambda p: _MetaOverrideSource(p, 100)) as (c2, v2, q2):
         fps = float(c2.load_single_file(vfr, "front")["front"].fps)
         c2.confirm_preview_frames(95.0 / fps)
         _wait_drain(c2, q2)
         miss = v2.previews[-1]["front"]
-        assert (
-            miss.status == "unavailable"
-            and miss.bgr is None
-            and "无法解码" in format_preview_title(miss, fps)
-        )
+        assert miss.status == "unavailable" and miss.bgr is None
+        assert "无法解码" in format_preview_title(miss, fps)
 
     def boom_iter(_path: Path, _indices: Iterable[int], *, cancel: CancelToken | None = None):
         raise RuntimeError("boom-decode")
 
-    with _session_ctrl(iter_frames=boom_iter) as (c3, v3, q3):
-        with caplog.at_level(logging.WARNING):
-            c3.load_single_file(vfr, "front")
-            c3.confirm_preview_frames(0.5)
-            _wait_drain(c3, q3)
+    with _session_ctrl(iter_frames=boom_iter) as (c3, v3, q3), caplog.at_level(logging.WARNING):
+        c3.load_single_file(vfr, "front")
+        c3.confirm_preview_frames(0.5)
+        _wait_drain(c3, q3)
         err = v3.previews[-1]["front"]
         assert err.status == "unavailable" and err.bgr is None
         assert any("boom-decode" in rec.getMessage() for rec in caplog.records)
@@ -672,9 +657,8 @@ def test_t8_headless_tk_dialog_wiring_and_timers(
 
         dialog.start_scale.fire("<ButtonPress-1>")
         dialog.start_scale.command("1.0")
-        assert 30 in [ms for ms, _ in timers.values()] and 200 not in [
-            ms for ms, _ in timers.values()
-        ]
+        delays = [ms for ms, _ in timers.values()]
+        assert 30 in delays and 200 not in delays
         assert fire_delay(30) == 1
         assert "快速预览" in slot.title_var.get() and "未核对" in slot.title_var.get()
         assert "帧 30（" not in slot.title_var.get()
@@ -760,3 +744,54 @@ def test_t9_long_video_confirm_timing_and_cancel(media_samples: dict[str, Path])
             f"LONG_VIDEO_BENCH: dispatch={dispatch_ms:.2f}ms confirm_1799={confirm_ms:.1f}ms "
             f"nudge_hits={[round(x, 3) for x in hits]}ms cancel_exit={cancel_ms:.1f}ms"
         )
+
+
+def test_t10_worker_exit_gap_confirm_not_orphaned(monkeypatch: pytest.MonkeyPatch) -> None:
+    src = _StubSource(Path("/tmp/gap.mp4"), frame_count=100)
+    metas, sources = {"front": src.meta}, {"front": src}
+    real_lock, factory = threading.Lock, {"cls": threading.Lock}
+    monkeypatch.setattr(
+        tp_mod, "threading", SimpleNamespace(Lock=lambda: factory["cls"](), Event=threading.Event)
+    )
+    for stop_exit in (1, 2):
+        at_gap, resume, queue, delivered = threading.Event(), threading.Event(), _Queue(), []
+        lock, state = real_lock(), {"tid": 0, "exits": 0}
+
+        class _GapLock:
+            def __enter__(self) -> _GapLock:
+                lock.acquire()
+                return self
+
+            def __exit__(self, *_a: Any) -> None:
+                lock.release()
+                if state["tid"] == threading.get_ident():
+                    state["exits"] += 1
+                    if state["exits"] == stop_exit:
+                        at_gap.set()
+                        assert resume.wait(3.0)
+
+        def post(cb: Any) -> None:
+            queue.post(cb)
+            state["tid"] = state["tid"] or threading.get_ident()
+
+        factory["cls"] = _GapLock
+        sess = TemplatePreviewSession(
+            post,
+            lambda f: delivered.append(f["front"].frame_index),
+            iter_frames=lambda _p, idxs, *, cancel=None: ((i, _encode_frame(i)) for i in idxs),
+        )
+        try:
+            sess.confirm(10.0 / 30.0, metas, sources)
+            deadline = time.monotonic() + 3.0
+            while not at_gap.is_set() and sess.busy and time.monotonic() < deadline:
+                threading.Event().wait(0.002)
+            assert stop_exit != 1 or at_gap.is_set()
+            assert sess.confirm(50.0 / 30.0, metas, sources)["front"].status == "confirming"
+            resume.set()
+            assert sess.wait_idle(2.0)
+            queue.drain()
+            assert delivered == [50]
+            assert sess.confirm(50.0 / 30.0, metas, sources)["front"].status == "exact"
+        finally:
+            resume.set()
+            sess.close()
