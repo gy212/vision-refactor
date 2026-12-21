@@ -82,22 +82,16 @@ class PracticeExportCoordinator:
         self._history_provider, self._current_student_id = history_provider, current_student_id
         self._is_analysis_busy, self._on_busy_changed = is_analysis_busy, on_busy_changed
         self._on_succeeded, self._on_failed = on_succeeded, on_failed
-        self._lock, self._epoch, self._active_stamp, self._closed = (
-            threading.Lock(),
-            Epoch(),
-            None,
-            False,
-        )
+        self._lock, self._epoch = threading.Lock(), Epoch()
+        self._active_stamp: int | None = None
+        self._closed = False
 
     def _active_locked(self) -> bool:
         return self._active_stamp is not None and self._epoch.is_current(self._active_stamp)
 
     def _can_start_locked(self, expected_epoch: int | None) -> bool:
-        return (
-            not self._closed
-            and not self._active_locked()
-            and (expected_epoch is None or self._epoch.is_current(expected_epoch))
-        )
+        ep_ok = expected_epoch is None or self._epoch.is_current(expected_epoch)
+        return not self._closed and not self._active_locked() and ep_ok
 
     @property
     def exporting(self) -> bool:
@@ -128,9 +122,7 @@ class PracticeExportCoordinator:
 
         def run(token: CancelToken) -> None:
             path, error, cancelled = None, None, False
-            kw: dict[str, Any] = {"cancel_token": token}
-            if rev is not None:
-                kw["expected_revision"] = rev
+            kw = {"cancel_token": token, **({"expected_revision": rev} if rev is not None else {})}
             try:
                 path = store.export(ctx[0], ctx[3], **kw)
             except Cancelled:
@@ -138,7 +130,9 @@ class PracticeExportCoordinator:
             except Exception as exc:
                 error = exc
             outcome = (path, error, cancelled)
-            self._post(lambda: self._finish(stamp, ctx, outcome))
+            if self._post(lambda: self._finish(stamp, ctx, outcome)) is False:
+                with self._lock:
+                    self._active_stamp = None if self._active_stamp == stamp else self._active_stamp
 
         try:
             self._tasks.spawn("practice-html-export", run, owner=self._owner, close_budget_s=2.0)
@@ -166,12 +160,8 @@ class PracticeExportCoordinator:
             return
         if is_active:
             self._on_busy_changed(False)
-        if (
-            stale
-            or cancelled
-            or self._is_analysis_busy()
-            or self._current_student_id().strip() != expected_sid
-        ):
+        sid_ok = self._current_student_id().strip() == expected_sid
+        if stale or cancelled or self._is_analysis_busy() or not sid_ok:
             return
         if error is not None:
             self._on_failed(ExportFailure(record_id, dest, error))
@@ -210,11 +200,13 @@ class PracticeHistoryLoader:
         on_list_error: Callable[[HistoryListRequest, Exception], None],
         on_record_loaded: Callable[[str, dict[str, Any]], None],
         on_record_error: Callable[[str, Exception], None],
+        on_cancelled: Callable[[str, Any], None] | None = None,
     ) -> None:
         self._post, self._tasks, self._owner = post, tasks, owner
         self._history_provider = history_provider
         self._on_list_loaded, self._on_list_error = on_list_loaded, on_list_error
         self._on_record_loaded, self._on_record_error = on_record_loaded, on_record_error
+        self._on_cancelled = on_cancelled
         self._lock = threading.Lock()
         self._cond = threading.Condition(self._lock)
         self._list_epoch, self._detail_epoch = Epoch(), Epoch()
@@ -254,38 +246,32 @@ class PracticeHistoryLoader:
         self._pending_list = self._pending_detail = None
         self._loading_list, self._loading_detail_id = False, None
 
-    def _fetch_store_if_open(self) -> Any:
+    def _enqueue(self, kind: str, payload: Any) -> tuple[int, int]:
         with self._lock:
             if self._closed:
-                return None
-        return self._history_provider()
-
-    def request_list(self, request: HistoryListRequest) -> int:
-        store = self._fetch_store_if_open()
-        if store is None:
-            return 0
-        with self._lock:
-            if self._closed:
-                return 0
-            ls = self._list_epoch.advance()
-            self._detail_epoch.advance()
-            self._pending_list, self._pending_detail = (ls, store, request), None
-            self._loading_list, self._loading_detail_id = True, None
-            self._ensure_worker_locked()
-            return ls
-
-    def request_record(self, record_id: str) -> tuple[int, int]:
-        store = self._fetch_store_if_open()
+                return (0, 0)
+        store = self._history_provider()
         if store is None:
             return (0, 0)
         with self._lock:
             if self._closed:
                 return (0, 0)
-            ls, ds = self._list_epoch.current, self._detail_epoch.advance()
-            self._pending_detail = (ls, ds, store, record_id)
-            self._loading_detail_id = record_id
+            ls = self._list_epoch.advance() if kind == "list" else self._list_epoch.current
+            ds = self._detail_epoch.advance()
+            if kind == "list":
+                self._pending_list, self._pending_detail = (ls, store, payload), None
+                self._loading_list, self._loading_detail_id = True, None
+            else:
+                self._pending_detail = (ls, ds, store, payload)
+                self._loading_detail_id = payload
             self._ensure_worker_locked()
             return (ls, ds)
+
+    def request_list(self, request: HistoryListRequest) -> int:
+        return self._enqueue("list", request)[0]
+
+    def request_record(self, record_id: str) -> tuple[int, int]:
+        return self._enqueue("detail", record_id)
 
     def invalidate_detail(self) -> None:
         with self._lock:
@@ -313,27 +299,32 @@ class PracticeHistoryLoader:
             while True:
                 with self._lock:
                     if self._closed or token.cancelled:
-                        break
-                    if self._pending_list is not None:
+                        self._clear_idle_locked()
+                        item = None
+                    elif self._pending_list is not None:
                         ls, store, payload = self._pending_list
-                        self._pending_list, kind, ds = None, "list", None
+                        self._pending_list, item = None, ("list", ls, None)
                     elif self._pending_detail is not None:
                         ls, ds, store, payload = self._pending_detail
-                        self._pending_detail, kind = None, "detail"
+                        self._pending_detail, item = None, ("detail", ls, ds)
                     else:
-                        normal_exit = True
-                        break
-                    active = (kind, ls, ds)
+                        item = None
+                    if item is None:
+                        self._worker_running, normal_exit = False, True
+                        self._cond.notify_all()
+                        return
+                    active = item
                 self._run_task(token, active, store, payload)
                 active = None
         finally:
-            with self._lock:
-                if active is not None:
-                    self._clear_loading_locked(*active)
-                if not normal_exit:
-                    self._clear_idle_locked()
-                self._worker_running = False
-                self._cond.notify_all()
+            if not normal_exit:
+                with self._lock:
+                    if active is not None:
+                        self._clear_loading_locked(*active)
+                    if self._closed or token.cancelled:
+                        self._clear_idle_locked()
+                    self._worker_running = False
+                    self._cond.notify_all()
 
     def _run_task(
         self, token: CancelToken, item: tuple[str, int, int | None], store: Any, payload: Any
@@ -342,27 +333,37 @@ class PracticeHistoryLoader:
         with self._lock:
             if self._closed or token.cancelled or not self._stamp_ok_locked(kind, ls, ds):
                 return self._clear_loading_locked(kind, ls, ds)
-        value, error = None, None
+        value, error, cancelled = None, None, False
         try:
             value = store.list(payload.student_id) if kind == "list" else store.get(payload)
-        except (OSError, ValueError) as exc:
+        except Cancelled:
+            cancelled = True
+        except Exception as exc:
             error = exc
         with self._lock:
             if self._closed or token.cancelled or not self._stamp_ok_locked(kind, ls, ds):
                 return self._clear_loading_locked(kind, ls, ds)
-        if self._post(lambda: self._deliver(item, payload, value, error)) is False:
+        if self._post(lambda: self._deliver(item, payload, value, error, cancelled)) is False:
             with self._lock:
                 self._clear_loading_locked(kind, ls, ds)
 
     def _deliver(
-        self, item: tuple[str, int, int | None], payload: Any, value: Any, error: Exception | None
+        self,
+        item: tuple[str, int, int | None],
+        payload: Any,
+        value: Any,
+        error: Exception | None,
+        cancelled: bool = False,
     ) -> None:
         kind, ls, ds = item
         with self._lock:
             if self._closed or not self._stamp_ok_locked(kind, ls, ds):
                 return
             self._clear_loading_locked(kind, ls, ds)
-        if kind == "list":
+        if cancelled:
+            if self._on_cancelled is not None:
+                self._on_cancelled(kind, payload)
+        elif kind == "list":
             if error is not None:
                 self._on_list_error(payload, error)
             else:

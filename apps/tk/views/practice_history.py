@@ -43,14 +43,13 @@ from apps.tk.views.widgets import focus_window, window_exists
 _RETENTION_NOTE = (
     "已存副本与结果从首次导入/分析起保留14天；重分析不延长。外部原视频不由此模块删除。"
 )
+_LOADING_DETAIL_TEXT = "正在读取记录…"
 
 
 def check_state_text(check: Mapping[str, Any] | NormalizedCheck) -> str:
-    if isinstance(check, NormalizedCheck):
-        default_label = STATE_LABELS.get(check.status, STATE_LABELS["unable"])
-        return REVIEW_LABELS.get(check.review, default_label)
-    default_label = STATE_LABELS.get(check.get("status"), STATE_LABELS["unable"])
-    return REVIEW_LABELS.get(check.get("review"), default_label)
+    status = check.status if isinstance(check, NormalizedCheck) else check.get("status")
+    review = check.review if isinstance(check, NormalizedCheck) else check.get("review")
+    return REVIEW_LABELS.get(review, STATE_LABELS.get(status, STATE_LABELS["unable"]))
 
 
 def check_detail_text(
@@ -70,15 +69,11 @@ def check_detail_text(
     else:
         norm_check, _ = _resolve_model_and_check(record, check, model=model)
         measurement_block = norm_check.measurements_summary
-    name = norm_check.name or "未命名检查项"
-    standard = norm_check.standard or "未记录"
-    source = norm_check.source or "未记录"
-    reason = norm_check.reason or "暂无法判断"
     lines = [
-        name,
-        f"标准：{standard}",
-        f"出处：{source}",
-        f"依据：{reason}",
+        norm_check.name or "未命名检查项",
+        f"标准：{norm_check.standard or '未记录'}",
+        f"出处：{norm_check.source or '未记录'}",
+        f"依据：{norm_check.reason or '暂无法判断'}",
     ]
     if measurement_block:
         lines.append(measurement_block)
@@ -95,6 +90,7 @@ class HistoryWindow:
         self.selected_record: dict | None = None
         self._selected_model: NormalizedReportModel | None = None
         self._rendered_check_id = self._record_request_student_id = None
+        self._awaiting_detail = False
         self._loader = PracticeHistoryLoader(
             post=controls.post,
             tasks=controls.io_tasks,
@@ -104,6 +100,7 @@ class HistoryWindow:
             on_list_error=self._apply_list_error,
             on_record_loaded=self._apply_record_loaded,
             on_record_error=self._apply_record_error,
+            on_cancelled=self._apply_load_cancelled,
         )
         win = self.window = Toplevel(root)
         win.title("个人练习历史与教师复核")
@@ -208,8 +205,40 @@ class HistoryWindow:
 
     def _clear_detail(self, text: str = "") -> None:
         self.selected_record = self._selected_model = self._rendered_check_id = None
+        self._awaiting_detail = text == _LOADING_DETAIL_TEXT
         self.check_tree.delete(*self.check_tree.get_children())
         self._detail(text)
+
+    def _stale_placeholder_idle(self) -> bool:
+        idle = self.selected_record is None and self._loader.loading_detail_id is None
+        return self.exists() and idle and self._awaiting_detail
+
+    def _sync_tree_to_selected(self) -> None:
+        if not self.exists():
+            return
+        rid = self.selected_record.get("id") if self.selected_record else None
+        if isinstance(rid, str) and rid in self.history_tree.get_children():
+            if self.history_tree.selection() != (rid,):
+                self.history_tree.selection_set(rid)
+            return
+        self.history_tree.selection_set(())
+        if self.selected_record is not None or self._awaiting_detail:
+            self._clear_detail("")
+
+    def recover_after_analysis(self) -> None:
+        if not self.exists():
+            return
+        if (
+            self.selected_record is None
+            and self.history_tree.selection()
+            and not self._is_loading()
+        ):
+            if self._current_student_id() is not None:
+                return self.refresh()
+            self._sync_tree_to_selected()
+        elif self._stale_placeholder_idle():
+            self._clear_detail("")
+        self.sync_action_states()
 
     def _populate_check_tree(self, model: NormalizedReportModel) -> None:
         for c in model.all_checks:
@@ -231,6 +260,7 @@ class HistoryWindow:
                 else format_report(model, use_attached_summary=True)
             )
         self.selected_record, self._selected_model = record, model
+        self._awaiting_detail = False
         self._rendered_check_id = preserve_check_id if matched is not None else None
         self.check_tree.delete(*self.check_tree.get_children())
         self._populate_check_tree(model)
@@ -245,11 +275,8 @@ class HistoryWindow:
             return None
 
     def _list_valid(self, request: HistoryListRequest) -> bool:
-        return (
-            self.exists()
-            and not self.analysis.busy
-            and self._current_student_id() == request.student_id
-        )
+        ok = self.exists() and not self.analysis.busy
+        return ok and self._current_student_id() == request.student_id
 
     def _record_valid(self, record_id: str, record_sid: Any = None) -> bool:
         sel = self.history_tree.selection() if self.exists() and not self.analysis.busy else ()
@@ -269,13 +296,15 @@ class HistoryWindow:
             if self.exists():
                 messagebox.showerror("读取历史失败", str(exc), parent=self.window)
             return
-        chk_sel, cur = self.check_tree.selection(), self.analysis.current
+        tree_sel, chk_sel = self.history_tree.selection(), self.check_tree.selection()
+        cur = self.analysis.current
         prev_id = self.selected_record.get("id") if self.selected_record else None
+        if not isinstance(prev_id, str):
+            prev_id = self._loader.loading_detail_id or (tree_sel[0] if tree_sel else None)
         fb_id = cur.get("id") if isinstance(cur, Mapping) else None
-        prev_arg = prev_id if isinstance(prev_id, str) else None
         fb_arg = fb_id if isinstance(fb_id, str) else None
         chk_arg = chk_sel[0] if chk_sel else None
-        self._loader.request_list(HistoryListRequest(student_id, prev_arg, chk_arg, fb_arg))
+        self._loader.request_list(HistoryListRequest(student_id, prev_id, chk_arg, fb_arg))
         self.sync_action_states()
 
     def _apply_list_loaded(self, request: HistoryListRequest, records: list[dict]) -> None:
@@ -300,6 +329,7 @@ class HistoryWindow:
 
     def _apply_list_error(self, request: HistoryListRequest, exc: Exception) -> None:
         ok = self._list_valid(request)
+        self._sync_tree_to_selected()
         self.sync_action_states()
         if ok:
             messagebox.showerror("读取历史失败", str(exc), parent=self.window)
@@ -316,29 +346,38 @@ class HistoryWindow:
         tid = sel[0]
         if (
             same_record_id(self.selected_record, {"id": tid})
-            or self._loader.loading_detail_id == tid
+            or tid == self._loader.loading_detail_id
         ):
             return
         sid = self._current_student_id()
         if sid is None:
             return
         self._record_request_student_id = sid
-        self._clear_detail("正在读取记录…")
+        self._clear_detail(_LOADING_DETAIL_TEXT)
         self._loader.request_record(tid)
         self.sync_action_states()
 
     def _apply_record_loaded(self, record_id: str, record: dict) -> None:
         if self._record_valid(record_id, record.get("studentId")):
             self._render_record(record)
+        elif self._stale_placeholder_idle():
+            self._clear_detail("")
         self.sync_action_states()
 
     def _apply_record_error(self, record_id: str, exc: Exception) -> None:
         ok = self._record_valid(record_id)
-        if ok:
+        if ok or self._stale_placeholder_idle():
             self._clear_detail("")
         self.sync_action_states()
         if ok:
             messagebox.showerror("读取记录失败", str(exc), parent=self.window)
+
+    def _apply_load_cancelled(self, kind: str, _payload: Any) -> None:
+        if kind == "list":
+            self._sync_tree_to_selected()
+        elif self._stale_placeholder_idle():
+            self._clear_detail("")
+        self.sync_action_states()
 
     def apply_record(self, record: dict) -> None:
         """用已保存的新修订就地更新历史列表摘要与当前同 ID 选中详情，零额外读盘。"""
@@ -427,11 +466,9 @@ def _resolve_model_and_check(
     if isinstance(check, NormalizedCheck):
         built = model if model is not None else build_report_model(dict(record))
         return check, built.evidence_catalog
-    check_id = check.get("id")
-    raw_result = record.get("result")
+    check_id, raw_result = check.get("id"), record.get("result")
     result = dict(raw_result) if isinstance(raw_result, Mapping) else {}
-    raw_checks = result.get("checks")
-    if isinstance(raw_checks, list) and clean_text(check_id):
+    if isinstance(result.get("checks"), list) and clean_text(check_id):
         built = model if model is not None else build_report_model(dict(record))
         found = next((c for c in built.all_checks if c.id == check_id), None)
         if found is not None:
@@ -439,10 +476,7 @@ def _resolve_model_and_check(
     fallback_id = clean_text(check_id, "__selected__")
     synthetic = {
         **dict(record),
-        "result": {
-            **result,
-            "checks": [{**dict(check), "id": fallback_id}],
-        },
+        "result": {**result, "checks": [{**dict(check), "id": fallback_id}]},
     }
     built = build_report_model(synthetic)
     return built.all_checks[0], built.evidence_catalog
@@ -467,22 +501,16 @@ def _prefetch_history_frames(
     requests: list[tuple[Path, int]] = []
     for sel in selections:
         ev = catalog.get(sel.ref)
-        if ev is None:
-            continue
-        frame_idx = parse_nonneg_int(ev.get("frame", 0))
-        if frame_idx is None:
+        frame_idx = None if ev is None else parse_nonneg_int(ev.get("frame", 0))
+        if ev is None or frame_idx is None:
             continue
         view = str(ev.get("view", sel.view))
         if view not in resolved_paths:
             resolved_paths[view] = _resolve_history_video(directory, record, view)
-        video_path = resolved_paths[view]
-        if video_path is not None:
-            requests.append((video_path, frame_idx))
+        if resolved_paths[view] is not None:
+            requests.append((resolved_paths[view], frame_idx))
     plan = plan_video_frame_reads(requests)
-    raw_frames = {
-        (video_path, pos): raw_bgr
-        for video_path, pos, raw_bgr in iter_planned_evidence_frames(plan)
-    }
+    raw_frames = {(p, pos): bgr for p, pos, bgr in iter_planned_evidence_frames(plan)}
     return raw_frames, resolved_paths
 
 
@@ -524,11 +552,8 @@ class EvidenceWindow:
         window.title("证据帧 · " + (norm_check.name or "未命名检查项"))
         window._photos = []
         if not selections:
-            ttk.Label(
-                window,
-                text="该项没有足够有效证据帧，不能据此判断动作对错。",
-                padding=20,
-            ).pack()
+            msg = "该项没有足够有效证据帧，不能据此判断动作对错。"
+            ttk.Label(window, text=msg, padding=20).pack()
             return
         raw_frames, resolved_paths = _prefetch_history_frames(
             selections, catalog, record, directory
@@ -536,13 +561,9 @@ class EvidenceWindow:
         for row, col, selected in _grid_slots(selections):
             ev = catalog[selected.ref]
             view = str(ev.get("view", selected.view))
-            frame_idx = parse_nonneg_int(ev.get("frame", 0))
-            video_path = resolved_paths.get(view)
-            raw_bgr = (
-                raw_frames.get((video_path, frame_idx))
-                if video_path is not None and frame_idx is not None
-                else None
-            )
+            fi = parse_nonneg_int(ev.get("frame", 0))
+            vp = resolved_paths.get(view)
+            raw_bgr = raw_frames.get((vp, fi)) if vp is not None and fi is not None else None
             self._frame_panel(window, selected, ev, raw_bgr, row, col)
 
     @staticmethod
@@ -564,13 +585,12 @@ class EvidenceWindow:
         if raw_bgr is None:
             ttk.Label(panel, text="原视频已不可用").pack()
             return
+        highlights = set(selected.highlight_joints) if selected.highlight_joints else None
         annotated = annotate_evidence_frame(
             raw_bgr,
             landmarks=ev.get("landmarks"),
             valid_mask=ev.get("validMask"),
-            highlight_joints=(
-                set(selected.highlight_joints) if selected.highlight_joints else None
-            ),
+            highlight_joints=highlights,
         )
         image = Image.fromarray(cv2.cvtColor(annotated, cv2.COLOR_BGR2RGB))
         image.thumbnail((340, 260))

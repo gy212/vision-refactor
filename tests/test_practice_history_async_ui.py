@@ -147,8 +147,12 @@ def _pump_ticks(win: Any, ticks: list[float], minimum: int) -> None:
     assert len(ticks) >= minimum, f"Tk 心跳未达到 {minimum} 次（实际 {len(ticks)}）"
 
 
-def _join_new_threads(baseline: set[threading.Thread]) -> list[str]:
-    return [t.name for t in threading.enumerate() if t not in baseline and t.is_alive()]
+def _join_new_threads(baseline: set[threading.Thread], timeout: float = WAIT_S) -> list[str]:
+    deadline = time.monotonic() + max(0.0, timeout)
+    spawned = [t for t in threading.enumerate() if t not in baseline]
+    for t in spawned:
+        t.join(timeout=max(0.0, deadline - time.monotonic()))
+    return [t.name for t in spawned if t.is_alive()]
 
 
 def test_history_refresh_coalesces_drops_stale_list_errors_and_silent_switch(

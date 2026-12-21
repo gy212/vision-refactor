@@ -168,16 +168,31 @@ def test_export_expected_revision_match_mismatch_and_bool_rejected(tmp_path: Pat
     assert store.export(saved["id"], out_ok, expected_revision=1) == out_ok.resolve()
     assert "Rev 1|" in out_ok.read_text(encoding="utf-8")
 
+    out_bool = tmp_path / "bool.html"
+    with pytest.raises(ValueError, match="历史记录已更新"):
+        store.export(saved["id"], out_bool, expected_revision=True)
+    assert not out_bool.exists()
+
     store.review(saved["id"], "cand-1", "confirmed", "李老师", "升修订")
     out_stale = tmp_path / "stale.html"
     with pytest.raises(ValueError, match="历史记录已更新"):
         store.export(saved["id"], out_stale, expected_revision=1)
     assert not out_stale.exists()
 
-    out_bool = tmp_path / "bool.html"
+    bool_rid = "b" * 32
+    bool_dir = store.root / bool_rid
+    bool_dir.mkdir(parents=True)
+    (bool_dir / "record.json").write_text(
+        json.dumps(
+            {**saved, "id": bool_rid, "revision": True},
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+    out_manifest_bool = tmp_path / "manifest_bool.html"
     with pytest.raises(ValueError, match="历史记录已更新"):
-        store.export(saved["id"], out_bool, expected_revision=True)
-    assert not out_bool.exists()
+        store.export(bool_rid, out_manifest_bool, expected_revision=1)
+    assert not out_manifest_bool.exists()
 
     out_compat = tmp_path / "compat.html"
     assert store.export(saved["id"], out_compat) == out_compat.resolve()
@@ -342,6 +357,7 @@ def test_same_target_concurrent_export_rejected_and_alias_blocked(
     alias_case = tmp_path / "OUT.HTML"
     out2 = tmp_path / "out2.html"
 
+    monkeypatch.setattr(os.path, "normcase", lambda p: p.lower())
     worker, values, errors = _spawn(lambda: store.export(saved["id"], out, expected_revision=1))
     try:
         assert entered.wait(timeout=_WAIT_TIMEOUT_S)
@@ -351,10 +367,8 @@ def test_same_target_concurrent_export_rejected_and_alias_blocked(
             store.export(saved["id"], out, expected_revision=2)
         with pytest.raises(ValueError, match="正在导出中"):
             store.export(saved["id"], alias_rel, expected_revision=2)
-        with monkeypatch.context() as ctx:
-            ctx.setattr(os.path, "normcase", lambda p: p.lower())
-            with pytest.raises(ValueError, match="正在导出中"):
-                store.export(saved["id"], alias_case, expected_revision=2)
+        with pytest.raises(ValueError, match="正在导出中"):
+            store.export(saved["id"], alias_case, expected_revision=2)
 
         assert store.export(saved["id"], out2, expected_revision=2) == out2.resolve()
         assert "Rev 2|并发复核二|" in out2.read_text(encoding="utf-8")
@@ -546,3 +560,71 @@ def test_source_path_alias_protection_and_single_scan_preserved(
     assert [row["id"] for row in rows] == [rid]
     assert root_scans[0] == 1
     assert Counter(manifest_reads) == {rid: 1}
+
+
+def test_deferred_prune_retries_empty_dir_after_rmdir_permission_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+):
+    now = [_BASE]
+    orig_rmdir = os.rmdir
+    fail_targets: set[Path] = set()
+    monkeypatch.setattr(
+        os,
+        "rmdir",
+        lambda path, *a, **k: (
+            (_ for _ in ()).throw(PermissionError("dir handle busy"))
+            if Path(path) in fail_targets
+            else orig_rmdir(path, *a, **k)
+        ),
+    )
+
+    def leave_empty_dir(name: str, recover_via: str) -> None:
+        entered, release = threading.Event(), threading.Event()
+        armed = [True]
+
+        def gated(record: dict[str, Any], root: Path) -> str:
+            if armed[0]:
+                armed[0] = False
+                entered.set()
+                assert release.wait(timeout=_WAIT_TIMEOUT_S)
+            return _simple_html(record, root)
+
+        store = HistoryStore(
+            tmp_path / f"h_{name}", clock=lambda: now[0], renderers={".html": gated}
+        )
+        src = _make_video(tmp_path / f"src_{name}", "front.mp4", b"win-rmdir")
+        now[0] = _BASE
+        saved = store.add(_IDENTITY, src, None, analyzer=_stub_result)
+        rec_dir = store.root / saved["id"]
+        out = tmp_path / f"{name}.html"
+        worker, values, errors = _spawn(lambda: store.export(saved["id"], out))
+        try:
+            assert entered.wait(timeout=_WAIT_TIMEOUT_S)
+            now[0] = _BASE + timedelta(days=15)
+            store.cleanup()
+            fail_targets.add(rec_dir)
+            with caplog.at_level(logging.WARNING):
+                release.set()
+                _join(worker)
+        finally:
+            release.set()
+            _join(worker)
+
+        assert errors == [] and values == [out.resolve()]
+        assert rec_dir.is_dir() and not (rec_dir / "record.json").exists()
+        assert any("dir handle busy" in rec.message for rec in caplog.records)
+
+        with pytest.raises(PermissionError, match="dir handle busy"):
+            store.cleanup()
+        assert rec_dir.is_dir()
+
+        fail_targets.discard(rec_dir)
+        if recover_via == "cleanup":
+            store.cleanup()
+        else:
+            assert store.list("001") == []
+        assert not rec_dir.exists()
+        assert src.read_bytes() == b"win-rmdir"
+
+    leave_empty_dir("cleanup", "cleanup")
+    leave_empty_dir("list", "list")

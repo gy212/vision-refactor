@@ -330,8 +330,11 @@ class PracticeControls:
     def _on_finished(self, applied: bool) -> None:
         self.cancel_button.configure(state="disabled")
         self.set_recording(False)
-        if applied and self.history_window is not None and self.history_window.exists():
-            self.history_window.refresh()
+        if self.history_window is not None and self.history_window.exists():
+            if applied:
+                self.history_window.refresh()
+            else:
+                self.history_window.recover_after_analysis()
 
     def cancel(self) -> None:
         self.analysis.cancel()

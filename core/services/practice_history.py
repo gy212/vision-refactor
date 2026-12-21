@@ -203,6 +203,8 @@ class HistoryStore:
     ) -> list[tuple[datetime, str, dict]]:
         now = self.clock()
         matched: list[tuple[datetime, str, dict]] = []
+        for rid in sorted(self._deferred_prune):
+            self._prune_if_unpinned_locked(rid)
         for path in sorted(self.root.iterdir(), key=lambda item: item.name):
             if not _RECORD_ID_RE.fullmatch(path.name):
                 continue
