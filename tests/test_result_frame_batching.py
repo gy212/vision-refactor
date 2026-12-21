@@ -350,6 +350,11 @@ def test_exam_mode_multi_action_batches_per_video_without_reopen(
         panel.destroy()
 
 
+def _load_settled(view: Any, *args: Any, **kwargs: Any) -> None:
+    view.load_frames(*args, **kwargs)
+    assert view.wait_prefetch_idle(timeout=5.0)
+
+
 def test_same_frame_different_highlights_and_zoom_reuse_raw_without_contamination(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ):
@@ -373,18 +378,12 @@ def test_same_frame_different_highlights_and_zoom_reuse_raw_without_contaminatio
     with _headless_panel_env(monkeypatch) as (ev_mod, _panel_mod, root, rendered, _threads):
         view = ev_mod.EvidenceView(root)
         c_left, c_right, c_none = model.all_checks
-
-        view.load_frames(
-            record, c_left, model.evidence_catalog, None, video_paths={"front": front_vid}
-        )
+        kw = {"video_paths": {"front": front_vid}}
+        _load_settled(view, record, c_left, model.evidence_catalog, None, **kw)
         img_left = rendered[-1]
-        view.load_frames(
-            record, c_right, model.evidence_catalog, None, video_paths={"front": front_vid}
-        )
+        _load_settled(view, record, c_right, model.evidence_catalog, None, **kw)
         img_right = rendered[-1]
-        view.load_frames(
-            record, c_none, model.evidence_catalog, None, video_paths={"front": front_vid}
-        )
+        _load_settled(view, record, c_none, model.evidence_catalog, None, **kw)
         img_none = rendered[-1]
 
         # 三项共享同一原始帧：仅打开并解码 1 次，且各自高亮互不污染
@@ -403,16 +402,12 @@ def test_same_frame_different_highlights_and_zoom_reuse_raw_without_contaminatio
         assert _is_green(img_none[50, 25]) and _is_green(img_none[50, 85])
 
         # 复看左臂项并高清放大，再切右臂项并高清放大：依然 0 次重开视频，放大图精准隔离各自高亮
-        view.load_frames(
-            record, c_left, model.evidence_catalog, None, video_paths={"front": front_vid}
-        )
+        _load_settled(view, record, c_left, model.evidence_catalog, None, **kw)
         win_left = view.zoom_view("front")
         assert win_left is not None
         zoom_left = win_left.zoom_photo.rgb
 
-        view.load_frames(
-            record, c_right, model.evidence_catalog, None, video_paths={"front": front_vid}
-        )
+        _load_settled(view, record, c_right, model.evidence_catalog, None, **kw)
         win_right = view.zoom_view("front")
         assert win_right is not None
         zoom_right = win_right.zoom_photo.rgb
@@ -431,12 +426,8 @@ def test_same_frame_different_highlights_and_zoom_reuse_raw_without_contaminatio
                 videos={"front": "front.avi"},
             )
             extra_model = build_report_model(extra_rec)
-            view.load_frames(
-                extra_rec,
-                extra_model.all_checks[0],
-                extra_model.evidence_catalog,
-                None,
-                video_paths={"front": front_vid},
+            _load_settled(
+                view, extra_rec, extra_model.all_checks[0], extra_model.evidence_catalog, None, **kw
             )
         assert view.photo_count == 30
         assert calls == [("front.avi", [3])]
@@ -449,7 +440,6 @@ def test_byte_budget_chunks_prefetch_evicts_lru_and_preserves_zoom(
     front_vid = _write_colored_avi(tmp_path / "front.avi", frames=8, size=(120, 100))
     frame_bytes = 100 * 120 * 3  # 36,000 bytes
     calls = _spy_opens(monkeypatch)
-
     record = _make_record(
         "c" * 32,
         "S003",
@@ -457,42 +447,27 @@ def test_byte_budget_chunks_prefetch_evicts_lru_and_preserves_zoom(
         videos={"front": "front.avi"},
     )
     model = build_report_model(record)
+    kw = {"video_paths": {"front": front_vid}}
+    cat = model.evidence_catalog
 
-    with _headless_panel_env(monkeypatch) as (ev_mod, _panel_mod, root, _rendered, _threads):
+    with _headless_panel_env(monkeypatch) as (ev_mod, _panel_mod, root, rendered, _threads):
         # 预算恰好容纳 3 帧（首项 1 帧 + 每批预取 2 帧），绝不突破预算上限
         budget = frame_bytes * 3
         view = ev_mod.EvidenceView(root, raw_cache_budget_bytes=budget)
         checks = model.all_checks
-
-        view.load_frames(
-            record, checks[0], model.evidence_catalog, None, video_paths={"front": front_vid}
-        )
-        view.prefetch_checks(
-            record,
-            checks,
-            model.evidence_catalog,
-            None,
-            video_paths={"front": front_vid},
-            current_check_id=checks[0].id,
-        )
+        _load_settled(view, record, checks[0], cat, None, **kw)
+        view.prefetch_checks(record, checks, cat, None, current_check_id=checks[0].id, **kw)
         assert view.wait_prefetch_idle(timeout=5.0)
         assert view.raw_cache_bytes <= budget
         assert calls == [("front.avi", [0]), ("front.avi", [1, 2])]
 
         # 检查项 1、2 直接命中第 1 批预取（0 次新打开）
-        view.load_frames(
-            record, checks[1], model.evidence_catalog, None, video_paths={"front": front_vid}
-        )
-        view.load_frames(
-            record, checks[2], model.evidence_catalog, None, video_paths={"front": front_vid}
-        )
+        view.load_frames(record, checks[1], cat, None, **kw)
+        view.load_frames(record, checks[2], cat, None, **kw)
         assert calls == [("front.avi", [0]), ("front.avi", [1, 2])]
 
         # 检查项 3 触发按需解码并自动续排第 2 批 [4, 5]（1 趟），同时严格遵守 3 帧字节预算
-        view.load_frames(
-            record, checks[3], model.evidence_catalog, None, video_paths={"front": front_vid}
-        )
-        assert view.wait_prefetch_idle(timeout=5.0)
+        _load_settled(view, record, checks[3], cat, None, **kw)
         assert view.raw_cache_bytes <= budget
         assert calls == [
             ("front.avi", [0]),
@@ -501,12 +476,8 @@ def test_byte_budget_chunks_prefetch_evicts_lru_and_preserves_zoom(
             ("front.avi", [4, 5]),
         ]
 
-        view.load_frames(
-            record, checks[4], model.evidence_catalog, None, video_paths={"front": front_vid}
-        )
-        view.load_frames(
-            record, checks[5], model.evidence_catalog, None, video_paths={"front": front_vid}
-        )
+        view.load_frames(record, checks[4], cat, None, **kw)
+        view.load_frames(record, checks[5], cat, None, **kw)
         assert calls == [
             ("front.avi", [0]),
             ("front.avi", [1, 2]),
@@ -514,21 +485,20 @@ def test_byte_budget_chunks_prefetch_evicts_lru_and_preserves_zoom(
             ("front.avi", [4, 5]),
         ]
 
-        # 回到已被原帧缓存驱逐的第 0 项（PhotoImage 仍命中）点击高清放大：按需单帧回读成功且像素准确
-        view.load_frames(
-            record, checks[0], model.evidence_catalog, None, video_paths={"front": front_vid}
-        )
-        zoom0 = view.zoom_view("front")
-        assert zoom0 is not None
-        assert zoom0.zoom_photo.rgb[0, 0, 2] in range(15, 28)
+        # 回到已被原帧缓存驱逐的第 0 项点击高清放大：非阻塞异步单帧回读且像素准确
+        view.load_frames(record, checks[0], cat, None, **kw)
+        assert view.zoom_view("front") is None
+        assert view.has_pending_zoom()
+        assert view.wait_prefetch_idle(timeout=5.0)
+        assert not view.has_pending_zoom()
+        assert view.zoom_window_count == 1
+        assert rendered[-1][0, 0, 2] in range(15, 28)
         assert view.raw_cache_bytes <= budget
         view.close()
 
         # 极端边界：预算小于单帧体积时，原帧缓存恒为 0 字节，但当前画面与高清放大均正常可用
         tiny_view = ev_mod.EvidenceView(root, raw_cache_budget_bytes=1024)
-        tiny_view.load_frames(
-            record, checks[0], model.evidence_catalog, None, video_paths={"front": front_vid}
-        )
+        _load_settled(tiny_view, record, checks[0], cat, None, **kw)
         assert tiny_view.raw_cache_bytes == 0
         assert tiny_view.zoom_view("front") is not None
         tiny_view.close()
@@ -625,8 +595,10 @@ def test_rapid_student_switch_cancels_stale_prefetch_with_zero_cross_bleed(
             evidence_catalog={"front:1": _ev_item("front", 1, _landmarks_two_arms())},
         )
         panel.set_exam_result(m_a, video_paths={"front": dir_a / "front.avi"})
+        assert panel.evidence.wait_prefetch_idle(timeout=5.0)
         assert panel.evidence.boxes["front"].photo.rgb[0, 0, 2] in range(210, 230)
         panel.set_exam_result(m_b, video_paths={"front": dir_b / "front.avi"})
+        assert panel.evidence.wait_prefetch_idle(timeout=5.0)
         assert panel.evidence.boxes["front"].photo.rgb[0, 0, 2] in range(18, 35)
         panel.destroy()
 
@@ -635,9 +607,9 @@ def test_rapid_student_switch_cancels_stale_prefetch_with_zero_cross_bleed(
         view = ev_mod.EvidenceView(root)
         model_a = build_report_model(rec_a)
         model_b = build_report_model(rec_b)
-        view.load_frames(rec_a, model_a.all_checks[0], model_a.evidence_catalog, dir_a)
+        _load_settled(view, rec_a, model_a.all_checks[0], model_a.evidence_catalog, dir_a)
         assert view.boxes["front"].photo.rgb[0, 0, 2] in range(210, 230)
-        view.load_frames(rec_b, model_b.all_checks[0], model_b.evidence_catalog, dir_b)
+        _load_settled(view, rec_b, model_b.all_checks[0], model_b.evidence_catalog, dir_b)
         assert view.boxes["front"].photo.rgb[0, 0, 2] in range(18, 35)
         view.close()
 
@@ -737,11 +709,13 @@ def test_single_view_missing_corrupt_symlink_and_oob_degrade_locally(
         assert panel.evidence.boxes["side"].image_label.cget("text") == "原视频不可用或无法解码"
 
         panel.select_check(c2.id)
+        assert panel.evidence.wait_prefetch_idle(timeout=5.0)
         assert panel.evidence.boxes["front"].photo is not None
         assert panel.evidence.boxes["side"].image_label.cget("text") == "原视频不可用或无法解码"
 
         # 越界帧号局部降级，不拖垮同视频其余有效帧，且损坏视频不再重复打开
         panel.select_check(c3.id)
+        assert panel.evidence.wait_prefetch_idle(timeout=5.0)
         assert panel.evidence.boxes["front"].image_label.cget("text") == "原视频不可用或无法解码"
         assert panel.evidence.boxes["side"].image_label.cget("text") == "原视频不可用或无法解码"
         assert sum(1 for name, _ in calls if name == "side_corrupt.avi") == side_opens_after_first

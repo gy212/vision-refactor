@@ -458,6 +458,7 @@ def test_evidence_view_uses_sequential_iter_frames_and_rejects_bad_frame(
             video_paths={"front": front_vid, "side": side_vid},
             cache_prefix="seq_test",
         )
+        assert view.wait_prefetch_idle(timeout=5.0)
         assert sorted(calls) == [("front.avi", [3]), ("side.avi", [2])]
         assert len(rendered_imgs) == 2
         assert view.has_zoomable_frames()
@@ -488,6 +489,7 @@ def test_evidence_view_uses_sequential_iter_frames_and_rejects_bad_frame(
                 video_paths={"front": front_vid},
                 cache_prefix=f"f{idx}",
             )
+            assert view.wait_prefetch_idle(timeout=5.0)
             assert rendered_imgs[-1][0, 0, 2] in range(140, 152)
         calls_before_bad = len(calls)
         for bad_frame in (-1, True, False):
@@ -503,6 +505,7 @@ def test_evidence_view_uses_sequential_iter_frames_and_rejects_bad_frame(
             )
             assert view.boxes["front"].image_label.cget("text") == "原视频不可用或无法解码"
         assert len(calls) == calls_before_bad
+        view.close()
 
 
 def test_phase_bar_segment_filter_and_check_list_arm_labels(monkeypatch):

@@ -48,10 +48,10 @@ def _select_front_side(check: Any, catalog: Any) -> Any:
 
 
 @pytest.mark.parametrize("action", ["close", "reset"])
-def test_load_current_frames_woken_by_close_or_reset_never_opens_video(
+def test_request_frames_cancelled_by_close_or_reset_never_opens_video_or_delivers(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, action: str
 ):
-    """等待在途预取时触发 close() 或 reset()，唤醒后必须直接返回 None 且不得再打开视频。"""
+    """在途预取被订阅期间触发 close() 或 reset()，必须立即取消任务、零重开视频且零过期回调。"""
     front_vid = _write_colored_avi(tmp_path / "front.avi", frames=6, size=(120, 100))
     record = _make_record(
         "a" * 32,
@@ -66,6 +66,7 @@ def test_load_current_frames_woken_by_close_or_reset_never_opens_video(
     model = build_report_model(record)
     entered_prefetch = threading.Event()
     calls: list[tuple[str, list[int]]] = []
+    delivered: list[tuple[str, Any]] = []
     orig_iter = vs_mod.iter_frames_at
 
     def gated_iter(path: Path, indices: Any, *, cancel: Any = None):
@@ -88,7 +89,13 @@ def test_load_current_frames_woken_by_close_or_reset_never_opens_video(
             record, "front", 0, None, video_paths={"front": front_vid}
         )
         assert path0 is not None and key0 is not None
-        prefetcher.load_current_frames({"front": (path0, key0)}, record_identity=key0[0])
+        res0 = prefetcher.request_frames(
+            {"front": (path0, key0)},
+            record_identity=key0[0],
+            current_check_id=model.all_checks[0].id,
+        )
+        assert res0.pending_views == frozenset({"front"})
+        assert prefetcher.wait_idle(timeout=3.0)
         assert prefetcher.schedule_checks(
             record,
             model.all_checks,
@@ -105,34 +112,30 @@ def test_load_current_frames_woken_by_close_or_reset_never_opens_video(
             record, "front", 2, None, video_paths={"front": front_vid}
         )
         assert path2 is not None and key2 is not None
-
-        waiter_out: dict[str, Any] = {}
-        waiter_started = threading.Event()
-
-        def _waiter() -> None:
-            waiter_started.set()
-            waiter_out["res"] = prefetcher.load_current_frames(
-                {"front": (path2, key2)}, record_identity=key2[0]
-            )
-
-        t = threading.Thread(target=_waiter)
-        t.start()
-        assert waiter_started.wait(timeout=2.0)
-        # 稍等进入 _cond.wait()
-        threading.Event().wait(0.05)
         calls_before = len(calls)
+        res2 = prefetcher.request_frames(
+            {"front": (path2, key2)},
+            record_identity=key2[0],
+            on_view_ready=lambda view, frame: delivered.append((view, frame)),
+        )
+        assert res2.pending_views == frozenset({"front"})
+        assert len(calls) == calls_before
 
         if action == "close":
             prefetcher.close(timeout=2.0)
         else:
             prefetcher.reset()
 
-        t.join(timeout=3.0)
-        assert not t.is_alive()
-        assert waiter_out["res"] == ({"front": None}, False)
+        assert prefetcher.wait_idle(timeout=3.0)
+        assert delivered == []
         assert len(calls) == calls_before
         if action == "close":
-            assert prefetcher.get_raw_for_zoom(path2, key2) is None
+            assert prefetcher.get_cached_raw(key2) is None
+            closed_res = prefetcher.request_frames(
+                {"front": (path2, key2)}, record_identity=key2[0]
+            )
+            assert closed_res.ready == {"front": None}
+            assert closed_res.pending_views == frozenset()
             assert len(calls) == calls_before
     finally:
         prefetcher.close(timeout=2.0)
@@ -353,7 +356,7 @@ def test_main_window_show_preview_page_cancels_prefetch_and_releases_raw_cache(
 
     def gated_iter(path: Path, indices: Any, *, cancel: Any = None):
         pos_list = list(indices)
-        if cancel is not None:
+        if cancel is not None and 1 in pos_list:
             started.set()
             try:
                 while not cancel.cancelled:
@@ -371,6 +374,7 @@ def test_main_window_show_preview_page_cancels_prefetch_and_releases_raw_cache(
         panel = panel_mod.FeedbackResultPanel(root, history_root=tmp_path)
         panel.set_record(record, record_dir=rec_dir)
         assert started.wait(timeout=3.0)
+        panel.evidence.pump_ui_callbacks()
         assert panel.evidence.raw_cache_bytes > 0
         assert panel.photo_count > 0
 
@@ -440,7 +444,7 @@ def test_anonymous_records_direct_switch_cancels_stale_prefetch_and_invalidates_
 
     def slow_iter(path: Path, indices: Any, *, cancel: Any = None):
         pos_list = list(indices)
-        if Path(path).parent == dir_a and cancel is not None:
+        if Path(path).parent == dir_a and cancel is not None and 1 in pos_list:
             started_a.set()
             try:
                 while not cancel.cancelled:
@@ -466,6 +470,7 @@ def test_anonymous_records_direct_switch_cancels_stale_prefetch_and_invalidates_
             current_check_id=model_a.all_checks[0].id,
         )
         assert started_a.wait(timeout=3.0)
+        view.pump_ui_callbacks()
 
         # 2) 不调 clear() 直接切到同元信息、不同目录的匿名记录 B：旧预取必须立刻取消且渲染 B 的像素
         view.load_frames(rec_b, model_b.all_checks[0], model_b.evidence_catalog, dir_b)
@@ -478,7 +483,8 @@ def test_anonymous_records_direct_switch_cancels_stale_prefetch_and_invalidates_
         cancelled_b = threading.Event()
 
         def slow_iter_b(path: Path, indices: Any, *, cancel: Any = None):
-            if Path(path).parent == dir_b and cancel is not None:
+            pos_list = list(indices)
+            if Path(path).parent == dir_b and cancel is not None and 1 in pos_list:
                 started_b.set()
                 try:
                     while not cancel.cancelled:
@@ -487,7 +493,7 @@ def test_anonymous_records_direct_switch_cancels_stale_prefetch_and_invalidates_
                 except Cancelled:
                     cancelled_b.set()
                     raise
-            yield from orig_iter(path, indices, cancel=cancel)
+            yield from orig_iter(path, pos_list, cancel=cancel)
 
         monkeypatch.setattr(vs_mod, "iter_frames_at", slow_iter_b)
         monkeypatch.setattr(report_ev_mod, "iter_frames_at", slow_iter_b)
