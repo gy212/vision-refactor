@@ -509,3 +509,86 @@ def test_isolated_store_end_to_end_roster_and_roi_persistence(
         assert len(reopened.ctrl.exam.session.rows) == 2
         assert reopened.ctrl.exam.roi == (0.15, 0.12, 0.85, 0.88)
         assert (default_path.read_bytes() if default_path.exists() else None) == default_before
+
+
+@pytest.mark.parametrize(
+    ("trigger", "raw_sim", "expected_weight", "expected_sim", "expected_rule"),
+    [
+        ("stance", "60", 0.6, "60", "40"),
+        ("action", "70", 0.7, "70", "30"),
+        ("stance", "150", 1.0, "100", "0"),
+        ("action", "-10", 0.0, "0", "100"),
+    ],
+)
+def test_unsubmitted_weight_syncs_widgets_on_other_control_click(
+    monkeypatch: pytest.MonkeyPatch,
+    headless_tk: Any,
+    tmp_path: Path,
+    trigger: str,
+    raw_sim: str,
+    expected_weight: float,
+    expected_sim: str,
+    expected_rule: str,
+) -> None:
+    store = PreferenceStore(lambda: tmp_path / "isolated_prefs.json")
+    store.update({EXAM_STANCE: "left", EXAM_SIMILARITY_WEIGHT: 0.4}, strict=True)
+    with _workspace(monkeypatch, headless_tk, tmp_path, store) as ws:
+        sec = ws.panel.setup
+        ws.panel.set_config(
+            ExamScoringConfig(
+                actions=("stance",),
+                scoring_mode="hybrid",
+                similarity_weight=0.4,
+                rule_weight=0.6,
+                stance="left",
+            )
+        )
+        ws.ctrl.on_config_changed(sec.get_config())
+        writes = _spy_updates(monkeypatch)
+
+        # 修改相似度输入框但不按回车，直接点击实战式单选钮或勾选考题复选框
+        sec.sim_pct_var.set(raw_sim)
+        if trigger == "stance":
+            sec.stance_var.set("right")
+            sec.stance_radios["right"].command()
+            assert store.get(EXAM_STANCE) == "right"
+        else:
+            sec.action_vars["front_straight"].set(True)
+            sec.action_checks["front_straight"].command()
+            assert store.raw().get("exam_actions") == ["stance", "front_straight"]
+
+        assert len(writes) == 1
+        assert store.get(EXAM_SIMILARITY_WEIGHT) == expected_weight
+        assert sec.sim_pct_var.get() == expected_sim
+        assert sec.rule_pct_var.get() == expected_rule
+        assert sec.weight_scale_var.get() == expected_weight * 100.0
+        assert (
+            sec.weight_summary_var.get()
+            == f"当前权重：相似度 {expected_sim}% + 规则 {expected_rule}% = 100%"
+        )
+
+        # 随后对两个权重输入框触发回车或失焦均零写盘且保留已提交权重
+        writes.clear()
+        for entry in (sec.sim_entry, sec.rule_entry):
+            for seq in ("<Return>", "<FocusOut>"):
+                entry.trigger(seq)
+        assert writes == []
+        assert store.get(EXAM_SIMILARITY_WEIGHT) == expected_weight
+        assert sec.sim_pct_var.get() == expected_sim
+        assert sec.rule_pct_var.get() == expected_rule
+        assert sec.weight_scale_var.get() == expected_weight * 100.0
+        assert sec.get_config().similarity_weight == expected_weight
+
+        # 滑块拖动路径仍即时同步且失焦零写盘
+        writes.clear()
+        sec.weight_scale.command("55")
+        assert len(writes) == 1
+        assert store.get(EXAM_SIMILARITY_WEIGHT) == 0.55
+        assert sec.sim_pct_var.get() == "55"
+        assert sec.rule_pct_var.get() == "45"
+        assert sec.weight_scale_var.get() == 55.0
+        assert sec.weight_summary_var.get() == "当前权重：相似度 55% + 规则 45% = 100%"
+        writes.clear()
+        sec.sim_entry.trigger("<FocusOut>")
+        sec.rule_entry.trigger("<FocusOut>")
+        assert writes == []

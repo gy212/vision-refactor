@@ -272,12 +272,17 @@ class ExamSetupSection:
         return ((sw / total_w) if (sw is not None and total_w > 0.0) else 0.4) * 100.0
 
     def sync_committed_config(self, cfg: ExamScoringConfig) -> None:
-        """同步已提交配置快照与双权重基线，不销毁重建模板控件或打断滑块拖动。"""
-        self._config = cfg
-        self._templates = dict(cfg.templates)
+        """同步已提交配置快照与双权重基线，并在权重显示漂移时联动刷新控件。"""
+        self._config, self._templates = cfg, dict(cfg.templates)
         pct = max(0.0, min(100.0, self._weight_pct_from_config(cfg)))
-        self._sim_weight_baseline_text = ss.format_percent_input(pct)
-        self._rule_weight_baseline_text = ss.format_percent_input(100.0 - pct)
+        sim_txt, rule_txt = ss.format_percent_input(pct), ss.format_percent_input(100.0 - pct)
+        self._sim_weight_baseline_text, self._rule_weight_baseline_text = sim_txt, rule_txt
+        cur_sim, cur_rule = self.sim_pct_var.get(), self.rule_pct_var.get()
+        scale = ss.parse_finite_float(self.weight_scale_var.get())
+        if ss.parse_finite_float(cur_sim) is not None and (
+            (cur_sim, cur_rule) != (sim_txt, rule_txt) or scale is None or abs(scale - pct) > 1e-9
+        ):
+            self._sync_weight_vars(pct)
 
     def set_config(self, cfg: ExamScoringConfig) -> None:
         """从配置对象刷新全部考前配置控件。"""
