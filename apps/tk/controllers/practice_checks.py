@@ -4,7 +4,6 @@
 from __future__ import annotations
 
 import logging
-import math
 from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
@@ -17,9 +16,18 @@ from core.evaluation import (
     load_feedback_config,
     select_practice_checks,
 )
-from core.foundation import load_practice_disabled_checks, save_practice_disabled_checks
+from core.foundation import PreferenceStore, load_practice_disabled_checks
 
-DEFAULT_RULE_DEDUCTION = 5.0
+from apps.tk.controllers.shared_settings import (
+    DEFAULT_RULE_DEDUCTION,
+    commit_shared_disabled_checks,
+    format_deduction_input,
+    normalize_disabled_checks,
+    parse_nonneg_finite_float,
+    validate_deduction_bounds,
+    validate_enabled_checks,
+)
+
 _logger = logging.getLogger(__name__)
 
 
@@ -81,7 +89,7 @@ def count_enabled_checks(
 ) -> tuple[int, int]:
     """统计给定全量检查项中当前已开启的数量与总数量。"""
     current_disabled = load_practice_disabled_checks() if disabled_ids is None else disabled_ids
-    disabled_set = {cid.strip() for cid in current_disabled if isinstance(cid, str) and cid.strip()}
+    disabled_set = set(normalize_disabled_checks(current_disabled))
     enabled = sum(1 for cid in all_ids if cid not in disabled_set)
     return enabled, len(all_ids)
 
@@ -117,56 +125,14 @@ def checks_summary_text(enabled: int, total: int, *, show_deductions: bool = Fal
     return f"已启用 {enabled} / {total} 项（全局统一生效，自动作用于所有包含对应阶段的练习动作）"
 
 
-def validate_enabled_checks(
-    all_ids: Sequence[str], enabled_ids: Collection[str]
-) -> tuple[str, ...]:
-    """校验至少保留 1 个开启项，返回待禁用的检查项 ID 元组（不写盘）。"""
-    enabled_set = {cid.strip() for cid in enabled_ids if isinstance(cid, str) and cid.strip()}
-    if not any(cid in enabled_set for cid in all_ids):
-        raise ValueError("至少需要保留 1 个开启的检查项")
-    return tuple(cid for cid in all_ids if cid not in enabled_set)
-
-
 def validate_and_save_checks(
-    all_ids: Sequence[str], enabled_ids: Collection[str]
-) -> tuple[str, ...]:
-    """校验至少保留 1 个开启项后，将关闭项列表持久化到共享用户偏好。"""
-    disabled = validate_enabled_checks(all_ids, enabled_ids)
-    return save_practice_disabled_checks(disabled)
-
-
-def parse_nonneg_finite_float(
-    raw: object,
+    all_ids: Sequence[str],
+    enabled_ids: Collection[str],
     *,
-    allow_blank: bool = False,
-    field_name: str = "数值",
-    max_val: float | None = None,
-) -> float | None:
-    """将用户输入或配置中的值解析为非负有限浮点数；支持可选上界 ``max_val``。"""
-    if raw is None:
-        if allow_blank:
-            return None
-        raise ValueError(f"{field_name}不能为空，请输入大于或等于 0 的数字")
-    if isinstance(raw, bool) or type(raw).__name__ == "bool_":
-        raise ValueError(f"{field_name}必须是大于或等于 0 的数字")
-    if isinstance(raw, str):
-        text = raw.strip()
-        if not text:
-            if allow_blank:
-                return None
-            raise ValueError(f"{field_name}不能为空，请输入大于或等于 0 的数字")
-        raw_val: object = text
-    else:
-        raw_val = raw
-    try:
-        numeric = float(raw_val)  # type: ignore[arg-type]
-    except (TypeError, ValueError, OverflowError) as exc:
-        raise ValueError(f"{field_name}格式无效，请输入大于或等于 0 的数字") from exc
-    if not math.isfinite(numeric) or numeric < 0.0:
-        raise ValueError(f"{field_name}必须大于或等于 0")
-    if max_val is not None and numeric > max_val:
-        raise ValueError(f"{field_name}必须在 0～{max_val:g} 之间")
-    return 0.0 if numeric == 0.0 else numeric
+    store: PreferenceStore | None = None,
+) -> tuple[str, ...]:
+    """校验至少保留 1 个开启项后，将关闭项列表严格单次持久化到共享用户偏好。"""
+    return commit_shared_disabled_checks(all_ids, enabled_ids, store=store)
 
 
 def parse_deduction_value(
@@ -176,20 +142,6 @@ def parse_deduction_value(
     return parse_nonneg_finite_float(
         raw, allow_blank=allow_blank, field_name=field_name, max_val=100.0
     )
-
-
-def format_deduction_input(value: float | None) -> str:
-    """将可选扣分值格式化为输入框展示文本；``None`` 转为空串。"""
-    if value is None:
-        return ""
-    numeric = float(value)
-    if not math.isfinite(numeric) or numeric < 0.0:
-        return ""
-    if numeric == 0.0:
-        return "0"
-    if numeric.is_integer():
-        return str(int(numeric))
-    return f"{numeric:.4f}".rstrip("0").rstrip(".")
 
 
 def normalize_rule_deductions(
@@ -225,21 +177,9 @@ def validate_deduction_config(
     labels_by_id: Mapping[str, str] | None = None,
 ) -> tuple[float, dict[str, float]]:
     """校验默认扣分与每条检查项的可选覆盖扣分，返回 ``(default_deduction, rule_deductions)``。"""
-    default_val = parse_deduction_value(default_raw, allow_blank=False, field_name="默认每条扣分")
-    assert default_val is not None
-    valid_set = set(valid_ids) if valid_ids is not None else None
-    overrides: dict[str, float] = {}
-    for cid, raw in (rule_raws or {}).items():
-        if not isinstance(cid, str) or not cid.strip():
-            continue
-        key = cid.strip()
-        if valid_set is not None and key not in valid_set:
-            continue
-        label = (labels_by_id or {}).get(key, key)
-        parsed = parse_deduction_value(raw, allow_blank=True, field_name=f"「{label}」扣分值")
-        if parsed is not None:
-            overrides[key] = parsed
-    return default_val, overrides
+    return validate_deduction_bounds(
+        default_raw, rule_raws, valid_ids=valid_ids, labels_by_id=labels_by_id
+    )
 
 
 def effective_rule_deduction(
@@ -298,3 +238,26 @@ def validate_action_checks(
         pose_variant=pose_variant,
         disabled_checks=current_disabled,
     )
+
+
+__all__ = [
+    "CheckGroup",
+    "DEFAULT_RULE_DEDUCTION",
+    "build_check_groups",
+    "build_checks_save_payload",
+    "check_item_label",
+    "checks_button_text",
+    "checks_summary_text",
+    "count_catalog_enabled_checks",
+    "count_enabled_checks",
+    "effective_rule_deduction",
+    "format_deduction_input",
+    "normalize_rule_deductions",
+    "parse_deduction_value",
+    "parse_nonneg_finite_float",
+    "validate_action_checks",
+    "validate_and_save_checks",
+    "validate_deduction_config",
+    "validate_enabled_checks",
+    "zero_enabled_actions",
+]

@@ -1,9 +1,5 @@
 # -*- coding: utf-8 -*-
-"""考试控制器：名单导入与恢复、配置冻结、双摄自启动协作者编排、重考、场次快照持久化与关窗收尾。
-
-叫号状态机与命令执行在 ``core.workflows``；控制器经 ``ExamHost`` 与主窗口及录制/会话控制器协作，
-经 ``ExamView`` 更新界面，并自己实现 ``WorkflowUi`` 供 ``CommandExecutor`` 回写状态。
-"""
+"""考试控制器：串联名单导入与恢复、配置冻结、双摄自启动、重考、快照持久化与收尾（实现 ``WorkflowUi``）。"""
 
 from __future__ import annotations
 
@@ -42,12 +38,13 @@ class ExamController:
         view: snap.ExamView,
         *,
         prefs: dict | None = None,
+        store: PreferenceStore | None = None,
         announcer: Any = None,
         restore: bool = True,
     ) -> None:
-        self.host = host
-        self.view = view
-        prefs = PreferenceStore().raw() if prefs is None else prefs
+        self.host, self.view = host, view
+        self.store = PreferenceStore() if store is None else store
+        prefs = self.store.raw() if prefs is None else prefs
         self.session = ExamSession(rules.session_config(prefs))
         self.roi = EXAM_ROI.read(prefs)
         self.run_dir: Path | None = None
@@ -140,7 +137,7 @@ class ExamController:
         candidates = import_roster_xlsx(path)
         self.replace_roster(candidates)
         if persist:
-            PreferenceStore().set(EXAM_ROSTER_PATH, str(path.resolve()))
+            self.store.set(EXAM_ROSTER_PATH, str(path.resolve()))
         return len(candidates)
 
     def restore_roster(self, raw_path: str) -> None:
@@ -197,12 +194,15 @@ class ExamController:
         if not self.is_alive():
             return False
         roi = snap.save_validated_roi(
-            values, host=self.host, occupancy=self.executor.ports.occupancy, view=self.view
+            values,
+            host=self.host,
+            occupancy=self.executor.ports.occupancy,
+            view=self.view,
+            store=self.store,
         )
-        if roi is None:
-            return False
-        self.roi = roi
-        return True
+        if roi is not None:
+            self.roi = roi
+        return roi is not None
 
     def start_exam(
         self,

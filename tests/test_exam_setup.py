@@ -353,3 +353,120 @@ def test_p1_21_timing_upper_bound_non_hybrid_weights_and_save_config_preserves_p
     assert store.get(PRACTICE_DISABLED_CHECKS) == (cid0,)
     assert saved.disabled_checks == (cid0,)
     assert ctrl.load_config().disabled_checks == (cid0,)
+
+
+def test_save_advanced_atomic_single_write_and_precision(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pref_file = tmp_path / "user_prefs.json"
+    pref_file.write_text(json.dumps({"future_key": {"keep": [1, 2]}}), encoding="utf-8")
+    store = PreferenceStore(lambda: pref_file)
+    ctrl = ExamSetupController(store)
+
+    writes: list[tuple[dict[object, object], bool]] = []
+    orig_update = PreferenceStore.update
+
+    def _spy(self: PreferenceStore, values: dict[object, object], *, strict: bool = False) -> None:
+        writes.append((dict(values), strict))
+        return orig_update(self, values, strict=strict)
+
+    monkeypatch.setattr(PreferenceStore, "update", _spy)
+    third = 1.0 / 3.0
+    draft = ctrl.save_advanced(
+        {
+            "post_call_guard_s": "1.5",
+            "inter_student_gap_s": "2.3456789",
+            "enter_stable_s": "0.8",
+            "empty_hold_s": "2.0",
+            "min_record_s": "3.5",
+        },
+        (repr(third), "0.2345", "0.8", "0.95"),
+        rotate=90,
+    )
+    assert len(writes) == 1
+    assert writes[0][1] is True
+    assert draft.timing.inter_student_gap_s == 2.3456789
+    assert draft.roi[0] == third
+    assert draft.roi[1] == 0.2345
+    assert draft.rotate == 90
+    assert ctrl.load_timing().inter_student_gap_s == 2.3456789
+    assert ctrl.load_roi()[0] == third
+    assert ctrl.load_roi()[1] == 0.2345
+    assert store.get(EXAM_ROI_ROTATE) == 90
+    raw = json.loads(pref_file.read_text(encoding="utf-8"))
+    assert raw["future_key"] == {"keep": [1, 2]}
+
+
+def test_save_advanced_partial_invalid_and_os_error_zero_mutation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pref_file = tmp_path / "user_prefs.json"
+    store = PreferenceStore(lambda: pref_file)
+    ctrl = ExamSetupController(store)
+    ctrl.save_advanced(ExamSessionConfig(inter_student_gap_s=2.0), (0.2, 0.1, 0.8, 0.9), rotate=0)
+    before_bytes = pref_file.read_bytes()
+
+    writes: list[dict[object, object]] = []
+    orig_update = PreferenceStore.update
+
+    def _spy(self: PreferenceStore, values: dict[object, object], **kwargs: object) -> None:
+        writes.append(dict(values))
+        return orig_update(self, values, **kwargs)
+
+    monkeypatch.setattr(PreferenceStore, "update", _spy)
+
+    # 合法节拍 + 非法 ROI：整组拒收，零写盘
+    valid_timing = {
+        "post_call_guard_s": "1.5",
+        "inter_student_gap_s": "3",
+        "enter_stable_s": "0.8",
+        "empty_hold_s": "2.0",
+        "min_record_s": "3.0",
+    }
+    for bad_roi in (
+        ("0.9", "0.1", "0.8", "0.9"),
+        ("0.2", "0.1", "1.5", "0.9"),
+        ("abc", "0.1", "0.8", "0.9"),
+        (True, "0.1", "0.8", "0.9"),
+        (math.nan, "0.1", "0.8", "0.9"),
+        ("0.2", "0.1", "0.8"),
+    ):
+        with pytest.raises(ValueError):
+            ctrl.save_advanced(valid_timing, bad_roi)
+
+    # 非法节拍 + 合法 ROI：整组拒收，零写盘
+    for bad_gap in ("-1", "999", "", True, math.inf):
+        with pytest.raises(ValueError):
+            ctrl.save_advanced(
+                {**valid_timing, "inter_student_gap_s": bad_gap}, (0.2, 0.1, 0.8, 0.9)
+            )
+
+    # 非法旋转角：整组拒收，零写盘
+    for bad_rot in (True, 1.5, "90"):
+        with pytest.raises(ValueError):
+            ctrl.save_advanced(valid_timing, (0.2, 0.1, 0.8, 0.9), rotate=bad_rot)  # type: ignore[arg-type]
+
+    assert writes == []
+    assert pref_file.read_bytes() == before_bytes
+    assert ctrl.load_timing().inter_student_gap_s == 2.0
+    assert ctrl.load_roi() == pytest.approx((0.2, 0.1, 0.8, 0.9))
+
+    # 持久化文件含 bool 节拍值时安全回退默认
+    pref_file.write_text(
+        json.dumps({"exam_inter_student_gap_s": True, "exam_min_record_s": False}),
+        encoding="utf-8",
+    )
+    loaded = ctrl.load_timing()
+    assert loaded.inter_student_gap_s == 2.0
+    assert loaded.min_record_s == 3.0
+
+    # 写盘抛出 OSError 时原样传播且磁盘旧内容保持不变
+    pref_file.write_bytes(before_bytes)
+
+    def _fail_update(_self: PreferenceStore, _vals: dict[object, object], **_kw: object) -> None:
+        raise OSError("模拟磁盘只读")
+
+    monkeypatch.setattr(PreferenceStore, "update", _fail_update)
+    with pytest.raises(OSError, match="模拟磁盘只读"):
+        ctrl.save_advanced(valid_timing, (0.25, 0.15, 0.75, 0.85))
+    assert pref_file.read_bytes() == before_bytes

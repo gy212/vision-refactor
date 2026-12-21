@@ -211,6 +211,9 @@ class ExamWorkspacePanel:
     def set_config(self, cfg: ExamScoringConfig) -> None:
         self.setup.set_config(cfg)
 
+    def sync_committed_config(self, cfg: ExamScoringConfig) -> None:
+        self.setup.sync_committed_config(cfg)
+
     def set_config_locked(self, locked: bool) -> None:
         self._config_locked_override = bool(locked)
         self.setup.set_config_locked(bool(locked))

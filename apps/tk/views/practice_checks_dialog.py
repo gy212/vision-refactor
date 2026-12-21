@@ -4,7 +4,6 @@
 from __future__ import annotations
 
 import inspect
-import logging
 from collections.abc import Callable, Collection, Iterable, Mapping
 from tkinter import BooleanVar, Canvas, StringVar, Toplevel, messagebox, ttk
 from typing import Any
@@ -21,13 +20,12 @@ from apps.tk.controllers.practice_checks import (
     checks_summary_text,
     format_deduction_input,
     normalize_rule_deductions,
-    save_practice_disabled_checks,
     validate_and_save_checks,
     zero_enabled_actions,
 )
+from apps.tk.controllers.shared_settings import commit_shared_rules_and_deductions
 from apps.tk.views.widgets import focus_window, window_exists
 
-_logger = logging.getLogger(__name__)
 DeductionSaveCallback = Callable[[tuple[str, ...], float, dict[str, float]], None]
 
 
@@ -265,44 +263,26 @@ class PracticeChecksDialog:
         for var in self.deduction_vars.values():
             var.set("")
 
-    def _rollback_disabled_checks(self, prev_disabled: tuple[str, ...]) -> bool:
-        try:
-            save_practice_disabled_checks(prev_disabled)
-            return True
-        except OSError as exc:
-            _logger.warning("回滚共享检查项禁用列表失败：%s", exc, exc_info=True)
-            if self.is_open():
-                messagebox.showerror(
-                    "检查项设置",
-                    f"保存失败且回滚检查项设置失败，请检查偏好文件权限：{exc}",
-                    parent=self._win,
-                )
-            return False
-
     def save(self) -> bool:
-        """先全量校验再保存；回调失败自动回滚关闭项并提示，保持窗口打开。"""
+        """先全量校验再由唯一提交者原子落盘；失败时不预写也不关窗，保留当前草稿。"""
         if not self.is_open():
             return False
         enabled_ids = [cid for cid in self._all_ids if self.vars[cid].get()]
-        default_val = DEFAULT_RULE_DEDUCTION
-        rule_deds: dict[str, float] = {}
-        if self.show_deductions and self.default_deduction_var is not None:
-            try:
-                _, default_val, rule_deds = build_checks_save_payload(
+        try:
+            if self.show_deductions:
+                assert self.default_deduction_var is not None
+                saved, default_val, rule_deds = build_checks_save_payload(
                     self._all_ids,
                     enabled_ids,
                     default_deduction=self.default_deduction_var.get(),
                     rule_deductions={cid: var.get() for cid, var in self.deduction_vars.items()},
                     labels_by_id=self._labels_by_id,
                 )
-            except ValueError as exc:
-                if self.is_open():
-                    messagebox.showwarning("检查项设置", str(exc), parent=self._win)
-                return False
-
-        prev_disabled = load_practice_disabled_checks()
-        try:
-            saved = validate_and_save_checks(self._all_ids, enabled_ids)
+                self._commit_deduction_config(saved, default_val, rule_deds)
+            else:
+                saved = validate_and_save_checks(self._all_ids, enabled_ids)
+                if self._on_saved is not None:
+                    self._on_saved()
         except ValueError as exc:
             if self.is_open():
                 messagebox.showwarning("检查项设置", str(exc), parent=self._win)
@@ -312,23 +292,6 @@ class PracticeChecksDialog:
                 messagebox.showerror(
                     "检查项设置",
                     f"保存设置失败，请检查偏好文件读写权限：{exc}",
-                    parent=self._win,
-                )
-            return False
-
-        try:
-            self._notify_saved(saved, default_val, rule_deds)
-        except ValueError as exc:
-            self._rollback_disabled_checks(prev_disabled)
-            if self.is_open():
-                messagebox.showwarning("检查项设置", str(exc), parent=self._win)
-            return False
-        except OSError as exc:
-            self._rollback_disabled_checks(prev_disabled)
-            if self.is_open():
-                messagebox.showerror(
-                    "检查项设置",
-                    f"保存扣分设置失败，请检查偏好文件读写权限：{exc}",
                     parent=self._win,
                 )
             return False
@@ -344,23 +307,24 @@ class PracticeChecksDialog:
         self.close()
         return True
 
-    def _notify_saved(
+    def _commit_deduction_config(
         self, saved: tuple[str, ...], default_val: float, rule_deds: dict[str, float]
     ) -> None:
-        if not self.show_deductions:
-            if self._on_saved is not None:
-                self._on_saved()
-            return
         if self._on_save_config is not None:
             self._on_save_config(saved, default_val, rule_deds)
             if self._on_saved is not None:
                 self._on_saved()
             return
+        if self._on_saved is not None and _accepts_three_args(self._on_saved):
+            self._on_saved(saved, default_val, rule_deds)
+            return
+        commit_shared_rules_and_deductions(
+            saved,
+            default_deduction=default_val,
+            rule_deductions=rule_deds,
+        )
         if self._on_saved is not None:
-            if _accepts_three_args(self._on_saved):
-                self._on_saved(saved, default_val, rule_deds)
-            else:
-                self._on_saved()
+            self._on_saved()
 
     def close(self) -> None:
         if self.is_open():
