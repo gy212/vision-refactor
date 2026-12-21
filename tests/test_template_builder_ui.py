@@ -73,6 +73,13 @@ class _FakeSource:
         self.closed = True
 
 
+def _fake_iter_frames(path: Path, indices, *, cancel=None):
+    for idx in indices:
+        if cancel is not None:
+            cancel.raise_if_cancelled()
+        yield int(idx), np.full((48, 64, 3), min(255, int(idx)), dtype=np.uint8)
+
+
 def _quality() -> TemplateQualityReport:
     return TemplateQualityReport(
         frame_count=45,
@@ -322,6 +329,7 @@ def test_dialog_preview_nudge_overwrite_and_app_integration(tmp_path, monkeypatc
                 v,
                 p,
                 open_source=lambda path: _FakeSource(path),
+                iter_frames=_fake_iter_frames,
                 create_pair=fake_create_pair,
                 out_dir=tpl_dir,
             ),
@@ -458,33 +466,20 @@ def test_controller_seconds_tolerates_frame_count_mismatch(tmp_path, monkeypatch
 
 
 def test_filter_backfill_modes(tmp_path):
-    front = TemplateCreateResult(
-        "front", tmp_path / "a_正面.npz", 0, 10, 11, 30.0, _quality()
-    )
-    side = TemplateCreateResult(
-        "side", tmp_path / "a_侧面.npz", 0, 10, 11, 30.0, _quality()
-    )
-    single = TemplateCreateResult(
-        "single", tmp_path / "a.npz", 0, 10, 11, 30.0, _quality()
-    )
+    front = TemplateCreateResult("front", tmp_path / "a_正面.npz", 0, 10, 11, 30.0, _quality())
+    side = TemplateCreateResult("side", tmp_path / "a_侧面.npz", 0, 10, 11, 30.0, _quality())
+    single = TemplateCreateResult("single", tmp_path / "a.npz", 0, 10, 11, 30.0, _quality())
     pair = [front, side]
 
     assert filter_backfill_results(pair, pool_mode="none") == []
     assert filter_backfill_results(pair, pool_mode="dual") == pair
     assert filter_backfill_results([single], pool_mode="dual") == []
     assert filter_backfill_results([single], pool_mode="single") == [single]
-    assert filter_backfill_results(
-        pair, pool_mode="single", backfill_choice="仅加入正面"
-    ) == [front]
-    assert filter_backfill_results(
-        pair, pool_mode="single", backfill_choice="仅加入侧面"
-    ) == [side]
-    assert (
-        filter_backfill_results(
-            pair, pool_mode="single", backfill_choice="仅保存不入池"
-        )
-        == []
-    )
+    assert filter_backfill_results(pair, pool_mode="single", backfill_choice="仅加入正面") == [
+        front
+    ]
+    assert filter_backfill_results(pair, pool_mode="single", backfill_choice="仅加入侧面") == [side]
+    assert filter_backfill_results(pair, pool_mode="single", backfill_choice="仅保存不入池") == []
     assert COMPARE_BACKFILL_OPTIONS == ("仅加入正面", "仅加入侧面", "仅保存不入池")
 
 
@@ -548,6 +543,7 @@ def test_dialog_pool_modes_busy_isolation_and_video_filetypes(tmp_path, monkeypa
                 v,
                 p,
                 open_source=lambda path: _FakeSource(path),
+                iter_frames=_fake_iter_frames,
                 create_pair=slow_pair,
                 out_dir=out_dir,
             ),
@@ -576,9 +572,7 @@ def test_dialog_pool_modes_busy_isolation_and_video_filetypes(tmp_path, monkeypa
         while dialog.is_busy():
             threading.Event().wait(0.01)
         dispatcher.pump()
-        assert (
-            single_calls == [[pair_results[1]]] and not other_calls and not dual_calls
-        )
+        assert single_calls == [[pair_results[1]]] and not other_calls and not dual_calls
 
         # set_running(False) 期间即使后台 controller.busy 尚未归 False，也应稳定恢复 auto_add_check
         busy_flag = {"val": True}
