@@ -133,12 +133,32 @@ def test_planned_template_paths_uses_view_suffixes_without_heavy(
 def test_create_template_validates_bounds_and_supports_single_bound(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    feats = np.ones((40, 22, 2), dtype=np.float32)
-    monkeypatch.setattr(
-        services_templates,
-        "extract_features",
-        lambda *_a, **_k: (feats, 30.0, None),
-    )
+    def _fake_extract_seq(
+        video,
+        engine,
+        profile=pose_extract.FORMAL,
+        *,
+        workers=1,
+        decode_threads=None,
+        cancel=None,
+        progress=None,
+        engine_factory=None,
+        on_frame=None,
+    ):
+        from core.pose.sequence import PoseSequence, SourceMeta
+        from core.pose.validity import DEFAULT_VALID_CONF_THR, MEDIAPIPE_VALIDITY_POLICY
+
+        assert workers == 1 and engine.running_mode == "video"
+        lm = np.zeros((40, 33, 4), dtype=np.float64)
+        lm[:, [11, 12, 23, 24], :2] = [(0.4, 0.3), (0.6, 0.3), (0.4, 0.6), (0.6, 0.6)]
+        lm[:, 11:, 3] = 0.95
+        ok, idx = np.ones(40, dtype=bool), np.arange(40, dtype=np.int64)
+        head = (str(video), 30.0, 30.0, 40, 640, 480, engine, profile.name)
+        tail = ("sequential", MEDIAPIPE_VALIDITY_POLICY, DEFAULT_VALID_CONF_THR, 40, 1, (640, 480))
+        wh = np.tile(np.array([640, 480], dtype=np.int64), (40, 1))
+        return PoseSequence(lm, ok, ok.copy(), idx, idx * 33, wh, SourceMeta(*head, *tail))
+
+    monkeypatch.setattr(services_templates, "extract_pose_sequence", _fake_extract_seq)
 
     for bad_kw in ({"start": -1}, {"end": 40}, {"start": 25, "end": 10}):
         with pytest.raises(ValueError):

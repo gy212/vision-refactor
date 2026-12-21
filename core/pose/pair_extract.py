@@ -2,7 +2,7 @@
 """双摄正/侧两路视频提点唯一公共原语 ``extract_pose_pair`` 与并发度守卫 ``can_parallel_pose_pair``。
 
 固定按 ``workers=1`` 顺序跟踪执行两路独立 ``PoseEngine`` 推理（与串行 0 ULP 全等）：
-先查父线程 ``pose_cache``（含同物理文件硬链接双键互通），允许并发时经 ``TaskGroup`` 并行并在结束后
+先查父线程 ``pose_cache``（依赖规范文件键自动互通硬链接/软链接/相对路径），允许并发时经 ``TaskGroup`` 并行并在结束后
 统一写回父线程 ``pose_cache``；``parallel`` 为动态回调时通过 ``_InferGate`` 支持运行期逐帧退避至单路。
 """
 
@@ -29,14 +29,15 @@ from core.pose.extract import (
     FORMAL,
     EngineFactory,
     ExtractionProfile,
+    PoseCache,
+    PoseCacheKey,
     ProgressFn,
     current_pose_cache,
     extract_sequential,
-    file_cache_key,
     pose_cache_key,
-    pose_cache_lookup,
     profile_with_decode_threads,
     resolve_engine_factory,
+    same_video_source,
 )
 from core.pose.sequence import PoseSequence
 
@@ -69,16 +70,6 @@ def can_parallel_pose_pair(
     return budget.parallel_views >= 2
 
 
-def _same_video_path(first: Path, second: Path) -> bool:
-    """判断两路路径是否指向同一物理文件（或同一虚拟回放键）。"""
-    if str(first) == str(second):
-        return True
-    try:
-        return first.samefile(second)
-    except OSError:
-        return file_cache_key(first) == file_cache_key(second)
-
-
 def _parallel_enabled(parallel: ParallelFlag) -> bool:
     return bool(parallel()) if callable(parallel) else bool(parallel)
 
@@ -87,19 +78,6 @@ def _record_elapsed(elapsed_out: list[float] | None, first_s: float, second_s: f
     if elapsed_out is not None:
         elapsed_out[0] = float(first_s)
         elapsed_out[1] = float(second_s)
-
-
-def _mirror_cache_entries(store: dict, src_key: tuple, dst_key: tuple) -> None:
-    """把硬链接同一物理文件的缓存项同步登记到另一路径键，避免下游按另一路径重提。"""
-    if dst_key == src_key or src_key not in store:
-        return
-    dst = store.setdefault(dst_key, [])
-    existing = {(end, eof, id(seq)) for end, eof, seq in dst}
-    for entry in store[src_key]:
-        sig = (entry[0], entry[1], id(entry[2]))
-        if sig not in existing:
-            dst.append(entry)
-            existing.add(sig)
 
 
 class _DualProgress:
@@ -188,15 +166,16 @@ class _PairPlan:
     engine: EngineSpec
     profile: ExtractionProfile
     factory: EngineFactory
-    store: dict | None
-    keys: tuple[tuple | None, tuple | None]
+    cache: PoseCache | None
+    keys: tuple[PoseCacheKey | None, PoseCacheKey | None]
     cancel: CancelToken | None
     progress: ProgressFn | None
     elapsed_out: list[float] | None
 
     def save(self, slot: int, eof: bool, seq: PoseSequence) -> None:
-        if self.store is not None and self.keys[slot] is not None:
-            self.store.setdefault(self.keys[slot], []).append((self.profile.decode.end, eof, seq))
+        key = self.keys[slot]
+        if self.cache is not None and key is not None:
+            self.cache.store(key, seq, end=self.profile.decode.end, reached_eof=eof)
 
 
 def _extract_pair_sequential(
@@ -233,8 +212,6 @@ def _extract_pair_sequential(
     if same_file:
         if hit1 is None:
             plan.save(0, eof1, seq1)
-            if plan.store is not None and plan.keys[0] is not None and plan.keys[1] is not None:
-                _mirror_cache_entries(plan.store, plan.keys[0], plan.keys[1])
         _record_elapsed(plan.elapsed_out, elapsed1, 0.0)
         return seq1, seq1
 
@@ -346,10 +323,10 @@ def extract_pose_pair(
 ) -> tuple[PoseSequence, PoseSequence]:
     """双摄正/侧两路视频提点唯一公共原语（固定 ``workers=1`` 顺序跟踪，与串行 0 ULP 一致）。
 
-    先查当前调用线程的 ``pose_cache``（含同物理文件硬链接双键互通）：若任一路已命中、两路指向
+    先查当前调用线程的 ``pose_cache``（依赖规范文件键互通硬链接/软链接/相对路径）：若任一路已命中、两路指向
     同一物理文件或并发开关/谓词 ``parallel`` 为假，直接顺序提取不额外起线程；两路均未缓存且允许并发时
     通过 ``TaskGroup`` 并发跑两路独立引擎（``parallel`` 为动态回调时支持运行期逐帧退避至单路），
-    完成后按精确缓存键写回父线程 ``pose_cache``，并可选将两路独立墙钟耗时写入 ``elapsed_out``。
+    完成后按规范缓存键写回父线程 ``pose_cache``，并可选将两路独立墙钟耗时写入 ``elapsed_out``。
     """
     if elapsed_out is not None and len(elapsed_out) < 2:
         raise ValueError(f"elapsed_out 长度至少为 2，实际 {len(elapsed_out)}")
@@ -357,35 +334,29 @@ def extract_pose_pair(
         cancel.raise_if_cancelled()
     effective_profile = profile_with_decode_threads(profile, decode_threads)
     first, second = Path(str(first_video)), Path(str(second_video))
-    same_file = _same_video_path(first, second)
-    store = current_pose_cache() if engine_factory is None else None
-    key1 = key2 = hit1 = hit2 = None
-    if store is not None:
+    same_file = same_video_source(first, second)
+    cache = current_pose_cache() if engine_factory is None else None
+    key1: PoseCacheKey | None = None
+    key2: PoseCacheKey | None = None
+    hit1: PoseSequence | None = None
+    hit2: PoseSequence | None = None
+    if cache is not None:
+        end = effective_profile.decode.end
         key1 = pose_cache_key(first, engine, effective_profile, 1)
-        key2 = (
-            key1
-            if str(first) == str(second)
-            else pose_cache_key(second, engine, effective_profile, 1)
-        )
-        hit1 = pose_cache_lookup(store, key1, effective_profile.decode.end)
+        key2 = key1 if same_file else pose_cache_key(second, engine, effective_profile, 1)
+        hit1 = cache.lookup(key1, end)
         if same_file:
-            if hit1 is None and key2 != key1:
-                hit1 = pose_cache_lookup(store, key2, effective_profile.decode.end)
-                if hit1 is not None:
-                    _mirror_cache_entries(store, key2, key1)
-            elif hit1 is not None:
-                _mirror_cache_entries(store, key1, key2)
             if hit1 is not None:
                 _record_elapsed(elapsed_out, 0.0, 0.0)
                 return hit1, hit1
         else:
-            hit2 = pose_cache_lookup(store, key2, effective_profile.decode.end)
+            hit2 = cache.lookup(key2, end)
             if hit1 is not None and hit2 is not None:
                 _record_elapsed(elapsed_out, 0.0, 0.0)
                 return hit1, hit2
     factory = resolve_engine_factory(engine, effective_profile, engine_factory)
     plan = _PairPlan(
-        engine, effective_profile, factory, store, (key1, key2), cancel, progress, elapsed_out
+        engine, effective_profile, factory, cache, (key1, key2), cancel, progress, elapsed_out
     )
     if (not _parallel_enabled(parallel)) or same_file or (hit1 is not None) or (hit2 is not None):
         return _extract_pair_sequential(first, second, plan, (hit1, hit2), same_file=same_file)

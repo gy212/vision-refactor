@@ -65,7 +65,9 @@ def _inject_pose_cache(
         np.full((n, 2), 1080, dtype=np.int64),
         meta,
     )
-    current_pose_cache()[pose_cache_key(video, engine, FORMAL, 1)] = [(None, True, seq)]
+    cache = current_pose_cache()
+    assert cache is not None
+    cache.store(pose_cache_key(video, engine, FORMAL, 1), seq, end=None, reached_eof=True)
 
 
 def _punch_clip(
