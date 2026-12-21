@@ -301,7 +301,7 @@ def test_practice_controls_import_and_export_abort_when_window_closes(
             controls.analyze_recording = lambda *a, **kw: analyzed.append((a, kw)) or True
             controls.set_current({"id": "rec-1", "studentId": "001", "action": "stance"})
             controls.history = lambda: SimpleNamespace(
-                export=lambda rid, dst: exported.append((rid, dst)) or Path(dst)
+                export=lambda rid, dst, **_k: exported.append((rid, dst)) or Path(dst)
             )
             return root, controls, analyzed, statuses, exported
 

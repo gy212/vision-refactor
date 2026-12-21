@@ -7,12 +7,14 @@
 from __future__ import annotations
 
 import logging
+import time
 from collections.abc import Callable
 from pathlib import Path
 from tkinter import StringVar, filedialog, messagebox, ttk
 from typing import Any
 
 from core.evaluation import ACTIONS, DEFAULT_STANCE, STANCES
+from core.foundation import TaskGroup
 from core.services import HistoryStore, validate_identity
 
 from apps.tk.controllers.practice_analysis import (
@@ -23,6 +25,11 @@ from apps.tk.controllers.practice_analysis import (
 from apps.tk.controllers.practice_checks import (
     checks_button_text,
     validate_action_checks,
+)
+from apps.tk.controllers.practice_history import (
+    ExportFailure,
+    ExportResult,
+    PracticeExportCoordinator,
 )
 from apps.tk.views.practice_checks_dialog import PracticeChecksDialog
 from apps.tk.views.practice_history import HistoryWindow
@@ -49,7 +56,10 @@ class PracticeControls:
         on_record_updated: Callable[[dict], None] | None = None,
     ) -> None:
         self.root = root
+        self.post = post
         self._closing = False
+        self.io_tasks = TaskGroup("practice-io")
+        self._history_seq = 0
         self.set_busy, self.show_result, self.set_status = (
             set_busy,
             show_result,
@@ -67,6 +77,16 @@ class PracticeControls:
             on_finished=self._on_finished,
             current_student_id=lambda: self.student_id.get(),
             on_record_updated=self._handle_record_updated,
+        )
+        self.exporter = PracticeExportCoordinator(
+            post=post,
+            tasks=self.io_tasks,
+            history_provider=lambda: self.history(),
+            current_student_id=lambda: self.student_id.get(),
+            is_analysis_busy=lambda: self.busy,
+            on_busy_changed=lambda _busy: self._sync_export_button(),
+            on_succeeded=self._on_export_succeeded,
+            on_failed=self._on_export_failed,
         )
         self.history_window: HistoryWindow | None = None
         self.checks_dialog: PracticeChecksDialog | None = None
@@ -137,6 +157,28 @@ class PracticeControls:
     def current(self) -> dict | None:
         return self.analysis.current
 
+    @property
+    def exporting(self) -> bool:
+        return self.exporter.exporting
+
+    def next_history_owner(self) -> str:
+        self._history_seq += 1
+        return f"practice-history-{self._history_seq}"
+
+    def wait_export_idle(self, timeout: float = 5.0) -> bool:
+        return self.exporter.wait_idle(timeout)
+
+    def wait_background_idle(self, timeout: float = 1.5) -> bool:
+        return not self.io_tasks.join_until(time.monotonic() + max(0.0, timeout))
+
+    def _sync_export_button(self) -> None:
+        if not self.is_open():
+            return
+        enabled = bool(self.current) and not self.busy and not self.exporting
+        self.export_button.configure(state="normal" if enabled else "disabled")
+        if self.history_window is not None and self.history_window.exists():
+            self.history_window.sync_action_states()
+
     def history(self) -> HistoryStore:
         return self.analysis.history()
 
@@ -148,8 +190,9 @@ class PracticeControls:
     def identity_changed(self, *_args: object) -> None:
         had_current = self.analysis.current is not None
         self.analysis.invalidate()
-        self.export_button.configure(state="disabled")
         self._close_history()
+        self.exporter.invalidate()
+        self._sync_export_button()
         if had_current:
             self.show_result("")
         if self.on_identity_changed:
@@ -162,7 +205,7 @@ class PracticeControls:
         if not self.is_open():
             return
         self.analysis.publish(record, include_status=include_status)
-        self.export_button.configure(state="normal" if not self.busy else "disabled")
+        self._sync_export_button()
 
     def review_record(
         self, record_id: str, check_id: str, decision: str, teacher: str, reason: str
@@ -179,7 +222,7 @@ class PracticeControls:
 
     def set_current(self, record: dict | None) -> None:
         self.analysis.current = record
-        self.export_button.configure(state="normal" if record else "disabled")
+        self._sync_export_button()
 
     def set_recording(self, recording: bool) -> None:
         locked = recording or self.busy
@@ -190,9 +233,7 @@ class PracticeControls:
             self._close_checks_dialog()
         self.import_button.configure(state="disabled" if locked else "normal")
         self.history_button.configure(state="disabled" if locked else "normal")
-        self.export_button.configure(
-            state="normal" if self.current and not self.busy else "disabled"
-        )
+        self._sync_export_button()
 
     # ------------------------------------------------------------------ 分析
     def analyze_recording(
@@ -281,6 +322,7 @@ class PracticeControls:
 
     def _begin(self, started: bool) -> bool:
         if started:
+            self.exporter.invalidate()
             self.set_recording(False)
             self.cancel_button.configure(state="normal")
         return started
@@ -307,6 +349,7 @@ class PracticeControls:
 
     def close_dialogs(self) -> None:
         """关闭已打开的检查项设置弹窗与个人历史窗口。"""
+        self.exporter.invalidate()
         self._close_checks_dialog()
         self._close_history()
 
@@ -316,7 +359,9 @@ class PracticeControls:
     def close(self) -> None:
         self._closing = True
         self.analysis.close()
+        self.exporter.close()
         self.close_dialogs()
+        self.io_tasks.cancel(reason="app_close")
 
     # ------------------------------------------------------------------ 检查项设置、导入、导出与历史
     def _current_stance(self) -> str:
@@ -365,14 +410,31 @@ class PracticeControls:
                 identity, Path(front) if front else None, Path(side) if side else None
             )
 
-    def export(self, record: dict | None = None) -> None:
-        """工具栏、历史窗口与结果页共用 HTML 导出及历史库的安全写入。"""
+    def _on_export_succeeded(self, result: ExportResult) -> None:
         if not self.is_open():
+            return
+        self.set_status(f"报告已成功导出至：{result.path.name}")
+        messagebox.showinfo(
+            "导出成功",
+            f"报告已导出至：\n{result.path}\n\n"
+            "双击文件即可用浏览器查看；可通过浏览器打印或另存为 PDF。",
+            parent=self.root,
+        )
+
+    def _on_export_failed(self, failure: ExportFailure) -> None:
+        if not self.is_open():
+            return
+        self.set_status(f"报告导出失败：{failure.error}")
+        messagebox.showerror("导出失败", str(failure.error), parent=self.root)
+
+    def export(self, record: dict | None = None) -> None:
+        """工具栏、历史窗口与结果页共用 HTML 后台导出及历史库的安全写入。"""
+        if not self.is_open() or self.busy or self.exporting:
             return
         current = record if record is not None else self.current
         if not current:
             return
-
+        expected_epoch = self.exporter.capture_epoch()
         action = current.get("action", "action")
         action_name = ACTIONS.get(action, action)
         destination = filedialog.asksaveasfilename(
@@ -384,21 +446,7 @@ class PracticeControls:
         )
         if not self.is_open() or not destination:
             return
-
-        try:
-            path = self.history().export(current["id"], Path(destination))
-            if not self.is_open():
-                return
-            self.set_status(f"报告已成功导出至：{path.name}")
-            messagebox.showinfo(
-                "导出成功",
-                f"报告已导出至：\n{path}\n\n"
-                "双击文件即可用浏览器查看；可通过浏览器打印或另存为 PDF。",
-                parent=self.root,
-            )
-        except Exception as exc:
-            if self.is_open():
-                messagebox.showerror("导出失败", str(exc), parent=self.root)
+        self.exporter.start_export(current, Path(destination), expected_epoch=expected_epoch)
 
     def open_history(self) -> None:
         if not self.is_open():

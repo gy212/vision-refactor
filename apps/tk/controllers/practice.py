@@ -171,6 +171,10 @@ class PracticeController:
             self.dispatch("session_stopped", now=time.monotonic())
         self._close_announcer()
 
+    def wait_background_idle(self, timeout: float = 1.5) -> bool:
+        """等待练习后台导出与历史枚举任务在超时内收尾。"""
+        return self.analysis_controls.wait_background_idle(timeout)
+
     # ------------------------------------------------------------------ 流程事件
     def dispatch(self, event: str, **kw: Any) -> None:
         """把界面事件交给练习流程（只在练习流程处于激活时）。"""

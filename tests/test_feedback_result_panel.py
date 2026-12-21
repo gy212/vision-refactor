@@ -650,13 +650,20 @@ def test_practice_export_entries_write_html_only(root, monkeypatch, tmp_path, en
         app.practice.export_report(record)
     elif entry == "history":
         controls.open_history()
-        controls.history_window.history_tree.selection_set(record["id"])
-        controls.history_window.select_record()
-        controls.history_window.export_selected()
+        hist = controls.history_window
+        assert hist.wait_idle(5.0)
+        app.ui.pump()
+        hist.history_tree.selection_set(record["id"])
+        hist.select_record()
+        assert hist.wait_idle(5.0)
+        app.ui.pump()
+        hist.export_selected()
         assert controls.current == other_record
     else:
         controls.set_current(record)
         controls.export_button.invoke()
+    assert controls.wait_export_idle(5.0)
+    app.ui.pump()
 
     expected_filename = f"{record['studentId']}_{ACTIONS[record['action']]}_练习分析报告"
     assert asked["initialfile"] == expected_filename
@@ -705,6 +712,8 @@ def test_practice_export_cancel_and_failure(root, monkeypatch, tmp_path):
     history.export.side_effect = OSError("磁盘空间不足")
 
     controls.export()
+    assert controls.wait_export_idle(5.0)
+    app.ui.pump()
 
     assert show_error.call_args.args == ("导出失败", "磁盘空间不足")
     show_info.assert_not_called()
