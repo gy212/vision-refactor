@@ -13,7 +13,7 @@ import numpy as np
 
 from core.evaluation.phase_alignment import TIME_BOUNDARY_TOLERANCE_SECONDS
 from core.media import DEFAULT_FPS, VideoOpenError, probe_video
-from core.pose.extract import current_pose_cache, file_cache_key
+from core.pose.extract import current_pose_cache
 from core.pose.validity import DEFAULT_VALID_CONF_THR, derive_valid_mask
 
 MIN_OVERLAP_TO_SHORTER = 0.5
@@ -124,21 +124,8 @@ def cached_pose_sequence(video: Path | None) -> Any | None:
     """从当前 ``pose_cache`` 命中指定视频的完整 ``PoseSequence``（不触发新推理）。"""
     if video is None:
         return None
-    store = current_pose_cache()
-    if not store:
-        return None
-    file_key = file_cache_key(video)
-    for key, entries in store.items():
-        if not key or key[0] != file_key:
-            continue
-        for cached_end, reached_eof, seq in entries:
-            if (
-                (reached_eof or cached_end is None)
-                and hasattr(seq, "landmarks")
-                and len(seq.landmarks) > 0
-            ):
-                return seq
-    return None
+    cache = current_pose_cache()
+    return None if cache is None else cache.find_complete(video)
 
 
 def raw_valid_mask(raw: Any) -> np.ndarray | None:
