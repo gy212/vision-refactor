@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import json
+import os
 import threading
 from pathlib import Path
 
@@ -173,7 +174,7 @@ def test_prefs_path_is_resolved_on_every_call(tmp_path, monkeypatch):
     assert json.loads(second.read_text(encoding="utf-8"))["camera_selection"]["primary_index"] == 2
 
 
-def test_isolation_covers_all_keys_and_leaves_repo_prefs_untouched():
+def test_isolation_covers_all_keys_and_leaves_repo_prefs_untouched(tmp_path):
     """conftest 隔离下读写摄像头选择、模板池、考试 ROI，仓库根的 user_prefs.json 不被改动。"""
     real = paths.repo_root() / "user_prefs.json"
     before = real.read_bytes() if real.exists() else None
@@ -185,7 +186,7 @@ def test_isolation_covers_all_keys_and_leaves_repo_prefs_untouched():
     save_camera_selection(expected_selection)
     save_template_pools(front=["D:/f.npz"], side=["D:/s.npz"])
     PreferenceStore().update({EXAM_ROI: (0.1, 0.1, 0.9, 0.9), EXAM_ROSTER_PATH: "D:/r.xlsx"})
-    prefs.save_record_dir("D:/rec")
+    prefs.save_record_dir(tmp_path / "rec")
 
     assert load_camera_selection() == expected_selection
     assert load_template_pools() == ([Path("D:/f.npz")], [Path("D:/s.npz")])
@@ -447,9 +448,9 @@ def test_parse_record_dir_valid_and_invalid_classes(tmp_path):
     assert parse_record_dir(f"  {existing}  ") == existing
     assert parse_record_dir(child) == child
     assert parse_record_dir(Path(".")) == Path(".")
-    assert parse_record_dir(r"D:\recordings") == Path(r"D:\recordings")
-    assert parse_record_dir(r"\\?\D:\rec") == Path(r"\\?\D:\rec")
-    assert parse_record_dir(r"\\?\UNC\server\share\rec") == Path(r"\\?\UNC\server\share\rec")
+    if os.name == "nt":
+        extended_pending = rf"\\?\{tmp_path}\pending"
+        assert parse_record_dir(extended_pending) == Path(extended_pending)
 
     for bad in (
         None,
@@ -478,6 +479,47 @@ def test_parse_record_dir_valid_and_invalid_classes(tmp_path):
         blocked / "sub",
     ):
         assert parse_record_dir(bad) is None, f"expected None for {bad!r}"
+
+
+def test_parse_record_dir_synthetic_windows_paths_isolated(monkeypatch):
+    synthetic = (
+        r"D:\recordings",
+        r"\\?\D:\rec",
+        r"\\?\UNC\server\share\rec",
+    )
+    missing_calls: list[str] = []
+
+    def missing_lstat(self: Path):
+        missing_calls.append(str(self))
+        raise FileNotFoundError(2, "No such file or directory", str(self))
+
+    with monkeypatch.context() as mp:
+        mp.setattr(Path, "lstat", missing_lstat)
+        parsed = [parse_record_dir(raw) for raw in synthetic]
+    assert parsed == [Path(raw) for raw in synthetic]
+    assert all(str(Path(raw)) in missing_calls for raw in synthetic)
+
+    def network_down_lstat(self: Path):
+        raise OSError(1222, "The network is not present or not started", str(self))
+
+    with monkeypatch.context() as mp:
+        mp.setattr(Path, "lstat", network_down_lstat)
+        candidate_err = [parse_record_dir(raw) for raw in synthetic]
+    assert candidate_err == [None, None, None]
+
+    parent_err_calls: list[str] = []
+
+    def parent_network_down_lstat(self: Path):
+        parent_err_calls.append(str(self))
+        if len(parent_err_calls) == 1:
+            raise FileNotFoundError(2, "No such file or directory", str(self))
+        raise OSError(1222, "The network is not present or not started", str(self))
+
+    with monkeypatch.context() as mp:
+        mp.setattr(Path, "lstat", parent_network_down_lstat)
+        parent_err = parse_record_dir(r"\\?\UNC\server\share\rec")
+    assert parent_err is None
+    assert len(parent_err_calls) == 2
 
 
 def test_parse_record_dir_symlinks(tmp_path):
