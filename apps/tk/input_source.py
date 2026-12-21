@@ -17,7 +17,7 @@ class InputSourceState:
 
     需求 3.3、3.4。不变式：
     - kind == "camera" ⇒ value.isdigit()
-    - kind == "video"  ⇒ not value.isdigit()
+    - kind == "video"  ⇒ 按 kind == "video" 区分（允许纯数字文件名，如 "0"）
     - kind == "none"   ⇒ value == ""
     任一时刻至多存在一个生效输入源。
     """

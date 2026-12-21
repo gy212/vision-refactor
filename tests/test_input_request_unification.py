@@ -3,7 +3,7 @@
 
 from __future__ import annotations
 
-from dataclasses import fields
+from dataclasses import fields, replace
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -553,11 +553,38 @@ def test_tk_snapshot_isolation_mode_overlay_and_switching(headless_tk) -> None:
     h.cameras.sync_warmup()
     assert h.service.prepared[-1][PRIMARY].expected_name == "Renamed"
 
+    custom = replace(
+        frozen,
+        capture_size=(1280, 720),
+        capture_policy="prefer",
+        record_skeleton=True,
+        enable_hands=True,
+        online_match_enabled=True,
+        auto_compare=True,
+    )
+    expected_flags = {
+        "normal": (True, True, True, True),
+        "exam": (False, True, True, True),
+        "practice": (False, False, False, False),
+    }
     for mode in (NORMAL, EXAM, PRACTICE):
         h.modes.enter(mode)
-        cfg = session_config(h.modes.session_settings(frozen))
-        assert cfg.cameras[PRIMARY].size == mode.requirements.fmt.size
-        assert cfg.cameras[PRIMARY].policy == mode.requirements.fmt.policy
+        overlaid = h.modes.session_settings(custom)
+        cfg = session_config(overlaid)
+        assert cfg.cameras[PRIMARY].size == (1920, 1080)
+        assert cfg.cameras[PRIMARY].policy == "require"
+        assert cfg.cameras[SECONDARY].size == (1920, 1080)
+        assert cfg.cameras[SECONDARY].policy == "require"
+        assert (
+            overlaid.record_skeleton,
+            overlaid.enable_hands,
+            overlaid.online_match_enabled,
+            overlaid.auto_compare,
+        ) == expected_flags[mode.name]
+        exp_inf, exp_hands, _exp_match, _exp_auto = expected_flags[mode.name]
+        assert cfg.inference is exp_inf
+        assert cfg.enable_hands is exp_hands
+        assert cfg.online_match is False
         h.modes.leave()
 
     h.cameras.source.select_video("clip.mp4")
