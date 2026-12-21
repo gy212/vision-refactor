@@ -25,6 +25,7 @@ from core.live import (
     CameraInput,
     FrameInput,
     FramePacket,
+    SessionConfig,
     SessionEvent,
     SessionOutcome,
     SessionRunner,
@@ -66,24 +67,81 @@ class RealtimeLatestFrameMetrics:
 
 
 class _ServiceCameraInput(CameraInput):
-    """CLI 自带一个 ``CameraService``：会话结束时连同服务一起关闭。"""
+    """CLI 自带一个 ``CameraService``：打开失败或会话结束时连同服务一起幂等关闭。"""
 
-    def __init__(self, service: CameraService, spec: CaptureSpec) -> None:
-        super().__init__(service.open_stream({PRIMARY: spec}))
+    def __init__(self, service: CameraService, specs: Mapping[str, CaptureSpec]) -> None:
+        try:
+            stream = service.open_stream(specs)
+            super().__init__(stream)
+        except BaseException:
+            service.close()
+            raise
         self._service = service
+        self._closed = False
 
     def close(self, *, keep_warm: bool) -> None:
+        if self._closed:
+            return
+        self._closed = True
         try:
             super().close(keep_warm=False)
         finally:
             self._service.close()
 
 
-def open_input(source: str) -> FrameInput:
-    """数字是摄像头编号（只经 ``CameraService``），否则是视频文件路径。"""
-    if source.isdigit():
-        return _ServiceCameraInput(CameraService(), CaptureSpec(int(source)))
-    return VideoFileInput(source)
+def parse_cli_source(source: str | int | Path) -> CaptureSpec | Path:
+    """对 CLI 输入源做唯一一次纯词法分类（不探测当前工作目录文件系统）。"""
+    if isinstance(source, bool) or not isinstance(source, (int, str, Path)):
+        raise TypeError(f"输入源类型不受支持: {type(source).__name__}")
+    if isinstance(source, int):
+        return CaptureSpec(source)
+    if not str(source).strip():
+        raise ValueError("输入源不能为空")
+    if isinstance(source, str) and source.isascii() and source.isdigit():
+        return CaptureSpec(int(source))
+    target = source if isinstance(source, Path) else Path(source)
+    if target == Path("."):
+        raise ValueError("输入源不能为空")
+    return target
+
+
+def build_session_config(
+    source: str | int | Path,
+    *,
+    pose_variant: str = "full",
+    enable_hands: bool = False,
+    workers: int = 1,
+    delegate: str = "cpu",
+) -> SessionConfig:
+    """将 CLI 输入源分类一次并冻结为 ``SessionConfig``。"""
+    parsed = parse_cli_source(source)
+    common = {
+        "pose_variant": pose_variant,
+        "enable_hands": enable_hands,
+        "workers": workers,
+        "hud": "cli",
+        "delegate": delegate,
+    }
+    if isinstance(parsed, CaptureSpec):
+        return camera_session(
+            {PRIMARY: parsed},
+            skeleton=True,
+            online_match=False,
+            smoothing=False,
+            loading_raw_preview=False,
+            **common,
+        )
+    return video_session(parsed, **common)
+
+
+def open_input(config: SessionConfig) -> FrameInput:
+    """只消费冻结的 ``SessionConfig`` 打开帧输入，拒绝非配置对象。"""
+    if not isinstance(config, SessionConfig):
+        raise TypeError(f"open_input 需要 SessionConfig，收到 {type(config).__name__}")
+    if config.is_file and config.video_path is not None:
+        return VideoFileInput(config.video_path)
+    assert config.cameras is not None
+    return _ServiceCameraInput(CameraService(), config.cameras)
 
 
 class CliExport:
@@ -279,31 +337,24 @@ def _window(title: str, show: bool, on_frame=None):
 
 
 def _run_session(
-    config, source: str, *, out_path: str | None, display, progress: bool
+    config: SessionConfig, *, out_path: str | None, display, progress: bool
 ) -> tuple[SessionOutcome, SessionRunner]:
     """在当前线程跑完一个会话；窗口在结束时关闭。"""
     t0 = time.monotonic()
 
     def on_event(event: SessionEvent) -> None:
-        if progress and event.kind == "progress":
-            done, total = event.payload
-            if total > 0 and done > 0:
-                _print_progress(done, total, t0)
+        if progress and event.kind == "progress" and event.payload[1] > 0 and event.payload[0] > 0:
+            _print_progress(*event.payload, t0)
 
     pose, stages = build_stages(config)
     export = CliExport(out_path, skeleton_engine(config.pose_variant, config.enable_hands))
-    runner = SessionRunner(
-        config,
-        open_input(source),
-        pose,
-        stages,
-        export,
-        None,
-        on_event,
-        1,
-        CancelToken(),
-        display=display,
-    )
+    frame_input = open_input(config)
+    try:
+        args = (config, frame_input, pose, stages, export, None, on_event, 1, CancelToken())
+        runner = SessionRunner(*args, display=display)
+    except BaseException:
+        frame_input.close(keep_warm=False)
+        raise
     try:
         try:
             outcome = runner.run()
@@ -326,7 +377,7 @@ def _raise_on_failure(outcome: SessionOutcome, message: str | None = None) -> No
 
 
 def run(
-    source: str,
+    source: str | int | Path,
     *,
     show: bool = True,
     out_path: str | None = None,
@@ -335,38 +386,20 @@ def run(
     delegate: str = "cpu",
 ) -> None:
     """顺序 VIDEO 推理的预览/导出。"""
-    if source.isdigit():
-        config = camera_session(
-            {PRIMARY: CaptureSpec(int(source))},
-            pose_variant=pose_variant,
-            enable_hands=enable_hands,
-            skeleton=True,
-            online_match=False,
-            smoothing=False,
-            loading_raw_preview=False,
-            hud="cli",
-            delegate=delegate,
-        )
-    else:
-        config = video_session(
-            source,
-            pose_variant=pose_variant,
-            enable_hands=enable_hands,
-            hud="cli",
-            delegate=delegate,
-        )
+    config = build_session_config(
+        source, pose_variant=pose_variant, enable_hands=enable_hands, delegate=delegate
+    )
     outcome, _ = _run_session(
         config,
-        source,
         out_path=out_path,
         display=_window(WINDOW_TITLE, show),
-        progress=bool(out_path) and not source.isdigit(),
+        progress=bool(out_path) and config.is_file,
     )
     _raise_on_failure(outcome)
 
 
 def run_parallel(
-    source: str,
+    source: str | int | Path,
     *,
     show: bool = True,
     out_path: str | None = None,
@@ -376,44 +409,28 @@ def run_parallel(
     delegate: str = "cpu",
 ) -> None:
     """多 worker 并行推理（IMAGE 模式）：摄像头满则丢帧控制延迟，视频按帧序导出。"""
-    workers = max(1, int(workers))
-    if source.isdigit():
-        config = camera_session(
-            {PRIMARY: CaptureSpec(int(source))},
-            pose_variant=pose_variant,
-            enable_hands=enable_hands,
-            workers=max(2, workers),
-            skeleton=True,
-            online_match=False,
-            smoothing=False,
-            hud="cli",
-            delegate=delegate,
-        )
-        title = PARALLEL_TITLE
-    else:
-        config = video_session(
-            source,
-            pose_variant=pose_variant,
-            enable_hands=enable_hands,
-            workers=max(2, workers),
-            hud="cli",
-            delegate=delegate,
-        )
-        title = WINDOW_TITLE
+    workers = max(2, max(1, int(workers)))
+    config = build_session_config(
+        source,
+        pose_variant=pose_variant,
+        enable_hands=enable_hands,
+        workers=workers,
+        delegate=delegate,
+    )
+    title = WINDOW_TITLE if config.is_file else PARALLEL_TITLE
     outcome, _ = _run_session(
         config,
-        source,
         out_path=out_path,
         display=_window(title, show),
-        progress=bool(out_path) and not source.isdigit(),
+        progress=bool(out_path) and config.is_file,
     )
     _raise_on_failure(
-        outcome, "Realtime parallel inference worker failed" if source.isdigit() else None
+        outcome, None if config.is_file else "Realtime parallel inference worker failed"
     )
 
 
 def run_realtime_latest_frame_smoke(
-    source: str,
+    source: str | int | Path,
     *,
     show: bool = True,
     pose_variant: str = "full",
@@ -422,28 +439,10 @@ def run_realtime_latest_frame_smoke(
     limit_frames: int | None = None,
 ) -> RealtimeLatestFrameMetrics:
     """latest-frame 冒烟：采集与推理分线程，推理只取最新帧；返回吞吐与延迟指标。"""
-    if source.isdigit():
-        config = camera_session(
-            {PRIMARY: CaptureSpec(int(source))},
-            pose_variant=pose_variant,
-            enable_hands=enable_hands,
-            skeleton=True,
-            online_match=False,
-            smoothing=False,
-            loading_raw_preview=False,
-            hud="cli",
-            delegate=delegate,
-        )
-    else:
-        config = video_session(
-            source,
-            pose_variant=pose_variant,
-            enable_hands=enable_hands,
-            hud="cli",
-            delegate=delegate,
-        )
     config = replace(
-        config,
+        build_session_config(
+            source, pose_variant=pose_variant, enable_hands=enable_hands, delegate=delegate
+        ),
         latest_frame=True,
         hud_hint=False,
         hud_title="Latest-frame smoke FPS",
@@ -457,11 +456,7 @@ def run_realtime_latest_frame_smoke(
         latency.append((capture_clock_ns() - packet.captured_at_ns) / NS_PER_S)
 
     outcome, runner = _run_session(
-        config,
-        source,
-        out_path=None,
-        display=_window(SMOKE_TITLE, show, on_frame),
-        progress=False,
+        config, out_path=None, display=_window(SMOKE_TITLE, show, on_frame), progress=False
     )
     _raise_on_failure(outcome, "Latest-frame smoke worker failed")
     stats = runner.stats
