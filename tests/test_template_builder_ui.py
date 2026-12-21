@@ -437,11 +437,38 @@ def test_controller_seconds_tolerates_frame_count_mismatch(tmp_path, monkeypatch
     """容器元数据 frame_count=30 与真实解码 29 帧不一致时，按 start_s/end_s 建库不越界。"""
     clip = tmp_path / "front.mp4"
     clip.write_bytes(b"v")
-    feats = np.ones((29, 22, 2), dtype=np.float32)
-    monkeypatch.setattr(
-        "core.services.templates.extract_features",
-        lambda *_a, **_k: (feats, 30.0, None),
-    )
+    from core.pose.extract import FORMAL
+    from core.pose.sequence import PoseSequence, SourceMeta
+    from core.pose.validity import DEFAULT_VALID_CONF_THR, MEDIAPIPE_VALIDITY_POLICY
+
+    def fake_extract_seq(
+        video,
+        engine,
+        profile=FORMAL,
+        *,
+        workers=1,
+        decode_threads=None,
+        cancel=None,
+        progress=None,
+        engine_factory=None,
+        on_frame=None,
+    ):
+        del decode_threads, cancel, progress, engine_factory, on_frame
+        assert workers == 1 and engine.running_mode == "video"
+        n = 29
+        lm = np.zeros((n, 33, 4), dtype=np.float64)
+        lm[:, 11, :2], lm[:, 12, :2] = (0.4, 0.3), (0.6, 0.3)
+        lm[:, 23, :2], lm[:, 24, :2] = (0.4, 0.6), (0.6, 0.6)
+        lm[:, (*range(13, 23), *range(25, 33)), :2] = (0.5, 0.6)
+        lm[:, 11:, 3] = 0.95
+        ok, idx = np.ones(n, dtype=bool), np.arange(n, dtype=np.int64)
+        t_ms = np.rint(idx * (1000.0 / 30.0)).astype(np.int64)
+        wh = np.tile(np.array([64, 48], dtype=np.int64), (n, 1))
+        head = (str(video), 30.0, 30.0, n, 64, 48, engine, profile.name)
+        tail = ("sequential", MEDIAPIPE_VALIDITY_POLICY, DEFAULT_VALID_CONF_THR, n, 1, (64, 48))
+        return PoseSequence(lm, ok, ok.copy(), idx, t_ms, wh, SourceMeta(*head, *tail))
+
+    monkeypatch.setattr("core.services.templates.extract_pose_sequence", fake_extract_seq)
     view, queue = _FakeView(), _Queue()
     ctrl = TemplateBuilderController(
         view,

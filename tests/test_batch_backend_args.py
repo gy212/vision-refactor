@@ -402,7 +402,10 @@ def test_dual_compare_body_core_parallel_keeps_order_and_yolo_metadata(tmp_path,
     fast.write_bytes(b"fake")
     out_dir = tmp_path / "out"
 
-    def fake_create_body_core_template(video_path, *, backend, pose_variant, out_path, yolo_model):
+    def fake_create_body_core_template(
+        video_path, *, backend, pose_variant, out_path, yolo_model, decode_threads=None
+    ):
+        assert isinstance(decode_threads, int) and decode_threads > 0
         meta = yolo_batch_meta({"model_name": "fake-yolo.pt"})
         meta.update({"backend": backend, "pose_variant": pose_variant})
         Path(out_path).parent.mkdir(parents=True, exist_ok=True)
@@ -437,17 +440,25 @@ def test_dual_compare_body_core_parallel_keeps_order_and_yolo_metadata(tmp_path,
             multi_person_gate_source="",
         )
 
-    def fake_extract_body_core_features(video_path, **kwargs):
-        video_path = Path(video_path)
-        return (
-            np.zeros((3, 12, 2), dtype=np.float32),
-            30.0,
-            {
-                "backend": str(kwargs["backend"]),
-                "display_scope": "internal",
-                "body_core_valid_frame_ratio": 1.0,
-            },
-        )
+    def fake_extract_body_core_features(
+        video_path,
+        *,
+        backend,
+        pose_variant="full",
+        yolo_model=None,
+        valid_conf_thr=None,
+        start_frame=None,
+        end_frame=None,
+        should_stop=None,
+        decode_threads=None,
+    ):
+        assert isinstance(decode_threads, int) and decode_threads > 0 and callable(should_stop)
+        meta = {
+            "backend": str(backend),
+            "display_scope": "internal",
+            "body_core_valid_frame_ratio": 1.0,
+        }
+        return np.zeros((3, 12, 2), dtype=np.float32), 30.0, meta
 
     # body_core_compare 在函数内从各包 __init__ 导入，补丁打在这些公共入口上
     monkeypatch.setattr(services, "create_body_core_template", fake_create_body_core_template)
