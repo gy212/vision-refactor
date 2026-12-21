@@ -80,6 +80,11 @@ class EvidenceFrameLoader:
         with self._lock:
             return self._pending_zoom_view is not None
 
+    def is_view_loading(self, view: str) -> bool:
+        """指定视角当前是否仍在等待异步取帧回投。"""
+        with self._lock:
+            return view in self._pending_frame_views
+
     def has_raw_frame(self, key: RawFrameKey) -> bool:
         return self._prefetcher.has_raw_frame(key)
 
@@ -103,25 +108,31 @@ class EvidenceFrameLoader:
             cache_prefix=cache_prefix,
         )
 
-    def _take_active_req_ids_locked(self) -> tuple[int, ...]:
-        ids = tuple(
-            rid for rid in (self._active_frame_req_id, self._active_zoom_req_id) if rid is not None
-        )
-        self._active_frame_req_id = None
+    def _reset_zoom_locked(self) -> int | None:
+        old_id = self._active_zoom_req_id
         self._active_zoom_req_id = None
-        return ids
+        self._pending_zoom_view = None
+        self._zoom_delivered = False
+        return old_id
 
     def _cancel_ids(self, request_ids: Sequence[int]) -> None:
         for rid in request_ids:
             self._prefetcher.cancel_request(rid)
 
     def _clear_pending_locked(self) -> tuple[int, ...]:
-        old_ids = self._take_active_req_ids_locked()
+        frame_id, self._active_frame_req_id = self._active_frame_req_id, None
+        zoom_id = self._reset_zoom_locked()
         self._pending_frame_views.clear()
         self._delivered_frame_views.clear()
-        self._pending_zoom_view = None
-        self._zoom_delivered = False
-        return old_ids
+        return tuple(rid for rid in (frame_id, zoom_id) if rid is not None)
+
+    def cancel_zoom(self) -> None:
+        """作废在途放大请求并取消底层订阅（命中缓存或回退图快路径前调用）。"""
+        with self._lock:
+            self._zoom_epoch.advance()
+            old_id = self._reset_zoom_locked()
+        if old_id is not None:
+            self._prefetcher.cancel_request(old_id)
 
     def begin_selection(self) -> None:
         """推进选择与放大代次并取消旧待决请求（仅由外部 reset_frames/show_empty 调用）。"""
@@ -233,16 +244,15 @@ class EvidenceFrameLoader:
         """放大看图原帧读取：命中直接返回 ``(frame, False)``；驱逐时异步回读返回 ``(None, True)``。"""
         cached = self._prefetcher.get_cached_raw(raw_key)
         if cached is not None:
+            self.cancel_zoom()
             return cached, False
         with self._lock:
             if self._closed:
                 return None, False
             sel_stamp = self._selection_epoch.current
             zoom_stamp = self._zoom_epoch.advance()
-            old_zoom_req = self._active_zoom_req_id
-            self._active_zoom_req_id = None
+            old_zoom_req = self._reset_zoom_locked()
             self._pending_zoom_view = view
-            self._zoom_delivered = False
 
         def _deliver_zoom_on_ui(v: str, raw_bgr: np.ndarray | None) -> None:
             with self._lock:

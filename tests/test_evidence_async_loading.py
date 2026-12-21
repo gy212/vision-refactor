@@ -24,7 +24,6 @@ from tests.test_evidence_frame_cache import _select_front_side
 from tests.test_evidence_zoom_lifecycle import _sim_tk_env, _tcl_images
 from tests.test_result_frame_batching import (
     _headless_panel_env,
-    _load_settled,
     _make_record,
     _write_colored_avi,
 )
@@ -48,6 +47,11 @@ class _ManualQueue:
     def wait_posted(self, target: int, timeout: float = 3.0) -> bool:
         with self.cond:
             return self.cond.wait_for(lambda: self.posted_total >= target, timeout=timeout)
+
+    def reset(self) -> None:
+        with self.cond:
+            self.items.clear()
+            self.posted_total = 0
 
     def drain(self) -> int:
         executed = 0
@@ -131,18 +135,33 @@ def _load(view: Any, rec: dict[str, Any], chk: Any, model: Any, vpaths: dict[str
     view.load_frames(rec, chk, model.evidence_catalog, None, video_paths=vpaths)
 
 
+def _pf_view(
+    view: Any, rec: dict[str, Any], chks: Any, model: Any, vp: dict[str, Path], cur: Any
+) -> None:
+    view.prefetch_checks(
+        rec, chks, model.evidence_catalog, None, video_paths=vp, current_check_id=cur.id
+    )
+
+
 def _settle(view: Any, queue: _ManualQueue | None = None) -> None:
     assert view.wait_prefetch_idle(timeout=3.0)
     if queue is not None:
         queue.drain()
 
 
-def _prime_evicted(view: Any, rec: dict[str, Any], model: Any, vpaths: dict[str, Path]) -> None:
-    cat, chks = model.evidence_catalog, model.all_checks
-    _load_settled(view, rec, chks[0], cat, None, video_paths=vpaths)
-    _load_settled(view, rec, chks[1], cat, None, video_paths=vpaths)
-    view.prefetch_checks(rec, chks[1:], cat, None, video_paths=vpaths, current_check_id=chks[1].id)
-    _settle(view)
+def _prime_evicted(
+    view: Any,
+    rec: dict[str, Any],
+    model: Any,
+    vpaths: dict[str, Path],
+    queue: _ManualQueue | None = None,
+) -> None:
+    chks = model.all_checks
+    for chk in chks[:2]:
+        _load(view, rec, chk, model, vpaths)
+        _settle(view, queue)
+    _pf_view(view, rec, chks[1:], model, vpaths, chks[1])
+    _settle(view, queue)
     _load(view, rec, chks[0], model, vpaths)
 
 
@@ -213,14 +232,7 @@ def test_in_flight_prefetch_and_same_frame_switch_deduplicate_streams(
         view = ev_mod.EvidenceView(root, post=q.post)
         _load(view, rec, model.all_checks[0], model, vpaths)
         _settle(view, q)
-        view.prefetch_checks(
-            rec,
-            model.all_checks,
-            model.evidence_catalog,
-            None,
-            video_paths=vpaths,
-            current_check_id=model.all_checks[0].id,
-        )
+        _pf_view(view, rec, model.all_checks, model, vpaths, model.all_checks[0])
         assert entered.wait(timeout=3.0)
         _load(view, rec, model.all_checks[1], model, vpaths)
         assert view.is_loading_frames()
@@ -291,7 +303,11 @@ def test_rapid_check_switch_out_of_order_and_empty_check_isolation(
 
     def gated(path: Any, indices: Any, *, cancel: Any = None):
         pos = list(indices)
-        (a_in.set(), a_go.wait(3.0)) if 1 in pos else (c_go.wait(3.0) if 3 in pos else None)
+        if 1 in pos:
+            a_in.set()
+            a_go.wait(3.0)
+        elif 3 in pos:
+            c_go.wait(3.0)
         yield from orig_iter(Path(path), pos, cancel=cancel)
 
     monkeypatch.setattr(vs_mod, "iter_frames_at", gated)
@@ -550,12 +566,7 @@ def test_real_tk_heartbeat_not_blocked_by_demand_or_in_flight_prefetch(
         or (mode_ref[0] == "demand" and pos == [2]),
         timeout=0.45,
     )
-    specs = [
-        ("candidate", "k0", 0, None, [11]),
-        ("candidate", "k1", 1, None, [11]),
-        ("not_observed", "k2", 2, None, [11]),
-        ("candidate", "k3", 3, None, [11]),
-    ]
+    specs = [("not_observed" if i == 2 else "candidate", f"k{i}", i, None, [11]) for i in range(4)]
     rec, _model, _vpaths = _front_fixture(tmp_path, "a", specs)
     root = tk.Tk()
     root.withdraw()
@@ -577,7 +588,8 @@ def test_real_tk_heartbeat_not_blocked_by_demand_or_in_flight_prefetch(
                     assert _pump_until(root, lambda p=panel: _loaded(p))
                     cid = panel.check_tree.get_children()[2]
                 _check_heartbeat(root, lambda p=panel, c=cid: p.select_check(c))
-                assert True if mode == "prefetch" else entered.wait(timeout=3.0)
+                if mode != "prefetch":
+                    assert entered.wait(timeout=3.0)
                 release.set()
                 assert _pump_until(root, lambda p=panel: _loaded(p))
             finally:
@@ -595,9 +607,7 @@ def test_real_tk_rapid_switch_async_zoom_and_destroy_no_leak(
     from apps.tk.views.practice_result.evidence_view import EvidenceView
 
     delay_f0 = [False]
-    entered, release, _calls = _patch_gate(
-        monkeypatch, lambda _p, pos: delay_f0[0] and 0 in pos, timeout=0.45
-    )
+    entered, release, _calls = _patch_gate(monkeypatch, lambda _p, pos: delay_f0[0] and 0 in pos)
     specs = [("candidate", f"k{i}", i, None, [11]) for i in range(3)]
     rec, model, vpaths = _front_fixture(tmp_path, "b", specs, frames=5, step_b=35)
     root = tk.Tk()
@@ -605,21 +615,27 @@ def test_real_tk_rapid_switch_async_zoom_and_destroy_no_leak(
     before_page, page = _tcl_images(root), tk.Frame(root)
     view = EvidenceView(page, raw_cache_budget_bytes=100 * 120 * 3 * 2)
     try:
-        _load(view, rec, model.all_checks[0], model, vpaths)
-        _load(view, rec, model.all_checks[1], model, vpaths)
-        assert _pump_until(
-            root, lambda: view.boxes["front"].photo is not None and not view.is_loading_frames()
-        )
-        assert "第1帧" in view.boxes["front"].title_var.get()
-        cat, chks = model.evidence_catalog, model.all_checks
-        view.prefetch_checks(
-            rec, chks[1:], cat, None, video_paths=vpaths, current_check_id=chks[1].id
-        )
+        chks = model.all_checks
+
+        def _pump_check(chk: Any, marker: str) -> None:
+            _load(view, rec, chk, model, vpaths)
+            assert _pump_until(
+                root, lambda: view.boxes["front"].photo is not None and not view.is_loading_frames()
+            )
+            assert marker in view.boxes["front"].title_var.get()
+
+        _load(view, rec, chks[0], model, vpaths)
+        _pump_check(chks[1], "第1帧")
+        _pump_check(chks[0], "第0帧")
+        _pump_check(chks[1], "第1帧")
+        _pf_view(view, rec, chks[1:], model, vpaths, chks[1])
         _settle(view)
         _load(view, rec, chks[0], model, vpaths)
         root.update()
         thumb_base, delay_f0[0] = _tcl_images(root), True
+        entered.clear(), release.clear()
         assert _check_heartbeat(root, lambda: view.zoom_view("front")) is None
+        assert view.has_pending_zoom() and entered.wait(timeout=3.0)
         release.set()
         assert _pump_until(root, lambda: view.zoom_window_count == 1)
         view.clear()
@@ -628,7 +644,7 @@ def test_real_tk_rapid_switch_async_zoom_and_destroy_no_leak(
         assert _tcl_images(root).issubset(thumb_base)
 
         entered.clear(), release.clear()
-        _load(view, rec, model.all_checks[0], model, vpaths)
+        _load(view, rec, chks[0], model, vpaths)
         assert entered.wait(timeout=3.0)
         page.destroy()
         release.set()
@@ -640,4 +656,139 @@ def test_real_tk_rapid_switch_async_zoom_and_destroy_no_leak(
         release.set()
         view.close()
         root.destroy()
+    _assert_no_prefetch_threads()
+
+
+def test_zoom_fast_paths_cancel_in_flight_zoom(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    fv = _write_colored_avi(tmp_path / "front.avi", frames=5, base_b=35, step_b=30)
+    sv = _write_colored_avi(tmp_path / "side.avi", frames=4, base_b=200, step_b=10)
+    sv_big = _write_colored_avi(tmp_path / "side_big.avi", frames=2, size=(130, 100), base_b=200)
+    gate_f0, frame_bytes, q = [False], 100 * 120 * 3, _ManualQueue()
+    entered, release, calls = _patch_gate(
+        monkeypatch, lambda p, pos: gate_f0[0] and p.name == "front.avi" and 0 in pos
+    )
+
+    def _side_case(
+        rec: dict[str, Any], vp: dict[str, Path], budget: int, side_name: str, prime: bool
+    ) -> None:
+        entered.clear(), release.clear(), calls.clear(), q.reset()
+        gate_f0[0] = False
+        model = build_report_model(rec)
+        with _headless_panel_env(monkeypatch) as (ev_mod, _pm, root, _r, _t):
+            view = ev_mod.EvidenceView(root, raw_cache_budget_bytes=budget, post=q.post)
+            try:
+                if prime:
+                    _prime_evicted(view, rec, model, vp, q)
+                else:
+                    for chk in model.all_checks:
+                        _load(view, rec, chk, model, vp)
+                        _settle(view, q)
+                calls.clear()
+                gate_f0[0] = True
+                assert view.zoom_view("front") is None and entered.wait(timeout=3.0)
+                z_side = view.zoom_view("side")
+                assert z_side is not None and not view.has_pending_zoom()
+                release.set()
+                _settle(view, q)
+                assert view.zoom_window_count == 1 and all(n != side_name for n, _ in calls)
+                assert int(z_side.zoom_photo.rgb[0, 0, 2]) in range(190, 215)
+            finally:
+                release.set()
+                view.close()
+
+    cv = [("candidate", f"k{i}", i, 0 if i < 2 else None, [11]) for i in range(3)]
+    fb = [("candidate", "f0", 0, None, [11]), ("candidate", "f1", 1, None, [11])]
+    fb.append(("candidate", "fs", 0, 0, [11]))
+    fb_map = {"front": "front.avi", "side": "side_big.avi"}
+    for ch, specs, vmap, vp, budget, sname, prime in (
+        ("c", cv, None, {"front": fv, "side": sv}, frame_bytes * 3, "side.avi", True),
+        ("e", fb, fb_map, {"front": fv, "side": sv_big}, frame_bytes, "side_big.avi", False),
+    ):
+        _side_case(_make_record(ch * 32, f"S{ch}", specs, videos=vmap), vp, budget, sname, prime)
+
+    entered.clear(), release.clear(), calls.clear(), q.reset()
+    gate_f0[0] = False
+    specs_dc = [("candidate", f"d{i}", i, None, [11]) for i in range(3)]
+    rec_dc = _make_record("d" * 32, "SDC", specs_dc, videos={"front": "front.avi"})
+    m_dc, vp_dc = build_report_model(rec_dc), {"front": fv}
+    with _headless_panel_env(monkeypatch) as (ev_mod, _pm, root, _r, _t):
+        view = ev_mod.EvidenceView(root, raw_cache_budget_bytes=frame_bytes * 2, post=q.post)
+        try:
+            _prime_evicted(view, rec_dc, m_dc, vp_dc, q)
+            q.reset()
+            gate_f0[0] = True
+            assert view.zoom_view("front") is None and entered.wait(timeout=3.0)
+            release.set()
+            assert view.wait_prefetch_idle(timeout=3.0) and q.wait_posted(1, timeout=3.0)
+            gate_f0[0] = False
+            chks = m_dc.all_checks
+            _pf_view(view, rec_dc, [chks[1], chks[0]], m_dc, vp_dc, chks[1])
+            assert view.wait_prefetch_idle(timeout=3.0)
+            calls.clear()
+            assert view.zoom_view("front") is not None and not view.has_pending_zoom()
+            assert calls == []
+            q.drain()
+            assert view.zoom_window_count == 1
+        finally:
+            release.set()
+            view.close()
+    _assert_no_prefetch_threads()
+
+
+def test_zoom_loading_view_blocked_and_panel_messages(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    _write_colored_avi(tmp_path / "front.avi", frames=4, base_b=35, step_b=30)
+    _write_colored_avi(tmp_path / "side.avi", frames=4, base_b=200, step_b=10)
+    gate_target, q, msgs = ["side.avi"], _ManualQueue(), []
+    entered, release, _calls = _patch_gate(monkeypatch, lambda p, _pos: p.name == gate_target[0])
+    rec = _make_record("f" * 32, "SLD", [("candidate", "k0", 0, 0, [11])])
+    loading_msg = "证据画面正在加载，请稍候再放大查看。"
+    p_specs = [("candidate", f"p{i}", i, None, [11]) for i in range(2)]
+    rec_p = _make_record("0" * 32, "SLP", p_specs, videos={"front": "front.avi"})
+
+    with _headless_panel_env(monkeypatch) as (_ev_mod, pm, root, _r, _t):
+        monkeypatch.setattr(pm.messagebox, "showinfo", lambda _t, msg, **_kw: msgs.append(msg))
+        panel = pm.FeedbackResultPanel(root, post=q.post)
+        try:
+            panel.set_record(rec, record_dir=tmp_path)
+            assert entered.wait(timeout=3.0)
+            assert panel.zoom_evidence("side") is None and panel.zoom_evidence() is None
+            assert panel.evidence.zoom_window_count == 0 and msgs == [loading_msg, loading_msg]
+            assert q.wait_posted(1, timeout=3.0)
+            q.drain()
+            assert panel.evidence.boxes["front"].photo is not None
+            assert panel.evidence.boxes["side"].image_label.cget("text") == "正在加载侧面画面…"
+            assert panel.zoom_evidence("side") is None and panel.evidence.zoom_window_count == 0
+            assert msgs[-1] == loading_msg
+            zf = panel.zoom_evidence("front")
+            assert zf is not None and int(zf.zoom_photo.rgb[0, 0, 2]) in range(25, 48)
+            release.set()
+            _settle(panel.evidence, q)
+            panel.clear()
+            assert panel.zoom_evidence() is None
+            assert msgs[-1] == "当前检查项暂无可放大的有效证据画面。"
+
+            entered.clear(), release.clear(), msgs.clear()
+            gate_target[0] = ""
+            ev = pm.EvidenceView(root, raw_cache_budget_bytes=100 * 120 * 3, post=q.post)
+            panel.evidence.close()
+            panel.evidence = ev
+            panel.set_record(rec_p, record_dir=tmp_path)
+            _settle(ev, q)
+            c0, c1 = panel.check_tree.get_children()
+            panel.select_check(c1)
+            _settle(ev, q)
+            panel.select_check(c0)
+            gate_target[0] = "front.avi"
+            assert panel.zoom_evidence("front") is None and ev.has_pending_zoom()
+            assert entered.wait(timeout=3.0) and msgs == []
+            release.set()
+            _settle(ev, q)
+            assert ev.zoom_window_count == 1
+        finally:
+            release.set()
+            panel.destroy()
     _assert_no_prefetch_threads()

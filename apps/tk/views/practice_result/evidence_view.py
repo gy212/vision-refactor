@@ -426,11 +426,14 @@ class EvidenceView:
 
     def zoom_view(self, view: str | None = None) -> Any:
         """放大显示当前检查项证据帧：命中即开，原帧被驱逐时异步回读且不阻塞主线程。"""
+        if view is not None and self._loader.is_view_loading(view):
+            return None
         chosen_view = view if view in self._active_zoom else next(iter(self._active_zoom), None)
         if chosen_view is None:
             return None
         target = self._active_zoom[chosen_view]
         if target.fallback_bgr is not None:
+            self._loader.cancel_zoom()
             return self._zoom_windows.open(self.frame, target.caption, target.fallback_bgr)
         opened: list[Any] = []
 
