@@ -531,7 +531,8 @@ class EvidencePrefetchQueue:
                     raw_key, raw_bgr, evict=True, protected=self.current_check_keys
                 ):
                     stored_in_job.add(raw_key)
-                    delivered = self.raw_cache.get(raw_key) or raw_bgr
+                    cached = self.raw_cache.get(raw_key)
+                    delivered = raw_bgr if cached is None else cached
             job.remaining_keys.discard(raw_key)
         else:
             protected = job.protected_keys | self.current_check_keys | stored_in_job
@@ -541,7 +542,8 @@ class EvidencePrefetchQueue:
                 stored_in_job.add(raw_key)
                 job.remaining_keys.discard(raw_key)
                 chunk_bytes += nbytes
-                delivered = self.raw_cache.get(raw_key) or raw_bgr
+                cached = self.raw_cache.get(raw_key)
+                delivered = raw_bgr if cached is None else cached
             else:
                 job.remaining_keys.clear()
                 stop = True
