@@ -235,7 +235,7 @@ class HistoryWindow:
         if not self.exists() or self.analysis.busy:
             return
         selection = self.history_tree.selection()
-        if not selection:
+        if not selection or same_record_id(self.selected_record, {"id": selection[0]}):
             return
         try:
             record = self.analysis.history().get(selection[0])

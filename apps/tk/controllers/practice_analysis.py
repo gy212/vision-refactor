@@ -32,6 +32,10 @@ MODEL_CHOICES = {
 }
 DEFAULT_MODEL = "Full（精细分析）"
 ANALYZING_TEXT = "正在用MediaPipe CPU提取关键点并检查规则，完成后保存到个人历史…"
+CANCELLED_TEXT = "分析已取消"
+SKIPPED_SAVED_TEXT = "原记录已保存，当前学员未更新显示"
+SKIPPED_STALE_TEXT = "分析结果已跳过（当前学员已切换）"
+NO_RESULT_TEXT = "分析未返回结果"
 
 
 def analysis_error_text(exc: Exception) -> str:
@@ -250,18 +254,24 @@ class PracticeAnalysis:
         try:
             self._on_busy(False)
             if not self.epoch.is_current(stamp) or self.stop_event.is_set():
+                self._on_status(CANCELLED_TEXT if self.stop_event.is_set() else SKIPPED_STALE_TEXT)
                 return
             if error:
                 if self._matches_current_student(expected_student_id):
                     self._on_status(error)
                     self._on_result(error)
+                else:
+                    self._on_status(SKIPPED_STALE_TEXT)
                 return
             if record is None:
+                self._on_status(NO_RESULT_TEXT)
                 return
             if defer_publish:
                 if on_saved is not None:
                     on_saved(record)
                 applied = self.current is record
+                if not applied:
+                    self._on_status(SKIPPED_SAVED_TEXT)
                 return
             target_sid = (
                 record.get("studentId")
@@ -269,6 +279,7 @@ class PracticeAnalysis:
                 else expected_student_id
             )
             if not self._matches_current_student(target_sid):
+                self._on_status(SKIPPED_SAVED_TEXT)
                 return
             if sync_updated_only:
                 self._on_status(saved_status(record))
