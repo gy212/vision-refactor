@@ -20,7 +20,7 @@ from batch import batch_dual_compare, body_core_compare, staged_publish
 from batch.backend_options import BATCH_META_FIELDS, yolo_batch_meta
 from batch.pose33_outputs import ERROR_JOINT_FIELDS, ERROR_RULE_FIELDS
 from batch.raw_skeleton_staging import RawSkeletonStager
-from core.evaluation import DualCompareResult, RepetitionMatch
+from core.evaluation import DualCompareResult, JointErrorStat, RepetitionMatch, RuleCheck
 from core.foundation import atomic_io
 
 _POSE33_FIELDS = (
@@ -114,9 +114,13 @@ def _fake_tpl_pair(_videos, *, out_paths, pose_variant: str = "full", **_kw):
 
 
 def _patch_p33(mp, *, pct=90, opt=False, marker=2.0, cmp_hook=None, raw_hook=None) -> None:
-    rule = SimpleNamespace(
+    rule = RuleCheck(
         check_id="stance_check",
+        code="S01",
         name="站姿",
+        segment="stance",
+        phase="start",
+        view="front",
         state="violation",
         skip_reason=None,
         violation_ratio=0.25,
@@ -125,9 +129,7 @@ def _patch_p33(mp, *, pct=90, opt=False, marker=2.0, cmp_hook=None, raw_hook=Non
         detail="偏差",
         missing_landmarks=("left_ankle",),
     )
-    joint = SimpleNamespace(
-        joint="left_elbow", mean_dist=0.1, p90_dist=0.2, max_dist=0.3, valid_frames=10
-    )
+    joint = JointErrorStat("left_elbow", 0.1, 0.2, 0.3, 10)
     rules, joints = ((rule,), (joint,)) if opt else (None, None)
 
     def fake_cmp(_sc, ft, st, vid, *_a, **_kw):
@@ -557,14 +559,16 @@ def test_t7_cancel_and_keyboard_interrupt_rollback_cleanly(tmp_path, monkeypatch
     _assert_same(snap)
     _assert_clean(out)
 
+    f2, s2, sd2, out2 = _ws(tmp_path / "mid_jsonl", students=("stu_a.mp4", "stu_b.mp4"))
+    snap2 = _seed_p33(out2)
     stop2, real_jsonable = Event(), staged_publish.to_jsonable
     _patch_p33(monkeypatch, pct=71, opt=True)
     with monkeypatch.context() as mp:
         mp.setattr(staged_publish, "to_jsonable", lambda obj: (stop2.set(), real_jsonable(obj))[1])
         with pytest.raises(InterruptedError):
-            batch_dual_compare.run_pose33_batch(args, f, s, sd, out, stop_evt=stop2)
-    _assert_same(snap)
-    _assert_clean(out)
+            batch_dual_compare.run_pose33_batch(args, f2, s2, sd2, out2, stop_evt=stop2)
+    _assert_same(snap2)
+    _assert_clean(out2)
 
     stop3 = Event()
     with monkeypatch.context() as mp:
