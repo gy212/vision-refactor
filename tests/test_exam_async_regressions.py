@@ -422,6 +422,7 @@ def test_counterexamples_full_snapshot_cancel_no_tmp_and_no_bg_provider_call(
     model = build_exam_report_model(row.exam_scoring, student_id="S01", student_name="甲")
     videos = {"front": row.front_video_path, "side": row.side_video_path}
     tok_dec = CancelToken()
+
     def cancel_inside_annotate(*_a: Any, **_kw: Any) -> Any:
         raise Cancelled("decode")
 
