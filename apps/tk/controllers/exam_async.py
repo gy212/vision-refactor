@@ -187,8 +187,11 @@ class ExamHtmlExportCoordinator:
     ) -> None:
         cancel_reason: str | None = None
         with self._lock:
-            if self._active_stamp == stamp and self._pending_cancel_reason is not None:
-                cancel_reason, self._pending_cancel_reason = self._pending_cancel_reason, None
+            if self._active_stamp == stamp and (
+                self._pending_cancel_reason is not None or self._cancelling
+            ):
+                cancel_reason = self._pending_cancel_reason or "user_cancel"
+                self._pending_cancel_reason = None
         if cancel_reason is not None:
             token.cancel(cancel_reason)
 

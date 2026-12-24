@@ -110,13 +110,16 @@ class ExamWorkspaceController:
         self._history_seq += 1
         return f"exam-history-{id(self)}-{self._history_seq}"
 
+    def _sync_detail_export_enabled(self, enabled: bool) -> None:
+        if hasattr(self.host, "set_exam_export_enabled"):
+            self.host.set_exam_export_enabled(enabled)
+
     def set_html_export_state(self, state: ExamHtmlExportState) -> None:
         if not self.is_open():
             return
         if hasattr(self.panel, "set_html_export_state"):
             self.panel.set_html_export_state(state)
-        if hasattr(self.host, "set_exam_export_enabled"):
-            self.host.set_exam_export_enabled(not state.exporting)
+        self._sync_detail_export_enabled(not state.exporting)
 
     def wait_background_idle(self, timeout: float = 5.0) -> bool:
         return self.io_tasks.wait_idle(timeout)
@@ -135,6 +138,7 @@ class ExamWorkspaceController:
 
     def _load_initial_state(self, *, restore: bool) -> None:
         self.panel.reset_workspace()
+        self._sync_detail_export_enabled(True)
         self._restore_setup_draft()
         self._apply_roi(load_workspace_roi(self.host, self.setup))
         if restore:
@@ -326,6 +330,7 @@ class ExamWorkspaceController:
             self.review.close_detail()
         finally:
             self.review.close()
+            self._sync_detail_export_enabled(True)
         self.host.set_preview_roi(editable=False, show_readonly=False)
 
     def scorebook(self) -> wf.ExamScorebook | None:
