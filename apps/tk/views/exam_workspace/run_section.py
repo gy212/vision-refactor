@@ -342,7 +342,7 @@ class ExamRunSection:
         if cancel_btn is not None:
             cancel_btn.configure(state="disabled")
         if retry_btn is not None:
-            if state.retry_count > 0:
+            if state.retry_count > 0 and base_states.get("export_batch_html", False):
                 prefix = "继续未完成" if state.retry_is_resume else "重试失败项"
                 retry_btn.configure(text=f"{prefix}({state.retry_count})", state="normal")
             else:

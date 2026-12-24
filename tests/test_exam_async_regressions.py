@@ -12,15 +12,14 @@ from typing import Any
 
 import pytest
 
-from apps.tk.controllers import exam_history_async as hist_async_mod
+from apps.tk.controllers import async_loader as async_loader_mod
 from apps.tk.controllers.exam_async import (
-    ExamExportTargetGuard,
     ExamHtmlExportCoordinator,
     inspect_exam_directory,
 )
 from apps.tk.controllers.exam_history_async import ExamHistoryLoader, InspectDirOutcome
 from apps.tk.controllers.exam_review import ExamReviewController
-from core.foundation import Cancelled, CancelToken, TaskGroup
+from core.foundation import Cancelled, CancelToken, ExportTargetGuard, TaskGroup
 from core.reporting import build_exam_report_model, export_exam_html
 import core.reporting.html.exam_report as exam_report_mod
 import core.reporting.html.renderer as renderer_mod
@@ -110,7 +109,7 @@ def test_history_loader_exit_critical_section_drops_zero_requests(
 
         tasks = _TracedTaskGroup(f"exit-race-{fire_at}")
         monkeypatch.setattr(
-            hist_async_mod,
+            async_loader_mod,
             "threading",
             SimpleNamespace(Lock=make_lock, Condition=threading.Condition),
         )
@@ -142,7 +141,7 @@ def test_history_loader_exit_critical_section_drops_zero_requests(
         loader_box.append(loader)
         loader.request_list(tmp_path / "dir_first")
         assert loader.wait_idle(3.0) is True
-        monkeypatch.setattr(hist_async_mod, "threading", threading)
+        monkeypatch.setattr(async_loader_mod, "threading", threading)
         assert injected.is_set()
         assert "dir_after" in seen_lists, f"release={fire_at} 丢失后续 list 请求"
         assert "insp_after" in seen_inspects, f"release={fire_at} 丢失后续 inspect 请求"
@@ -154,7 +153,7 @@ def test_post_returning_false_resets_export_and_history_loading_state(tmp_path: 
     r1 = _make_rich_row(tmp_path, order=1, sid="S01", name="甲")
     book = _seed_book(tmp_path, [r1])
     snap = book.snapshot_html_export()
-    guard = ExamExportTargetGuard()
+    guard = ExportTargetGuard()
     tasks = TaskGroup("post-false-io")
 
     # 1) ExamHtmlExportCoordinator: 批量与单人导出在 post 返回 False 后均复位活跃态与租约
@@ -307,7 +306,7 @@ def test_errors_and_cancelled_keep_workers_alive_and_restore_dialog_ui(
         host,
         post=exp_pump.post,
         tasks=TaskGroup("err-exp"),
-        target_guard=ExamExportTargetGuard(),
+        target_guard=ExportTargetGuard(),
         owner="err-exp-owner",
     )
     orig_run = run_exam_batch_html_export
@@ -341,7 +340,7 @@ def test_target_guard_prefix_parent_child_and_mixed_case_dedup(
     monkeypatch: pytest.MonkeyPatch, headless_tk: Any, tmp_path: Path
 ) -> None:
     """大写 basetemp 与大小写折叠下 ExamExportTargetGuard 与历史弹窗去重均准确判撞。"""
-    guard = ExamExportTargetGuard()
+    guard = ExportTargetGuard()
     out_dir = tmp_path / "OUT"
     lookalike = tmp_path / "OUT2"
     sub_dir = out_dir / "SUB"
@@ -392,6 +391,7 @@ def test_target_guard_prefix_parent_child_and_mixed_case_dedup(
         }
         dlg = hist_mod.ExamHistoryDialog(
             headless_tk.widget(tcl_error=tcl_error),
+            post=lambda cb: cb(),
             sessions=[entry],
             record_dir=tmp_path,
             inspect_session=lambda d, _tok: InspectDirOutcome(
@@ -443,8 +443,7 @@ def test_counterexamples_full_snapshot_cancel_no_tmp_and_no_bg_provider_call(
     out_wr = tmp_path / "ce_write"
     with pytest.raises(Cancelled):
         export_exam_html(model, out_wr / "r.html", video_paths=videos, cancel_token=tok_wr)
-    assert list(out_wr.iterdir()) == []
-    assert list(out_wr.glob("*.tmp")) == []
+    assert not out_wr.exists()
 
     # 3) 历史扫描后台线程绝不调用 record_dir_provider（仅主线程调用）
     main_tid = threading.get_ident()
@@ -460,6 +459,7 @@ def test_counterexamples_full_snapshot_cancel_no_tmp_and_no_bg_provider_call(
         )
         dlg = hist_mod.ExamHistoryDialog(
             headless_tk.widget(tcl_error=tcl_error),
+            post=lambda cb: cb(),
             record_dir_provider=lambda: (provider_tids.append(threading.get_ident()), tmp_path)[1],
             list_sessions=lambda _d, _tok: [],
             inspect_session=lambda d, tok: inspect_exam_directory(d, cancel_token=tok),

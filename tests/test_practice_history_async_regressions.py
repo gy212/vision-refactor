@@ -11,7 +11,7 @@ from typing import Any
 
 import pytest
 
-import apps.tk.controllers.practice_history as ctrl_mod
+import apps.tk.controllers.async_loader as async_loader_mod
 from apps.tk.controllers.practice_history import (
     HistoryListRequest,
     PracticeExportCoordinator,
@@ -97,7 +97,7 @@ def test_loader_normal_exit_window_does_not_lose_concurrent_request(
     """工作线程空队列放锁退出间隙并发提交列表或详情请求，不得丢失或使 ``wait_idle`` 超时。"""
     held = [False]
     orig_lock = threading.Lock
-    monkeypatch.setattr(ctrl_mod.threading, "Lock", lambda: _TrackedLock(orig_lock(), held))
+    monkeypatch.setattr(async_loader_mod.threading, "Lock", lambda: _TrackedLock(orig_lock(), held))
     after_first, at_exit_window, allow_exit = (
         threading.Event(),
         threading.Event(),

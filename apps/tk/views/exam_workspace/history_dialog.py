@@ -9,14 +9,13 @@ from pathlib import Path
 from tkinter import StringVar, Toplevel, filedialog, messagebox, ttk
 from typing import Any
 
-from core.foundation import CancelToken, TaskGroup
+from core.foundation import CancelToken, TaskGroup, normalize_path_key
 from core.workflows import list_exam_sessions, summarize_exam_session
 
 from apps.tk.controllers.exam_async import (
     ExamHistoryLoader,
     InspectDirOutcome,
     inspect_exam_directory,
-    normalize_path_key,
 )
 from apps.tk.controllers.exam_rules import phase_label, scoring_mode_label
 from apps.tk.views.widgets import focus_window, window_exists
@@ -154,6 +153,8 @@ class ExamHistoryDialog:
         on_resume: Callable[[Path], Any] | None = None,
         summarize_session: Callable[[Path | str], Any] | None = None,
     ) -> None:
+        if post is None:
+            raise ValueError("必须显式提供主线程 post 调度器")
         self._win = Toplevel(parent)
         self._win.title("打开历史考试场次")
         self._win.geometry("760x460")
@@ -170,7 +171,7 @@ class ExamHistoryDialog:
             lambda d, tok: inspect_exam_directory(d, summarizer=summarize_session, cancel_token=tok)
         )
         self._loader = ExamHistoryLoader(
-            post=post if post is not None else (lambda cb: cb()),
+            post=post,
             tasks=tasks if tasks is not None else TaskGroup("exam-history-io"),
             owner=owner or f"exam-history-{id(self)}",
             list_sessions=list_fn,
@@ -263,6 +264,9 @@ class ExamHistoryDialog:
         """等待弹窗后台扫描与目录校验线程结束。"""
         return self._loader.wait_idle(timeout)
 
+    def _is_loading(self) -> bool:
+        return self._loader.loading_list or self._loader.loading_inspect
+
     def _disable_action_buttons(self) -> None:
         self.review_btn.configure(state="disabled")
         self.resume_btn.configure(state="disabled")
@@ -283,7 +287,12 @@ class ExamHistoryDialog:
             self._record_dir = Path(provided) if provided is not None else None
         self.info_var.set("正在扫描历史场次…")
         self._disable_action_buttons()
-        self._loader.request_list(self._record_dir)
+        try:
+            self._loader.request_list(self._record_dir)
+        except Exception as exc:
+            self.info_var.set(f"扫描历史场次失败：{exc}")
+            self._sync_buttons()
+            messagebox.showerror("扫描失败", f"启动历史场次扫描失败：{exc}", parent=self._win)
 
     def _restore_ready_ui(self) -> None:
         self.info_var.set(self._ready_info_text())
@@ -340,7 +349,7 @@ class ExamHistoryDialog:
     def _apply_load_cancelled(self, kind: str, _payload: Any) -> None:
         if not self.is_open():
             return
-        if self._loader.loading_list or self._loader.loading_inspect:
+        if self._is_loading():
             msg = "正在扫描历史场次…" if self._loader.loading_list else "正在读取场次目录…"
             self.info_var.set(msg)
             return self._disable_action_buttons()
@@ -366,7 +375,7 @@ class ExamHistoryDialog:
         return self._entry_by_iid.get(str(sel[0]))
 
     def _sync_buttons(self, _event: object = None) -> None:
-        if self._loader.loading_list or self._loader.loading_inspect:
+        if self._is_loading():
             self._disable_action_buttons()
             return
         entry = self.selected_entry()
@@ -376,8 +385,10 @@ class ExamHistoryDialog:
         )
 
     def open_review(self) -> None:
+        if self._is_loading() or not self.is_open():
+            return
         entry = self.selected_entry()
-        if entry is None or not self.is_open():
+        if entry is None:
             return
         should_close = True
         if self._on_open_review is not None:
@@ -386,8 +397,10 @@ class ExamHistoryDialog:
             self.close()
 
     def resume_selected(self) -> None:
+        if self._is_loading() or not self.is_open():
+            return
         entry = self.selected_entry()
-        if entry is None or not entry.can_resume or not self.is_open():
+        if entry is None or not entry.can_resume:
             return
         should_close = True
         if self._on_resume is not None:
@@ -412,5 +425,11 @@ class ExamHistoryDialog:
             return False
         self.info_var.set("正在读取场次目录…")
         self._disable_action_buttons()
-        self._loader.request_inspect(Path(target_str))
+        try:
+            self._loader.request_inspect(Path(target_str))
+        except Exception as exc:
+            self.info_var.set(f"读取场次目录失败：{target_str}")
+            self._sync_buttons()
+            messagebox.showerror("读取失败", f"启动场次目录读取失败：{exc}", parent=self._win)
+            return False
         return True

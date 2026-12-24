@@ -8,7 +8,7 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
-from core.foundation import TaskGroup
+from core.foundation import DEFAULT_EXPORT_TARGET_GUARD, ExportTargetGuard, TaskGroup
 from core.live import LiveControls
 from core.media import PRIMARY
 from core.workflows import (
@@ -20,7 +20,6 @@ from core.workflows import (
     WorkflowPorts,
 )
 
-from apps.tk.controllers.exam_async import ExamExportTargetGuard
 from apps.tk.controllers.exam_workspace_ctrl import ExamWorkspaceController
 from apps.tk.controllers.flags import LiveFlags
 from apps.tk.controllers.session_config import OccupancyPort, update_preview_roi_overlay
@@ -40,6 +39,7 @@ class ExamHostAdapter:
         flags: LiveFlags,
         post: Callable[..., Any],
         session_active: Callable[[], bool],
+        export_targets: ExportTargetGuard | None = None,
     ) -> None:
         self.root = root
         self.workflows = workflows
@@ -55,7 +55,9 @@ class ExamHostAdapter:
         self.window: Any = None
         self.exam_panel: Any = None  # 打开中的 ExamController
         self.io_tasks = TaskGroup("exam-io")
-        self.export_targets = ExamExportTargetGuard()
+        self.export_targets = (
+            export_targets if export_targets is not None else DEFAULT_EXPORT_TARGET_GUARD
+        )
 
     def attach(
         self,
@@ -230,6 +232,10 @@ class ExamHostAdapter:
     def show_detail_page(self, model: Any, **kwargs: Any) -> None:
         if self.window is not None:
             self.window.show_exam_result_page(model, **kwargs)
+
+    def set_exam_export_enabled(self, enabled: bool) -> None:
+        if self.window is not None and hasattr(self.window, "set_exam_export_enabled"):
+            self.window.set_exam_export_enabled(enabled)
 
     def show_preview_page(self) -> None:
         if self.window is not None:

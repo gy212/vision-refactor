@@ -96,6 +96,8 @@ class FeedbackResultPanel(ttk.Frame):
         self.rowconfigure(1, weight=1)
         self._preview_btn: tk.Button | None = None
         self._exam_top_buttons: list[tk.Button] = []
+        self._exam_export_btn: tk.Button | None = None
+        self._exam_export_enabled = True
         self._build_top_bar(on_switch_to_preview)
         self._content = self._build_scroll_area()
         self.header = HeaderCard(self._content)
@@ -113,23 +115,30 @@ class FeedbackResultPanel(ttk.Frame):
         )
         self.actions.frame.grid(row=2, column=0, sticky="ew")
 
+    def _make_top_btn(
+        self, text: str, command: Callable[[], None], relief: str, btn_padx: int
+    ) -> tk.Button:
+        return tk.Button(
+            self._top_bar,
+            text=text,
+            font=(FONT, 9),
+            bg=STYLE_A["bg_card"],
+            fg=STYLE_A["accent_blue"],
+            activebackground=STYLE_A["accent_blue_bg"],
+            relief=relief,
+            bd=1,
+            padx=btn_padx,
+            pady=2,
+            cursor="hand2",
+            command=command,
+        )
+
     def _build_top_bar(self, on_switch_to_preview: Callable[[], None] | None) -> None:
         top_bar = self._top_bar = tk.Frame(self, bg=STYLE_A["bg_page"], pady=4, padx=8)
         top_bar.grid(row=0, column=0, sticky="ew")
         if on_switch_to_preview:
-            self._preview_btn = tk.Button(
-                top_bar,
-                text="📹 返回录制预览",
-                font=(FONT, 9),
-                bg=STYLE_A["bg_card"],
-                fg=STYLE_A["accent_blue"],
-                activebackground=STYLE_A["accent_blue_bg"],
-                relief="flat",
-                bd=1,
-                padx=8,
-                pady=2,
-                cursor="hand2",
-                command=on_switch_to_preview,
+            self._preview_btn = self._make_top_btn(
+                "📹 返回录制预览", on_switch_to_preview, "flat", 8
             )
             self._preview_btn.pack(side="left")
         self._top_title_lbl = label(
@@ -210,6 +219,22 @@ class FeedbackResultPanel(ttk.Frame):
         for btn in self._exam_top_buttons:
             btn.destroy()
         self._exam_top_buttons.clear()
+        self._exam_export_btn = None
+
+    def set_exam_export_enabled(self, enabled: bool) -> None:
+        """同步考试详情页顶栏「导出 HTML 报告」按钮可用态。"""
+        self._exam_export_enabled = bool(enabled)
+        if self._exam_export_btn is not None:
+            self._exam_export_btn.configure(state="normal" if enabled else "disabled")
+
+    def _add_exam_top_btn(
+        self, text: str, command: Callable[[], None], relief: str, btn_padx: int, **pack: Any
+    ) -> tk.Button:
+        before = self._top_subtitle_lbl if pack.get("side") == "right" else self._top_title_lbl
+        btn = self._make_top_btn(text, command, relief, btn_padx)
+        btn.pack(before=before, **pack)
+        self._exam_top_buttons.append(btn)
+        return btn
 
     def _configure_top_bar_for_mode(self, mode: str, subtitle: str = "") -> None:
         self._clear_exam_top_buttons()
@@ -217,41 +242,21 @@ class FeedbackResultPanel(ttk.Frame):
             if self._preview_btn is not None:
                 self._preview_btn.pack_forget()
             if self._on_exam_back is not None:
-                back_btn = tk.Button(
-                    self._top_bar,
-                    text="返回成绩表",
-                    font=(FONT, 9),
-                    bg=STYLE_A["bg_card"],
-                    fg=STYLE_A["accent_blue"],
-                    activebackground=STYLE_A["accent_blue_bg"],
-                    relief="flat",
-                    bd=1,
-                    padx=8,
-                    pady=2,
-                    cursor="hand2",
-                    command=self._on_exam_back,
-                )
-                back_btn.pack(side="left", before=self._top_title_lbl)
-                self._exam_top_buttons.append(back_btn)
+                self._add_exam_top_btn("返回成绩表", self._on_exam_back, "flat", 8, side="left")
             self._top_title_lbl.configure(text=_EXAM_TOP_TITLE)
             self._top_subtitle_lbl.configure(text=subtitle)
             if self._on_exam_export_html is not None:
-                exp_btn = tk.Button(
-                    self._top_bar,
-                    text="导出 HTML 报告",
-                    font=(FONT, 9),
-                    bg=STYLE_A["bg_card"],
-                    fg=STYLE_A["accent_blue"],
-                    activebackground=STYLE_A["accent_blue_bg"],
-                    relief="solid",
-                    bd=1,
-                    padx=10,
-                    pady=2,
-                    cursor="hand2",
-                    command=self._on_exam_export_html,
+                state = "normal" if self._exam_export_enabled else "disabled"
+                btn = self._add_exam_top_btn(
+                    "导出 HTML 报告",
+                    self._on_exam_export_html,
+                    "solid",
+                    10,
+                    side="right",
+                    padx=(8, 0),
                 )
-                exp_btn.pack(side="right", padx=(8, 0), before=self._top_subtitle_lbl)
-                self._exam_top_buttons.append(exp_btn)
+                btn.configure(state=state)
+                self._exam_export_btn = btn
             return
         if self._preview_btn is not None:
             self._preview_btn.pack(side="left", before=self._top_title_lbl)

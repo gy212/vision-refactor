@@ -103,6 +103,7 @@ def test_exam_history_dialog_lists_resumable_and_browse_directory(
         resumed: list[Path] = []
         dlg = hist_mod.ExamHistoryDialog(
             headless_tk.widget(tcl_error=tcl_error),
+            post=lambda cb: cb(),
             sessions=sessions,
             record_dir=tmp_path,
             on_open_review=reviewed.append,
@@ -149,6 +150,7 @@ def test_exam_history_dialog_lists_resumable_and_browse_directory(
 
         dlg2 = hist_mod.ExamHistoryDialog(
             headless_tk.widget(tcl_error=tcl_error),
+            post=lambda cb: cb(),
             sessions=sessions,
             on_open_review=reviewed.append,
         )
@@ -262,6 +264,7 @@ def test_history_dialog_stays_open_when_mount_callback_returns_false(
 
         dlg = hist_mod.ExamHistoryDialog(
             headless_tk.widget(tcl_error=tcl_error),
+            post=lambda cb: cb(),
             sessions=sessions,
             on_open_review=_on_review,
             on_resume=_on_resume,
@@ -279,6 +282,7 @@ def test_history_dialog_stays_open_when_mount_callback_returns_false(
 
         dlg2 = hist_mod.ExamHistoryDialog(
             headless_tk.widget(tcl_error=tcl_error),
+            post=lambda cb: cb(),
             sessions=sessions,
             on_resume=_on_resume,
         )
@@ -288,6 +292,7 @@ def test_history_dialog_stays_open_when_mount_callback_returns_false(
 
         dlg3 = hist_mod.ExamHistoryDialog(
             headless_tk.widget(tcl_error=tcl_error),
+            post=lambda cb: cb(),
             sessions=sessions,
             on_open_review=lambda _p: None,
         )

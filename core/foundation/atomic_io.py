@@ -164,6 +164,15 @@ class ExportTargetGuard:
         self._guard_lock = threading.Lock()
         self._next_lease = 1
         self._leases: dict[int, tuple[bool, Path]] = {}
+        self._parents: dict[int, int] = {}
+
+    def _ancestor_leases_locked(self, parent_lease: int) -> set[int]:
+        exempt: set[int] = set()
+        cur: int | None = parent_lease
+        while cur is not None and cur not in exempt and cur in self._leases:
+            exempt.add(cur)
+            cur = self._parents.get(cur)
+        return exempt
 
     def try_acquire(
         self,
@@ -178,8 +187,13 @@ class ExportTargetGuard:
             parent_ok = parent_entry is not None and _parent_covers(
                 parent_entry[0], parent_entry[1], key, is_dir=is_dir
             )
+            exempt = (
+                self._ancestor_leases_locked(parent_lease)
+                if parent_ok and parent_lease is not None
+                else set()
+            )
             for lid, (other_is_dir, other_key) in self._leases.items():
-                if parent_ok and lid == parent_lease:
+                if lid in exempt:
                     continue
                 if is_dir and other_is_dir:
                     collides = (
@@ -197,11 +211,14 @@ class ExportTargetGuard:
             lease_id = self._next_lease
             self._next_lease += 1
             self._leases[lease_id] = (is_dir, key)
+            if parent_ok and parent_lease is not None:
+                self._parents[lease_id] = parent_lease
             return lease_id
 
     def release(self, lease_id: int) -> None:
         with self._guard_lock:
             self._leases.pop(lease_id, None)
+            self._parents.pop(lease_id, None)
 
 
 DEFAULT_EXPORT_TARGET_GUARD = ExportTargetGuard()

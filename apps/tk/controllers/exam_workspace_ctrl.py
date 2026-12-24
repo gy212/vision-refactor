@@ -9,15 +9,11 @@ from typing import Any
 
 from core import workflows as wf
 from core.evaluation import ExamScoringConfig
-from core.foundation import EXAM_ROSTER_PATH, TaskGroup
+from core.foundation import DEFAULT_EXPORT_TARGET_GUARD, EXAM_ROSTER_PATH, TaskGroup
 
 from apps.tk.controllers import exam_rules as rules
 from apps.tk.controllers.exam import ExamController
-from apps.tk.controllers.exam_async import (
-    ExamExportTargetGuard,
-    ExamHtmlExportState,
-    inspect_exam_directory,
-)
+from apps.tk.controllers.exam_async import ExamHtmlExportState, inspect_exam_directory
 from apps.tk.controllers.exam_history_mount import open_history_session
 from apps.tk.controllers.exam_review import ExamReviewController
 from apps.tk.controllers.exam_setup import ExamSetupController
@@ -45,7 +41,9 @@ class ExamWorkspaceController:
         host_tasks = getattr(host, "io_tasks", None)
         host_targets = getattr(host, "export_targets", None)
         self.io_tasks = host_tasks if host_tasks is not None else TaskGroup("exam-io")
-        self.export_targets = host_targets if host_targets is not None else ExamExportTargetGuard()
+        self.export_targets = (
+            host_targets if host_targets is not None else DEFAULT_EXPORT_TARGET_GUARD
+        )
         self._export_owner = f"exam-html-export-{id(self)}"
         self._history_seq = 0
         self.exam = ExamController(
@@ -113,8 +111,12 @@ class ExamWorkspaceController:
         return f"exam-history-{id(self)}-{self._history_seq}"
 
     def set_html_export_state(self, state: ExamHtmlExportState) -> None:
-        if self.is_open() and hasattr(self.panel, "set_html_export_state"):
+        if not self.is_open():
+            return
+        if hasattr(self.panel, "set_html_export_state"):
             self.panel.set_html_export_state(state)
+        if hasattr(self.host, "set_exam_export_enabled"):
+            self.host.set_exam_export_enabled(not state.exporting)
 
     def wait_background_idle(self, timeout: float = 5.0) -> bool:
         return self.io_tasks.wait_idle(timeout)
@@ -319,9 +321,11 @@ class ExamWorkspaceController:
 
     def destroy(self) -> None:
         self._exited = True
-        self.panel.close_dialogs()
-        self.review.close_detail()
-        self.review.close()
+        try:
+            self.panel.close_dialogs()
+            self.review.close_detail()
+        finally:
+            self.review.close()
         self.host.set_preview_roi(editable=False, show_readonly=False)
 
     def scorebook(self) -> wf.ExamScorebook | None:

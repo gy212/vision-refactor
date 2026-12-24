@@ -16,9 +16,9 @@ import openpyxl  # noqa: F401 - 预加载避免 headless_tk 还原 sys.modules �
 import pytest
 
 from apps.tk.controllers.exam import ExamController
-from apps.tk.controllers.exam_async import ExamExportTargetGuard, inspect_exam_directory
+from apps.tk.controllers.exam_async import inspect_exam_directory
 from apps.tk.controllers.exam_review import ExamReviewController
-from core.foundation import CancelToken, TaskGroup
+from core.foundation import CancelToken, ExportTargetGuard, TaskGroup
 from core.workflows import (
     ExamCandidate,
     ExamResultRow,
@@ -119,7 +119,7 @@ def _make_review(
         host,
         post=pump.post,
         tasks=TaskGroup(name),
-        target_guard=ExamExportTargetGuard(),
+        target_guard=ExportTargetGuard(),
         owner=f"owner-{name}",
         on_export_state_changed=panel.set_html_export_state if panel is not None else None,
     )
@@ -368,7 +368,7 @@ def _switch_fixture(
     exam.session.load_roster([r1.candidate])
     rhost = _ReviewHostStub(book, book.run_dir or tmp_path, tmp_path / "batch_switch")
     review = ExamReviewController(
-        rhost, post=pump.post, tasks=TaskGroup("exam-ui-4"), target_guard=ExamExportTargetGuard()
+        rhost, post=pump.post, tasks=TaskGroup("exam-ui-4"), target_guard=ExportTargetGuard()
     )
     exam.on_roster_replaced = review.on_session_changed
     return exam, rhost, review
@@ -561,7 +561,7 @@ def test_real_tk_heartbeat_not_blocked_by_slow_batch_export_and_history_scan(
             _ReviewHostStub(book, book.run_dir or tmp_path, out_dir),
             post=ui.post,
             tasks=tasks,
-            target_guard=ExamExportTargetGuard(),
+            target_guard=ExportTargetGuard(),
         )
         exp_entered, exp_release = threading.Event(), threading.Event()
         hist_entered, hist_release = threading.Event(), threading.Event()

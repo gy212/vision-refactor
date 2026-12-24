@@ -8,15 +8,23 @@ from pathlib import Path
 from typing import Any, Protocol
 
 from core.evaluation import ExamScoringConfig
-from core.foundation import TaskGroup
+from core.foundation import DEFAULT_EXPORT_TARGET_GUARD, ExportTargetGuard, TaskGroup
 from core.workflows import (
     ExamHtmlExportProgress,
     ExamResultRow,
     ExamScorebook,
     build_row_report_model,
+    default_exam_row_html_filename,
 )
 
 from apps.tk.controllers import exam_async as ea
+from apps.tk.controllers.exam_export_state import (
+    resolve_raw_check_id as resolve_raw_check_id,
+    resolve_row_video_paths as resolve_row_video_paths,
+    row_has_detail as row_has_detail,
+)
+
+default_row_html_filename = default_exam_row_html_filename
 
 
 class ExamReviewHost(Protocol):
@@ -39,50 +47,6 @@ class ExamReviewHost(Protocol):
     def ask_export_batch_dir(self, initial_dir: Path | None) -> str: ...
 
 
-def row_has_detail(row: ExamResultRow) -> bool:
-    return (
-        row.exam_scoring is not None
-        or row.status in {"completed", "superseded"}
-        or row.combined_percent is not None
-        or row.combined_score is not None
-    )
-
-
-def _action_raw_check_ids(es: Mapping[str, Any], action: str) -> set[str]:
-    raw_ids: set[str] = set()
-    for act in es.get("actions") or ():
-        if isinstance(act, Mapping) and str(act.get("action") or "") == action:
-            for chk in act.get("checks") or ():
-                if isinstance(chk, Mapping):
-                    raw_ids.add(str(chk.get("check_id") or ""))
-    return raw_ids
-
-
-def resolve_raw_check_id(row: ExamResultRow, action: str, check_id: str) -> str:
-    """将详情页带消歧前缀的 ``check_id`` 还原为 ``exam_scoring`` 原始检查项 ID。"""
-    es = row.exam_scoring
-    if not isinstance(es, Mapping):
-        return check_id
-    raw_ids = _action_raw_check_ids(es, action)
-    if not raw_ids or check_id in raw_ids:
-        return check_id
-    candidate = check_id.split("::", 1)[1] if "::" in check_id else check_id
-    if candidate in raw_ids:
-        return candidate
-    if "#" in candidate and candidate.rsplit("#", 1)[0] in raw_ids:
-        return candidate.rsplit("#", 1)[0]
-    return check_id
-
-
-def default_row_html_filename(row: ExamResultRow) -> str:
-    stem = f"{int(row.candidate.order):03d}_{row.candidate.student_id}_{row.candidate.name}"
-    return f"{stem}_第{row.attempt_index}次.html" if row.attempt_index > 1 else f"{stem}.html"
-
-
-def resolve_row_video_paths(row: ExamResultRow) -> dict[str, str]:
-    return {"front": str(row.front_video_path or ""), "side": str(row.side_video_path or "")}
-
-
 class ExamReviewController:
     """考官详情页查看、复核改判重算、同步 Excel 导出与后台 HTML 导出控制器。"""
 
@@ -92,10 +56,12 @@ class ExamReviewController:
         *,
         post: Callable[[Callable[[], Any]], Any] | None = None,
         tasks: TaskGroup | None = None,
-        target_guard: ea.ExamExportTargetGuard | None = None,
+        target_guard: ExportTargetGuard | None = None,
         owner: str = "exam-html-export",
         on_export_state_changed: Callable[[ea.ExamHtmlExportState], None] | None = None,
     ) -> None:
+        if post is None:
+            raise ValueError("必须显式提供主线程 post 调度器")
         self._host = host
         self._active_row_index: int | None = None
         self._active_row_id: str | None = None
@@ -103,10 +69,10 @@ class ExamReviewController:
         self._retry_state: ea.BatchRetryState | None = None
         self._on_export_state_changed = on_export_state_changed
         self._exporter = ea.ExamHtmlExportCoordinator(
-            post=post if post is not None else (lambda cb: cb()),
+            post=post,
             tasks=tasks if tasks is not None else TaskGroup("exam-review-io"),
             owner=owner,
-            target_guard=target_guard if target_guard is not None else ea.ExamExportTargetGuard(),
+            target_guard=target_guard if target_guard is not None else DEFAULT_EXPORT_TARGET_GUARD,
             on_state_changed=self._emit_export_state,
             on_batch_progress=self._handle_batch_progress,
             on_batch_done=self._handle_batch_done,
@@ -134,11 +100,25 @@ class ExamReviewController:
         if self._on_export_state_changed is not None:
             self._on_export_state_changed(self.export_state())
 
-    def _emit_notice(self, kind: str | None, title: str, msg: str, status: str) -> None:
+    def _show_dialog(self, kind: str | None, title: str, msg: str) -> None:
+        if not self._host.is_alive():
+            return
         if kind == "error":
             self._host.error(title, msg)
         elif kind == "info":
             self._host.info(title, msg)
+
+    def _finish_notice(
+        self, kind: str | None, title: str, msg: str, status: str
+    ) -> Callable[[], None] | None:
+        if status:
+            self._host.set_status(status)
+        if kind in {"error", "info"}:
+            return lambda: self._show_dialog(kind, title, msg)
+        return None
+
+    def _emit_notice(self, kind: str | None, title: str, msg: str, status: str) -> None:
+        self._show_dialog(kind, title, msg)
         if status:
             self._host.set_status(status)
 
@@ -288,7 +268,9 @@ class ExamReviewController:
             self._host.info("导出 HTML", msg)
             return False
         row_id, epoch = row.row_id, self._exporter.capture_epoch()
-        dest = self._host.ask_export_html(default_row_html_filename(row), self._initial_dir(book))
+        dest = self._host.ask_export_html(
+            default_exam_row_html_filename(row), self._initial_dir(book)
+        )
         if not self._guard_after_dialog(dest, book, epoch):
             return False
         try:
@@ -307,10 +289,10 @@ class ExamReviewController:
     def export_active_html(self) -> bool:
         return self.export_row_html(self._active_row_index)
 
-    def _dispatch_batch(self, book: ExamScorebook, snapshot: Any, out_dir: Path, ep: int) -> bool:
-        self._host.set_status(f"正在批量导出 HTML（共 {len(snapshot.items)} 份）…")
+    def _dispatch_batch(self, ctx: ea.BatchExportContext, ep: int) -> bool:
+        self._host.set_status(f"正在批量导出 HTML（共 {len(ctx.snapshot.items)} 份）…")
         started, reason = self._exporter.start_batch(
-            snapshot, out_dir, context=(book, snapshot, out_dir), expected_epoch=ep
+            ctx.snapshot, ctx.out_dir, context=ctx, expected_epoch=ep
         )
         if not started:
             self._emit_notice("info", "批量导出", reason, reason)
@@ -335,7 +317,7 @@ class ExamReviewController:
         if not snapshot.items:
             self._host.info("批量导出", "当前暂无可导出的已完成考生成绩。")
             return False
-        return self._dispatch_batch(book, snapshot, Path(out_dir), epoch)
+        return self._dispatch_batch(ea.BatchExportContext(book, snapshot, Path(out_dir)), epoch)
 
     def cancel_html_export(self) -> bool:
         if not self._host.is_alive() or not self._exporter.cancel_active("user_cancel"):
@@ -352,31 +334,39 @@ class ExamReviewController:
             self._emit_export_state()
             self._host.info("重试导出", "当前没有待重试或待续导的批量 HTML 导出任务。")
             return False
-        subset = retry.snapshot if row_ids is None else retry.snapshot.subset(row_ids)
-        if not subset.items:
+        try:
+            ctx = ea.prepare_batch_retry_context(retry, row_ids)
+        except Exception as exc:
+            self._host.error("重试导出失败", str(exc))
+            return False
+        if ctx is None:
             self._host.info("重试导出", "所选重试集合为空。")
             return False
-        return self._dispatch_batch(
-            retry.book, subset, retry.out_dir, self._exporter.capture_epoch()
-        )
+        return self._dispatch_batch(ctx, self._exporter.capture_epoch())
 
     def _handle_batch_progress(self, progress: ExamHtmlExportProgress) -> None:
         if self._host.is_alive():
             self._host.set_status(ea.format_batch_progress_text(progress))
 
-    def _handle_batch_done(self, outcome: ea.BatchExportOutcome, context: Any) -> None:
+    def _handle_batch_done(
+        self, outcome: ea.BatchExportOutcome, context: ea.BatchExportContext
+    ) -> Callable[[], None] | None:
         if not self._host.is_alive():
-            return
-        book, snapshot, out_dir = context
-        next_retry, notice = ea.resolve_batch_completion(book, snapshot, out_dir, outcome)
-        if book is self._host.scorebook():
-            self._retry_state = next_retry
-        if notice is not None:
-            self._emit_notice(*notice)
+            return None
+        next_retry, notice = ea.resolve_batch_completion(
+            context.book, context.snapshot, context.out_dir, outcome
+        )
+        merged_retry = ea.merge_batch_retry_state(context, next_retry)
+        if context.book is self._host.scorebook():
+            self._retry_state = merged_retry
+        return self._finish_notice(*notice) if notice is not None else None
 
-    def _handle_single_done(self, outcome: ea.SingleExportOutcome, _context: Any) -> None:
-        if self._host.is_alive():
-            self._emit_notice(*ea.format_single_outcome_notice(outcome))
+    def _handle_single_done(
+        self, outcome: ea.SingleExportOutcome, _context: Any
+    ) -> Callable[[], None] | None:
+        if not self._host.is_alive():
+            return None
+        return self._finish_notice(*ea.format_single_outcome_notice(outcome))
 
     def on_session_changed(self) -> None:
         self._retry_state = None

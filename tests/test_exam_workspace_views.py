@@ -566,6 +566,7 @@ def test_p1_6_starting_state_persists_across_row_select_and_reset_workspace_clea
             on_save_config=lambda *_a: None,
         )
         panel.open_history_dialog(
+            post=lambda cb: cb(),
             sessions=(),
             record_dir=Path("."),
             on_open_review=lambda _p: None,
@@ -591,6 +592,8 @@ def test_p1_6_starting_state_persists_across_row_select_and_reset_workspace_clea
         assert str(panel.run.buttons["export_batch_html"].cget("state")) == "disabled"
         assert str(panel.run.buttons["cancel_html_export"].cget("state")) == "normal"
         panel.set_html_export_state(ExamHtmlExportState(retry_count=2, retry_is_resume=True))
+        assert str(panel.run.buttons["retry_failed_html"].cget("state")) == "disabled"
+        panel.set_phase("completed", has_scorebook=True)
         assert str(panel.run.buttons["retry_failed_html"].cget("state")) == "normal"
         assert str(panel.run.buttons["retry_failed_html"].cget("text")) == "继续未完成(2)"
         panel.reset_workspace()
@@ -611,6 +614,7 @@ def test_p1_6_starting_state_persists_across_row_select_and_reset_workspace_clea
             on_save_config=lambda *_a: None,
         )
         panel.open_history_dialog(
+            post=lambda cb: cb(),
             sessions=(),
             record_dir=Path("."),
             on_open_review=lambda _p: None,
