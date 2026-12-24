@@ -7,6 +7,7 @@
 - 适配器 ``as_stopped`` / ``translate_interrupted`` 把旧接口的 ``stopped()`` 回调与 ``InterruptedError``
   映射到新原语，只在迁移期使用（设计文档 §4.3），旧接口迁完后删除。
 """
+
 from __future__ import annotations
 
 import threading
@@ -172,6 +173,13 @@ class TaskGroup:
             handle.join(max(0.0, deadline - time.monotonic()))
         return self.pending()
 
+    def wait_idle(self, timeout: float = 5.0, *, owner: str | None = None) -> bool:
+        """等待指定所有者（或整组）在途任务结束；全部结束返回 True。"""
+        deadline = time.monotonic() + max(0.0, timeout)
+        for handle in self.pending(owner=owner):
+            handle.join(max(0.0, deadline - time.monotonic()))
+        return not self.pending(owner=owner)
+
 
 # --------------------------------------------------------------------------- #
 # 迁移期适配器：旧接口迁到 CancelToken/Cancelled 后删除
@@ -206,7 +214,11 @@ class _PolledToken(CancelToken):
             return True
         deadline = None if timeout is None else time.monotonic() + timeout
         while True:
-            remaining = self._POLL_INTERVAL_S if deadline is None else min(self._POLL_INTERVAL_S, deadline - time.monotonic())
+            remaining = (
+                self._POLL_INTERVAL_S
+                if deadline is None
+                else min(self._POLL_INTERVAL_S, deadline - time.monotonic())
+            )
             if remaining <= 0:
                 return self.cancelled
             if self._event.wait(remaining):

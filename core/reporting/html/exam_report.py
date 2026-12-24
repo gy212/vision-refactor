@@ -10,6 +10,7 @@ from typing import Any
 
 from core.evaluation import ExamScoringConfig
 from core.foundation.atomic_io import atomic_write_text
+from core.foundation.tasks import CancelToken
 from core.reporting.exam_model import build_exam_report_model
 from core.reporting.html.renderer import render_model_html
 from core.reporting.practice_types import NormalizedReportModel
@@ -32,8 +33,11 @@ def render_exam_html(
     max_image_edge: int = 480,
     max_images: int | None = None,
     generated_at: datetime | str | None = None,
+    cancel_token: CancelToken | None = None,
 ) -> str:
     """将考试报告模型或 ``exam_scoring`` 结果渲染为离线自包含单文件 HTML。"""
+    if cancel_token is not None:
+        cancel_token.raise_if_cancelled()
     if isinstance(source, NormalizedReportModel):
         model = source
         use_attached_views = False
@@ -61,6 +65,7 @@ def render_exam_html(
         max_images=max_images,
         generated_at=generated_at,
         use_attached_views=use_attached_views,
+        cancel_token=cancel_token,
     )
 
 
@@ -82,8 +87,11 @@ def export_exam_html(
     max_image_edge: int = 480,
     max_images: int | None = None,
     generated_at: datetime | str | None = None,
+    cancel_token: CancelToken | None = None,
 ) -> Path:
     """将考试 HTML 图文报告原子导出到本地 ``.html`` / ``.htm`` 文件。"""
+    if cancel_token is not None:
+        cancel_token.raise_if_cancelled()
     dest = Path(destination)
     if dest.suffix.lower() not in {".html", ".htm"}:
         raise ValueError("请选择 .html 图文报告文件")
@@ -113,6 +121,9 @@ def export_exam_html(
         max_image_edge=max_image_edge,
         max_images=max_images,
         generated_at=effective_generated_at,
+        cancel_token=cancel_token,
     )
+    if cancel_token is not None:
+        cancel_token.raise_if_cancelled()
     atomic_write_text(dest, html_text, encoding="utf-8")
     return dest

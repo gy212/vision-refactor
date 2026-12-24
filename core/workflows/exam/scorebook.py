@@ -22,6 +22,7 @@ from core.workflows.exam.export import (
     snapshot_rows_for_xlsx,
     write_scorebook_xlsx,
 )
+from core.workflows.exam.html_export import ExamHtmlExportSnapshot, build_html_export_snapshot
 from core.workflows.exam.ownership import infer_scorebook_run_dir, same_path_identity
 from core.workflows.exam.records import (
     EXAM_SESSION_FILENAME,
@@ -164,12 +165,8 @@ class ExamScorebook:
                 self.session_config = dict(session_config)
             if degraded_snapshot is not None:
                 self.degraded_snapshot = bool(degraded_snapshot)
-            seen_sids: set[str] = set()
-            for r in self._rows:
-                sid = r.candidate.student_id
-                if sid not in seen_sids:
-                    seen_sids.add(sid)
-                    self._apply_scoring_policy_unlocked(sid)
+            for sid in dict.fromkeys(r.candidate.student_id for r in self._rows):
+                self._apply_scoring_policy_unlocked(sid)
             self._dirty = False
             self._written_generation = self._generation
 
@@ -203,24 +200,18 @@ class ExamScorebook:
     def append_retest(self, candidate: ExamCandidate) -> ExamResultRow:
         """队尾追加同学号重考行；计分行策略见 ``_apply_scoring_policy_unlocked``。"""
         with self._lock:
-            attempts = [
-                r.attempt_index
-                for r in self._rows
-                if r.candidate.student_id == candidate.student_id
-            ]
+            sid = candidate.student_id
+            attempts = [r.attempt_index for r in self._rows if r.candidate.student_id == sid]
             next_attempt = (max(attempts) if attempts else 0) + 1
-            has_completed = any(
-                r.candidate.student_id == candidate.student_id and is_scored_completed_row(r)
-                for r in self._rows
+            has_done = any(
+                r.candidate.student_id == sid and is_scored_completed_row(r) for r in self._rows
             )
             row = ExamResultRow(
-                candidate=candidate,
-                attempt_index=next_attempt,
-                is_scoring_row=not has_completed,
+                candidate=candidate, attempt_index=next_attempt, is_scoring_row=not has_done
             )
             self._rows.append(row)
             self._snapshot_cache.invalidate(row)
-            self._apply_scoring_policy_unlocked(candidate.student_id)
+            self._apply_scoring_policy_unlocked(sid)
             self._mark_dirty_unlocked()
             return row
 
@@ -230,7 +221,7 @@ class ExamScorebook:
 
     def bind_segment(self, row: ExamResultRow, *, segment_id: str, segment_dir: str | None) -> None:
         with self._lock:
-            if row.segment_id and row.segment_id in self._by_segment:
+            if row.segment_id:
                 self._by_segment.pop(row.segment_id, None)
             row.segment_id = segment_id
             row.segment_dir = segment_dir
@@ -327,6 +318,18 @@ class ExamScorebook:
         """持内存锁生成导出用轻量行快照；零磁盘 I/O 且不触碰写锁或脏状态。"""
         with self._lock:
             return snapshot_rows_for_xlsx(self._rows)
+
+    def snapshot_html_export(self, *, row_id: str | None = None) -> ExamHtmlExportSnapshot:
+        """持内存锁生成 HTML 导出完整不可变快照；零磁盘 I/O 且不触碰写锁或脏状态。"""
+        with self._lock:
+            return build_html_export_snapshot(
+                self._rows,
+                run_id=self.run_id,
+                run_dir=self.run_dir,
+                exam_config=self.exam_config,
+                version=self._generation,
+                row_id=row_id,
+            )
 
     def targets_workbook(self, dest: Path | str) -> bool:
         """判断目标路径是否指向当前台账原工作簿（支持规范化路径与链接等价）。"""
@@ -505,12 +508,10 @@ class ExamScorebook:
                     self._dirty = False
                 self._write_error = None
             else:
-                if write_exc is not None and session_exc is not None:
-                    self._write_error = f"{err_msg}；session_write_failed: {session_exc}"
-                elif write_exc is not None:
-                    self._write_error = err_msg
-                else:
-                    self._write_error = f"session_write_failed: {session_exc}"
+                errs = [err_msg] if write_exc is not None else []
+                if session_exc is not None:
+                    errs.append(f"session_write_failed: {session_exc}")
+                self._write_error = "；".join(errs)
                 self._dirty = not closed
             self._last_write = time.monotonic()
 

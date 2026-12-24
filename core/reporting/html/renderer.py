@@ -16,6 +16,7 @@ from pathlib import Path
 from string import Template
 
 from core.evaluation.rules.instance_coverage import has_unmeasured_instances
+from core.foundation.tasks import Cancelled, CancelToken
 from core.media import VIEW_LABELS
 from core.reporting.evidence import (
     annotate_evidence_frame,
@@ -76,6 +77,7 @@ class _EvidenceEmbedder:
         max_image_edge: int,
         max_images: int | None,
         video_paths: Mapping[str, Path | str] | None = None,
+        cancel_token: CancelToken | None = None,
     ) -> None:
         self._videos = record.get("videos", {})
         self._model = model
@@ -84,12 +86,17 @@ class _EvidenceEmbedder:
         self._has_video_source = (self._root is not None) or bool(self._explicit_videos)
         self._max_edge = max_image_edge
         self.max_images = max_images
+        self._cancel_token = cancel_token
         self._embedded = 0
         self._video_paths: dict[str, Path | None] = {}
         self._cache: dict[tuple[str, int, tuple[int, ...]], str] = {}
         self._failed_frames: set[tuple[str, int]] = set()
         self._failed_keys: set[tuple[str, int, tuple[int, ...]]] = set()
         self._prepared: dict[EvidenceSelection, tuple[str | None, str]] = {}
+
+    def _check_cancel(self) -> None:
+        if self._cancel_token is not None:
+            self._cancel_token.raise_if_cancelled()
 
     @property
     def catalog(self) -> dict[str, dict]:
@@ -158,9 +165,12 @@ class _EvidenceEmbedder:
             )
         plan = plan_video_frame_reads(by_target.keys())
         decoded_targets: set[tuple[Path, int]] = set()
-        for video_path, pos, raw_bgr in iter_planned_evidence_frames(plan):
+        for video_path, pos, raw_bgr in iter_planned_evidence_frames(
+            plan, cancel=self._cancel_token
+        ):
             decoded_targets.add((video_path, pos))
             for selected, ev_data, view, frame_idx in by_target[(video_path, pos)]:
+                self._check_cancel()
                 cache_key = (view, frame_idx, selected.highlight_joints)
                 if cache_key in self._cache:
                     continue
@@ -177,6 +187,8 @@ class _EvidenceEmbedder:
                     )
                     self._cache[cache_key] = frame_to_data_uri(annotated, max_edge=self._max_edge)
                     self._embedded += 1
+                except Cancelled:
+                    raise
                 except Exception:
                     _logger.debug(
                         "绘制或编码证据帧失败：%s frame=%s",
@@ -192,6 +204,7 @@ class _EvidenceEmbedder:
 
     def data_uri(self, selected: EvidenceSelection) -> tuple[str | None, str]:
         """证据帧的 data URI 与图注；截不到时 URI 为 None，图注说明原因。"""
+        self._check_cancel()
         if selected in self._prepared:
             return self._prepared[selected]
         ev_data = self._model.evidence_catalog.get(selected.ref)
@@ -220,6 +233,7 @@ class _EvidenceEmbedder:
             return None, f"{caption}（原录像文件不可用）"
         if self.max_images is not None and self._embedded >= self.max_images:
             return None, f"{caption}（图片数量已达上限，本阶段此机位图片已省略）"
+        self._check_cancel()
         try:
             frame = extract_evidence_frame(
                 video_path,
@@ -232,6 +246,8 @@ class _EvidenceEmbedder:
                 self._failed_frames.add((view, frame_idx))
                 return None, f"{caption}（截帧解码失败）"
             data_uri = frame_to_data_uri(frame, max_edge=self._max_edge)
+        except Cancelled:
+            raise
         except Exception:
             _logger.debug("提取或编码证据帧失败：%s frame=%s", video_path, frame_idx, exc_info=True)
             self._failed_keys.add(cache_key)
@@ -244,6 +260,7 @@ class _EvidenceEmbedder:
         """按公共选图顺序分配整份报告的名额，并按视频单趟升序批量取帧复用原帧。"""
         if self._has_video_source and extract_evidence_frame is _DEFAULT_EXTRACT_EVIDENCE_FRAME:
             while True:
+                self._check_cancel()
                 batch = self._collect_prefetch_batch(selections)
                 if not batch:
                     break
@@ -251,6 +268,7 @@ class _EvidenceEmbedder:
                 if self.max_images is None or self._embedded >= self.max_images:
                     break
         for selected in selections:
+            self._check_cancel()
             self._prepared[selected] = self.data_uri(selected)
 
 
@@ -370,16 +388,26 @@ def render_model_html(
     max_images: int | None = None,
     generated_at: datetime | str | None = None,
     use_attached_views: bool = False,
+    cancel_token: CancelToken | None = None,
 ) -> str:
     """将练习或考试共享报告模型渲染为 100% 离线自包含单文件 HTML。"""
+    if cancel_token is not None:
+        cancel_token.raise_if_cancelled()
     header = model.header
     embedder = _EvidenceEmbedder(
-        record or {}, model, history_root, max_image_edge, max_images, video_paths=video_paths
+        record or {},
+        model,
+        history_root,
+        max_image_edge,
+        max_images,
+        video_paths=video_paths,
+        cancel_token=cancel_token,
     )
     all_grouped, exam_sections_grouped, freshly_merged_ids = _group_report_issues(
         model, use_attached=use_attached_views
     )
     _prepare_embedder(model, embedder, grouped_issues=all_grouped)
+    embedder._check_cancel()
     student_id = safe_clean(header.student_id, "未登记学号")
     student_display = (
         f"{student_id} · {safe_clean(header.student_name)}" if header.student_name else student_id
@@ -409,6 +437,7 @@ def render_model_html(
         )
     gen_display = format_export_datetime(generated_at)
     footer_generated_part = f"报告生成时间：{safe_clean(gen_display)} · " if gen_display else ""
+    embedder._check_cancel()
     return _fill(
         "report",
         student_display=student_display,

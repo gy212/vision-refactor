@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import Any
 
 from core.evaluation import ExamScoringConfig
+from core.foundation.tasks import CancelToken
 from core.media.segment_layout import SegmentLayout
 from core.workflows.exam.boundary import (
     extract_action_scores,
@@ -501,7 +502,11 @@ def _summary_from_json(
     return (mtime_ns, updated_at, entry.name), summary
 
 
-def _summarize_session_dir(entry: Path) -> tuple[tuple[int, str, str], ExamSessionSummary]:
+def _summarize_session_dir(
+    entry: Path, *, cancel_token: CancelToken | None = None
+) -> tuple[tuple[int, str, str], ExamSessionSummary]:
+    if cancel_token is not None:
+        cancel_token.raise_if_cancelled()
     session_file = entry / EXAM_SESSION_FILENAME
     xlsx_file = entry / "成绩汇总.xlsx"
     run_id = entry.name.removeprefix("exam_")
@@ -528,6 +533,8 @@ def _summarize_session_dir(entry: Path) -> tuple[tuple[int, str, str], ExamSessi
     if data is not None:
         return _summary_from_json(entry, data, run_id, xlsx_file, mtime, mtime_ns)
 
+    if cancel_token is not None:
+        cancel_token.raise_if_cancelled()
     warnings: list[str] = []
     recovered = _recover_rows_from_xlsx(xlsx_file, warnings) if xlsx_file.is_file() else []
     completed_sids = {r.candidate.student_id for r in recovered if r.status == "completed"}
@@ -553,20 +560,28 @@ def _summarize_session_dir(entry: Path) -> tuple[tuple[int, str, str], ExamSessi
     return (mtime_ns, "", entry.name), summary
 
 
-def summarize_exam_session(run_dir: Path | str) -> ExamSessionSummary:
+def summarize_exam_session(
+    run_dir: Path | str, *, cancel_token: CancelToken | None = None
+) -> ExamSessionSummary:
     """读取单个历史考试场次目录并返回标准摘要 ``ExamSessionSummary``（兼容 BOM 与旧 xlsx 目录）。"""
-    return _summarize_session_dir(Path(run_dir))[1]
+    return _summarize_session_dir(Path(run_dir), cancel_token=cancel_token)[1]
 
 
-def list_exam_sessions(record_dir: Path | str) -> list[ExamSessionSummary]:
+def list_exam_sessions(
+    record_dir: Path | str, *, cancel_token: CancelToken | None = None
+) -> list[ExamSessionSummary]:
     """扫描 ``record_dir`` 下的 ``exam_*`` 历史场次目录，按修改时间倒序返回场次摘要。"""
+    if cancel_token is not None:
+        cancel_token.raise_if_cancelled()
     root = Path(record_dir)
     if not root.is_dir():
         return []
     items: list[tuple[tuple[int, str, str], ExamSessionSummary]] = []
     for entry in root.iterdir():
+        if cancel_token is not None:
+            cancel_token.raise_if_cancelled()
         if not entry.is_dir() or not entry.name.startswith("exam_"):
             continue
-        items.append(_summarize_session_dir(entry))
+        items.append(_summarize_session_dir(entry, cancel_token=cancel_token))
     items.sort(key=lambda pair: pair[0], reverse=True)
     return [summary for _, summary in items]
