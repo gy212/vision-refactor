@@ -530,13 +530,15 @@ def _summarize_session_dir(
         except (OSError, ValueError):
             data = None
 
+    if cancel_token is not None:
+        cancel_token.raise_if_cancelled()
     if data is not None:
         return _summary_from_json(entry, data, run_id, xlsx_file, mtime, mtime_ns)
 
-    if cancel_token is not None:
-        cancel_token.raise_if_cancelled()
     warnings: list[str] = []
     recovered = _recover_rows_from_xlsx(xlsx_file, warnings) if xlsx_file.is_file() else []
+    if cancel_token is not None:
+        cancel_token.raise_if_cancelled()
     completed_sids = {r.candidate.student_id for r in recovered if r.status == "completed"}
     total_sids = {r.candidate.student_id for r in recovered}
     pending_count = sum(1 for r in recovered if r.status in {"pending", "recording", "processing"})
@@ -584,4 +586,6 @@ def list_exam_sessions(
             continue
         items.append(_summarize_session_dir(entry, cancel_token=cancel_token))
     items.sort(key=lambda pair: pair[0], reverse=True)
+    if cancel_token is not None:
+        cancel_token.raise_if_cancelled()
     return [summary for _, summary in items]

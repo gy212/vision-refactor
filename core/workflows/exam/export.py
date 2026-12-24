@@ -22,8 +22,10 @@ from core.workflows.exam.html_export import (
     ExamHtmlExportProgress as ExamHtmlExportProgress,
     ExamHtmlExportSnapshot as ExamHtmlExportSnapshot,
     build_row_report_model as build_row_report_model,
+    default_exam_row_html_filename as default_exam_row_html_filename,
     export_exam_batch_html as export_exam_batch_html,
     export_row_html as export_row_html,
+    refresh_html_export_snapshot as refresh_html_export_snapshot,
     run_exam_batch_html_export as run_exam_batch_html_export,
     snapshot_exam_html as snapshot_exam_html,
 )

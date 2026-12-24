@@ -210,6 +210,8 @@ def extract_evidence_frame(
     landmarks: list | None = None,
     valid_mask: list | None = None,
     highlight_joints: set[int] | None = None,
+    *,
+    cancel: CancelToken | None = None,
 ) -> np.ndarray | None:
     """Extract single frame from OpenCV video, paint height-normalized landmarks and skeleton.
 
@@ -217,15 +219,21 @@ def extract_evidence_frame(
     pixel_x = round(point[0] * h)
     pixel_y = round(point[1] * h)
     """
+    if cancel is not None:
+        cancel.raise_if_cancelled()
     if not isinstance(video_path, Path):
         video_path = Path(video_path)
     if not video_path.is_file() or video_path.is_symlink():
         return None
     try:
         frame = read_frame_at(video_path, frame_idx)
+    except Cancelled:
+        raise
     except Exception:
         _logger.debug("读取证据帧失败：%s#%s", video_path, frame_idx, exc_info=True)
         return None
+    if cancel is not None:
+        cancel.raise_if_cancelled()
     if frame is None:
         return None
     return annotate_evidence_frame(

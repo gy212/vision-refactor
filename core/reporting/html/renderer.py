@@ -241,6 +241,7 @@ class _EvidenceEmbedder:
                 landmarks=ev_data.get("landmarks"),
                 valid_mask=ev_data.get("validMask"),
                 highlight_joints=set(highlight_joints) if highlight_joints else None,
+                cancel=self._cancel_token,
             )
             if frame is None:
                 self._failed_frames.add((view, frame_idx))
@@ -460,6 +461,7 @@ def render_html_report(
     max_image_edge: int = 480,
     max_images: int | None = None,
     generated_at: datetime | str | None = None,
+    cancel_token: CancelToken | None = None,
 ) -> str:
     """Render 100% offline, self-contained single-file HTML graphic report."""
     return render_model_html(
@@ -470,4 +472,5 @@ def render_html_report(
         max_images=max_images,
         generated_at=generated_at,
         use_attached_views=True,
+        cancel_token=cancel_token,
     )

@@ -167,18 +167,28 @@ class TaskGroup:
         budgets = [h.close_budget_s for h in self.pending()]
         return time.monotonic() + (max(budgets) if budgets else 0.0)
 
+    def _wait_pending_until(self, deadline: float, *, owner: str | None = None) -> list[TaskHandle]:
+        """在截止时刻前循环等待匹配所有者（或整组）的在途任务，覆盖等待期并发补交的新任务。"""
+        while True:
+            pending = self.pending(owner=owner)
+            if not pending:
+                return []
+            if time.monotonic() >= deadline:
+                return pending
+            for handle in pending:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0.0:
+                    return self.pending(owner=owner)
+                handle.join(remaining)
+
     def join_until(self, deadline: float) -> list[TaskHandle]:
         """等到全部任务结束或到达截止时刻；返回仍未结束的任务。"""
-        for handle in self.pending():
-            handle.join(max(0.0, deadline - time.monotonic()))
-        return self.pending()
+        return self._wait_pending_until(deadline)
 
     def wait_idle(self, timeout: float = 5.0, *, owner: str | None = None) -> bool:
         """等待指定所有者（或整组）在途任务结束；全部结束返回 True。"""
         deadline = time.monotonic() + max(0.0, timeout)
-        for handle in self.pending(owner=owner):
-            handle.join(max(0.0, deadline - time.monotonic()))
-        return not self.pending(owner=owner)
+        return not self._wait_pending_until(deadline, owner=owner)
 
 
 # --------------------------------------------------------------------------- #

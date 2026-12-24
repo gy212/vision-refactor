@@ -2,6 +2,8 @@
 
 from core.foundation import diag, prefs
 from core.foundation.atomic_io import (
+    DEFAULT_EXPORT_TARGET_GUARD,
+    ExportTargetGuard,
     JsonUtf8Chunks,
     atomic_commit_staged,
     atomic_replace_many,
@@ -9,6 +11,7 @@ from core.foundation.atomic_io import (
     atomic_write_bytes,
     atomic_write_json,
     atomic_write_text,
+    normalize_path_key,
     replace_file,
     temporary_sibling,
 )
@@ -115,6 +118,7 @@ __all__ = [
     "CancelToken",
     "Cancelled",
     "ConcurrencyBudget",
+    "DEFAULT_EXPORT_TARGET_GUARD",
     "EXAM_ACTIONS",
     "EXAM_ACTION_TEMPLATES",
     "EXAM_DEFAULT_DEDUCTION",
@@ -132,6 +136,7 @@ __all__ = [
     "EXAM_SIMILARITY_WEIGHT",
     "EXAM_STANCE",
     "Epoch",
+    "ExportTargetGuard",
     "FRONT_TEMPLATES",
     "JsonUtf8Chunks",
     "MAX_DECODE_THREADS_PER_STREAM",
@@ -176,6 +181,7 @@ __all__ = [
     "ms_summary",
     "motion_energy",
     "normalize_camera_device_id",
+    "normalize_path_key",
     "npz_meta",
     "outputs_dir",
     "parse_record_dir",

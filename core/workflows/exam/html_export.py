@@ -11,6 +11,7 @@ from pathlib import Path
 import re
 from typing import TYPE_CHECKING, Any
 
+from core.foundation.atomic_io import DEFAULT_EXPORT_TARGET_GUARD, ExportTargetGuard
 from core.foundation.tasks import Cancelled, CancelToken
 from core.reporting import NormalizedReportModel, build_exam_report_model, export_exam_html
 from core.workflows.exam.boundary import relocate_exam_video_path
@@ -147,12 +148,20 @@ def _safe_filename_part(text: str, fallback: str) -> str:
     return cleaned or fallback
 
 
-def _allocate_html_filename(row: ExamResultRow, used_names: set[str]) -> str:
+def _exam_row_filename_stem(row: ExamResultRow) -> str:
     sid = _safe_filename_part(row.candidate.student_id, "student")
     name = _safe_filename_part(row.candidate.name, "candidate")
     stem = f"{int(row.candidate.order):03d}_{sid}_{name}"
-    if row.attempt_index > 1:
-        stem = f"{stem}_第{row.attempt_index}次"
+    return f"{stem}_第{row.attempt_index}次" if row.attempt_index > 1 else stem
+
+
+def default_exam_row_html_filename(row: ExamResultRow) -> str:
+    """生成与批量导出规则完全一致的已消毒单人 HTML 默认文件名。"""
+    return f"{_exam_row_filename_stem(row)}.html"
+
+
+def _allocate_html_filename(row: ExamResultRow, used_names: set[str]) -> str:
+    stem = _exam_row_filename_stem(row)
     candidate_name = f"{stem}.html"
     suffix = 2
     while candidate_name.lower() in used_names:
@@ -218,7 +227,12 @@ def snapshot_exam_html(
 ) -> ExamHtmlExportSnapshot:
     """从台账、既有快照或行迭代器获取 HTML 导出完整不可变快照。"""
     if isinstance(scorebook, ExamHtmlExportSnapshot):
-        return scorebook if row_id is None else scorebook.subset([row_id])
+        if row_id is None:
+            return scorebook
+        sub = scorebook.subset([row_id])
+        if not sub.items:
+            raise ValueError(f"未找到指定考生记录：{row_id}")
+        return sub
     if hasattr(scorebook, "snapshot_html_export"):
         return scorebook.snapshot_html_export(row_id=row_id)  # type: ignore[union-attr]
     if row_id is not None:
@@ -239,6 +253,40 @@ def snapshot_exam_html(
         run_dir=getattr(scorebook, "run_dir", None),
         exam_config=getattr(scorebook, "exam_config", None),
         row_id=row_id,
+    )
+
+
+def refresh_html_export_snapshot(
+    scorebook: ExamScorebook,
+    prev_snapshot: ExamHtmlExportSnapshot,
+    row_ids: Iterable[str],
+) -> ExamHtmlExportSnapshot:
+    """按原快照顺序与冻结文件名，短持台账内存锁刷新重试项最新计分行与版本号。"""
+    wanted = {str(rid) for rid in row_ids}
+    selected_prev = [item for item in prev_snapshot.items if item.row_id in wanted]
+    latest = scorebook.snapshot_html_export()
+    by_row_id = {item.row_id: item for item in latest.items}
+    by_student_id = {item.student_id: item for item in latest.items}
+    refreshed: list[ExamHtmlExportItem] = []
+    for prev_item in selected_prev:
+        matched = by_row_id.get(prev_item.row_id) or by_student_id.get(prev_item.student_id)
+        if matched is not None:
+            refreshed.append(replace(matched, filename=prev_item.filename))
+            continue
+        try:
+            fallback_item = scorebook.snapshot_html_export(row_id=prev_item.row_id).items[0]
+        except ValueError:
+            refreshed.append(prev_item)
+        else:
+            refreshed.append(replace(fallback_item, filename=prev_item.filename))
+    return ExamHtmlExportSnapshot(
+        run_id=latest.run_id or prev_snapshot.run_id,
+        run_dir=latest.run_dir if latest.run_dir is not None else prev_snapshot.run_dir,
+        exam_config=(
+            latest.exam_config if latest.exam_config is not None else prev_snapshot.exam_config
+        ),
+        version=latest.version,
+        items=tuple(refreshed),
     )
 
 
@@ -322,6 +370,8 @@ def export_row_html(
     max_image_edge: int = 480,
     max_images: int | None = None,
     cancel_token: CancelToken | None = None,
+    target_guard: ExportTargetGuard | None = None,
+    parent_lease: int | None = None,
 ) -> Path:
     """导出单名考生的离线 HTML 图文报告（显式传入正侧视频路径用于取帧并支持取消）。"""
     if cancel_token is not None:
@@ -344,6 +394,8 @@ def export_row_html(
         "video_paths": {"front": front_vp, "side": side_vp},
         "max_image_edge": max_image_edge,
         "max_images": max_images,
+        "target_guard": target_guard,
+        "parent_lease": parent_lease,
     }
     if cancel_token is not None:
         export_kwargs["cancel_token"] = cancel_token
@@ -376,6 +428,39 @@ def _emit_batch_progress(
         )
 
 
+def _peek_cancelled_batch_result(
+    source: ExamScorebook | ExamHtmlExportSnapshot | Iterable[ExamResultRow],
+    target_dir: Path,
+    only_row_ids: Collection[str] | None,
+) -> ExamHtmlBatchResult:
+    wanted = {str(rid) for rid in only_row_ids} if only_row_ids is not None else None
+    if isinstance(source, ExamHtmlExportSnapshot):
+        rem_items = [i for i in source.items if wanted is None or i.row_id in wanted]
+        rem_ids = tuple(i.row_id for i in rem_items)
+        return ExamHtmlBatchResult(
+            target_dir, source.run_id, source.version, len(rem_ids), (), (), True, rem_ids
+        )
+    if hasattr(source, "scoring_rows"):
+        rows = source.scoring_rows()
+    elif hasattr(source, "rows"):
+        rows = select_scoring_rows(list(source.rows))
+    else:
+        rows = select_scoring_rows(list(source))
+    rem_ids = tuple(
+        r.row_id for r in rows if _row_has_html_result(r) and (wanted is None or r.row_id in wanted)
+    )
+    return ExamHtmlBatchResult(
+        target_dir,
+        str(getattr(source, "run_id", "") or ""),
+        0,
+        len(rem_ids),
+        (),
+        (),
+        True,
+        rem_ids,
+    )
+
+
 def run_exam_batch_html_export(
     source: ExamScorebook | ExamHtmlExportSnapshot | Iterable[ExamResultRow],
     out_dir: Path | str,
@@ -385,91 +470,94 @@ def run_exam_batch_html_export(
     cancel_token: CancelToken | None = None,
     on_progress: Callable[[ExamHtmlExportProgress], None] | None = None,
     only_row_ids: Collection[str] | None = None,
+    target_guard: ExportTargetGuard | None = None,
+    parent_lease: int | None = None,
 ) -> ExamHtmlBatchResult:
     """按冻结快照批量导出离线 HTML，支持取消无空目录、单人失败隔离、进度回调与子集重试。"""
     target_dir = Path(out_dir)
+    if cancel_token is not None and cancel_token.cancelled:
+        return _peek_cancelled_batch_result(source, target_dir, only_row_ids)
     snapshot = snapshot_exam_html(source)
     if only_row_ids is not None:
         snapshot = snapshot.subset(only_row_ids)
     items = snapshot.items
-    if cancel_token is not None and cancel_token.cancelled:
+    total = len(items)
+    if not items:
+        return ExamHtmlBatchResult(target_dir, snapshot.run_id, snapshot.version, 0, (), ())
+    guard = target_guard if target_guard is not None else DEFAULT_EXPORT_TARGET_GUARD
+    dir_lease = guard.try_acquire(target_dir, is_dir=True, parent_lease=parent_lease)
+    if dir_lease is None:
+        raise ValueError("该目标文件正在导出中，请稍候或选择其他路径")
+    exported: list[Path] = []
+    failures: list[ExamHtmlExportFailure] = []
+    try:
+        for idx, item in enumerate(items):
+            target_path = target_dir / item.filename
+            try:
+                if cancel_token is not None:
+                    cancel_token.raise_if_cancelled()
+                written = export_row_html(
+                    item.row,
+                    target_path,
+                    scorebook=snapshot,
+                    max_image_edge=max_image_edge,
+                    max_images=max_images,
+                    cancel_token=cancel_token,
+                    target_guard=guard,
+                    parent_lease=dir_lease,
+                )
+            except Cancelled:
+                return ExamHtmlBatchResult(
+                    out_dir=target_dir,
+                    run_id=snapshot.run_id,
+                    version=snapshot.version,
+                    total=total,
+                    exported=tuple(exported),
+                    failures=tuple(failures),
+                    cancelled=True,
+                    remaining_row_ids=tuple(rem.row_id for rem in items[idx:]),
+                )
+            except Exception as exc:
+                _logger.warning("批量导出考生 %s HTML 失败：%s", item.label, exc, exc_info=True)
+                failures.append(
+                    ExamHtmlExportFailure(
+                        row_id=item.row_id,
+                        label=item.label,
+                        filename=item.filename,
+                        target_path=target_path,
+                        error=str(exc),
+                    )
+                )
+                _emit_batch_progress(
+                    on_progress,
+                    completed=idx + 1,
+                    total=total,
+                    succeeded=len(exported),
+                    failed=len(failures),
+                    item=item,
+                    last_error=str(exc),
+                )
+            else:
+                exported.append(written)
+                _emit_batch_progress(
+                    on_progress,
+                    completed=idx + 1,
+                    total=total,
+                    succeeded=len(exported),
+                    failed=len(failures),
+                    item=item,
+                    last_path=written,
+                )
         return ExamHtmlBatchResult(
             out_dir=target_dir,
             run_id=snapshot.run_id,
             version=snapshot.version,
-            total=len(items),
-            exported=(),
-            failures=(),
-            cancelled=True,
-            remaining_row_ids=tuple(item.row_id for item in items),
+            total=total,
+            exported=tuple(exported),
+            failures=tuple(failures),
         )
-    target_dir.mkdir(parents=True, exist_ok=True)
-    exported: list[Path] = []
-    failures: list[ExamHtmlExportFailure] = []
-    total = len(items)
-    for idx, item in enumerate(items):
-        target_path = target_dir / item.filename
-        try:
-            if cancel_token is not None:
-                cancel_token.raise_if_cancelled()
-            written = export_row_html(
-                item.row,
-                target_path,
-                scorebook=snapshot,
-                max_image_edge=max_image_edge,
-                max_images=max_images,
-                cancel_token=cancel_token,
-            )
-        except Cancelled:
-            return ExamHtmlBatchResult(
-                out_dir=target_dir,
-                run_id=snapshot.run_id,
-                version=snapshot.version,
-                total=total,
-                exported=tuple(exported),
-                failures=tuple(failures),
-                cancelled=True,
-                remaining_row_ids=tuple(rem.row_id for rem in items[idx:]),
-            )
-        except Exception as exc:
-            _logger.warning("批量导出考生 %s HTML 失败：%s", item.label, exc, exc_info=True)
-            failures.append(
-                ExamHtmlExportFailure(
-                    row_id=item.row_id,
-                    label=item.label,
-                    filename=item.filename,
-                    target_path=target_path,
-                    error=str(exc),
-                )
-            )
-            _emit_batch_progress(
-                on_progress,
-                completed=idx + 1,
-                total=total,
-                succeeded=len(exported),
-                failed=len(failures),
-                item=item,
-                last_error=str(exc),
-            )
-        else:
-            exported.append(written)
-            _emit_batch_progress(
-                on_progress,
-                completed=idx + 1,
-                total=total,
-                succeeded=len(exported),
-                failed=len(failures),
-                item=item,
-                last_path=written,
-            )
-    return ExamHtmlBatchResult(
-        out_dir=target_dir,
-        run_id=snapshot.run_id,
-        version=snapshot.version,
-        total=total,
-        exported=tuple(exported),
-        failures=tuple(failures),
-    )
+    finally:
+        guard.release(dir_lease)
 
 
 def export_exam_batch_html(
@@ -482,6 +570,8 @@ def export_exam_batch_html(
     cancel_token: CancelToken | None = None,
     on_progress: Callable[[ExamHtmlExportProgress], None] | None = None,
     only_row_ids: Collection[str] | None = None,
+    target_guard: ExportTargetGuard | None = None,
+    parent_lease: int | None = None,
 ) -> list[Path]:
     """为所有已计分/含规则结果的考生批量导出离线 HTML 报告，单人失败隔离继续导出其余考生。"""
     result = run_exam_batch_html_export(
@@ -492,6 +582,8 @@ def export_exam_batch_html(
         cancel_token=cancel_token,
         on_progress=on_progress,
         only_row_ids=only_row_ids,
+        target_guard=target_guard,
+        parent_lease=parent_lease,
     )
     if errors is not None:
         errors.extend((failure.label, failure.error) for failure in result.failures)
