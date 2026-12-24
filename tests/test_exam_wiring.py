@@ -784,8 +784,10 @@ def test_exam_detail_review_override_recalc_and_exports_end_to_end(
         assert xlsx_out.is_file() and xlsx_out.stat().st_size > 0
         env.ws_panel.select_row(updated.row_id)
         env.ws_panel.run.buttons["export_html"].command()
+        assert ep.view.review.wait_export_idle(5.0)
         assert html_out.is_file() and html_out.stat().st_size > 200
         monkeypatch.setattr(env.panel_mod.filedialog, "askdirectory", lambda **_k: str(batch_dir))
         env.ws_panel.run.buttons["export_batch_html"].command()
+        assert ep.view.review.wait_export_idle(5.0)
         assert list(batch_dir.glob("*.html"))
         ep.close()

@@ -24,7 +24,7 @@ from apps.tk.controllers.session import SessionController
 from apps.tk.controllers.session_config import session_config
 from apps.tk.controllers.settings import close_open_dialogs, close_settings_for_mode_switch
 from apps.tk.dispatcher import UiDispatcher
-from apps.tk.shutdown import ShutdownCoordinator, ShutdownSteps, close_extra_budget_s
+from apps.tk import shutdown
 from apps.tk.views import CompareDialog, SettingsDialog
 from apps.tk.views.benchmark_dialog import BenchmarkDialog
 from apps.tk.views.main_window import MainWindow
@@ -88,7 +88,7 @@ class DesktopApp:
             exam=lambda: self.exam.exam_panel,
         )
         self._dialogs: dict[str, Any] = {}
-        self.shutdown: ShutdownCoordinator | None = None
+        self.shutdown: shutdown.ShutdownCoordinator | None = None
         self._connect()
         root.protocol("WM_DELETE_WINDOW", self.close)
         self.ui.every_tick(lambda: self.workflows.tick(time.monotonic()))
@@ -245,15 +245,15 @@ class DesktopApp:
     # ------------------------------------------------------------------ 关窗
     def close(self) -> None:
         if self.shutdown is None:
-            self.shutdown = ShutdownCoordinator(self.root, self.ui, self.shutdown_steps())
+            self.shutdown = shutdown.ShutdownCoordinator(self.root, self.ui, self.shutdown_steps())
         self.shutdown.request()
 
-    def shutdown_steps(self) -> ShutdownSteps:
+    def shutdown_steps(self) -> shutdown.ShutdownSteps:
         rec, live = self.recording, self.session.live
-        return ShutdownSteps(
+        return shutdown.ShutdownSteps(
             prepare_workflows=self._close_workflows,
             stop_session=self._enter_closing,
-            extra_budget_s=lambda: close_extra_budget_s(
+            extra_budget_s=lambda: shutdown.close_extra_budget_s(
                 rec.service.finalizer.close_budget_s(), self.scorebooks
             ),
             release=self._release_for_close,
@@ -278,13 +278,12 @@ class DesktopApp:
 
     def _release_for_close(self) -> None:
         """第 3–5 步（后台任务）：收尾仍在录的双摄片段、取消后处理队列、释放摄像头。"""
-        try:
-            self.recording.release_for_close()
-        finally:
-            try:
-                self.cameras.close()
-            finally:
-                self.practice.wait_background_idle(1.5)
+        shutdown.run_close_steps(
+            self.recording.release_for_close,
+            self.cameras.close,
+            lambda: self.practice.wait_background_idle(1.5),
+            lambda: self.exam.wait_background_idle(1.5),
+        )
 
     def _flush_for_close(self) -> None:
         """第 6 步：最后一次应用后台投递的比对更新，再把所有考试台账落盘关闭。"""

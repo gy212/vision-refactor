@@ -7,6 +7,7 @@ from collections.abc import Callable, Mapping, Sequence
 from tkinter import StringVar, ttk
 from typing import Any
 
+from apps.tk.controllers.exam_async import ExamHtmlExportState
 from apps.tk.controllers.exam_rules import format_score_table_row, phase_label
 
 SCORE_COLUMNS: tuple[tuple[str, str, int], ...] = (
@@ -61,6 +62,8 @@ class ExamRunSection:
         self._on_export_excel: Callable[[], None] | None = None
         self._on_export_html: Callable[[int], None] | None = None
         self._on_export_batch_html: Callable[[], None] | None = None
+        self._on_cancel_html_export: Callable[[], None] | None = None
+        self._on_retry_failed_html: Callable[[], None] | None = None
         self._on_selection_changed: Callable[[], None] | None = None
 
         self.phase_var = StringVar(self.root, value=f"阶段：{phase_label('idle')}")
@@ -190,6 +193,22 @@ class ExamRunSection:
             bar, text="批量导出全场 HTML…", command=lambda: self._call("_on_export_batch_html")
         )
         self.buttons["export_batch_html"].pack(side="left", padx=(6, 0))
+        bar2 = ttk.Frame(self.frame)
+        bar2.pack(fill="x", pady=(4, 0))
+        self.buttons["cancel_html_export"] = ttk.Button(
+            bar2,
+            text="取消导出",
+            state="disabled",
+            command=lambda: self._call("_on_cancel_html_export"),
+        )
+        self.buttons["cancel_html_export"].pack(side="left")
+        self.buttons["retry_failed_html"] = ttk.Button(
+            bar2,
+            text="重试失败项",
+            state="disabled",
+            command=lambda: self._call("_on_retry_failed_html"),
+        )
+        self.buttons["retry_failed_html"].pack(side="left", padx=(6, 0))
 
     def connect(
         self,
@@ -208,6 +227,8 @@ class ExamRunSection:
         on_export_excel: Callable[[], None] | None = None,
         on_export_html: Callable[[int], None] | None = None,
         on_export_batch_html: Callable[[], None] | None = None,
+        on_cancel_html_export: Callable[[], None] | None = None,
+        on_retry_failed_html: Callable[[], None] | None = None,
         on_selection_changed: Callable[[], None] | None = None,
     ) -> None:
         self._on_download_template = on_download_template
@@ -224,6 +245,8 @@ class ExamRunSection:
         self._on_export_excel = on_export_excel
         self._on_export_html = on_export_html
         self._on_export_batch_html = on_export_batch_html
+        self._on_cancel_html_export = on_cancel_html_export
+        self._on_retry_failed_html = on_retry_failed_html
         self._on_selection_changed = on_selection_changed
 
     def _call(self, attr: str) -> None:
@@ -237,6 +260,8 @@ class ExamRunSection:
             "_on_abort": self._on_abort,
             "_on_export_excel": self._on_export_excel,
             "_on_export_batch_html": self._on_export_batch_html,
+            "_on_cancel_html_export": self._on_cancel_html_export,
+            "_on_retry_failed_html": self._on_retry_failed_html,
         }.get(attr)
         if cb is not None:
             cb()
@@ -295,6 +320,33 @@ class ExamRunSection:
         for key, btn in self.buttons.items():
             if key in states:
                 btn.configure(state="normal" if states[key] else "disabled")
+
+    def apply_html_export_state(
+        self, state: ExamHtmlExportState, *, base_states: Mapping[str, bool]
+    ) -> None:
+        """在基础按钮状态之上叠加 HTML 后台导出态（防重入、取消与失败/续导按钮）。"""
+        cancel_btn = self.buttons.get("cancel_html_export")
+        retry_btn = self.buttons.get("retry_failed_html")
+        if state.exporting:
+            for key in ("export_html", "export_batch_html"):
+                if key in self.buttons:
+                    self.buttons[key].configure(state="disabled")
+            if cancel_btn is not None:
+                cancel_btn.configure(state="disabled" if state.cancelling else "normal")
+            if retry_btn is not None:
+                retry_btn.configure(state="disabled")
+            return
+        for key in ("export_html", "export_batch_html"):
+            if key in self.buttons and key in base_states:
+                self.buttons[key].configure(state="normal" if base_states[key] else "disabled")
+        if cancel_btn is not None:
+            cancel_btn.configure(state="disabled")
+        if retry_btn is not None:
+            if state.retry_count > 0:
+                prefix = "继续未完成" if state.retry_is_resume else "重试失败项"
+                retry_btn.configure(text=f"{prefix}({state.retry_count})", state="normal")
+            else:
+                retry_btn.configure(text="重试失败项", state="disabled")
 
     def selected_row_id(self) -> str | None:
         sel = self.tree.selection()

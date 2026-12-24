@@ -8,6 +8,7 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
+from core.foundation import TaskGroup
 from core.live import LiveControls
 from core.media import PRIMARY
 from core.workflows import (
@@ -19,6 +20,7 @@ from core.workflows import (
     WorkflowPorts,
 )
 
+from apps.tk.controllers.exam_async import ExamExportTargetGuard
 from apps.tk.controllers.exam_workspace_ctrl import ExamWorkspaceController
 from apps.tk.controllers.flags import LiveFlags
 from apps.tk.controllers.session_config import OccupancyPort, update_preview_roi_overlay
@@ -52,6 +54,8 @@ class ExamHostAdapter:
         self.cameras: Any = None
         self.window: Any = None
         self.exam_panel: Any = None  # 打开中的 ExamController
+        self.io_tasks = TaskGroup("exam-io")
+        self.export_targets = ExamExportTargetGuard()
 
     def attach(
         self,
@@ -120,16 +124,23 @@ class ExamHostAdapter:
 
     def prepare_for_app_close(self) -> None:
         """关窗第 1 步：中止考试并移交面板台账；没有面板但仍在考试模式时丢弃进行中的片段。"""
-        if self.exam_panel is not None:
-            try:
-                self.exam_panel.prepare_for_app_close()
-            except Exception:
-                _logger.warning("主窗关闭前收尾考试面板失败", exc_info=True)
-        elif self.modes.is_active("exam"):
-            try:
-                self.recording.end(discard=True)
-            except Exception:
-                _logger.warning("主窗关闭前放弃考试录制失败", exc_info=True)
+        try:
+            if self.exam_panel is not None:
+                try:
+                    self.exam_panel.prepare_for_app_close()
+                except Exception:
+                    _logger.warning("主窗关闭前收尾考试面板失败", exc_info=True)
+            elif self.modes.is_active("exam"):
+                try:
+                    self.recording.end(discard=True)
+                except Exception:
+                    _logger.warning("主窗关闭前放弃考试录制失败", exc_info=True)
+        finally:
+            self.io_tasks.cancel(reason="app_close")
+
+    def wait_background_idle(self, timeout: float = 1.5) -> bool:
+        """等待考试后台导出与历史扫描任务结束。"""
+        return self.io_tasks.wait_idle(timeout)
 
     # ------------------------------------------------------------------ ExamHost
     def post(self, callback: Callable[[], Any]) -> bool:

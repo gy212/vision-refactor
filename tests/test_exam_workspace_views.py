@@ -573,6 +573,7 @@ def test_p1_6_starting_state_persists_across_row_select_and_reset_workspace_clea
         )
         assert panel.checks_dialog is not None and panel.checks_dialog.is_open()
         assert panel.history_dialog is not None and panel.history_dialog.is_open()
+        assert panel.history_dialog.wait_idle(5.0)
         panel.set_phase("ready", has_scorebook=False, starting=True)
         assert panel.checks_dialog is None and panel.history_dialog is None
         assert str(panel.run.buttons["abort"].cget("state")) == "normal"
@@ -582,8 +583,19 @@ def test_p1_6_starting_state_persists_across_row_select_and_reset_workspace_clea
         assert str(panel.run.buttons["abort"].cget("state")) == "normal"
         assert str(panel.run.buttons["start"].cget("state")) == "disabled"
         assert str(panel.run.buttons["import_roster"].cget("state")) == "disabled"
-        # reset_workspace() 全量清零旧场次横幅/阶段/校验文案并退出 starting
+        # 导出态在 refresh_buttons()/选行时保持互斥保护，reset_workspace() 全量清零
+        from apps.tk.controllers.exam_async import ExamHtmlExportState
+
+        panel.set_html_export_state(ExamHtmlExportState(exporting=True))
+        panel.select_row("S1#1@1")
+        assert str(panel.run.buttons["export_batch_html"].cget("state")) == "disabled"
+        assert str(panel.run.buttons["cancel_html_export"].cget("state")) == "normal"
+        panel.set_html_export_state(ExamHtmlExportState(retry_count=2, retry_is_resume=True))
+        assert str(panel.run.buttons["retry_failed_html"].cget("state")) == "normal"
+        assert str(panel.run.buttons["retry_failed_html"].cget("text")) == "继续未完成(2)"
         panel.reset_workspace()
+        assert str(panel.run.buttons["retry_failed_html"].cget("state")) == "disabled"
+        assert str(panel.run.buttons["cancel_html_export"].cget("state")) == "disabled"
         assert panel.session_banner_var.get() == "场次：未开始（可先配置考题并导入名单）"
         assert panel.setup.validation_var.get() == ""
         assert panel.run.phase_var.get() == "阶段：未开始"
@@ -605,6 +617,7 @@ def test_p1_6_starting_state_persists_across_row_select_and_reset_workspace_clea
             on_resume=lambda _p: None,
         )
         assert panel.checks_dialog is not None and panel.history_dialog is not None
+        assert panel.history_dialog.wait_idle(5.0)
         panel.set_phase("recording", has_scorebook=True)
         assert panel.checks_dialog is None and panel.history_dialog is None
 
