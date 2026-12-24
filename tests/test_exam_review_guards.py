@@ -292,6 +292,8 @@ def test_p1_2_terminal_order_modal_exception_prespawn_cancel_and_post_faults(
                 (
                     review.exporting,
                     str(panel.run.buttons["export_batch_html"].cget("state")),
+                    str(panel.run.buttons["cancel_html_export"].cget("state")),
+                    str(panel.run.buttons["retry_failed_html"].cget("state")),
                     host.statuses[-1] if host.statuses else "",
                 )
             )
@@ -301,9 +303,36 @@ def test_p1_2_terminal_order_modal_exception_prespawn_cancel_and_post_faults(
         assert review.export_batch_html() is True and review.wait_export_idle(5.0)
         with pytest.raises(RuntimeError, match="modal crash"):
             pump.drain()
-        assert observed and observed[0][0] is False and observed[0][1] == "normal"
-        assert "已批量导出" in observed[0][2]
+        assert observed and observed[0][:4] == (False, "normal", "disabled", "disabled")
+        assert "已批量导出" in observed[0][4]
         assert review.exporting is False
+
+        # 部分失败终态模态框出现瞬间：retry_failed_html 已提前就绪为 normal，cancel 已禁用
+        fail_out = tmp_path / "order_partial_fail"
+        (fail_out / "001_S01_甲.html").mkdir(parents=True)
+        host_fail = _ReviewHostStub(book, book.run_dir or tmp_path, fail_out)
+        fail_observed: list[tuple[Any, ...]] = []
+        review_fail = ExamReviewController(
+            host_fail,
+            post=pump.post,
+            tasks=TaskGroup("order-fail-io"),
+            target_guard=ExportTargetGuard(),
+            on_export_state_changed=panel.set_html_export_state,
+        )
+        host_fail.error = lambda _t, _m: fail_observed.append(
+            (
+                review_fail.exporting,
+                str(panel.run.buttons["export_batch_html"].cget("state")),
+                str(panel.run.buttons["cancel_html_export"].cget("state")),
+                str(panel.run.buttons["retry_failed_html"].cget("state")),
+                host_fail.statuses[-1] if host_fail.statuses else "",
+            )
+        )
+        assert review_fail.export_batch_html() is True and review_fail.wait_export_idle(5.0)
+        pump.drain()
+        assert fail_observed and fail_observed[0][:4] == (False, "normal", "disabled", "normal")
+        assert "失败 1" in fail_observed[0][4]
+        review_fail.close()
         review.close()
 
     # spawn 前并发 cancel_active() 不落盘且零悬空句柄；瞬时同步完成不留悬空句柄
@@ -507,6 +536,75 @@ def test_p1_3_history_dialog_double_click_guard_explicit_post_and_spawn_recovery
         dlg2.close()
 
 
+def test_p1_3_history_dialog_bidirectional_interleave(headless_tk: Any, tmp_path: Path) -> None:
+    """双向交错：list 中提交有效 inspect 不取消 list；inspect 中触发 list 取消旧 inspect。"""
+    from core.workflows import list_exam_sessions
+    from tests.test_exam_async_ui import _write_session_dir
+
+    valid_rec = tmp_path / "rec_valid"
+    _write_session_dir(valid_rec, "exam_valid")
+    list_rec = tmp_path / "rec_list"
+    _write_session_dir(list_rec, "exam_listed")
+    with _ws_stack(headless_tk) as (mods, root):
+        hist_mod = mods[3]
+        pump = _MainPump()
+        tasks = TaskGroup("bi-interleave-io")
+        l_ent, l_rel = threading.Event(), threading.Event()
+        i_ent, i_rel = threading.Event(), threading.Event()
+        l_toks: list[Any] = []
+        i_toks: list[Any] = []
+        phase = [0]
+
+        def bi_list(d: Path | None, tok: Any) -> list[Any]:
+            l_toks.append(tok)
+            if phase[0] == 0:
+                l_ent.set()
+                l_rel.wait(timeout=5.0)
+            tok.raise_if_cancelled()
+            return list_exam_sessions(d, cancel_token=tok) if d else []
+
+        def bi_insp(d: Path, tok: Any) -> InspectDirOutcome:
+            i_toks.append(tok)
+            i_ent.set()
+            if phase[0] == 1:
+                i_rel.wait(timeout=5.0)
+                tok.raise_if_cancelled()
+            return inspect_exam_directory(d, cancel_token=tok)
+
+        dlg = hist_mod.ExamHistoryDialog(
+            root,
+            post=pump.post,
+            tasks=tasks,
+            owner="hist-owner-bi",
+            record_dir=list_rec,
+            list_sessions=bi_list,
+            inspect_session=bi_insp,
+        )
+        # 方向 1：list 进行中提交有效 inspect -> 不取消 list，随后交付有效 inspect 条目
+        assert l_ent.wait(timeout=5.0)
+        assert dlg.browse_directory(valid_rec / "exam_valid") is True
+        assert l_toks[0].cancelled is False
+        l_rel.set()
+        assert _wait_until(
+            lambda: (e := dlg.selected_entry()) is not None and e.run_id == "valid", pump
+        )
+        assert dlg.wait_idle(5.0)
+
+        # 方向 2：inspect 进行中触发 list -> 取消旧 inspect，新 list 正常完成
+        phase[0] = 1
+        i_ent.clear()
+        assert dlg.browse_directory(valid_rec / "exam_valid") is True
+        assert i_ent.wait(timeout=5.0)
+        dlg.refresh(list_rec)
+        assert i_toks[-1].cancelled is True
+        i_rel.set()
+        assert _wait_until(
+            lambda: (e := dlg.selected_entry()) is not None and e.run_id == "listed", pump
+        )
+        assert dlg.wait_idle(5.0)
+        dlg.close()
+
+
 def test_p1_4_single_default_filename_matches_l5_sanitization(tmp_path: Path) -> None:
     """含特殊字符学号/姓名的单人默认文件名与 L5 快照消毒规则完全一致。"""
     row = _make_rich_row(tmp_path, order=1, sid="2026/001", name="张:三")
@@ -546,15 +644,26 @@ def test_p1_5_and_p2_detail_export_btn_sync_destroy_finally_and_run_retry_guard(
             applied=0.0,
         )
         model = _exam_model([check])
+
+        def find_btn(widget: Any, label: str) -> Any:
+            for child in widget.winfo_children():
+                if child.cget("text") == label:
+                    return child
+                found = find_btn(child, label)
+                if found is not None:
+                    return found
+            return None
+
         panel.set_exam_export_enabled(False)
         panel.set_exam_result(model, on_export_html=lambda: None, on_back=lambda: None)
-        exp_btn = panel._exam_export_btn
+        exp_btn = find_btn(panel, "导出 HTML 报告")
         assert exp_btn is not None and str(exp_btn.cget("state")) == "disabled"
         # 导出中重绘详情页仍保持禁用
         panel.set_exam_result(model, on_export_html=lambda: None, on_back=lambda: None)
-        assert str(panel._exam_export_btn.cget("state")) == "disabled"
+        exp_btn_redrawn = find_btn(panel, "导出 HTML 报告")
+        assert exp_btn_redrawn is not None and str(exp_btn_redrawn.cget("state")) == "disabled"
         panel.set_exam_export_enabled(True)
-        assert str(panel._exam_export_btn.cget("state")) == "normal"
+        assert str(exp_btn_redrawn.cget("state")) == "normal"
 
     # ExamWorkspaceController.set_html_export_state 透传 host.set_exam_export_enabled + destroy finally
     with _ws_stack(headless_tk) as (mods, root):
@@ -592,7 +701,12 @@ def test_p1_5_and_p2_detail_export_btn_sync_destroy_finally_and_run_retry_guard(
                 ui=ui,
             ),
         )
-        ctrl = ExamWorkspaceController(fake_host, ws_panel, restore=False)
+        ctrl = ExamWorkspaceController(
+            fake_host,
+            ws_panel,
+            restore=False,
+            announcer=SimpleNamespace(say=noop, stop=noop, close=noop),
+        )
         ctrl.set_html_export_state(ExamHtmlExportState(exporting=True))
         ctrl.set_html_export_state(ExamHtmlExportState(exporting=False))
         assert enabled_log == [False, True]

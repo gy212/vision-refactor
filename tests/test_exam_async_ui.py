@@ -403,14 +403,83 @@ def test_session_switch_cancels_stale_export_while_roster_error_keeps_it(
         exam.load_roster(bad_csv, persist=False)
     assert review.exporting is True and seen_tokens[0].cancelled is False
 
+    # 历史场次挂载失败（未替换 scorebook）不得误取消在途导出
+    from apps.tk.controllers.exam_workspace_ctrl import ExamWorkspaceController
+
+    noop = lambda *_a, **_k: None  # noqa: E731
+    ws_panel = SimpleNamespace(
+        is_open=lambda: True,
+        selected=lambda: None,
+        ask=lambda *_a: True,
+        ask_export_batch_dir=lambda _d: str(tmp_path / "mount_fail_out"),
+        set_status=noop,
+        set_present=noop,
+        set_announce=noop,
+        set_roi=noop,
+        set_rows=noop,
+        set_config=noop,
+        set_timing=noop,
+        set_phase=noop,
+        select_row=noop,
+        switch_tab=noop,
+        info=noop,
+        error=noop,
+        reset_workspace=noop,
+        close_dialogs=noop,
+        connect=noop,
+        set_session_banner=noop,
+    )
+    blocked = SimpleNamespace(released=False, released_books=(), blocked_ownership=None)
+    ws_host = SimpleNamespace(
+        post=pump.post,
+        flags=SimpleNamespace(closing=False),
+        io_tasks=TaskGroup("mount-fail-io"),
+        export_targets=ExportTargetGuard(),
+        controls=SimpleNamespace(set_roi=noop, set_occupancy=noop, roi=lambda: (0, 0, 1, 1)),
+        workflows=SimpleNamespace(activate=noop, deactivate=noop),
+        recording=SimpleNamespace(set_exam_mode=noop, set_exam_config=noop),
+        exam_record_dir=lambda: tmp_path,
+        exam_scorebooks=SimpleNamespace(
+            detach=lambda _b: True,
+            flush_detached=noop,
+            release_idle_owner=lambda *_a, **_k: blocked,
+        ),
+        set_exam_mode=noop,
+        lock_manual_record=noop,
+        set_preview_roi=noop,
+        exam_closed=noop,
+        show_detail_page=noop,
+        show_preview_page=noop,
+        exam_primary_rotation=lambda: 0,
+        exam_ports=lambda *, ui, announcer: WorkflowPorts(
+            recorder=SimpleNamespace(),
+            occupancy=SimpleNamespace(arm=noop),
+            announcer=announcer,
+            ui=ui,
+        ),
+    )
+    ws_ctrl = ExamWorkspaceController(
+        ws_host,
+        ws_panel,
+        restore=False,
+        announcer=SimpleNamespace(say=noop, stop=noop, close=noop),
+    )
+    ws_ctrl.exam.scorebook, ws_ctrl.exam.run_dir = book, book.run_dir
+    entered.clear()
+    ws_tok_idx = len(seen_tokens)
+    assert ws_ctrl.review.export_batch_html() is True and entered.wait(timeout=5.0)
+    assert ws_ctrl.open_history_for_review(tmp_path / "missing_exam_dir") is False
+    assert ws_ctrl.review.exporting is True and seen_tokens[ws_tok_idx].cancelled is False
+
     rhost.alerts.clear()
     rhost.statuses.clear()
     exam.replace_roster([ExamCandidate(1, "N01", "新考生")])
     assert review.exporting is False and seen_tokens[0].cancelled is True
     release.set()
-    assert review.wait_export_idle(5.0)
+    assert review.wait_export_idle(5.0) and ws_ctrl.review.wait_export_idle(5.0)
     pump.drain()
     assert rhost.alerts == [] and rhost.statuses == []
+    ws_ctrl.destroy()
     review.close()
 
 

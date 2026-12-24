@@ -339,7 +339,7 @@ def test_errors_and_cancelled_keep_workers_alive_and_restore_dialog_ui(
 def test_target_guard_prefix_parent_child_and_mixed_case_dedup(
     monkeypatch: pytest.MonkeyPatch, headless_tk: Any, tmp_path: Path
 ) -> None:
-    """大写 basetemp 与大小写折叠下 ExamExportTargetGuard 与历史弹窗去重均准确判撞。"""
+    """大写 basetemp 与大小写折叠下 ExportTargetGuard 与历史弹窗去重均准确判撞。"""
     guard = ExportTargetGuard()
     out_dir = tmp_path / "OUT"
     lookalike = tmp_path / "OUT2"
@@ -430,7 +430,7 @@ def test_counterexamples_full_snapshot_cancel_no_tmp_and_no_bg_provider_call(
     out_dec = tmp_path / "ce_decode"
     with pytest.raises(Cancelled):
         export_exam_html(model, out_dec / "r.html", video_paths=videos, cancel_token=tok_dec)
-    assert not out_dec.exists() or list(out_dec.iterdir()) == []
+    assert not out_dec.exists()
     monkeypatch.undo()
 
     tok_wr = CancelToken()
