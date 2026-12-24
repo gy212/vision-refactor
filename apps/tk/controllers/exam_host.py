@@ -8,6 +8,7 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
+from core.foundation import DEFAULT_EXPORT_TARGET_GUARD, ExportTargetGuard, TaskGroup
 from core.live import LiveControls
 from core.media import PRIMARY
 from core.workflows import (
@@ -38,6 +39,7 @@ class ExamHostAdapter:
         flags: LiveFlags,
         post: Callable[..., Any],
         session_active: Callable[[], bool],
+        export_targets: ExportTargetGuard | None = None,
     ) -> None:
         self.root = root
         self.workflows = workflows
@@ -52,6 +54,10 @@ class ExamHostAdapter:
         self.cameras: Any = None
         self.window: Any = None
         self.exam_panel: Any = None  # 打开中的 ExamController
+        self.io_tasks = TaskGroup("exam-io")
+        self.export_targets = (
+            export_targets if export_targets is not None else DEFAULT_EXPORT_TARGET_GUARD
+        )
 
     def attach(
         self,
@@ -120,16 +126,23 @@ class ExamHostAdapter:
 
     def prepare_for_app_close(self) -> None:
         """关窗第 1 步：中止考试并移交面板台账；没有面板但仍在考试模式时丢弃进行中的片段。"""
-        if self.exam_panel is not None:
-            try:
-                self.exam_panel.prepare_for_app_close()
-            except Exception:
-                _logger.warning("主窗关闭前收尾考试面板失败", exc_info=True)
-        elif self.modes.is_active("exam"):
-            try:
-                self.recording.end(discard=True)
-            except Exception:
-                _logger.warning("主窗关闭前放弃考试录制失败", exc_info=True)
+        try:
+            if self.exam_panel is not None:
+                try:
+                    self.exam_panel.prepare_for_app_close()
+                except Exception:
+                    _logger.warning("主窗关闭前收尾考试面板失败", exc_info=True)
+            elif self.modes.is_active("exam"):
+                try:
+                    self.recording.end(discard=True)
+                except Exception:
+                    _logger.warning("主窗关闭前放弃考试录制失败", exc_info=True)
+        finally:
+            self.io_tasks.cancel(reason="app_close")
+
+    def wait_background_idle(self, timeout: float = 1.5) -> bool:
+        """等待考试后台导出与历史扫描任务结束。"""
+        return self.io_tasks.wait_idle(timeout)
 
     # ------------------------------------------------------------------ ExamHost
     def post(self, callback: Callable[[], Any]) -> bool:
@@ -219,6 +232,10 @@ class ExamHostAdapter:
     def show_detail_page(self, model: Any, **kwargs: Any) -> None:
         if self.window is not None:
             self.window.show_exam_result_page(model, **kwargs)
+
+    def set_exam_export_enabled(self, enabled: bool) -> None:
+        if self.window is not None and hasattr(self.window, "set_exam_export_enabled"):
+            self.window.set_exam_export_enabled(enabled)
 
     def show_preview_page(self) -> None:
         if self.window is not None:

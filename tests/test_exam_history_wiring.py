@@ -327,6 +327,13 @@ def _seed_history_book(
     return book
 
 
+def _open_history(env: Any) -> Any:
+    env.ws_panel.run.buttons["open_history"].command()
+    dlg = env.ws_panel.history_dialog
+    assert dlg is not None and dlg.wait_idle(5.0)
+    return dlg
+
+
 def test_exam_auto_persistence_history_review_and_breakpoint_resume(
     monkeypatch: pytest.MonkeyPatch, headless_tk: Any, tmp_path: Path
 ) -> None:
@@ -339,9 +346,8 @@ def test_exam_auto_persistence_history_review_and_breakpoint_resume(
         book.close()
 
         env.host.open()
-        env.ws_panel.run.buttons["open_history"].command()
-        hdlg = env.ws_panel.history_dialog
-        assert hdlg is not None and len(hdlg.tree.get_children()) == 1
+        hdlg = _open_history(env)
+        assert len(hdlg.tree.get_children()) == 1
 
         hdlg.tree.selection_set(hdlg.tree.get_children()[0])
         hdlg.review_btn.command()
@@ -349,9 +355,7 @@ def test_exam_auto_persistence_history_review_and_breakpoint_resume(
         env.ws_panel.run.tree.trigger_double_click(env.host.exam_panel.session.rows[0].row_id)
         assert len(env.exam_calls) == 1
 
-        env.ws_panel.run.buttons["open_history"].command()
-        hdlg2 = env.ws_panel.history_dialog
-        assert hdlg2 is not None
+        hdlg2 = _open_history(env)
         hdlg2.tree.selection_set(hdlg2.tree.get_children()[0])
         assert str(hdlg2.resume_btn.cget("state")) == "normal"
         hdlg2.resume_btn.command()
@@ -394,9 +398,7 @@ def test_p0_7_and_p1_18_review_flush_failure_rollback_and_batch_html_partial_err
         )
         book.close()
 
-        env.ws_panel.run.buttons["open_history"].command()
-        hdlg = env.ws_panel.history_dialog
-        assert hdlg is not None
+        hdlg = _open_history(env)
         hdlg.tree.selection_set(hdlg.tree.get_children()[0])
         hdlg.review_btn.command()
 
@@ -418,25 +420,16 @@ def test_p0_7_and_p1_18_review_flush_failure_rollback_and_batch_html_partial_err
         snap = json.loads((run_dir / "exam_session.json").read_text(encoding="utf-8"))
         assert snap["session_config"]["min_record_s"] == pytest.approx(9.5)
 
-        # [P1-18] 批量导出 HTML 存在部分考生失败时汇报成功/失败数与错误明细
+        # [P1-18] 批量导出 HTML 存在真实目录占位碰撞时汇报成功/失败数与错误明细
         env.alerts.clear()
         batch_dir = tmp_path / "batch_out"
         monkeypatch.setattr(env.panel_mod.filedialog, "askdirectory", lambda **_k: str(batch_dir))
-
-        def _partial_export(_book, out_dir, *, errors=None, **_kw):
-            Path(out_dir).mkdir(parents=True, exist_ok=True)
-            out = Path(out_dir) / "S1.html"
-            out.write_text("<html>ok</html>", encoding="utf-8")
-            if errors is not None:
-                errors.append(("S2 李四", "磁盘写入拒绝"))
-            return [out]
-
-        monkeypatch.setattr(
-            "apps.tk.controllers.exam_review.export_exam_batch_html", _partial_export
-        )
+        s2_item = ep.scorebook.snapshot_html_export().items[1]
+        (batch_dir / s2_item.filename).mkdir(parents=True, exist_ok=True)
         env.ws_panel.run.buttons["export_batch_html"].command()
+        assert ep.view.review.wait_export_idle(5.0)
         assert any(
-            "成功 1 份，失败 1 份" in msg and "磁盘写入拒绝" in msg for _, _, msg in env.alerts
+            "成功 1 份，失败 1 份" in msg and s2_item.label in msg for _, _, msg in env.alerts
         )
 
 
@@ -480,9 +473,7 @@ def test_p0_8_and_p1_23_frozen_config_isolation_zero_readonly_writes_and_single_
         before_bytes = snap_path.read_bytes()
 
         env.host.open()
-        env.ws_panel.run.buttons["open_history"].command()
-        hdlg = env.ws_panel.history_dialog
-        assert hdlg is not None
+        hdlg = _open_history(env)
         hdlg.tree.selection_set(hdlg.tree.get_children()[0])
         hdlg.review_btn.command()
 
@@ -530,9 +521,8 @@ def test_p0_8_and_p1_23_frozen_config_isolation_zero_readonly_writes_and_single_
         )
         c_book.close()
 
-        env.ws_panel.run.buttons["open_history"].command()
-        hdlg2 = env.ws_panel.history_dialog
-        assert hdlg2 is not None and hdlg2.browse_directory(comp_dir) is not None
+        hdlg2 = _open_history(env)
+        assert hdlg2.browse_directory(comp_dir) is True and hdlg2.wait_idle(5.0)
         # 打开弹窗后原场次在磁盘完成/无待考，用户仍点「断点续考」：只允许 load 1 个 ExamScorebook
         comp_book = _seed_history_book(
             comp_dir,

@@ -7,7 +7,6 @@
 from __future__ import annotations
 
 import logging
-import time
 from collections.abc import Callable
 from pathlib import Path
 from tkinter import StringVar, filedialog, messagebox, ttk
@@ -169,7 +168,7 @@ class PracticeControls:
         return self.exporter.wait_idle(timeout)
 
     def wait_background_idle(self, timeout: float = 1.5) -> bool:
-        return not self.io_tasks.join_until(time.monotonic() + max(0.0, timeout))
+        return self.io_tasks.wait_idle(timeout)
 
     def _sync_export_button(self) -> None:
         if not self.is_open():

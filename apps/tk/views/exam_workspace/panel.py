@@ -11,6 +11,7 @@ from typing import Any
 from core.evaluation import ExamScoringConfig
 from core.workflows import ExamSessionConfig
 
+from apps.tk.controllers.exam_async import ExamHtmlExportState
 from apps.tk.controllers.exam_rules import exam_button_states
 from apps.tk.views.exam_workspace.history_dialog import ExamHistoryDialog
 from apps.tk.views.exam_workspace.run_section import ExamRunSection
@@ -57,6 +58,7 @@ class ExamWorkspacePanel:
         self._can_resume = False
         self._starting = False
         self._config_locked_override: bool | None = None
+        self._html_export_state = ExamHtmlExportState()
         self.active_tab = "setup"
         self.checks_dialog: PracticeChecksDialog | None = None
         self.history_dialog: ExamHistoryDialog | None = None
@@ -136,6 +138,8 @@ class ExamWorkspacePanel:
         on_export_excel: Callable[[], None] | None = None,
         on_export_html: Callable[[int], None] | None = None,
         on_export_batch_html: Callable[[], None] | None = None,
+        on_cancel_html_export: Callable[[], None] | None = None,
+        on_retry_failed_html: Callable[[], None] | None = None,
         on_selection_changed: Callable[[], None] | None = None,
     ) -> None:
         self.setup.connect(
@@ -169,6 +173,8 @@ class ExamWorkspacePanel:
             on_export_excel=on_export_excel,
             on_export_html=on_export_html,
             on_export_batch_html=on_export_batch_html,
+            on_cancel_html_export=on_cancel_html_export,
+            on_retry_failed_html=on_retry_failed_html,
             on_selection_changed=_selection_changed,
         )
 
@@ -249,6 +255,10 @@ class ExamWorkspacePanel:
     ) -> None:
         self.setup.set_rules_summary(disabled_ids, default_deduction, rule_deductions)
 
+    def set_html_export_state(self, state: ExamHtmlExportState) -> None:
+        self._html_export_state = state
+        self.refresh_buttons()
+
     def reset_workspace(self) -> None:
         """重新进入内嵌工作台时清空前次会话残留行、台账态、状态栏、校验文案与编辑态。"""
         self.close_dialogs()
@@ -258,6 +268,7 @@ class ExamWorkspacePanel:
         self._can_resume = False
         self._starting = False
         self._config_locked_override = None
+        self._html_export_state = ExamHtmlExportState()
         self.session_banner_var.set("场次：未开始（可先配置考题并导入名单）")
         self.setup.validation_var.set("")
         self.set_roi_editing(False)
@@ -299,6 +310,7 @@ class ExamWorkspacePanel:
         )
         resume_mode = self._can_resume and self._phase in {"ready", "aborted", "idle"}
         self.run.apply_button_states(states, resume_mode=resume_mode)
+        self.run.apply_html_export_state(self._html_export_state, base_states=states)
         if "download_template" in self.run.buttons:
             self.run.buttons["download_template"].configure(
                 state="normal" if states["import_roster"] else "disabled"
@@ -413,21 +425,34 @@ class ExamWorkspacePanel:
     def open_history_dialog(
         self,
         *,
-        sessions: Any,
-        record_dir: Path,
-        on_open_review: Callable[[Path], Any],
-        on_resume: Callable[[Path], Any],
+        post: Callable[[Callable[[], Any]], Any] | None = None,
+        tasks: Any = None,
+        owner: str | None = None,
+        record_dir: Path | None = None,
+        record_dir_provider: Callable[[], Path | None] | None = None,
+        list_sessions: Callable[..., Sequence[Any]] | None = None,
+        inspect_session: Callable[..., Any] | None = None,
+        sessions: Any = None,
+        on_open_review: Callable[[Path], Any] | None = None,
+        on_resume: Callable[[Path], Any] | None = None,
     ) -> None:
-        """打开历史场次列表弹窗。"""
+        """打开历史场次列表弹窗；已打开时置顶并按最新目录刷新。"""
         if not self.is_open():
             return
         if self.history_dialog is not None and self.history_dialog.is_open():
             self.history_dialog.focus()
+            self.history_dialog.refresh()
             return
         self.history_dialog = ExamHistoryDialog(
             self.root,
+            post=post,
+            tasks=tasks,
+            owner=owner,
             sessions=sessions,
             record_dir=record_dir,
+            record_dir_provider=record_dir_provider,
+            list_sessions=list_sessions,
+            inspect_session=inspect_session,
             on_open_review=on_open_review,
             on_resume=on_resume,
         )

@@ -259,6 +259,8 @@ def test_scenario_1b_aborted_inflight_blocks_review_resume_and_keeps_dialog_open
         ws_ctrl.on_open_history()
         hdlg = env.ws_panel.history_dialog
         assert hdlg is not None and hdlg.is_open() is True
+        assert hdlg.wait_idle(5.0)
+        env.pump()
         assert hdlg.selected_entry() is not None and hdlg.selected_entry().can_resume is True
 
         created_before = env.tracker.created_count

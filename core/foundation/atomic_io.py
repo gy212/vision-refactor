@@ -11,6 +11,7 @@ from __future__ import annotations
 import json
 import os
 import shutil
+import threading
 import time
 import uuid
 from collections.abc import Callable, Iterator, Sequence
@@ -145,8 +146,86 @@ def atomic_target(path: Path | str, *, durable: bool = True) -> Iterator[Path]:
         _discard(tmp)
 
 
+def normalize_path_key(path: Path | str) -> Path:
+    """规范化绝对路径并折叠大小写，供路径碰撞守卫、防覆盖校验与目录去重共用。"""
+    return Path(os.path.normcase(str(Path(path).resolve(strict=False))))
+
+
+def _parent_covers(parent_is_dir: bool, parent_key: Path, key: Path, *, is_dir: bool) -> bool:
+    if parent_is_dir:
+        return key == parent_key or key.is_relative_to(parent_key)
+    return (not is_dir) and key == parent_key
+
+
+class ExportTargetGuard:
+    """跨练习与考试共享的目标路径碰撞租约守卫（纯叶锁，支持文件/目录/父子目录检测）。"""
+
+    def __init__(self) -> None:
+        self._guard_lock = threading.Lock()
+        self._next_lease = 1
+        self._leases: dict[int, tuple[bool, Path]] = {}
+        self._parents: dict[int, int] = {}
+
+    def _ancestor_leases_locked(self, parent_lease: int) -> set[int]:
+        exempt: set[int] = set()
+        cur: int | None = parent_lease
+        while cur is not None and cur not in exempt and cur in self._leases:
+            exempt.add(cur)
+            cur = self._parents.get(cur)
+        return exempt
+
+    def try_acquire(
+        self,
+        path: Path | str,
+        *,
+        is_dir: bool = False,
+        parent_lease: int | None = None,
+    ) -> int | None:
+        key = normalize_path_key(path)
+        with self._guard_lock:
+            parent_entry = self._leases.get(parent_lease) if parent_lease is not None else None
+            parent_ok = parent_entry is not None and _parent_covers(
+                parent_entry[0], parent_entry[1], key, is_dir=is_dir
+            )
+            exempt = (
+                self._ancestor_leases_locked(parent_lease)
+                if parent_ok and parent_lease is not None
+                else set()
+            )
+            for lid, (other_is_dir, other_key) in self._leases.items():
+                if lid in exempt:
+                    continue
+                if is_dir and other_is_dir:
+                    collides = (
+                        key == other_key
+                        or key.is_relative_to(other_key)
+                        or other_key.is_relative_to(key)
+                    )
+                elif not is_dir and not other_is_dir:
+                    collides = key == other_key
+                else:
+                    dir_key, file_key = (key, other_key) if is_dir else (other_key, key)
+                    collides = file_key == dir_key or file_key.is_relative_to(dir_key)
+                if collides:
+                    return None
+            lease_id = self._next_lease
+            self._next_lease += 1
+            self._leases[lease_id] = (is_dir, key)
+            if parent_ok and parent_lease is not None:
+                self._parents[lease_id] = parent_lease
+            return lease_id
+
+    def release(self, lease_id: int) -> None:
+        with self._guard_lock:
+            self._leases.pop(lease_id, None)
+            self._parents.pop(lease_id, None)
+
+
+DEFAULT_EXPORT_TARGET_GUARD = ExportTargetGuard()
+
+
 def _check_unique_targets(target_paths: Sequence[Path]) -> None:
-    resolved_keys = [os.path.normcase(str(t.resolve(strict=False))) for t in target_paths]
+    resolved_keys = [normalize_path_key(t) for t in target_paths]
     if len(set(resolved_keys)) != len(resolved_keys):
         raise ValueError(f"多文件原子提交不允许重复目标路径：{target_paths}")
 

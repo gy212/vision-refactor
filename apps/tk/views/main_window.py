@@ -243,3 +243,6 @@ class MainWindow:
         self.result_panel.grid_remove()
         self.left_container.grid()
         self.preview.frame.grid()
+
+    def set_exam_export_enabled(self, enabled: bool) -> None:
+        self.result_panel.set_exam_export_enabled(enabled)

@@ -103,11 +103,13 @@ def test_exam_history_dialog_lists_resumable_and_browse_directory(
         resumed: list[Path] = []
         dlg = hist_mod.ExamHistoryDialog(
             headless_tk.widget(tcl_error=tcl_error),
+            post=lambda cb: cb(),
             sessions=sessions,
             record_dir=tmp_path,
             on_open_review=reviewed.append,
             on_resume=resumed.append,
         )
+        assert dlg.wait_idle(5.0)
         assert dlg.tree.get_children() == ("session_0", "session_1")
         assert dlg.selected_entry().run_dir == run_done
         assert str(dlg.review_btn.cget("state")) == "normal"
@@ -119,7 +121,7 @@ def test_exam_history_dialog_lists_resumable_and_browse_directory(
 
         bad_dir = tmp_path / "empty_dir"
         bad_dir.mkdir()
-        assert dlg.browse_directory(bad_dir) is None
+        assert dlg.browse_directory(bad_dir) is True and dlg.wait_idle(5.0)
         assert warnings and "exam_session.json" in warnings[-1]
 
         manual_dir = tmp_path / "exam_manual"
@@ -138,7 +140,8 @@ def test_exam_history_dialog_lists_resumable_and_browse_directory(
             ),
             encoding="utf-8",
         )
-        added = dlg.browse_directory(manual_dir)
+        assert dlg.browse_directory(manual_dir) is True and dlg.wait_idle(5.0)
+        added = dlg.selected_entry()
         assert added is not None and added.can_resume is True
         assert str(dlg.resume_btn.cget("state")) == "normal"
         dlg.resume_selected()
@@ -147,9 +150,11 @@ def test_exam_history_dialog_lists_resumable_and_browse_directory(
 
         dlg2 = hist_mod.ExamHistoryDialog(
             headless_tk.widget(tcl_error=tcl_error),
+            post=lambda cb: cb(),
             sessions=sessions,
             on_open_review=reviewed.append,
         )
+        assert dlg2.wait_idle(5.0)
         dlg2.open_review()
         assert reviewed == [run_done]
         assert not dlg2.is_open()
@@ -259,10 +264,12 @@ def test_history_dialog_stays_open_when_mount_callback_returns_false(
 
         dlg = hist_mod.ExamHistoryDialog(
             headless_tk.widget(tcl_error=tcl_error),
+            post=lambda cb: cb(),
             sessions=sessions,
             on_open_review=_on_review,
             on_resume=_on_resume,
         )
+        assert dlg.wait_idle(5.0)
         assert dlg.is_open() is True
         dlg.open_review()
         dlg.resume_selected()
@@ -275,16 +282,20 @@ def test_history_dialog_stays_open_when_mount_callback_returns_false(
 
         dlg2 = hist_mod.ExamHistoryDialog(
             headless_tk.widget(tcl_error=tcl_error),
+            post=lambda cb: cb(),
             sessions=sessions,
             on_resume=_on_resume,
         )
+        assert dlg2.wait_idle(5.0)
         dlg2.resume_selected()
         assert dlg2.is_open() is False
 
         dlg3 = hist_mod.ExamHistoryDialog(
             headless_tk.widget(tcl_error=tcl_error),
+            post=lambda cb: cb(),
             sessions=sessions,
             on_open_review=lambda _p: None,
         )
+        assert dlg3.wait_idle(5.0)
         dlg3.open_review()
         assert dlg3.is_open() is False

@@ -9,10 +9,11 @@ from typing import Any
 
 from core import workflows as wf
 from core.evaluation import ExamScoringConfig
-from core.foundation import EXAM_ROSTER_PATH
+from core.foundation import DEFAULT_EXPORT_TARGET_GUARD, EXAM_ROSTER_PATH, TaskGroup
 
 from apps.tk.controllers import exam_rules as rules
 from apps.tk.controllers.exam import ExamController
+from apps.tk.controllers.exam_async import ExamHtmlExportState, inspect_exam_directory
 from apps.tk.controllers.exam_history_mount import open_history_session
 from apps.tk.controllers.exam_review import ExamReviewController
 from apps.tk.controllers.exam_setup import ExamSetupController
@@ -37,6 +38,14 @@ class ExamWorkspaceController:
         self.setup = setup or ExamSetupController()
         self._exited = False
         self._last_sync_key: tuple[Any, ...] | None = None
+        host_tasks = getattr(host, "io_tasks", None)
+        host_targets = getattr(host, "export_targets", None)
+        self.io_tasks = host_tasks if host_tasks is not None else TaskGroup("exam-io")
+        self.export_targets = (
+            host_targets if host_targets is not None else DEFAULT_EXPORT_TARGET_GUARD
+        )
+        self._export_owner = f"exam-html-export-{id(self)}"
+        self._history_seq = 0
         self.exam = ExamController(
             host,
             self,
@@ -46,8 +55,15 @@ class ExamWorkspaceController:
             restore=False,
         )
         self.exam.on_sync = self.sync_workspace
-        self.exam.on_roster_replaced = self._restore_setup_draft
-        self.review = ExamReviewController(self)
+        self.exam.on_roster_replaced = self._on_roster_replaced
+        self.review = ExamReviewController(
+            self,
+            post=self.host.post,
+            tasks=self.io_tasks,
+            target_guard=self.export_targets,
+            owner=self._export_owner,
+            on_export_state_changed=self.set_html_export_state,
+        )
         self._setup_actions = ExamWorkspaceSetupActions(
             self,
             is_editable=self._config_editable,
@@ -81,7 +97,32 @@ class ExamWorkspaceController:
             on_export_excel=self.review.export_excel,
             on_export_html=self.review.export_row_html,
             on_export_batch_html=self.review.export_batch_html,
+            on_cancel_html_export=self.review.cancel_html_export,
+            on_retry_failed_html=self.review.retry_failed_batch_html,
         )
+
+    def _on_roster_replaced(self) -> None:
+        self._restore_setup_draft()
+        self.review.on_session_changed()
+
+    def next_history_owner(self) -> str:
+        """为每次历史场次弹窗分配独立任务所有者，防止关旧窗误伤新窗或导出任务。"""
+        self._history_seq += 1
+        return f"exam-history-{id(self)}-{self._history_seq}"
+
+    def _sync_detail_export_enabled(self, enabled: bool) -> None:
+        if hasattr(self.host, "set_exam_export_enabled"):
+            self.host.set_exam_export_enabled(enabled)
+
+    def set_html_export_state(self, state: ExamHtmlExportState) -> None:
+        if not self.is_open():
+            return
+        if hasattr(self.panel, "set_html_export_state"):
+            self.panel.set_html_export_state(state)
+        self._sync_detail_export_enabled(not state.exporting)
+
+    def wait_background_idle(self, timeout: float = 5.0) -> bool:
+        return self.io_tasks.wait_idle(timeout)
 
     def _restore_setup_draft(self) -> None:
         cfg = self.setup.load_config()
@@ -97,6 +138,7 @@ class ExamWorkspaceController:
 
     def _load_initial_state(self, *, restore: bool) -> None:
         self.panel.reset_workspace()
+        self._sync_detail_export_enabled(True)
         self._restore_setup_draft()
         self._apply_roi(load_workspace_roi(self.host, self.setup))
         if restore:
@@ -182,8 +224,15 @@ class ExamWorkspaceController:
             return
         rec_dir = self.host.exam_record_dir()
         self.panel.open_history_dialog(
-            sessions=lambda: wf.list_exam_sessions(self.host.exam_record_dir()),
+            post=self.host.post,
+            tasks=self.io_tasks,
+            owner=self.next_history_owner(),
             record_dir=rec_dir,
+            record_dir_provider=self.host.exam_record_dir,
+            list_sessions=lambda d, tok: (
+                [] if d is None else wf.list_exam_sessions(d, cancel_token=tok)
+            ),
+            inspect_session=lambda d, tok: inspect_exam_directory(d, cancel_token=tok),
             on_open_review=self.open_history_for_review,
             on_resume=self.resume_history_session,
         )
@@ -200,14 +249,19 @@ class ExamWorkspaceController:
     def _open_history_session(self, run_dir: Path) -> wf.LoadedExamSession | None:
         if not self._can_switch_history():
             return None
-        return open_history_session(
-            self.exam,
-            self.panel,
-            self.review,
-            run_dir,
-            on_info=self.info,
-            on_error=self.error,
-        )
+        prev_book = self.exam.scorebook
+        try:
+            return open_history_session(
+                self.exam,
+                self.panel,
+                self.review,
+                run_dir,
+                on_info=self.info,
+                on_error=self.error,
+            )
+        finally:
+            if self.exam.scorebook is not prev_book:
+                self.review.on_session_changed()
 
     def open_history_for_review(self, run_dir: Path) -> bool:
         return self._open_history_session(run_dir) is not None
@@ -271,8 +325,12 @@ class ExamWorkspaceController:
 
     def destroy(self) -> None:
         self._exited = True
-        self.panel.close_dialogs()
-        self.review.close_detail()
+        try:
+            self.panel.close_dialogs()
+            self.review.close_detail()
+        finally:
+            self.review.close()
+            self._sync_detail_export_enabled(True)
         self.host.set_preview_roi(editable=False, show_readonly=False)
 
     def scorebook(self) -> wf.ExamScorebook | None:

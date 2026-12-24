@@ -122,6 +122,19 @@ class ShutdownCoordinator:
             pass
 
 
+def run_close_steps(*steps: Callable[[], Any]) -> None:
+    """按序执行全部收尾步骤；前序抛异常不跳过后续清理，结束后重抛首个异常。"""
+    first_error: BaseException | None = None
+    for step in steps:
+        try:
+            step()
+        except BaseException as exc:
+            if first_error is None:
+                first_error = exc
+    if first_error is not None:
+        raise first_error
+
+
 def _quietly(step: Callable[[], None]) -> None:
     try:
         step()

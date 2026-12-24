@@ -11,7 +11,6 @@ import copy
 from datetime import datetime, timedelta, timezone
 import json
 import logging
-import os
 from pathlib import Path
 import re
 import shutil
@@ -20,17 +19,19 @@ from uuid import uuid4
 
 from core.evaluation import ACTIONS, STANCES, analyze_practice
 from core.foundation import CancelToken
-from core.foundation.atomic_io import atomic_write_json, atomic_write_text
+from core.foundation.atomic_io import (
+    DEFAULT_EXPORT_TARGET_GUARD,
+    ExportTargetGuard,
+    atomic_write_json,
+    atomic_write_text,
+    normalize_path_key,
+)
 from core.media.segment_layout import VIDEO_SUFFIXES
 
 
 _RECORD_ID_RE = re.compile(r"[0-9a-f]{32}")
 _MANIFEST_NAME = "record.json"
 _logger = logging.getLogger(__name__)
-
-
-def _canonical_path(path: Path | str) -> str:
-    return os.path.normcase(str(Path(path).resolve()))
 
 
 def _parse_created_at(value: object) -> datetime:
@@ -73,6 +74,7 @@ class HistoryStore:
         *,
         clock=None,
         renderers: Mapping[str, Callable[[dict, Path], str]] | None = None,
+        export_targets: ExportTargetGuard | None = None,
     ):
         """``renderers``：导出扩展名 → ``(记录, 历史根目录) -> 报告全文``，由调用方注入（见 ``core.reporting``）。"""
         if root is None:
@@ -87,7 +89,9 @@ class HistoryStore:
         self._lock = threading.RLock()
         self._pinned_records: dict[str, int] = {}
         self._deferred_prune: set[str] = set()
-        self._active_export_targets: set[str] = set()
+        self._export_targets: ExportTargetGuard = (
+            export_targets if export_targets is not None else DEFAULT_EXPORT_TARGET_GUARD
+        )
 
     def _pin_record_locked(self, record_id: str) -> None:
         self._pinned_records[record_id] = self._pinned_records.get(record_id, 0) + 1
@@ -123,9 +127,9 @@ class HistoryStore:
         with self._lock:
             self._unpin_and_try_prune_locked(record_id)
 
-    def _release_export_resources(self, record_id: str, dest_key: str) -> None:
+    def _release_export_resources(self, record_id: str, lease_id: int) -> None:
+        self._export_targets.release(lease_id)
         with self._lock:
-            self._active_export_targets.discard(dest_key)
             self._unpin_and_try_prune_locked(record_id)
 
     def _directory(self, record_id: str) -> Path:
@@ -401,7 +405,7 @@ class HistoryStore:
         *,
         expected_revision: int | None,
         cancel_token: CancelToken | None,
-    ) -> tuple[dict, Path, str, Callable[[dict, Path], str]]:
+    ) -> tuple[dict, Path, int, Callable[[dict, Path], str]]:
         if cancel_token is not None:
             cancel_token.raise_if_cancelled()
         record = copy.deepcopy(self.get(record_id))
@@ -421,17 +425,17 @@ class HistoryStore:
             raise ValueError("请选择 .html 图文报告文件")
         if resolved == self.root or self.root in resolved.parents:
             raise ValueError("请将导出报告保存在受管历史目录之外")
-        dest_key = _canonical_path(resolved)
-        if dest_key in {_canonical_path(p) for p in record["sourcePaths"].values()}:
+        dest_key = normalize_path_key(resolved)
+        if dest_key in {normalize_path_key(p) for p in record["sourcePaths"].values()}:
             raise ValueError("不能覆盖原视频")
         renderer = self.renderers.get(ext)
         if renderer is None:
             raise ValueError(f"未配置 {ext} 报告的生成方式")
-        if dest_key in self._active_export_targets:
+        lease_id = self._export_targets.try_acquire(resolved, is_dir=False)
+        if lease_id is None:
             raise ValueError("该目标文件正在导出中，请稍候或选择其他路径")
-        self._active_export_targets.add(dest_key)
         self._pin_record_locked(record_id)
-        return record, resolved, dest_key, renderer
+        return record, resolved, lease_id, renderer
 
     def export(
         self,
@@ -443,7 +447,7 @@ class HistoryStore:
     ) -> Path:
         """锁内固定快照与导出目标并登记 pin，锁外渲染并原子落盘，收尾统一释放并尝试延迟清理。"""
         with self._lock:
-            record, resolved, dest_key, renderer = self._prepare_export_locked(
+            record, resolved, lease_id, renderer = self._prepare_export_locked(
                 record_id,
                 destination,
                 expected_revision=expected_revision,
@@ -458,4 +462,4 @@ class HistoryStore:
             atomic_write_text(resolved, text)
             return resolved
         finally:
-            self._release_export_resources(record_id, dest_key)
+            self._release_export_resources(record_id, lease_id)
