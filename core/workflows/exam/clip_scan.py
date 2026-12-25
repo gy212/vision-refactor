@@ -8,6 +8,7 @@
 
 from __future__ import annotations
 
+import math
 import threading
 from collections.abc import Callable, Generator, Iterator
 from contextlib import AbstractContextManager, contextmanager
@@ -158,10 +159,14 @@ def stream_energy_first_n(
     _raise_if_already_cancelled(cancel)
     diffs: list[float] = []
     prev: np.ndarray | None = None
+    curr: np.ndarray | None = None
+    diff: np.ndarray | None = None
+    has_prev = False
+    use_cvt_dst = True
     count = 0
     size = (0, 0)
     use_read_ahead = read_ahead and not is_foreground_recording(foreground_recording)
-    with open_video(path, DecodeOptions(end=n - 1), cancel=cancel) as source:
+    with open_video(path, DecodeOptions(end=n - 1, max_edge=160), cancel=cancel) as source:
         fps = source.meta.fps
         stream: AbstractContextManager[Iterator[Any]] = (
             FrontReadAhead(
@@ -179,12 +184,31 @@ def stream_energy_first_n(
                 if fr is None:
                     break
                 if count == 0:
-                    h, w = fr.shape[:2]
-                    size = (int(w), int(h))
-                g = cv2.cvtColor(fr, cv2.COLOR_BGR2GRAY).astype(np.float32)
-                if prev is not None:
-                    diffs.append(float(np.mean((g - prev) ** 2) ** 0.5))
-                prev = g
+                    sw, sh = frame.source_size
+                    if sw > 0 and sh > 0:
+                        size = (int(sw), int(sh))
+                    else:
+                        h, w = fr.shape[:2]
+                        size = (int(w), int(h))
+                shape = fr.shape[:2]
+                if curr is None or curr.shape != shape:
+                    curr = np.empty(shape, dtype=np.uint8)
+                    prev = np.empty(shape, dtype=np.uint8)
+                    diff = np.empty(shape, dtype=np.uint8)
+                    has_prev = False
+                if use_cvt_dst:
+                    try:
+                        curr = cv2.cvtColor(fr, cv2.COLOR_BGR2GRAY, dst=curr)
+                    except TypeError:
+                        use_cvt_dst = False
+                        curr = cv2.cvtColor(fr, cv2.COLOR_BGR2GRAY)
+                else:
+                    curr = cv2.cvtColor(fr, cv2.COLOR_BGR2GRAY)
+                if has_prev and prev is not None and diff is not None:
+                    cv2.absdiff(curr, prev, dst=diff)
+                    diffs.append(float(cv2.norm(diff, cv2.NORM_L2) / math.sqrt(diff.size)))
+                prev, curr = curr, prev
+                has_prev = True
                 count += 1
                 del fr
     return np.asarray(diffs, dtype=np.float32), count, fps, size
@@ -234,7 +258,7 @@ def count_frames_up_to(
         before_frame()
     count = 0
     size = (0, 0)
-    with open_video(path, DecodeOptions(end=n - 1), cancel=cancel) as source:
+    with open_video(path, DecodeOptions(end=n - 1, grab_only=True), cancel=cancel) as source:
         fps = source.meta.fps
         with _closing_iter(source) as frames:
             while True:
@@ -247,8 +271,12 @@ def count_frames_up_to(
                 if frame.bgr is None:
                     break
                 if count == 0:
-                    h, w = frame.bgr.shape[:2]
-                    size = (int(w), int(h))
+                    sw, sh = frame.source_size
+                    if sw > 0 and sh > 0:
+                        size = (int(sw), int(sh))
+                    elif frame.bgr.size > 0:
+                        h, w = frame.bgr.shape[:2]
+                        size = (int(w), int(h))
                 count += 1
     return count, fps, size
 
