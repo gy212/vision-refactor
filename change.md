@@ -1,3 +1,12 @@
+## 2026-12-25: [perf] 预计算整窗 DTW 代价并缓存未修改分段匹配
+
+- 问题：`core/evaluation/matching/repetition.py` 中的 `_multi_subsequence_matches_with_best` 在贪心多轮匹配中每轮都会对 `remaining` 里的全部未修改分段重复执行原向与镜像子序列 DTW，且每次调用都会在 `core/evaluation/matching/dtw.py` 中重建整段局部距离矩阵与可比掩码，造成长序列多次重复匹配耗时偏高。
+- 修改（零改动 `core/evaluation/rules/`、不改变 `dtw_local_cost_and_comparable` 与 `_run_subsequence_dp` 数值公式、保持所有公开接口签名与返回值不变）：
+  1. `core/evaluation/matching/dtw.py`：新增 `PrecomputedQueryCost`、`precompute_dtw_query` 与 `evaluate_precomputed_slice`，支持对整窗一次性预计算原向/镜像局部距离矩阵与可比掩码并在闭区间切片 `[seg_s, seg_e]` 上复用，完整保留模板覆盖校验、切片有效帧校验与候选区间提取；`evaluate_masked_query` 改为委托上述两函数以保持单一事实来源。
+  2. `core/evaluation/matching/repetition.py`：在 `_multi_subsequence_matches_with_best` 启动前一次性预计算原向与镜像整窗代价矩阵，新增 `_best_of_precomputed_mirror` 与 `_pop_best_active_segment`，用字典缓存各活跃分段最优匹配并用按 `(avg_cost, seg_s, seg_e)` 排序的最小堆选优；每轮 `_exclude` 后仅对新切分且满足 `max(8, q_len // 2)` 的子段运行 DTW，保持原向优先与最左分段优先的平局规则及 `stop_evt` 取消语义。
+  3. `tests/test_repetition_precompute_cache.py`：新增无掩码/单侧掩码/双侧掩码/镜像/平局规则与朴素参照 100% 逐位一致对拍测试、代价矩阵仅预计算 2 次与未修改分段不重复跑 DP 的调用次数回归测试，以及预计算前与 DP 期间取消测试。
+- 验证：通过 `pytest tests/test_repetition_precompute_cache.py tests/test_pose33_v3_golden.py tests/test_matching_occlusion_and_errors.py tests/test_matching_validity.py tests/test_valid_mask_migration.py tests/test_tech_eval_contract.py tests/test_rule_availability.py tests/test_architecture.py tests/test_check_format.py -q`、`scripts/check_format.py origin/main`、`ruff check core apps batch analysis scripts packaging`、`git -c core.whitespace=cr-at-eol diff --check origin/main`；90x900 5 次重复掩码基准中位耗时由 1312.36 ms 降至 742.40 ms（1.77x，-43.4%），`match_count=5` 与逐位结果一致。
+
 ## 2026-12-24: [perf] 考试批量 HTML 导出与历史场次枚举改走后台调度（Issue #122, 3/3）
 
 - 问题：`apps/tk/controllers/exam_review.py` 在 Tk 主线程同步渲染导出单人与批量考生 HTML，`apps/tk/views/exam_workspace/history_dialog.py` 在主线程同步调用 `list_exam_sessions` 与 `summarize_exam_session`，阻塞 UI 心跳且缺乏与 Excel 轻量快照隔离的 HTML 完整快照、逐人进度/取消/续导与历史扫盘两级取消机制；PR #158 首轮审查进一步指出 3 项 P0（导出目标路径守卫割裂与 L4 缺大小写防覆盖、练考双槽折叠加载器分叉且 `post()` 异常挂死 `wait_idle()`、`extract_evidence_frame` 吞 `Cancelled` 且提前建空目录兼伪证伪测试）与 5 项 P1（复核/重考重试导旧分与部分子集丢失、终态模态框先于复位与 `spawn` 前取消竞态、历史弹窗加载期双击越界与不安全默认 `post`、单人默认文件名未消毒、详情页顶栏导出按钮未联动禁用）。

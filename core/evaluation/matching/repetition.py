@@ -3,13 +3,20 @@
 
 from __future__ import annotations
 
+import heapq
 from collections.abc import Callable
 from dataclasses import dataclass
 from threading import Event
 
 import numpy as np
 
-from core.evaluation.matching.dtw import QueryMatch, normalize_feature_mask
+from core.evaluation.matching.dtw import (
+    PrecomputedQueryCost,
+    QueryMatch,
+    evaluate_precomputed_slice,
+    normalize_feature_mask,
+    precompute_dtw_query,
+)
 from core.evaluation.matching.engine import match_query, raise_if_cancelled
 from core.evaluation.scoring.cost import POSE33_BASELINE, score_from_avg_cost
 from core.evaluation.segmentation import active_window, select_representative_cycle_range
@@ -147,6 +154,44 @@ def _exclude(remaining: list[tuple[int, int]], exc_s: int, exc_e: int) -> list[t
     return out
 
 
+def _best_of_precomputed_mirror(
+    pre_orig: PrecomputedQueryCost,
+    pre_mir: PrecomputedQueryCost,
+    seg_s: int,
+    seg_e: int,
+    stop_evt: Event | None,
+) -> _AlignedMatch | None:
+    m1 = evaluate_precomputed_slice(pre_orig, seg_s, seg_e, stop_evt=stop_evt)
+    m2 = evaluate_precomputed_slice(pre_mir, seg_s, seg_e, stop_evt=stop_evt)
+    if m1.available and m2.available:
+        chosen, mirrored = (m2, True) if m2.avg_cost < m1.avg_cost else (m1, False)
+    elif m1.available:
+        chosen, mirrored = m1, False
+    else:
+        chosen, mirrored = m2, True
+    if not chosen.available:
+        return None
+    shift = int(seg_s)
+    return _AlignedMatch(
+        avg_cost=float(chosen.avg_cost),
+        start_frame=int(chosen.start_frame) + shift,
+        end_frame=int(chosen.end_frame) + shift,
+        mirrored=mirrored,
+        path=tuple((i, j + shift) for (i, j) in chosen.path),
+    )
+
+
+def _pop_best_active_segment(
+    heap: list[tuple[float, int, int]],
+    active: set[tuple[int, int]],
+) -> tuple[int, int] | None:
+    while heap:
+        _cost, seg_s, seg_e = heapq.heappop(heap)
+        if (seg_s, seg_e) in active:
+            return (seg_s, seg_e)
+    return None
+
+
 def _multi_subsequence_matches_with_best(
     query: np.ndarray,
     seq: np.ndarray,
@@ -165,44 +210,49 @@ def _multi_subsequence_matches_with_best(
     if query.size == 0 or seq.size == 0:
         return [], None
     _spec, q_m, q_m_mask = _mirror_query(query, query_mask, layout)
-    q_len = int(query.shape[0])
-    if q_len <= 0:
+    q_len, seq_len = int(query.shape[0]), int(seq.shape[0])
+    min_seg_len, max_m = max(8, q_len // 2), int(max_matches)
+    if q_len <= 0 or seq_len < min_seg_len or max_m <= 0:
+        raise_if_cancelled(stop_evt)
         return [], None
 
-    remaining: list[tuple[int, int]] = [(0, int(seq.shape[0] - 1))]
+    raise_if_cancelled(stop_evt)
+    pre_orig = precompute_dtw_query(
+        query, seq, query_mask=query_mask, seq_mask=seq_mask, stop_evt=stop_evt
+    )
+    raise_if_cancelled(stop_evt)
+    pre_mir = precompute_dtw_query(
+        q_m, seq, query_mask=q_m_mask, seq_mask=seq_mask, stop_evt=stop_evt
+    )
+    if pre_orig.unavailable is not None and pre_mir.unavailable is not None:
+        raise_if_cancelled(stop_evt)
+        return [], None
+
+    remaining: list[tuple[int, int]] = [(0, seq_len - 1)]
+    active: set[tuple[int, int]] = set(remaining)
+    cache: dict[tuple[int, int], _AlignedMatch | None] = {}
+    heap: list[tuple[float, int, int]] = []
+
+    def _eval_and_push(seg_s: int, seg_e: int) -> None:
+        if seg_e - seg_s + 1 < min_seg_len or (seg_s, seg_e) in cache:
+            return
+        raise_if_cancelled(stop_evt)
+        cand = _best_of_precomputed_mirror(pre_orig, pre_mir, seg_s, seg_e, stop_evt)
+        cache[(seg_s, seg_e)] = cand
+        if cand is not None:
+            heapq.heappush(heap, (cand.avg_cost, seg_s, seg_e))
+
+    _eval_and_push(0, seq_len - 1)
     out: list[RepetitionMatch] = []
     best_alignment: _AlignedMatch | None = None
     ref_avg: float | None = None
-    while remaining and len(out) < int(max_matches):
+    while heap and len(out) < max_m:
         raise_if_cancelled(stop_evt)
-        best: _AlignedMatch | None = None
-        for seg_s, seg_e in remaining:
-            raise_if_cancelled(stop_evt)
-            if seg_e - seg_s + 1 < max(8, q_len // 2):
-                continue
-            sub_mask = None if seq_mask is None else seq_mask[seg_s : seg_e + 1]
-            cand = _best_of_mirror(
-                query,
-                q_m,
-                seq[seg_s : seg_e + 1],
-                stop_evt,
-                q_mask=query_mask,
-                q_m_mask=q_m_mask,
-                sub_mask=sub_mask,
-            )
-            if cand is None:
-                continue
-            if best is None or cand.avg_cost < best.avg_cost:
-                shift = int(seg_s)
-                best = _AlignedMatch(
-                    avg_cost=cand.avg_cost,
-                    start_frame=cand.start_frame + shift,
-                    end_frame=cand.end_frame + shift,
-                    mirrored=cand.mirrored,
-                    path=tuple((i, j + shift) for (i, j) in cand.path),
-                )
-        if best is None:
+        best_seg = _pop_best_active_segment(heap, active)
+        if best_seg is None:
             break
+        best = cache[best_seg]
+        assert best is not None
         if ref_avg is None:
             ref_avg = float(best.avg_cost)
         elif (
@@ -219,11 +269,19 @@ def _multi_subsequence_matches_with_best(
                 float(score_from_avg_cost(float(best.avg_cost), baseline)),
             )
         )
-        remaining = _exclude(
+        new_remaining = _exclude(
             remaining,
             max(0, int(best.start_frame - exclusion)),
-            min(int(seq.shape[0] - 1), int(best.end_frame + exclusion)),
+            min(seq_len - 1, int(best.end_frame + exclusion)),
         )
+        new_active = set(new_remaining)
+        for old_seg in active - new_active:
+            cache.pop(old_seg, None)
+        if len(out) < max_m:
+            for seg_s, seg_e in new_remaining:
+                if (seg_s, seg_e) not in active:
+                    _eval_and_push(seg_s, seg_e)
+        remaining, active = new_remaining, new_active
 
     raise_if_cancelled(stop_evt)
     return out, best_alignment
