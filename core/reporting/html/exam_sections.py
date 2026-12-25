@@ -4,10 +4,17 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Sequence
-import math
 from string import Template
 
 from core.evaluation.rules.instance_coverage import has_unmeasured_instances
+from core.reporting.html.exam_overview import (
+    EXAM_EXTRA_CSS,
+    opt_score_text as _opt_score,
+    pts_text as _pts,
+    render_action_overview_table,
+    render_exam_count_pills,
+    render_exam_score_card,
+)
 from core.reporting.html.icons import status_icon
 from core.reporting.html.measurement_tabs import (
     check_has_details,
@@ -26,7 +33,6 @@ from core.reporting.practice_types import (
     REVIEW_LABELS,
     STATUS_STYLE,
     ActionReportSection,
-    ExamScoreSummary,
     NormalizedCheck,
     NormalizedReportModel,
     PhaseTimelineItem,
@@ -35,117 +41,6 @@ from core.reporting.practice_types import (
 from core.reporting.timing_diagnostics import build_phase_timeline, phase_windows_from_shared_record
 
 _V_STYLE = STATUS_STYLE["violation"]
-_P_STYLE = STATUS_STYLE["pass"]
-_U_STYLE = STATUS_STYLE["unable"]
-
-EXAM_EXTRA_CSS = (
-    f"    .pill-violation {{ background: {_V_STYLE['bg']}; border-color: {_V_STYLE['border']}; color: {_V_STYLE['fg']}; }}\n"
-    f"    .pill-pass {{ background: {_P_STYLE['bg']}; border-color: {_P_STYLE['border']}; color: {_P_STYLE['fg']}; }}\n"
-    "    .exam-score-card { background: #F8FAFC; border: 1px solid var(--color-border); border-radius: 8px; padding: 16px 20px; margin-bottom: 20px; }\n"
-    "    .exam-score-head { display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 8px; margin-bottom: 12px; }\n"
-    "    .exam-score-title { font-size: 15px; font-weight: 700; color: var(--color-ink); }\n"
-    "    .exam-mode-tag { font-size: 12px; font-weight: 600; padding: 2px 10px; border-radius: 4px; background: var(--color-primary-bg); color: var(--color-primary); border: 1px solid #BFDBFE; }\n"
-    "    .exam-score-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(140px, 1fr)); gap: 10px; }\n"
-    "    .exam-metric { background: #FFFFFF; border: 1px solid var(--color-border); border-radius: 6px; padding: 10px 12px; }\n"
-    "    .exam-metric-label { font-size: 12px; color: var(--color-subtle); }\n"
-    "    .exam-metric-value { font-size: 18px; font-weight: 700; color: var(--color-ink); margin-top: 2px; }\n"
-    f"    .exam-metric-deduction {{ color: {_V_STYLE['fg']}; }}\n"
-    "    .action-section { border: 1px solid var(--color-border); border-radius: 8px; padding: 18px; margin-bottom: 22px; background: #FAFBFD; }\n"
-    "    .action-section-header { display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 10px; padding-bottom: 12px; margin-bottom: 14px; border-bottom: 1px solid var(--color-border); }\n"
-    "    .action-section-title { font-size: 16px; font-weight: 700; color: var(--color-ink); }\n"
-    "    .action-subscores { display: flex; gap: 8px; flex-wrap: wrap; font-size: 12px; }\n"
-    "    .action-subscore-pill { background: #FFFFFF; border: 1px solid var(--color-border); border-radius: 4px; padding: 3px 8px; color: var(--color-ink); }\n"
-    f"    .deduction-badge {{ background: {_V_STYLE['bg']}; color: {_V_STYLE['fg']}; border: 1px solid {_V_STYLE['border']}; margin-right: 6px; }}\n"
-    f"    .tag-violation {{ background: {_V_STYLE['bg']}; color: {_V_STYLE['fg']}; border: 1px solid {_V_STYLE['border']}; }}\n"
-    f"    .tag-adjudicated-pass {{ background: {_P_STYLE['bg']}; color: {_P_STYLE['fg']}; border: 1px solid {_P_STYLE['border']}; }}\n"
-    f"    .tag-review-needed {{ background: #FEF3C7; color: #92400E; border: 1px solid #FED7AA; margin-left: 6px; }}\n"
-)
-
-
-def _pts(points: float) -> str:
-    return f"{points:.1f}".rstrip("0").rstrip(".")
-
-
-def _opt_score(score: float | None, *, fallback: str) -> str:
-    return fallback if score is None else f"{score:.1f} 分"
-
-
-def render_exam_score_card(summary: ExamScoreSummary) -> str:
-    """渲染考试顶部成绩摘要卡。"""
-    sim_fallback = "不可用（无法判定）" if summary.similarity_unavailable else "免模板（不计）"
-    sim_str = _opt_score(summary.similarity_percent, fallback=sim_fallback)
-    rule_str = _opt_score(summary.rule_percent, fallback="—")
-    combined_str = (
-        "暂无法评定" if summary.combined_percent is None else f"{summary.combined_percent} 分"
-    )
-    weight_tag = ""
-    if summary.scoring_mode == "hybrid":
-        sim_w, rule_w = summary.similarity_weight, summary.rule_weight
-        total_w = sim_w + rule_w
-        if total_w > 0.0 and not math.isclose(total_w, 1.0, rel_tol=0.0, abs_tol=1e-6):
-            sim_w, rule_w = sim_w / total_w, rule_w / total_w
-        weight_tag = (
-            f' <span class="exam-mode-tag">权重 相似度 {sim_w:.0%} / 规则 {rule_w:.0%}</span>'
-        )
-    note_text = summary.similarity_unavailable_reason or summary.similarity_note
-    note_html = (
-        f'      <div style="margin-top: 10px; font-size: 12px; color: #92400E;">'
-        f"模板相似度说明：{safe_clean(note_text)}</div>\n"
-        if note_text
-        else ""
-    )
-    return (
-        '    <section class="exam-score-card">\n'
-        '      <div class="exam-score-head">\n'
-        '        <div class="exam-score-title">考试成绩与规则统计摘要</div>\n'
-        f'        <div><span class="exam-mode-tag">{safe_clean(summary.scoring_mode_label)}</span>{weight_tag}</div>\n'
-        "      </div>\n"
-        '      <div class="exam-score-grid">\n'
-        f'        <div class="exam-metric"><div class="exam-metric-label">综合得分</div><div class="exam-metric-value">{safe_clean(combined_str)}</div></div>\n'
-        f'        <div class="exam-metric"><div class="exam-metric-label">模板相似度分</div><div class="exam-metric-value">{safe_clean(sim_str)}</div></div>\n'
-        f'        <div class="exam-metric"><div class="exam-metric-label">规则规范分</div><div class="exam-metric-value">{safe_clean(rule_str)}</div></div>\n'
-        f'        <div class="exam-metric"><div class="exam-metric-label">规则总扣分</div><div class="exam-metric-value exam-metric-deduction">-{_pts(summary.total_deduction_points)} 分</div></div>\n'
-        f'        <div class="exam-metric"><div class="exam-metric-label">违规 / 通过 / 待复核</div><div class="exam-metric-value">{summary.violation_count} / {summary.pass_count} / {summary.needs_review_count}</div></div>\n'
-        "      </div>\n"
-        f"{note_html}"
-        "    </section>\n"
-    )
-
-
-def render_exam_count_pills(model: NormalizedReportModel, fill_fn: Callable[..., str]) -> str:
-    """渲染考试三态与复核数量统计徽章。"""
-    counts = model.counts
-    pills = [
-        (
-            "count-pill pill-violation",
-            f"{status_icon('violation', 16)} 违规扣分：<strong>{counts.candidate_count}</strong>项",
-        ),
-        (
-            "count-pill pill-pass",
-            f"{status_icon('pass', 16)} 通过：<strong>{counts.not_observed_count}</strong>项",
-        ),
-        (
-            "count-pill pill-unable",
-            f"{status_icon('unable', 16)} 暂无法判断：<strong>{counts.unable_count}</strong>项",
-        ),
-    ]
-    lines = [fill_fn("count_pill", css_class=cls, content=content) for cls, content in pills]
-    if counts.revoked_count > 0:
-        lines.append(
-            fill_fn(
-                "count_pill",
-                css_class="count-pill pill-revoked",
-                content=f"{status_icon('revoked', 16)} 已撤销违规：<strong>{counts.revoked_count}</strong>项",
-            )
-        )
-    lines.append(
-        fill_fn(
-            "count_pill",
-            css_class="count-pill",
-            content=f"检查项总计：<strong>{counts.total_checks}</strong>项 (守恒)",
-        )
-    )
-    return "\n".join(lines)
 
 
 def _violation_badge_html(check: NormalizedCheck) -> str:
@@ -364,7 +259,7 @@ def _render_exam_status_sections(
     return sections
 
 
-def _action_timeline_html(section: ActionReportSection) -> str:
+def _action_timeline_html(section: ActionReportSection, *, action_index: int) -> str:
     checks = list(section.checks)
     pw = phase_windows_from_shared_record(section.shared_action_record)
     phases: list[PhaseTimelineItem] = build_phase_timeline(
@@ -383,7 +278,7 @@ def _action_timeline_html(section: ActionReportSection) -> str:
         not_observed_count=section.pass_count,
         unable_count=section.unable_count,
     )
-    svg = generate_phase_timeline_svg(phases, counts)
+    svg = generate_phase_timeline_svg(phases, counts, id_prefix=f"action-{action_index}")
     return (
         '      <section class="timeline-section">\n'
         '        <div class="section-title">动作阶段时序流向图</div>\n'
@@ -430,6 +325,75 @@ def _render_single_action_body(
     ]
 
 
+def _render_action_section(
+    idx: int,
+    sec: ActionReportSection,
+    *,
+    fill_fn: Callable[..., str],
+    evidence_grid_fn: Callable[[NormalizedCheck], str],
+    next_tab_id: Callable[[], str],
+    grouped: list[NormalizedCheck] | None,
+    use_attached_views: bool,
+    freshly_merged_ids: frozenset[int],
+) -> str:
+    sim_fallback = "不可用（无法判定）" if sec.similarity_unavailable else "免模板"
+    sim_str = _opt_score(sec.similarity_percent, fallback=sim_fallback)
+    rule_str = _opt_score(sec.rule_percent, fallback="—")
+    final_str = _opt_score(sec.final_percent, fallback="暂无法评定")
+    subscores = (
+        f'<span class="action-subscore-pill">动作综合分：<strong>{safe_clean(final_str)}</strong></span>'
+        f'<span class="action-subscore-pill">相似度：{safe_clean(sim_str)}</span>'
+        f'<span class="action-subscore-pill">规则分：{safe_clean(rule_str)}</span>'
+        f'<span class="action-subscore-pill" style="color: {_V_STYLE["fg"]};">扣分：-{_pts(sec.total_deduction_points)} 分</span>'
+        f'<span class="action-subscore-pill">违规 {sec.violation_count} / 通过 {sec.pass_count} / 待复核 {sec.needs_review_count}</span>'
+    )
+    sec_note = sec.similarity_unavailable_reason or sec.similarity_note
+    sec_note_html = (
+        f'      <div style="margin-bottom: 10px; font-size: 12px; color: #92400E;">'
+        f"模板相似度说明：{safe_clean(sec_note)}</div>\n"
+        if sec_note
+        else ""
+    )
+    inner_blocks = [
+        _action_timeline_html(sec, action_index=idx),
+        *_render_single_action_body(
+            list(sec.checks),
+            sec.action,
+            fill_fn=fill_fn,
+            evidence_grid_fn=evidence_grid_fn,
+            next_tab_id=next_tab_id,
+            grouped_violations=grouped,
+            use_attached_views=use_attached_views,
+            freshly_merged_ids=freshly_merged_ids,
+        ),
+    ]
+    if sec.timing_diagnostics:
+        td_lines = "".join(
+            f"\n          <div>{safe_clean(line)}</div>" for line in sec.timing_diagnostics
+        )
+        inner_blocks.append(
+            Template(
+                '    <section class="diagnostics-section">\n'
+                "      <details>\n"
+                "        <summary>${title} 时序与分段诊断</summary>\n"
+                '        <div class="details-content">${lines}\n        </div>\n'
+                "      </details>\n"
+                "    </section>"
+            ).substitute(title=safe_clean(sec.action_label), lines=td_lines)
+        )
+    return (
+        f'    <section id="action-{idx}" class="action-section">\n'
+        f'      <div class="action-section-header">\n'
+        f'        <div class="action-section-heading">\n'
+        f'          <div class="action-section-title">动作 {idx}：{safe_clean(sec.action_label)}</div>\n'
+        f'          <a class="back-to-top no-print" href="#action-overview">返回总览 ↑</a>\n'
+        f"        </div>\n"
+        f'        <div class="action-subscores">{subscores}</div>\n'
+        "      </div>\n"
+        f"{sec_note_html}" + "\n".join(inner_blocks) + "\n    </section>"
+    )
+
+
 def render_exam_sections(
     model: NormalizedReportModel,
     *,
@@ -466,7 +430,7 @@ def render_exam_sections(
         blocks.append(diagnostics_section_html)
         return blocks
 
-    blocks: list[str] = []
+    blocks: list[str] = [render_action_overview_table(model.action_sections)]
     for idx, sec in enumerate(model.action_sections, 1):
         grouped = (
             grouped_violations_by_section[idx - 1]
@@ -474,58 +438,17 @@ def render_exam_sections(
             and idx - 1 < len(grouped_violations_by_section)
             else None
         )
-        sim_fallback = "不可用（无法判定）" if sec.similarity_unavailable else "免模板"
-        sim_str = _opt_score(sec.similarity_percent, fallback=sim_fallback)
-        rule_str = _opt_score(sec.rule_percent, fallback="—")
-        final_str = _opt_score(sec.final_percent, fallback="暂无法评定")
-        subscores = (
-            f'<span class="action-subscore-pill">动作综合分：<strong>{safe_clean(final_str)}</strong></span>'
-            f'<span class="action-subscore-pill">相似度：{safe_clean(sim_str)}</span>'
-            f'<span class="action-subscore-pill">规则分：{safe_clean(rule_str)}</span>'
-            f'<span class="action-subscore-pill" style="color: {_V_STYLE["fg"]};">扣分：-{_pts(sec.total_deduction_points)} 分</span>'
-            f'<span class="action-subscore-pill">违规 {sec.violation_count} / 通过 {sec.pass_count} / 待复核 {sec.needs_review_count}</span>'
-        )
-        sec_note = sec.similarity_unavailable_reason or sec.similarity_note
-        sec_note_html = (
-            f'      <div style="margin-bottom: 10px; font-size: 12px; color: #92400E;">'
-            f"模板相似度说明：{safe_clean(sec_note)}</div>\n"
-            if sec_note
-            else ""
-        )
-        inner_blocks = [
-            _action_timeline_html(sec),
-            *_render_single_action_body(
-                list(sec.checks),
-                sec.action,
+        blocks.append(
+            _render_action_section(
+                idx,
+                sec,
                 fill_fn=fill_fn,
                 evidence_grid_fn=evidence_grid_fn,
                 next_tab_id=tab_id_fn,
-                grouped_violations=grouped,
+                grouped=grouped,
                 use_attached_views=use_attached_views,
                 freshly_merged_ids=freshly_merged_ids,
-            ),
-        ]
-        if sec.timing_diagnostics:
-            td_lines = "".join(
-                f"\n          <div>{safe_clean(line)}</div>" for line in sec.timing_diagnostics
             )
-            inner_blocks.append(
-                Template(
-                    '    <section class="diagnostics-section">\n'
-                    "      <details>\n"
-                    "        <summary>${title} 时序与分段诊断</summary>\n"
-                    '        <div class="details-content">${lines}\n        </div>\n'
-                    "      </details>\n"
-                    "    </section>"
-                ).substitute(title=safe_clean(sec.action_label), lines=td_lines)
-            )
-        blocks.append(
-            f'    <section class="action-section">\n'
-            f'      <div class="action-section-header">\n'
-            f'        <div class="action-section-title">动作 {idx}：{safe_clean(sec.action_label)}</div>\n'
-            f'        <div class="action-subscores">{subscores}</div>\n'
-            "      </div>\n"
-            f"{sec_note_html}" + "\n".join(inner_blocks) + "\n    </section>"
         )
     blocks.append(diagnostics_section_html)
     return blocks

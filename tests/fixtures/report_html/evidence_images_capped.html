@@ -94,7 +94,7 @@
     .pill-not-observed { background: var(--color-ok-bg); border-color: var(--color-ok-border); color: var(--color-ok); }
     .pill-unable { background: var(--color-unable-bg); border-color: #E2E8F0; color: var(--color-unable); }
     .pill-revoked { background: #F9FAFB; border-color: #E5E7EB; color: #6B7280; }
-    .timeline-section { margin-bottom: 28px; }
+    .timeline-section { margin-bottom: 28px; overflow-x: auto; }
     .section-title {
       font-size: 15px;
       font-weight: 700;
@@ -150,11 +150,89 @@
       overflow: hidden;
       text-align: center;
     }
+    .evidence-zoom-trigger {
+      display: block;
+      width: 100%;
+      border: 0;
+      padding: 0;
+      background: transparent;
+      cursor: zoom-in;
+    }
+    .evidence-zoom-trigger:hover img { opacity: 0.94; }
+    .evidence-zoom-trigger:focus-visible {
+      outline: 2px solid var(--color-primary);
+      outline-offset: -2px;
+    }
     .evidence-box img {
       width: 100%;
       height: auto;
       display: block;
       border-bottom: 1px solid var(--color-border);
+    }
+    dialog.evidence-lightbox {
+      margin: auto;
+      padding: 0;
+      border: 1px solid #334155;
+      border-radius: 8px;
+      background: #0F172A;
+      color: #F8FAFC;
+      max-width: min(94vw, 980px);
+      max-height: 92vh;
+      overflow: hidden;
+      box-shadow: 0 20px 50px rgba(15, 23, 42, 0.45);
+    }
+    dialog.evidence-lightbox::backdrop {
+      background: rgba(15, 23, 42, 0.72);
+    }
+    .evidence-lightbox-frame {
+      display: flex;
+      flex-direction: column;
+      max-height: 92vh;
+    }
+    .evidence-lightbox-bar {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 12px;
+      padding: 10px 14px;
+      background: #1E293B;
+      border-bottom: 1px solid #334155;
+    }
+    .evidence-lightbox-caption {
+      font-size: 13px;
+      color: #E2E8F0;
+      word-break: break-word;
+    }
+    .evidence-lightbox-close {
+      flex-shrink: 0;
+      padding: 4px 10px;
+      font-size: 12px;
+      font-weight: 600;
+      color: #F8FAFC;
+      background: #334155;
+      border: 1px solid #475569;
+      border-radius: 4px;
+      cursor: pointer;
+    }
+    .evidence-lightbox-close:hover, .evidence-lightbox-close:focus-visible {
+      background: #475569;
+      outline: 2px solid #93C5FD;
+      outline-offset: 1px;
+    }
+    .evidence-lightbox-body {
+      padding: 12px;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      overflow: auto;
+    }
+    .evidence-lightbox-body img {
+      display: block;
+      max-width: 100%;
+      max-height: calc(92vh - 76px);
+      width: auto;
+      height: auto;
+      border-radius: 4px;
     }
     .evidence-caption {
       padding: 6px 10px;
@@ -291,7 +369,8 @@
       @page { size: A4 portrait; margin: 15mm 12mm 15mm 12mm; }
       body { background: #FFFFFF !important; padding: 0 !important; color: #000000 !important; font-size: 10pt; }
       .report-container { max-width: 100% !important; border: none !important; padding: 0 !important; }
-      .no-print, button { display: none !important; }
+      .no-print, button:not(.evidence-zoom-trigger), dialog.evidence-lightbox { display: none !important; }
+      .evidence-zoom-trigger { display: block !important; cursor: default !important; }
       .issue-card, .evidence-grid, .timeline-section { break-inside: avoid; page-break-inside: avoid; }
       details { display: block !important; border: 1px solid #E2E8F0 !important; }
       summary { display: none !important; }
@@ -353,6 +432,10 @@
     <marker id="arrow-warn" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto">
       <polygon points="0 0, 8 3, 0 6" fill="#92400E"/>
     </marker>
+    <clipPath id="node-clip-0"><rect x="34" y="60" width="154" height="42"/></clipPath>
+    <clipPath id="node-clip-1"><rect x="226" y="60" width="154" height="42"/></clipPath>
+    <clipPath id="node-clip-2"><rect x="418" y="60" width="154" height="42"/></clipPath>
+    <clipPath id="node-clip-3"><rect x="610" y="60" width="154" height="42"/></clipPath>
   </defs>
   <rect width="100%" height="100%" rx="6" fill="#F8FAFC" stroke="#D8E0EA" stroke-width="1"/>
   <line x1="196" y1="70" x2="216" y2="70" stroke="#92400E" stroke-width="2" stroke-linecap="round" marker-end="url(#arrow-warn)"/>
@@ -365,8 +448,8 @@
   <text x="36" y="56" fill="#475569" font-size="10" font-weight="600" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Microsoft YaHei UI', sans-serif">01</text>
   <rect x="168" y="44" width="22" height="16" rx="4" fill="#F1F5F9" stroke="#64748B" stroke-width="1"/>
   <text x="179" y="56" fill="#64748B" font-size="9" font-weight="600" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Microsoft YaHei UI', sans-serif">—</text>
-  <text x="36" y="76" fill="#1F2937" font-size="12" font-weight="600" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Microsoft YaHei UI', sans-serif">开始实战式</text>
-  <text x="36" y="94" fill="#64748B" font-size="10" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Microsoft YaHei UI', sans-serif">0.00s ～ 0.35s</text>
+  <text x="36" y="76" fill="#1F2937" font-size="12" font-weight="600" clip-path="url(#node-clip-0)" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Microsoft YaHei UI', sans-serif">开始实战式</text>
+  <text x="36" y="94" fill="#64748B" font-size="10" clip-path="url(#node-clip-0)" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Microsoft YaHei UI', sans-serif">0.00s ～ 0.35s</text>
   <!-- Stage 02: 前手直拳 -->
   <rect x="216" y="36" width="172" height="68" rx="6" fill="#FFFFFF"/>
   <rect x="216" y="36" width="172" height="68" rx="6" fill="#FFF7ED" stroke="#FED7AA" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
@@ -374,8 +457,8 @@
   <text x="228" y="56" fill="#475569" font-size="10" font-weight="600" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Microsoft YaHei UI', sans-serif">02</text>
   <rect x="342" y="44" width="40" height="16" rx="4" fill="#FEF3C7" stroke="#92400E" stroke-width="1"/>
   <text x="362" y="56" fill="#92400E" font-size="9" font-weight="600" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Microsoft YaHei UI', sans-serif">⚠ 7项</text>
-  <text x="228" y="76" fill="#1F2937" font-size="12" font-weight="600" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Microsoft YaHei UI', sans-serif">前手直拳</text>
-  <text x="228" y="94" fill="#64748B" font-size="10" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Microsoft YaHei UI', sans-serif">0.35s ～ 0.80s</text>
+  <text x="228" y="76" fill="#1F2937" font-size="12" font-weight="600" clip-path="url(#node-clip-1)" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Microsoft YaHei UI', sans-serif">前手直拳</text>
+  <text x="228" y="94" fill="#64748B" font-size="10" clip-path="url(#node-clip-1)" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Microsoft YaHei UI', sans-serif">0.35s ～ 0.80s</text>
   <!-- Stage 03: 后手直拳 -->
   <rect x="408" y="36" width="172" height="68" rx="6" fill="#FFFFFF"/>
   <rect x="408" y="36" width="172" height="68" rx="6" fill="#F8FAFC" stroke="#D8E0EA" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
@@ -383,8 +466,8 @@
   <text x="420" y="56" fill="#475569" font-size="10" font-weight="600" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Microsoft YaHei UI', sans-serif">03</text>
   <rect x="552" y="44" width="22" height="16" rx="4" fill="#F1F5F9" stroke="#64748B" stroke-width="1"/>
   <text x="563" y="56" fill="#64748B" font-size="9" font-weight="600" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Microsoft YaHei UI', sans-serif">—</text>
-  <text x="420" y="76" fill="#1F2937" font-size="12" font-weight="600" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Microsoft YaHei UI', sans-serif">后手直拳</text>
-  <text x="420" y="94" fill="#64748B" font-size="10" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Microsoft YaHei UI', sans-serif">0.80s ～ 1.25s</text>
+  <text x="420" y="76" fill="#1F2937" font-size="12" font-weight="600" clip-path="url(#node-clip-2)" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Microsoft YaHei UI', sans-serif">后手直拳</text>
+  <text x="420" y="94" fill="#64748B" font-size="10" clip-path="url(#node-clip-2)" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Microsoft YaHei UI', sans-serif">0.80s ～ 1.25s</text>
   <!-- Stage 04: 结束实战式 -->
   <rect x="600" y="36" width="172" height="68" rx="6" fill="#FFFFFF"/>
   <rect x="600" y="36" width="172" height="68" rx="6" fill="#F8FAFC" stroke="#D8E0EA" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
@@ -392,8 +475,8 @@
   <text x="612" y="56" fill="#475569" font-size="10" font-weight="600" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Microsoft YaHei UI', sans-serif">04</text>
   <rect x="744" y="44" width="22" height="16" rx="4" fill="#F1F5F9" stroke="#64748B" stroke-width="1"/>
   <text x="755" y="56" fill="#64748B" font-size="9" font-weight="600" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Microsoft YaHei UI', sans-serif">—</text>
-  <text x="612" y="76" fill="#1F2937" font-size="12" font-weight="600" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Microsoft YaHei UI', sans-serif">结束实战式</text>
-  <text x="612" y="94" fill="#64748B" font-size="10" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Microsoft YaHei UI', sans-serif">1.25s ～ 1.60s</text>
+  <text x="612" y="76" fill="#1F2937" font-size="12" font-weight="600" clip-path="url(#node-clip-3)" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Microsoft YaHei UI', sans-serif">结束实战式</text>
+  <text x="612" y="94" fill="#64748B" font-size="10" clip-path="url(#node-clip-3)" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Microsoft YaHei UI', sans-serif">1.25s ～ 1.60s</text>
 </svg>
     </section>
     <!-- Candidate Issues -->
@@ -408,11 +491,15 @@
         <div class="issue-reason"><strong>依据：</strong>前手大小臂夹角不足90°</div>
         <div class="evidence-grid">
           <div class="evidence-box">
-            <img src="data:image/jpeg;sha256,f6689f891191ecd38f87b90dfb9e8bfe014d93051f9f3643b20f7110e85df83f" alt="前手直拳 · 动作过程 · 正面历史画面 · 0.000s · 第0帧（旧记录未保存测量部位，未加问题标记）">
+            <button type="button" class="evidence-zoom-trigger" data-lightbox-trigger>
+              <img src="data:image/jpeg;sha256,f6689f891191ecd38f87b90dfb9e8bfe014d93051f9f3643b20f7110e85df83f" alt="前手直拳 · 动作过程 · 正面历史画面 · 0.000s · 第0帧（旧记录未保存测量部位，未加问题标记）">
+            </button>
             <div class="evidence-caption">前手直拳 · 动作过程 · 正面历史画面 · 0.000s · 第0帧（旧记录未保存测量部位，未加问题标记）</div>
           </div>
           <div class="evidence-box">
-            <img src="data:image/jpeg;sha256,a0cc90b87a108587f66a8044bc523a63c469dcac15be98445958237264e056d8" alt="前手直拳 · 动作过程 · 侧面历史画面 · 0.100s · 第1帧（旧记录未保存测量部位，未加问题标记）">
+            <button type="button" class="evidence-zoom-trigger" data-lightbox-trigger>
+              <img src="data:image/jpeg;sha256,a0cc90b87a108587f66a8044bc523a63c469dcac15be98445958237264e056d8" alt="前手直拳 · 动作过程 · 侧面历史画面 · 0.100s · 第1帧（旧记录未保存测量部位，未加问题标记）">
+            </button>
             <div class="evidence-caption">前手直拳 · 动作过程 · 侧面历史画面 · 0.100s · 第1帧（旧记录未保存测量部位，未加问题标记）</div>
           </div>
         </div>
@@ -446,11 +533,13 @@
         <div class="issue-reason"><strong>依据：</strong>前手大小臂夹角不足90°</div>
         <div class="evidence-grid">
           <div class="evidence-box">
-            <img src="data:image/jpeg;sha256,342d4be373bb9ec02b57e883ac9d6d2f05e56b8e22d2066159ae179eb2c8205c" alt="前手直拳 · 动作过程 · 正面历史画面 · 0.100s · 第1帧（旧记录未保存测量部位，未加问题标记）">
+            <button type="button" class="evidence-zoom-trigger" data-lightbox-trigger>
+              <img src="data:image/jpeg;sha256,342d4be373bb9ec02b57e883ac9d6d2f05e56b8e22d2066159ae179eb2c8205c" alt="前手直拳 · 动作过程 · 正面历史画面 · 0.100s · 第1帧（旧记录未保存测量部位，未加问题标记）">
+            </button>
             <div class="evidence-caption">前手直拳 · 动作过程 · 正面历史画面 · 0.100s · 第1帧（旧记录未保存测量部位，未加问题标记）</div>
           </div>
           <div class="evidence-box">
-            <div class="evidence-placeholder">前手直拳 · 动作过程 · 侧面历史画面 · 0.200s · 第2帧（旧记录未保存测量部位，未加问题标记）（图片数量已达上限，本阶段此机位图片已省略）</div>
+            <div class="evidence-placeholder">画面暂不可用</div>
             <div class="evidence-caption">前手直拳 · 动作过程 · 侧面历史画面 · 0.200s · 第2帧（旧记录未保存测量部位，未加问题标记）（图片数量已达上限，本阶段此机位图片已省略）</div>
           </div>
         </div>
@@ -484,11 +573,11 @@
         <div class="issue-reason"><strong>依据：</strong>前手大小臂夹角不足90°</div>
         <div class="evidence-grid">
           <div class="evidence-box">
-            <div class="evidence-placeholder">前手直拳 · 动作过程 · 正面历史画面 · 0.200s · 第2帧（旧记录未保存测量部位，未加问题标记）（图片数量已达上限，本阶段此机位图片已省略）</div>
+            <div class="evidence-placeholder">画面暂不可用</div>
             <div class="evidence-caption">前手直拳 · 动作过程 · 正面历史画面 · 0.200s · 第2帧（旧记录未保存测量部位，未加问题标记）（图片数量已达上限，本阶段此机位图片已省略）</div>
           </div>
           <div class="evidence-box">
-            <div class="evidence-placeholder">前手直拳 · 动作过程 · 侧面历史画面 · 0.300s · 第3帧（旧记录未保存测量部位，未加问题标记）（图片数量已达上限，本阶段此机位图片已省略）</div>
+            <div class="evidence-placeholder">画面暂不可用</div>
             <div class="evidence-caption">前手直拳 · 动作过程 · 侧面历史画面 · 0.300s · 第3帧（旧记录未保存测量部位，未加问题标记）（图片数量已达上限，本阶段此机位图片已省略）</div>
           </div>
         </div>
@@ -522,11 +611,11 @@
         <div class="issue-reason"><strong>依据：</strong>前手大小臂夹角不足90°</div>
         <div class="evidence-grid">
           <div class="evidence-box">
-            <div class="evidence-placeholder">前手直拳 · 动作过程 · 正面历史画面 · 0.300s · 第3帧（旧记录未保存测量部位，未加问题标记）（图片数量已达上限，本阶段此机位图片已省略）</div>
+            <div class="evidence-placeholder">画面暂不可用</div>
             <div class="evidence-caption">前手直拳 · 动作过程 · 正面历史画面 · 0.300s · 第3帧（旧记录未保存测量部位，未加问题标记）（图片数量已达上限，本阶段此机位图片已省略）</div>
           </div>
           <div class="evidence-box">
-            <div class="evidence-placeholder">前手直拳 · 动作过程 · 侧面历史画面 · 0.400s · 第4帧（旧记录未保存测量部位，未加问题标记）（图片数量已达上限，本阶段此机位图片已省略）</div>
+            <div class="evidence-placeholder">画面暂不可用</div>
             <div class="evidence-caption">前手直拳 · 动作过程 · 侧面历史画面 · 0.400s · 第4帧（旧记录未保存测量部位，未加问题标记）（图片数量已达上限，本阶段此机位图片已省略）</div>
           </div>
         </div>
@@ -560,11 +649,11 @@
         <div class="issue-reason"><strong>依据：</strong>前手大小臂夹角不足90°</div>
         <div class="evidence-grid">
           <div class="evidence-box">
-            <div class="evidence-placeholder">前手直拳 · 动作过程 · 正面历史画面 · 0.400s · 第4帧（旧记录未保存测量部位，未加问题标记）（图片数量已达上限，本阶段此机位图片已省略）</div>
+            <div class="evidence-placeholder">画面暂不可用</div>
             <div class="evidence-caption">前手直拳 · 动作过程 · 正面历史画面 · 0.400s · 第4帧（旧记录未保存测量部位，未加问题标记）（图片数量已达上限，本阶段此机位图片已省略）</div>
           </div>
           <div class="evidence-box">
-            <div class="evidence-placeholder">前手直拳 · 动作过程 · 侧面历史画面 · 0.500s · 第5帧（旧记录未保存测量部位，未加问题标记）（图片数量已达上限，本阶段此机位图片已省略）</div>
+            <div class="evidence-placeholder">画面暂不可用</div>
             <div class="evidence-caption">前手直拳 · 动作过程 · 侧面历史画面 · 0.500s · 第5帧（旧记录未保存测量部位，未加问题标记）（图片数量已达上限，本阶段此机位图片已省略）</div>
           </div>
         </div>
@@ -598,11 +687,11 @@
         <div class="issue-reason"><strong>依据：</strong>前手大小臂夹角不足90°</div>
         <div class="evidence-grid">
           <div class="evidence-box">
-            <div class="evidence-placeholder">前手直拳 · 动作过程 · 正面历史画面 · 0.500s · 第5帧（旧记录未保存测量部位，未加问题标记）（图片数量已达上限，本阶段此机位图片已省略）</div>
+            <div class="evidence-placeholder">画面暂不可用</div>
             <div class="evidence-caption">前手直拳 · 动作过程 · 正面历史画面 · 0.500s · 第5帧（旧记录未保存测量部位，未加问题标记）（图片数量已达上限，本阶段此机位图片已省略）</div>
           </div>
           <div class="evidence-box">
-            <div class="evidence-placeholder">前手直拳 · 动作过程 · 侧面历史画面 · 0.600s · 第6帧（旧记录未保存测量部位，未加问题标记）（图片数量已达上限，本阶段此机位图片已省略）</div>
+            <div class="evidence-placeholder">画面暂不可用</div>
             <div class="evidence-caption">前手直拳 · 动作过程 · 侧面历史画面 · 0.600s · 第6帧（旧记录未保存测量部位，未加问题标记）（图片数量已达上限，本阶段此机位图片已省略）</div>
           </div>
         </div>
@@ -636,11 +725,11 @@
         <div class="issue-reason"><strong>依据：</strong>前手大小臂夹角不足90°</div>
         <div class="evidence-grid">
           <div class="evidence-box">
-            <div class="evidence-placeholder">前手直拳 · 动作过程 · 正面历史画面 · 0.600s · 第6帧（旧记录未保存测量部位，未加问题标记）（图片数量已达上限，本阶段此机位图片已省略）</div>
+            <div class="evidence-placeholder">画面暂不可用</div>
             <div class="evidence-caption">前手直拳 · 动作过程 · 正面历史画面 · 0.600s · 第6帧（旧记录未保存测量部位，未加问题标记）（图片数量已达上限，本阶段此机位图片已省略）</div>
           </div>
           <div class="evidence-box">
-            <div class="evidence-placeholder">前手直拳 · 动作过程 · 侧面历史画面 · 0.700s · 第7帧（旧记录未保存测量部位，未加问题标记）（图片数量已达上限，本阶段此机位图片已省略）</div>
+            <div class="evidence-placeholder">画面暂不可用</div>
             <div class="evidence-caption">前手直拳 · 动作过程 · 侧面历史画面 · 0.700s · 第7帧（旧记录未保存测量部位，未加问题标记）（图片数量已达上限，本阶段此机位图片已省略）</div>
           </div>
         </div>
@@ -684,5 +773,39 @@
       <div>声明：本报告由规则与几何算法辅助生成，不计算成绩分值，评定结论需由专业教师核实。</div>
     </footer>
   </div>
+  <dialog id="evidence-lightbox" class="evidence-lightbox no-print" aria-modal="true" aria-labelledby="evidence-lightbox-caption">
+    <div class="evidence-lightbox-frame">
+      <div class="evidence-lightbox-bar">
+        <div id="evidence-lightbox-caption" class="evidence-lightbox-caption"></div>
+        <button type="button" class="evidence-lightbox-close" aria-label="关闭大图">关闭 ×</button>
+      </div>
+      <div class="evidence-lightbox-body">
+        <img id="evidence-lightbox-img" src="" alt="">
+      </div>
+    </div>
+  </dialog>
+  <script>
+  (function () {
+    var dlg = document.getElementById("evidence-lightbox");
+    var img = document.getElementById("evidence-lightbox-img");
+    var cap = document.getElementById("evidence-lightbox-caption");
+    if (!dlg || !img || !cap || typeof dlg.showModal !== "function") return;
+    var closeBtn = dlg.querySelector(".evidence-lightbox-close");
+    document.addEventListener("click", function (e) {
+      var btn = e.target && e.target.closest ? e.target.closest("[data-lightbox-trigger]") : null;
+      if (!btn) return;
+      var thumb = btn.querySelector("img");
+      if (!thumb) return;
+      img.src = thumb.currentSrc || thumb.src;
+      img.alt = thumb.alt || "";
+      cap.textContent = thumb.alt || "";
+      if (!dlg.open) dlg.showModal();
+    });
+    if (closeBtn) closeBtn.addEventListener("click", function () { dlg.close(); });
+    dlg.addEventListener("click", function (e) {
+      if (e.target === dlg) dlg.close();
+    });
+  })();
+  </script>
 </body>
 </html>
