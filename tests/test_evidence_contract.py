@@ -265,6 +265,9 @@ def test_tk_uses_shared_selection_and_never_borrows_unrelated_frames(monkeypatch
     requested = []
 
     class Value:
+        def __init__(self, value: str = "") -> None:
+            self.value = value
+
         def set(self, value):
             self.value = value
 
@@ -273,7 +276,10 @@ def test_tk_uses_shared_selection_and_never_borrows_unrelated_frames(monkeypatch
 
     boxes = {
         view: SimpleNamespace(
-            view=view, view_label=view, title_var=Value(), show_text=lambda text: None
+            view=view,
+            view_label=view,
+            title_var=Value(f"{view}视角"),
+            show_text=lambda text: None,
         )
         for view in ("front", "side")
     }

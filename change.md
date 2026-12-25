@@ -6,7 +6,8 @@
   2. `apps/tk/views/practice_result/diagnostics.py` 从 `core.reporting` 导入 `DIAGNOSTIC_JOINT_LABELS`，删除重复的 `_TRACKED_JOINTS` 并更新 `_keypoint_summary`。
   3. `core/reporting/evidence.py` 从 `core.pose` 导入 `BODY_CONNECTIONS`，将 `SKELETON_BONES` 改为基于 `(*BODY_CONNECTIONS, (9, 10), (0, 9), (0, 10))` 组合的只读元组。
   4. `tests/test_reporting_consistency.py` 新增回归测试 `test_diagnostic_joint_labels_and_skeleton_bones_single_source` 验证不可变性、19 项键顺序及骨架组合一致性。
-- 验证：通过 `scripts/check_format.py origin/main`、`ruff check core apps batch analysis scripts packaging`、`git -c core.whitespace=cr-at-eol diff --check origin/main`、门禁套件（`test_check_format.py`、`test_architecture.py`、`test_pose33_v3_golden.py`、`test_valid_mask_migration.py`、`test_tech_eval_contract.py`、`test_rule_availability.py`：`81 passed`）及受影响套件（`test_reporting_consistency.py`、`test_feedback_report.py`、`test_practice_result_views.py`、`test_feedback_result_panel.py`），并完成 `annotate_evidence_frame` 像素级等价验证。
+  5. 响应 PR #159 审查 P2 建议：`tests/test_evidence_contract.py` 中 `test_tk_uses_shared_selection_and_never_borrows_unrelated_frames` 的 `Value` 替身补齐 `__init__(self, value: str = "")` 并为 `boxes` 传入初始标题 `f"{view}视角"`，避免 `_load_stub_frames` 拼接余量提示时读取未初始化的 `Value.value`。
+- 验证：通过 `scripts/check_format.py origin/main`、`ruff check core apps batch analysis scripts packaging`、`git -c core.whitespace=cr-at-eol diff --check origin/main`、门禁套件（`test_check_format.py`、`test_architecture.py`、`test_pose33_v3_golden.py`、`test_valid_mask_migration.py`、`test_tech_eval_contract.py`、`test_rule_availability.py`：`81 passed`）及受影响套件（`test_reporting_consistency.py`、`test_evidence_contract.py`、`test_feedback_report.py`、`test_practice_result_views.py`、`test_feedback_result_panel.py`），并完成 `annotate_evidence_frame` 像素级等价验证。
 
 ## 2026-12-24: [perf] 考试批量 HTML 导出与历史场次枚举改走后台调度（Issue #122, 3/3）
 
