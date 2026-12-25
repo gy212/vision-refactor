@@ -12,12 +12,19 @@ from tkinter import BooleanVar, DoubleVar, Listbox, StringVar, filedialog, ttk
 from typing import Any
 
 from apps.tk.controllers.recording_status import auto_compare_hint
-from apps.tk.views.widgets import window_exists
+from apps.tk.views.template_pool_list import TemplatePoolList
+from apps.tk.views.widgets import CollapsibleSection, window_exists
 
 RECORD_BTN_TEXT = {
     "idle": "开始录制",
     "recording": "暂停录制",
     "paused": "继续录制",
+    "stopping": "正在结束…",
+}
+RECORD_SUMMARY_STATE = {
+    "idle": "待机",
+    "recording": "录制中",
+    "paused": "已暂停",
     "stopping": "正在结束…",
 }
 TEMPLATE_VIEWS = (("front", "正面模板池"), ("side", "侧面模板池"))
@@ -32,6 +39,8 @@ class RecordingPanel:
         record_dir: Path | None = None,
         front: Iterable[Path],
         side: Iterable[Path],
+        expanded: bool = False,
+        on_toggle: Callable[[bool], None] | None = None,
     ) -> None:
         self.root = root
         # 双摄默认「录制+检测一条龙」；骨架默认关（预览与录制都不叠骨架、不跑姿态推理）。
@@ -41,9 +50,22 @@ class RecordingPanel:
         self.record_skeleton_var = BooleanVar(root, value=False)
         self.record_dir_var = StringVar(root, value="" if record_dir is None else str(record_dir))
         self.template_status_var = StringVar(root, value="")
+        self._record_state = "idle"
+        self._manual_locked = False
         self.pools: dict[str, Listbox] = {}
-        group = self.frame = ttk.Labelframe(parent, text="录制", padding=8)
-        group.pack(fill="x", pady=(10, 0))
+        self.pool_lists: dict[str, TemplatePoolList] = {}
+
+        self.frame = ttk.Frame(parent)
+        self.frame.pack(fill="x", pady=(0, 8))
+        self.section = CollapsibleSection(
+            self.frame,
+            self._summary_title(0, 0),
+            expanded=expanded,
+            on_toggle=on_toggle,
+        )
+        self.section.pack_header(fill="x")
+        group = ttk.Labelframe(self.section.content, text="录制与模板池", padding=8)
+        group.pack(fill="x")
         self.record_btn = ttk.Button(group, text=RECORD_BTN_TEXT["idle"], state="disabled")
         self.record_btn.pack(fill="x")
         self.record_stop_btn = ttk.Button(group, text="结束录制", state="disabled")
@@ -63,6 +85,7 @@ class RecordingPanel:
         self.record_dir_entry.pack(side="left", fill="x", expand=True)
         self.record_dir_btn = ttk.Button(row, text="选择…")
         self.record_dir_btn.pack(side="left", padx=(8, 0))
+        self._refresh_summary_title()
 
     def _build_auto_compare(self, group: Any) -> None:
         row = ttk.Frame(group)
@@ -96,12 +119,16 @@ class RecordingPanel:
             remove.pack(side="right", padx=(0, 4))
             self._pool_buttons.append((view, add, remove))
             self.pool_buttons[view] = (add, remove)
-            box = self.pools[view] = Listbox(
-                frame, height=4, selectmode="extended", exportselection=False
+            pool_list = TemplatePoolList(
+                frame,
+                height=4,
+                empty_text=f"暂无{label.removesuffix('池')}，点击「添加…」选择 .npz",
+                on_change=self._refresh_summary_title,
             )
-            box.pack(fill="x", pady=(2, 0))
-            for path in seeds[view]:
-                box.insert("end", str(path))
+            pool_list.frame.pack(fill="x", pady=(2, 0))
+            pool_list.set_paths(seeds[view])
+            self.pool_lists[view] = pool_list
+            self.pools[view] = pool_list.listbox
         ttk.Label(
             group,
             textvariable=self.template_status_var,
@@ -139,17 +166,23 @@ class RecordingPanel:
             remove.configure(command=lambda v=view: remove_templates(v))
 
     # ------------------------------------------------------------------ 模板池
+    def _summary_title(self, front_count: int, side_count: int) -> str:
+        state_text = "已锁定" if self._manual_locked else RECORD_SUMMARY_STATE[self._record_state]
+        return f"录制与模板（{state_text} · 正{front_count}/侧{side_count}）"
+
+    def _refresh_summary_title(self) -> None:
+        front_n = len(self.pool_lists["front"].paths()) if "front" in self.pool_lists else 0
+        side_n = len(self.pool_lists["side"].paths()) if "side" in self.pool_lists else 0
+        self.section.set_title(self._summary_title(front_n, side_n))
+
     def pool_paths(self, view: str) -> list[Path]:
-        box = self.pools[view]
-        return [Path(str(box.get(i)).strip()) for i in range(box.size()) if str(box.get(i)).strip()]
+        return self.pool_lists[view].paths()
 
     def add_pool_path(self, view: str, path: Path) -> None:
-        self.pools[view].insert("end", str(path))
+        self.pool_lists[view].add_path(path)
 
     def remove_selected(self, view: str) -> None:
-        box = self.pools[view]
-        for index in reversed(box.curselection()):
-            box.delete(index)
+        self.pool_lists[view].remove_selected()
 
     def is_open(self) -> bool:
         return window_exists(self.root)
@@ -180,7 +213,9 @@ class RecordingPanel:
 
     # ------------------------------------------------------------------ 状态联动
     def set_record_text(self, state: str) -> None:
+        self._record_state = state
         self.record_btn.configure(text=RECORD_BTN_TEXT[state])
+        self._refresh_summary_title()
 
     def _pool_action_widgets(self) -> list[Any]:
         return [btn for _view, add, remove in self._pool_buttons for btn in (add, remove)]
@@ -203,6 +238,7 @@ class RecordingPanel:
         self, locked: bool, *, session_active: bool, recording_ready: bool
     ) -> None:
         """考试锁定/解锁手动录制、模板池增删、制模及保存目录控件；锁定时全部禁用并关骨架，解锁时按会话状态恢复。"""
+        self._manual_locked = bool(locked)
         pool_and_dir_widgets = (
             self.record_dir_entry,
             self.record_dir_btn,
@@ -219,6 +255,7 @@ class RecordingPanel:
             ):
                 widget.configure(state="disabled")
             self.record_skeleton_var.set(False)
+            self._refresh_summary_title()
             return
         if not session_active:
             self.record_skeleton_check.configure(state="normal")
@@ -227,3 +264,4 @@ class RecordingPanel:
             widget.configure(state="normal")
         if recording_ready or session_active:
             self.record_btn.configure(state="normal")
+        self._refresh_summary_title()

@@ -19,26 +19,13 @@ from apps.tk.views.practice_block import PracticeBlock
 from apps.tk.views.practice_result import FeedbackResultPanel
 from apps.tk.views.preview_surface import PreviewSurface
 from apps.tk.views.recording_panel import RecordingPanel
+from apps.tk.views.scroll_wheel import bind_scoped_wheel, wheel_scroll_units
 from apps.tk.views.status_panel import StatusPanel
+from apps.tk.views.widgets import CollapsibleSection, window_exists
 
 TEACHER_TITLE = "MediaPipe 动作识别（人体姿态 + 手部）"
 PRACTICE_TITLE = "学生练习（动作问题说明）"
 EXAM_TITLE = "考试模式（实时工作台）"
-
-
-def _wheel_scroll_units(event: Any) -> int:
-    delta = getattr(event, "delta", 0)
-    if delta:
-        step = int(-1 * (delta / 120))
-        if step != 0:
-            return step
-        return -1 if delta > 0 else 1
-    num = getattr(event, "num", None)
-    if num == 4:
-        return -1
-    if num == 5:
-        return 1
-    return 0
 
 
 class MainWindow:
@@ -67,18 +54,14 @@ class MainWindow:
         left = self._build_scroll_area(outer)
 
         primary = self.primary = ttk.Labelframe(left, text="主要操作", padding=10)
-        primary.pack(fill="x", pady=(0, 10))
+        primary.pack(fill="x", pady=(0, 8))
         self.capture = CapturePanel(root)
         self.capture.build_cameras(primary)
         teacher = self.teacher_block = ttk.Frame(primary)
         teacher.pack(fill="x")
         self.capture.build_session(teacher)
-        front, side = templates
-        self.recording = RecordingPanel(
-            teacher, root=root, record_dir=record_dir, front=front, side=side
-        )
         self.compare_btn = ttk.Button(teacher, text="动作分析…")
-        self.compare_btn.pack(fill="x", pady=(10, 0))
+        self.compare_btn.pack(fill="x", pady=(8, 0))
         self.exam_btn = ttk.Button(teacher, text="考试模式")
         self.exam_btn.pack(fill="x", pady=(6, 0))
         self.student_practice_btn = ttk.Button(teacher, text="学生练习…")
@@ -90,13 +73,33 @@ class MainWindow:
         self.exam_workspace = ExamWorkspacePanel(self.exam_block, root=root)
         self.exam_workspace.frame.pack(fill="both", expand=True)
 
-        # 主要操作与次要选项之间的显式分隔线
+        self.status = StatusPanel(left, root=root, on_toggle=self._sync_scrollregion)
+        front, side = templates
+        self.recording = RecordingPanel(
+            left,
+            root=root,
+            record_dir=record_dir,
+            front=front,
+            side=side,
+            expanded=False,
+            on_toggle=self._sync_scrollregion,
+        )
+
+        # 主要/录制区与次要选项之间的显式分隔线
         self.primary_secondary_separator = ttk.Separator(left, orient="horizontal")
         self.primary_secondary_separator.pack(fill="x", pady=8)
-        self.secondary_block = ttk.Labelframe(left, text="次要选项", padding=10)
+        self.secondary_block = ttk.Frame(left)
         self.secondary_block.pack(fill="x", pady=(0, 10))
-        self.capture.build_secondary(self.secondary_block)
-        self.status = StatusPanel(left, root=root)
+        self.secondary_section = CollapsibleSection(
+            self.secondary_block,
+            "次要选项",
+            expanded=False,
+            on_toggle=self._sync_scrollregion,
+        )
+        self.secondary_section.pack_header(fill="x")
+        secondary_body = ttk.Labelframe(self.secondary_section.content, text="次要选项", padding=10)
+        secondary_body.pack(fill="x")
+        self.capture.build_secondary(secondary_body)
 
         self.preview = PreviewSurface(outer)
         self.preview.frame.grid(row=0, column=1, sticky="nsew")
@@ -124,19 +127,20 @@ class MainWindow:
         canvas.configure(yscrollcommand=scroll.set)
         inner = self.controls_inner = ttk.Frame(canvas)
         window = canvas.create_window((0, 0), window=inner, anchor="nw")
-        inner.bind("<Configure>", lambda _event: canvas.configure(scrollregion=canvas.bbox("all")))
+        inner.bind(
+            "<Configure>",
+            lambda _event: canvas.configure(scrollregion=canvas.bbox("all") or (0, 0, 0, 0)),
+        )
         canvas.bind("<Configure>", lambda event: canvas.itemconfigure(window, width=event.width))
-
-        def wheel(event: Any) -> None:
-            units = _wheel_scroll_units(event)
-            if units:
-                canvas.yview_scroll(units, "units")
-
-        for widget in (canvas, inner):
-            widget.bind("<Enter>", lambda _event: canvas.bind_all("<MouseWheel>", wheel))
-            widget.bind("<Leave>", lambda _event: canvas.unbind_all("<MouseWheel>"))
+        self._wheel_handler = bind_scoped_wheel(container, canvas)
         self._guard_combobox_wheel()
         return inner
+
+    def _sync_scrollregion(self, _expanded: bool | None = None) -> None:
+        if not window_exists(self.left_canvas):
+            return
+        self.left_canvas.update_idletasks()
+        self.left_canvas.configure(scrollregion=self.left_canvas.bbox("all") or (0, 0, 0, 0))
 
     def _in_sidebar(self, widget: Any) -> bool:
         current = widget
@@ -149,7 +153,7 @@ class MainWindow:
     def handle_combobox_wheel(self, event: Any) -> str:
         """屏蔽 ``ttk.Combobox`` 默认滚轮改选；指针在左侧控制栏内时改为滚动侧栏。"""
         if self._in_sidebar(getattr(event, "widget", None)):
-            units = _wheel_scroll_units(event)
+            units = wheel_scroll_units(event)
             if units:
                 self.left_canvas.yview_scroll(units, "units")
         return "break"
@@ -177,6 +181,7 @@ class MainWindow:
     def _enter_mode_layout(self, title: str, *, left_width: int = 360) -> None:
         for block in (
             self.teacher_block,
+            self.recording.frame,
             self.primary_secondary_separator,
             self.secondary_block,
         ):
@@ -185,15 +190,18 @@ class MainWindow:
         self.capture.settings_btn.configure(state="disabled")
         self.left_canvas.configure(width=left_width)
         self.root.title(title)
+        self._sync_scrollregion()
 
     def _restore_teacher_layout(self) -> None:
         self.teacher_block.pack(fill="x")
-        self.primary_secondary_separator.pack(fill="x", pady=8, before=self.status.frame)
-        self.secondary_block.pack(fill="x", pady=(0, 10), before=self.status.frame)
+        self.recording.frame.pack(fill="x", pady=(0, 8), after=self.status.frame)
+        self.primary_secondary_separator.pack(fill="x", pady=8, after=self.recording.frame)
+        self.secondary_block.pack(fill="x", pady=(0, 10), after=self.primary_secondary_separator)
         self.status.show_teacher_extra(True)
         self.capture.settings_btn.configure(state="normal")
         self.left_canvas.configure(width=360)
         self.root.title(TEACHER_TITLE)
+        self._sync_scrollregion()
 
     def show_practice(self, active: bool) -> None:
         """学生练习模式：隐藏教师块、分隔线、次要选项与状态区教师附加区，换上练习块；退出时按原顺序恢复。"""
