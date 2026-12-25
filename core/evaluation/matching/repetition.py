@@ -316,31 +316,6 @@ def _repeated_matches_with_best(
     return matches, best_alignment
 
 
-def repeated_matches(
-    query: np.ndarray,
-    window: np.ndarray,
-    offset: int,
-    *,
-    baseline: float,
-    layout: FeatureLayoutSpec | str | None = None,
-    query_mask: np.ndarray | None = None,
-    window_mask: np.ndarray | None = None,
-    stop_evt: Event | None,
-) -> list[RepetitionMatch]:
-    """窗口内的多次匹配；一次也没匹配上时用整窗单次 DTW 兜底（有效覆盖不足时返回空列表）。"""
-    matches, _best = _repeated_matches_with_best(
-        query,
-        window,
-        offset,
-        baseline=baseline,
-        layout=layout,
-        query_mask=query_mask,
-        window_mask=window_mask,
-        stop_evt=stop_evt,
-    )
-    return matches
-
-
 def _swap_lr(name: str) -> str:
     if name.startswith("L_"):
         return "R_" + name[2:]

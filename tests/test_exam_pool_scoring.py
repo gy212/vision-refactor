@@ -18,7 +18,12 @@ from core.evaluation import (
     sides_for_stance,
 )
 from core.evaluation.scoring import exam_pool
-from core.evaluation.scoring.exam_windows import compute_multi_action_subwindows
+from core.evaluation.scoring.exam_clock import (
+    build_equal_partition,
+    project_partition_to_clock,
+    resolve_view_clock,
+    unify_multi_action_partitions,
+)
 from core.pose import Pose33RawSeries, normalize_pose_xy_v3_batch
 from core.pose.landmarks import NOSE
 from tests import golden_harness as H
@@ -294,27 +299,36 @@ def test_score_exam_preserves_segments_reps_notes_and_collided_combo_isolation(t
     assert all(rep["start"] >= 180 for rep in second_act["repetitions"])
 
 
-def test_compute_multi_action_subwindows_sorts_by_time_and_allows_touching_endpoints() -> None:
+def test_multi_action_partitions_sort_by_time_and_allow_touching_endpoints() -> None:
     """[R2 P0-2][R2 P1-1] 按真实时间序排序并兼容端点轻触，template_only 可经视频元数据探针分窗。"""
     raw_300 = Pose33RawSeries(np.zeros((300, 33, 4), dtype=np.float32), {"fps": 30.0})
     touching_f = {
         "a": SimpleNamespace(start_frame=10, end_frame=60, fps=30.0),
         "b": SimpleNamespace(start_frame=60, end_frame=290, fps=30.0),
     }
-    side_w, front_w, side_col, front_col = compute_multi_action_subwindows(
-        ("a", "b"), touching_f, touching_f, raw_300, raw_300
+    fc_300 = resolve_view_clock(raw_300, None, touching_f)
+    sc_300 = resolve_view_clock(raw_300, None, touching_f)
+    agreed, cands, meta = unify_multi_action_partitions(
+        ("a", "b"), touching_f, touching_f, fc_300, sc_300
     )
-    assert side_col is False and front_col is False
-    assert side_w == {"a": (0, 59), "b": (60, 299)}
-    assert front_w == {"a": (0, 59), "b": (60, 299)}
+    assert agreed is not None and cands == [agreed] and meta["order_conflict"] is False
+    assert project_partition_to_clock(("a", "b"), agreed, sc_300) == {"a": (0, 59), "b": (60, 299)}
+    assert project_partition_to_clock(("a", "b"), agreed, fc_300) == {"a": (0, 59), "b": (60, 299)}
 
     # 逆序端点轻触：配置顺序为 ("b", "a")，仍按真实时间序切在交界帧 60
-    rev_side_w, rev_front_w, rev_sc, rev_fc = compute_multi_action_subwindows(
-        ("b", "a"), touching_f, touching_f, raw_300, raw_300
+    rev_agreed, rev_cands, rev_meta = unify_multi_action_partitions(
+        ("b", "a"), touching_f, touching_f, fc_300, sc_300
     )
-    assert rev_sc is False and rev_fc is False
-    assert rev_side_w == {"b": (60, 299), "a": (0, 59)}
-    assert rev_front_w == {"b": (60, 299), "a": (0, 59)}
+    assert rev_agreed is not None and rev_cands == [rev_agreed]
+    assert rev_meta["order_conflict"] is False
+    assert project_partition_to_clock(("b", "a"), rev_agreed, sc_300) == {
+        "b": (60, 299),
+        "a": (0, 59),
+    }
+    assert project_partition_to_clock(("b", "a"), rev_agreed, fc_300) == {
+        "b": (60, 299),
+        "a": (0, 59),
+    }
 
     # 逆序非重叠 360 帧：front_low_kick=(40,75), rear_low_kick=(220,255)
     raw_360 = Pose33RawSeries(np.zeros((360, 33, 4), dtype=np.float32), {"fps": 30.0})
@@ -322,45 +336,61 @@ def test_compute_multi_action_subwindows_sorts_by_time_and_allows_touching_endpo
         "front_low_kick": SimpleNamespace(start_frame=40, end_frame=75, fps=30.0),
         "rear_low_kick": SimpleNamespace(start_frame=220, end_frame=255, fps=30.0),
     }
-    rk_sw, rk_fw, rk_sc, rk_fc = compute_multi_action_subwindows(
-        ("rear_low_kick", "front_low_kick"), rev_kick_m, rev_kick_m, raw_360, raw_360
+    fc_360 = resolve_view_clock(raw_360, None, rev_kick_m)
+    sc_360 = resolve_view_clock(raw_360, None, rev_kick_m)
+    rk_agreed, rk_cands, rk_meta = unify_multi_action_partitions(
+        ("rear_low_kick", "front_low_kick"), rev_kick_m, rev_kick_m, fc_360, sc_360
     )
-    assert rk_sc is False and rk_fc is False
-    assert rk_sw == {"rear_low_kick": (148, 359), "front_low_kick": (0, 147)}
-    assert rk_fw == {"rear_low_kick": (148, 359), "front_low_kick": (0, 147)}
+    assert rk_agreed is not None and rk_cands == [rk_agreed] and rk_meta["order_conflict"] is False
+    assert project_partition_to_clock(("rear_low_kick", "front_low_kick"), rk_agreed, sc_360) == {
+        "rear_low_kick": (148, 359),
+        "front_low_kick": (0, 147),
+    }
+    assert project_partition_to_clock(("rear_low_kick", "front_low_kick"), rk_agreed, fc_360) == {
+        "rear_low_kick": (148, 359),
+        "front_low_kick": (0, 147),
+    }
 
     # 实质重叠（prev_end > next_start）与缺失锚点仍判定碰撞并均分
     overlap_m = {
         "a": SimpleNamespace(start_frame=10, end_frame=61, fps=30.0),
         "b": SimpleNamespace(start_frame=60, end_frame=290, fps=30.0),
     }
-    ov_sw, _ov_fw, ov_sc, _ov_fc = compute_multi_action_subwindows(
-        ("a", "b"), overlap_m, overlap_m, raw_300, raw_300
+    ov_agreed, ov_cands, ov_meta = unify_multi_action_partitions(
+        ("a", "b"), overlap_m, overlap_m, fc_300, sc_300
     )
-    assert ov_sc is True and ov_sw == {"a": (0, 149), "b": (150, 299)}
+    assert ov_agreed is None and ov_meta["order_conflict"] is False
+    assert len(ov_cands) == 1 and ov_cands[0].source == "equal_fallback"
+    eq_part = build_equal_partition(("a", "b"), fc_300, sc_300)
+    assert project_partition_to_clock(("a", "b"), eq_part, sc_300) == {
+        "a": (0, 149),
+        "b": (150, 299),
+    }
 
-    miss_sw, _miss_fw, miss_sc, _miss_fc = compute_multi_action_subwindows(
-        ("a", "b"), {}, {"a": touching_f["a"]}, raw_300, raw_300
+    miss_agreed, miss_cands, miss_meta = unify_multi_action_partitions(
+        ("a", "b"), {}, {"a": touching_f["a"]}, fc_300, sc_300
     )
-    assert miss_sc is True and miss_sw == {"a": (0, 149), "b": (150, 299)}
+    assert miss_agreed is None and miss_meta["order_conflict"] is False
+    assert len(miss_cands) == 1 and miss_cands[0].source == "equal_fallback"
+    assert project_partition_to_clock(("a", "b"), eq_part, sc_300) == {
+        "a": (0, 149),
+        "b": (150, 299),
+    }
 
     # raw 为 None 时走轻量视频探针，无需 Pose33RawSeries
     H.clear_registry()
     H.register_video("golden://probe_f.mp4", np.zeros((300, 33, 4), dtype=np.float32), fps=30.0)
     H.register_video("golden://probe_s.mp4", np.zeros((300, 33, 4), dtype=np.float32), fps=30.0)
     with H.replay_context():
-        p_sw, p_fw, p_sc, p_fc = compute_multi_action_subwindows(
-            ("a", "b"),
-            touching_f,
-            touching_f,
-            None,
-            None,
-            front_video=Path("golden://probe_f.mp4"),
-            side_video=Path("golden://probe_s.mp4"),
+        p_fc = resolve_view_clock(None, Path("golden://probe_f.mp4"), touching_f)
+        p_sc = resolve_view_clock(None, Path("golden://probe_s.mp4"), touching_f)
+        p_agreed, p_cands, p_meta = unify_multi_action_partitions(
+            ("a", "b"), touching_f, touching_f, p_fc, p_sc
         )
     H.clear_registry()
-    assert p_sc is False and p_fc is False
-    assert p_sw == {"a": (0, 59), "b": (60, 299)} and p_fw == {"a": (0, 59), "b": (60, 299)}
+    assert p_agreed is not None and p_cands == [p_agreed] and p_meta["order_conflict"] is False
+    assert project_partition_to_clock(("a", "b"), p_agreed, p_sc) == {"a": (0, 59), "b": (60, 299)}
+    assert project_partition_to_clock(("a", "b"), p_agreed, p_fc) == {"a": (0, 59), "b": (60, 299)}
 
 
 def _save_pose33_tpl(path: Path, raw_slice: np.ndarray) -> Path:

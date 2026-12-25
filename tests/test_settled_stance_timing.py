@@ -27,7 +27,7 @@ from core.evaluation import (
 from core.evaluation.action_catalog import action_definition
 from core.evaluation.action_timing import shared_timeline
 from core.evaluation.kick_phases import kick_combo_windows
-from core.evaluation.measures.feet import measure_rear_foot_overtake
+from core.evaluation.measures.feet import measure_rear_foot_overtake_frames
 from core.evaluation.measures.motion import measure_punch_post_peak_hold
 from core.evaluation.motion_events import EventPolicy, MotionEvent, excursion_events
 from core.evaluation.punch_events import settled_returns
@@ -409,10 +409,10 @@ def test_phase_bindings_and_single_frame_veto_removal_and_overtake_and_unrecover
     for code in ("stance:start:front:stance_elbow", "rear_straight:recovered:rear:punch_recover"):
         assert rear_specs[code].aggregation.settled_tail == pytest.approx(0.5)
 
-    # measure_rear_foot_overtake 已移除 peak_median
+    # measure_rear_foot_overtake_frames 已移除 peak_median
     lm = np.repeat(_pose_frame()[None], 15, axis=0)
     with pytest.raises(ValueError, match="不支持的后脚越前聚合模式"):
-        measure_rear_foot_overtake(lm, np.ones((15, 33), bool), 28, 27, mode="peak_median")
+        measure_rear_foot_overtake_frames(lm, np.ones((15, 33), bool), 28, 27, mode="peak_median")
 
     # 短截断 held_ending（<= 0.45s）在完整规则引擎下输出 unable 而非误报违规
     base = np.repeat(_pose_frame()[None], 5, axis=0)

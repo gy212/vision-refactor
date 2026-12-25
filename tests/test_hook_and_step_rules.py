@@ -46,9 +46,9 @@ MOUTH_L, MOUTH_R, NOSE = LM.MOUTH_L, LM.MOUTH_R, LM.NOSE
 R_HEEL, R_HIP, R_SHOULDER = LM.R_HEEL, LM.R_HIP, LM.R_SHOULDER
 measure_foot_forward_displacement = _FEET.measure_foot_forward_displacement
 measure_punch_heel_pivot = _FEET.measure_punch_heel_pivot
-measure_rear_foot_overtake = _FEET.measure_rear_foot_overtake
+measure_rear_foot_overtake_frames = _FEET.measure_rear_foot_overtake_frames
 measure_step_feet_together = _FEET.measure_step_feet_together
-measure_step_landing_lag = _FEET.measure_step_landing_lag
+measure_step_landing_frames = _FEET.measure_step_landing_frames
 measure_hook_arm_bend = _HOOKS.measure_hook_arm_bend
 measure_hook_forearm_level = _HOOKS.measure_hook_forearm_level
 measure_hook_over_center = _HOOKS.measure_hook_over_center
@@ -532,38 +532,38 @@ def test_c23_c24_c25_step_footwork_measures_and_noise_immunity():
     lm_mid = lm.copy()
     lm_mid[:, [f_ak, r_ak], 0] = (0.60, 0.52)
     lm_mid[10:14, r_ak, 0] = 0.65
-    bad_mid, val_mid, _ = measure_rear_foot_overtake(
+    bad_mid, val_mid, _ = measure_rear_foot_overtake_frames(
         lm_mid, mask, r_ak, f_ak, overtake_max=0.02, facing=1.0
     )
-    assert val_mid.all() and not bad_mid
+    assert val_mid.all() and not bool(bad_mid.any())
 
     lm_tail = lm.copy()
     lm_tail[:, [f_ak, r_ak], 0] = (0.60, 0.52)
     lm_tail[24:, r_ak, 0] = 0.65
-    bad_ov, val_ov, _ = measure_rear_foot_overtake(
+    bad_ov, val_ov, _ = measure_rear_foot_overtake_frames(
         lm_tail, mask, r_ak, f_ak, overtake_max=0.02, facing=1.0
     )
-    assert val_ov.all() and bad_ov
+    assert val_ov.all() and bool(bad_ov.any())
 
     lm_spike = lm.copy()
     lm_spike[:, [f_ak, r_ak], 0] = (0.60, 0.52)
     lm_spike[28, r_ak, 0] = 0.80
-    bad_sp, val_sp, _ = measure_rear_foot_overtake(
+    bad_sp, val_sp, _ = measure_rear_foot_overtake_frames(
         lm_spike, mask, r_ak, f_ak, overtake_max=0.02, facing=1.0
     )
-    assert val_sp.all() and not bad_sp
+    assert val_sp.all() and not bool(bad_sp.any())
 
     lm_late = lm.copy()
     lm_late[:24, r_ak, 0] = np.linspace(0.40, 0.52, 24)
     lm_late[24:, r_ak, 0] = 0.52
-    bad_l, val_l, det_l = measure_step_landing_lag(
+    bad_l, val_l, det_l = measure_step_landing_frames(
         lm_late, mask, times, f_ak, r_ak, front_peak=None, rear_peak=0.40, max_lag=0.20, facing=1.0
     )
-    assert val_l.all() and bad_l and det_l["脚步落稳滞后出拳峰值"][0] > 0.20
-    bad_sync, val_sync, _ = measure_step_landing_lag(
+    assert val_l.all() and bool(bad_l.any()) and det_l["脚步落稳滞后出拳峰值"][0] > 0.20
+    bad_sync, val_sync, _ = measure_step_landing_frames(
         lm_late, mask, times, f_ak, r_ak, front_peak=None, rear_peak=0.85, max_lag=0.20, facing=1.0
     )
-    assert val_sync.all() and not bad_sync
+    assert val_sync.all() and not bool(bad_sync.any())
 
 
 def test_step_progression_tail_retreat_and_sparse_gaps_regressions():
@@ -585,7 +585,7 @@ def test_step_progression_tail_retreat_and_sparse_gaps_regressions():
     lm_ret[:24, r_ak, 0] = np.linspace(0.40, 0.54, 24)
     lm_ret[24:27, r_ak, 0] = 0.54
     lm_ret[27:, r_ak, 0] = np.linspace(0.54, 0.30, n - 27)
-    bad_ret, val_ret, det_ret = measure_step_landing_lag(
+    bad_ret, val_ret, det_ret = measure_step_landing_frames(
         lm_ret,
         np.ones((n, 33), bool),
         times,
@@ -595,7 +595,7 @@ def test_step_progression_tail_retreat_and_sparse_gaps_regressions():
         rear_peak=0.40,
         facing=1.0,
     )
-    assert val_ret.all() and bad_ret and det_ret["脚步落稳滞后出拳峰值"][0] > 0.20
+    assert val_ret.all() and bool(bad_ret.any()) and det_ret["脚步落稳滞后出拳峰值"][0] > 0.20
 
     n_sp = 30
     times_sp = np.arange(n_sp, dtype=float) / FPS
@@ -607,15 +607,19 @@ def test_step_progression_tail_retreat_and_sparse_gaps_regressions():
         lm_sp[idx, r_ak, 0] = x_val
     with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter("always")
-        bad_sp, val_sp, det_sp = measure_step_landing_lag(
+        bad_sp, val_sp, det_sp = measure_step_landing_frames(
             lm_sp, mask_sp, times_sp, f_ak, r_ak, front_peak=None, rear_peak=0.45, facing=1.0
         )
-        bad_sp_late, _, det_sp_late = measure_step_landing_lag(
+        bad_sp_late, _, det_sp_late = measure_step_landing_frames(
             lm_sp, mask_sp, times_sp, f_ak, r_ak, front_peak=None, rear_peak=0.10, facing=1.0
         )
     assert caught == []
-    assert int(val_sp.sum()) == 5 and not bad_sp and det_sp["脚步落稳滞后出拳峰值"][0] <= 0.20
-    assert bad_sp_late and det_sp_late["脚步落稳滞后出拳峰值"][0] > 0.20
+    assert (
+        int(val_sp.sum()) == 5
+        and not bool(bad_sp.any())
+        and det_sp["脚步落稳滞后出拳峰值"][0] <= 0.20
+    )
+    assert bool(bad_sp_late.any()) and det_sp_late["脚步落稳滞后出拳峰值"][0] > 0.20
 
     # 混合缺口（起止各有 2 帧连续、中间迈步稀疏）不得跳过真实落稳帧落到窗尾。
     lm_hy = np.repeat(_stance_pose("left", "side")[None], n_sp, axis=0)
@@ -636,10 +640,10 @@ def test_step_progression_tail_retreat_and_sparse_gaps_regressions():
         lm_hy[idx, r_ak, 0] = x_val
     with warnings.catch_warnings(record=True) as caught_hy:
         warnings.simplefilter("always")
-        bad_hy, _, det_hy = measure_step_landing_lag(
+        bad_hy, _, det_hy = measure_step_landing_frames(
             lm_hy, mask_hy, times_sp, f_ak, r_ak, front_peak=None, rear_peak=0.45, facing=1.0
         )
-    assert caught_hy == [] and not bad_hy and det_hy["脚步落稳滞后出拳峰值"][0] <= 0.05
+    assert caught_hy == [] and not bool(bad_hy.any()) and det_hy["脚步落稳滞后出拳峰值"][0] <= 0.05
 
 
 @pytest.mark.parametrize("stance", ["left", "right"])

@@ -18,7 +18,7 @@ from core.evaluation import (
 from core.evaluation.action_timing import shared_timeline
 from core.evaluation.body_sides import sides_for_stance
 from core.evaluation.hook_events import observe_hook
-from core.evaluation.measures.feet import measure_step_landing_lag
+from core.evaluation.measures.feet import measure_step_landing_frames
 from core.evaluation.measures.motion import measure_punch_post_peak_hold
 from core.evaluation.measures.torso import chain_torso
 from core.evaluation.step_reps import step_combo_windows
@@ -319,10 +319,10 @@ def test_step_landing_lag_decouples_feet_masks_and_blocks_partial_pass():
     mask[times <= 1.15, f_ak] = False
     lm[:45, r_ak, 0] = np.linspace(0.40, 0.54, 45)
     lm[45:, r_ak, 0] = 0.54
-    bad_r, valid_r, det_r = measure_step_landing_lag(
+    bad_r, valid_r, det_r = measure_step_landing_frames(
         lm, mask, times, f_ak, r_ak, front_peak=0.50, rear_peak=0.90, max_lag=0.20, facing=1.0
     )
-    assert bad_r and valid_r.all() and det_r["脚步落稳滞后出拳峰值"][0] > 0.20
+    assert bool(bad_r.any()) and valid_r.all() and det_r["脚步落稳滞后出拳峰值"][0] > 0.20
 
 
 def test_hook_combo_pause_detects_with_side_far_wrist_occluded():
@@ -509,7 +509,7 @@ def test_foot_settle_plateau_guard_no_false_stop_on_slow_drag_or_two_beat_steps(
             lm_drag[i, r_ak, 0] = 0.40 + 0.033 * (t - 0.50)  # 0.11 torso/s
         else:
             lm_drag[i, r_ak, 0] = 0.40 + 0.033 * 1.80
-    bad_drag, val_drag, det_drag = measure_step_landing_lag(
+    bad_drag, val_drag, det_drag = measure_step_landing_frames(
         lm_drag,
         mask_drag,
         t_drag,
@@ -520,7 +520,7 @@ def test_foot_settle_plateau_guard_no_false_stop_on_slow_drag_or_two_beat_steps(
         max_lag=0.20,
         facing=1.0,
     )
-    assert val_drag.all() and bad_drag and det_drag["脚步落稳滞后出拳峰值"][0] > 0.20
+    assert val_drag.all() and bool(bad_drag.any()) and det_drag["脚步落稳滞后出拳峰值"][0] > 0.20
 
     # 3) 两拍正常垫步（先小调整+0.30、短停0.25s，再主垫步+0.25于起脚前0.12s落稳）-> pad_step_pause=not_observed
     cfg = FeedbackConfig(pose_variant="heavy")

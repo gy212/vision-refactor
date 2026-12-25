@@ -15,7 +15,7 @@ from core.evaluation import (
     multi_subsequence_matches,
     select_representative_cycle_range,
 )
-from core.evaluation.matching.repetition import repeated_matches
+from core.evaluation.matching.repetition import _repeated_matches_with_best
 from core.evaluation.templates import load_template
 from core.pose import (
     BODY_CORE_V1,
@@ -375,7 +375,7 @@ def test_public_multi_subsequence_and_repeated_matches_infer_12pt_and_22pt_layou
             assert m_str and m_str[0].avg_cost == pytest.approx(0.0, abs=1e-5)
             # 短窗纯镜像也自动推断布局并零代价命中
             short_kw = {"query_mask": mask, "window_mask": mask[:14]} if use_mask else {}
-            short_m = repeated_matches(
+            short_m, _ = _repeated_matches_with_best(
                 feats, mir_feats[:14], 0, baseline=2.5, stop_evt=None, **short_kw
             )
             assert short_m and short_m[0].avg_cost == pytest.approx(0.0, abs=1e-5)

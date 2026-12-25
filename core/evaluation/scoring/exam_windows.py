@@ -53,44 +53,6 @@ def clamp_detail_to_subwindow(
     return clamped_s, clamped_e
 
 
-def compute_multi_action_subwindows(
-    actions: Sequence[str],
-    front_matches: dict[str, Any],
-    side_matches: dict[str, Any],
-    front_raw: Any,
-    side_raw: Any,
-    *,
-    front_video: Path | None = None,
-    side_video: Path | None = None,
-) -> tuple[dict[str, tuple[int, int]], dict[str, tuple[int, int]], bool, bool]:
-    """为多动作连打推导正/侧统一的物理时间非重叠子窗，防止两路分配相反顺序。"""
-    front_clock = resolve_view_clock(front_raw, front_video, front_matches)
-    side_clock = resolve_view_clock(side_raw, side_video, side_matches)
-    agreed, candidates, meta = unify_multi_action_partitions(
-        actions, front_matches, side_matches, front_clock, side_clock
-    )
-    if agreed is not None:
-        side_wins = project_partition_to_clock(actions, agreed, side_clock)
-        front_wins = project_partition_to_clock(actions, agreed, front_clock)
-        return side_wins, front_wins, False, False
-
-    if (
-        not meta["order_conflict"]
-        and len(candidates) == 1
-        and candidates[0].source in ("front", "side")
-    ):
-        unified = candidates[0]
-        side_col = unified.source != "side" and bool(side_clock.n_frames)
-        front_col = unified.source != "front" and bool(front_clock.n_frames)
-    else:
-        unified = build_equal_partition(actions, front_clock, side_clock)
-        side_col = bool(side_clock.n_frames)
-        front_col = bool(front_clock.n_frames)
-    side_wins = project_partition_to_clock(actions, unified, side_clock)
-    front_wins = project_partition_to_clock(actions, unified, front_clock)
-    return side_wins, front_wins, side_col, front_col
-
-
 def apply_subwindows_to_details(
     details: list[dict], windows_by_action: dict[str, tuple[int, int]]
 ) -> None:

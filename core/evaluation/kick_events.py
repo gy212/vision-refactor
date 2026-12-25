@@ -427,9 +427,3 @@ def segment_kick_events(
             }
         )
     return events
-
-
-def kick_repetitions(series: dict, action: str, stance: str, cfg=None) -> list[tuple[float, float]]:
-    """返回侧视角低鞭腿每次重复的 ``(起, 止)``（秒）。"""
-    del cfg
-    return [(ev["t_start"], ev["t_end"]) for ev in segment_kick_events(series, action, stance)]
