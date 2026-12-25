@@ -488,21 +488,99 @@ def _search_best_candidate(
     return _unavailable_query(best_fail[0], valid_ratio=best_fail[1], valid_frames=best_fail[2])
 
 
-def evaluate_masked_query(
+@dataclass(frozen=True)
+class PrecomputedQueryCost:
+    """整窗预计算的局部距离矩阵与掩码信息，供同一查询在多个切分段上复用。"""
+
+    n_query: int
+    n_seq: int
+    masked: bool
+    local_cost: np.ndarray | None
+    comparable: np.ndarray | None
+    seq_frame_valid: np.ndarray | None
+    min_distinct: int
+    unavailable: QueryMatch | None = None
+
+
+def precompute_dtw_query(
     query: np.ndarray,
     seq: np.ndarray,
     *,
     query_mask: np.ndarray | None = None,
     seq_mask: np.ndarray | None = None,
     stop_evt: Event | None = None,
-) -> QueryMatch:
-    """查询特征 ``query`` 对视频特征 ``seq`` 做一次子序列 DTW（先按共同观测覆盖筛候选段，再按代价选优）。"""
+) -> PrecomputedQueryCost:
+    """对整窗 ``(query, seq)`` 一次性预计算局部距离矩阵与可比掩码，供后续按切片复用。"""
     n = int(query.shape[0]) if query.ndim >= 1 else 0
     m = int(seq.shape[0]) if seq.ndim >= 1 else 0
     if n <= 0 or m <= 0:
-        return _unavailable_query("有效姿态帧不足（空序列），无法计算模板相似度")
+        return PrecomputedQueryCost(
+            n,
+            m,
+            False,
+            None,
+            None,
+            None,
+            0,
+            _unavailable_query("有效姿态帧不足（空序列），无法计算模板相似度"),
+        )
     if query_mask is None and seq_mask is None:
-        cost, start, end, path = subsequence_dtw_with_path(query, seq, stop_evt=stop_evt)
+        _raise_if_dtw_cancelled(stop_evt)
+        local_cost, comparable = dtw_local_cost_and_comparable(query, seq)
+        return PrecomputedQueryCost(n, m, False, local_cost, comparable, None, 0)
+
+    qm = normalize_feature_mask(query_mask, query, label="query")
+    sm = normalize_feature_mask(seq_mask, seq, label="seq")
+    n_joints = int(query.shape[1])
+    if qm is None:
+        qm = np.ones((n, n_joints), dtype=bool)
+    if sm is None:
+        sm = np.ones((m, n_joints), dtype=bool)
+    q_ok, q_valid_n, _q_tot, q_ratio, q_reason = check_template_mask_coverage(query, qm)
+    if not q_ok:
+        return PrecomputedQueryCost(
+            n,
+            m,
+            True,
+            None,
+            None,
+            None,
+            0,
+            _unavailable_query(q_reason, valid_ratio=q_ratio, valid_frames=q_valid_n),
+        )
+
+    min_j = min_valid_joints(n_joints)
+    seq_frame_valid = np.count_nonzero(sm, axis=1) >= min_j
+    min_distinct = min(n, max(MIN_SEQ_VALID_FRAMES, int(math.ceil(n * MIN_SEQ_COVERAGE_RATIO))))
+    if int(np.count_nonzero(seq_frame_valid)) < min_distinct:
+        return PrecomputedQueryCost(n, m, True, None, None, seq_frame_valid, min_distinct)
+
+    _raise_if_dtw_cancelled(stop_evt)
+    local_cost, comparable = dtw_local_cost_and_comparable(query, seq, query_mask=qm, seq_mask=sm)
+    return PrecomputedQueryCost(n, m, True, local_cost, comparable, seq_frame_valid, min_distinct)
+
+
+def evaluate_precomputed_slice(
+    precomputed: PrecomputedQueryCost,
+    seg_s: int,
+    seg_e: int,
+    *,
+    stop_evt: Event | None = None,
+) -> QueryMatch:
+    """基于整窗预计算矩阵在闭区间 ``[seg_s, seg_e]`` 上执行子序列 DTW，返回切片相对坐标下的匹配结果。"""
+    if precomputed.unavailable is not None:
+        return precomputed.unavailable
+    s_idx, e_idx = int(seg_s), int(seg_e)
+    n = precomputed.n_query
+    m_slice = e_idx - s_idx + 1
+    if n <= 0 or m_slice <= 0:
+        return _unavailable_query("有效姿态帧不足（空序列），无法计算模板相似度")
+    if not precomputed.masked:
+        _raise_if_dtw_cancelled(stop_evt)
+        assert precomputed.local_cost is not None
+        cost, start, end, path = _run_subsequence_dp(
+            precomputed.local_cost[:, s_idx : e_idx + 1], stop_evt=stop_evt
+        )
         return QueryMatch(
             float(cost),
             float(avg_cost_of(cost, n)),
@@ -514,40 +592,31 @@ def evaluate_masked_query(
             path=tuple((int(i), int(j)) for (i, j) in path),
         )
 
-    qm = normalize_feature_mask(query_mask, query, label="query")
-    sm = normalize_feature_mask(seq_mask, seq, label="seq")
-    n_joints = int(query.shape[1])
-    if qm is None:
-        qm = np.ones((n, n_joints), dtype=bool)
-    if sm is None:
-        sm = np.ones((m, n_joints), dtype=bool)
-    q_ok, q_valid_n, _q_tot, q_ratio, q_reason = check_template_mask_coverage(query, qm)
-    if not q_ok:
-        return _unavailable_query(q_reason, valid_ratio=q_ratio, valid_frames=q_valid_n)
-
-    min_j = min_valid_joints(n_joints)
-    s_valid_n = int(np.count_nonzero(np.count_nonzero(sm, axis=1) >= min_j))
-    min_distinct = min(n, max(MIN_SEQ_VALID_FRAMES, int(math.ceil(n * MIN_SEQ_COVERAGE_RATIO))))
+    assert precomputed.seq_frame_valid is not None
+    min_distinct = precomputed.min_distinct
+    s_valid_n = int(np.count_nonzero(precomputed.seq_frame_valid[s_idx : e_idx + 1]))
     if s_valid_n == 0:
         return _unavailable_query(
-            f"未检出有效姿态帧（0/{m} 帧有效，躯干锚点缺失或未检出人体）",
+            f"未检出有效姿态帧（0/{m_slice} 帧有效，躯干锚点缺失或未检出人体）",
             valid_ratio=0.0,
             valid_frames=0,
         )
     if s_valid_n < min_distinct:
         return _unavailable_query(
-            f"有效姿态帧不足（仅 {s_valid_n}/{m} 帧满足锚点与关节有效覆盖，需至少 {min_distinct} 帧）",
+            f"有效姿态帧不足（仅 {s_valid_n}/{m_slice} 帧满足锚点与关节有效覆盖，需至少 {min_distinct} 帧）",
             valid_ratio=float(s_valid_n) / float(n),
             valid_frames=s_valid_n,
         )
 
     _raise_if_dtw_cancelled(stop_evt)
-    local_cost, comparable = dtw_local_cost_and_comparable(query, seq, query_mask=qm, seq_mask=sm)
-    s_comp_any = comparable.any(axis=0)
+    assert precomputed.local_cost is not None and precomputed.comparable is not None
+    local_cost_slice = precomputed.local_cost[:, s_idx : e_idx + 1]
+    comparable_slice = precomputed.comparable[:, s_idx : e_idx + 1]
+    s_comp_any = comparable_slice.any(axis=0)
     s_comp_n = int(np.count_nonzero(s_comp_any))
     if s_comp_n < min_distinct:
         return _unavailable_query(
-            f"与模板共同可比的有效姿态帧不足（仅 {s_comp_n}/{m} 帧满足共同关节覆盖，"
+            f"与模板共同可比的有效姿态帧不足（仅 {s_comp_n}/{m_slice} 帧满足共同关节覆盖，"
             f"需至少 {min_distinct} 帧）",
             valid_ratio=float(s_comp_n) / float(n),
             valid_frames=s_comp_n,
@@ -558,14 +627,29 @@ def evaluate_masked_query(
         return _unavailable_query(
             f"录像中不存在满足连续共同可比覆盖的候选段（需至少 {min_distinct} 帧且有效占比 ≥ "
             f"{MIN_MATCH_VALID_RATIO * 100:.0f}%）",
-            valid_ratio=float(s_comp_n) / float(m),
+            valid_ratio=float(s_comp_n) / float(m_slice),
             valid_frames=s_comp_n,
         )
     return _search_best_candidate(
-        local_cost,
-        comparable,
+        local_cost_slice,
+        comparable_slice,
         s_comp_any,
         candidates,
         min_distinct=min_distinct,
         stop_evt=stop_evt,
     )
+
+
+def evaluate_masked_query(
+    query: np.ndarray,
+    seq: np.ndarray,
+    *,
+    query_mask: np.ndarray | None = None,
+    seq_mask: np.ndarray | None = None,
+    stop_evt: Event | None = None,
+) -> QueryMatch:
+    """查询特征 ``query`` 对视频特征 ``seq`` 做一次子序列 DTW（先按共同观测覆盖筛候选段，再按代价选优）。"""
+    precomputed = precompute_dtw_query(
+        query, seq, query_mask=query_mask, seq_mask=seq_mask, stop_evt=stop_evt
+    )
+    return evaluate_precomputed_slice(precomputed, 0, precomputed.n_seq - 1, stop_evt=stop_evt)
