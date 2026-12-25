@@ -12,7 +12,6 @@ from dataclasses import dataclass
 import math
 from typing import Literal
 
-ViewWeights = Mapping[str, float]  # {"front": w, "side": w}
 FrontWeightTable = Mapping[
     str, Mapping[str, float]
 ]  # 动作族 → {"default": w, 检查项: w}；值为正面权重
@@ -78,16 +77,6 @@ def fuse_weighted_support(
         support=support,
         zero_weight=False,
     )
-
-
-def normalized_pair(weights: ViewWeights) -> tuple[float, float] | None:
-    """``{"front", "side"}`` 归一成和为 1 的 ``(正面, 侧面)``；两者之和不为正时为 None（不合并）。"""
-    w_front = float(weights.get("front", 0.0))
-    w_side = float(weights.get("side", 0.0))
-    total = w_front + w_side
-    if total <= 0:
-        return None
-    return w_front / total, w_side / total
 
 
 def family_of(segment: str) -> str:

@@ -289,38 +289,6 @@ def evaluate_video_detail(
     return res
 
 
-def evaluate_video(
-    video_path: Path,
-    *,
-    pose_variant: str = "full",
-    stance: str = "left",
-    view_hint: str = "auto",
-    valid_mask: np.ndarray | None = None,
-) -> TechEvalResult:
-    detail = evaluate_video_detail(
-        video_path,
-        pose_variant=pose_variant,
-        stance=stance,
-        view_hint=view_hint,
-        valid_mask=valid_mask,
-    )
-    return TechEvalResult(
-        video_path=str(video_path),
-        pose_variant=str(pose_variant),
-        fps=float(detail.fps),
-        view_mode=str(detail.view_mode),
-        front_segment=detail.front_segment,
-        side_segment=detail.side_segment,
-        cog_final=_strip(detail.cog_final),
-        cog_side=_strip(detail.cog_side),
-        cog_front=_strip(detail.cog_front),
-        cog_com=_strip(detail.cog_com),
-        retract_speed=_strip(detail.retract_speed),
-        force_sequence=_strip(detail.force_sequence),
-        wrist_angle=_strip(detail.wrist_angle),
-    )
-
-
 def evaluate_video_full(
     video_path: Path,
     *,

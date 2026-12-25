@@ -3,7 +3,6 @@
 
 from apps.tk.views.practice_result.exam_view_types import (
     ExamActionTab,
-    ExamReviewAction,
     ExamScoreBanner,
 )
 from apps.tk.views.practice_result.panel import FeedbackResultPanel
@@ -11,7 +10,6 @@ from apps.tk.views.practice_result.style import STYLE_A
 
 __all__ = [
     "ExamActionTab",
-    "ExamReviewAction",
     "ExamScoreBanner",
     "FeedbackResultPanel",
     "STYLE_A",

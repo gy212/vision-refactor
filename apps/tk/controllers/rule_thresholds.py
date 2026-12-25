@@ -181,11 +181,6 @@ class RuleThresholdsController:
         threshold_spec(key)
         return self._baseline_texts[key]
 
-    def default_display_text(self, key: str) -> str:
-        """返回指定参数的出厂默认显示数字文本（不含单位）。"""
-        spec = threshold_spec(key)
-        return format_threshold_input(spec, spec.default_internal)
-
     def set_draft(self, key: str, text: str) -> None:
         """更新指定参数的表单草稿文本。"""
         threshold_spec(key)
