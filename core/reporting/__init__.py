@@ -80,6 +80,7 @@ from core.reporting.practice_types import (
 from core.reporting.renderers import ReportRenderer, practice_report_renderers
 from core.reporting.saved_results import custom_threshold_summary
 from core.reporting.text import (
+    DIAGNOSTIC_JOINT_LABELS,
     build_and_format_report,
     format_fusion,
     format_report,
@@ -93,6 +94,7 @@ __all__ = [
     "CheckViewSelector",
     "DEFAULT_ESTIMATED_FRAME_BYTES",
     "DEFAULT_RAW_FRAME_BUDGET_BYTES",
+    "DIAGNOSTIC_JOINT_LABELS",
     "EvidenceFramePrefetcher",
     "ExamScoreSummary",
     "FrameDeliveryCallback",

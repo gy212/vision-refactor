@@ -11,7 +11,11 @@ from tkinter import Text
 from typing import Any
 
 from core.media import VIEW_LABELS
-from core.reporting import NormalizedReportModel, format_timing_diagnostics
+from core.reporting import (
+    DIAGNOSTIC_JOINT_LABELS,
+    NormalizedReportModel,
+    format_timing_diagnostics,
+)
 
 from apps.tk.views.practice_result.style import FONT, STYLE_A, card
 
@@ -21,27 +25,6 @@ _PRACTICE_FOOTER = "【注】本系统所有指标均基于几何投影与规则
 _EXAM_FOOTER = "【注】本场考试基于双摄几何测量、规则扣分与/或模板匹配计分；无法判断项（unable）不自动扣分，请结合正侧证据帧由考官复核裁定。"
 _UNIT_LEGEND = "【单位说明】报告中“1 倍上身长”指肩到胯的躯干长度。"
 
-_TRACKED_JOINTS: Mapping[int, str] = {
-    0: "鼻",
-    9: "左口角",
-    10: "右口角",
-    11: "左肩",
-    12: "右肩",
-    13: "左肘",
-    14: "右肘",
-    15: "左腕",
-    16: "右腕",
-    23: "左髋",
-    24: "右髋",
-    25: "左膝",
-    26: "右膝",
-    27: "左踝",
-    28: "右踝",
-    29: "左跟",
-    30: "右跟",
-    31: "左脚尖",
-    32: "右脚尖",
-}
 _JOINT_GROUPS: tuple[tuple[str, tuple[int, ...]], ...] = (
     ("上肢", (11, 12, 13, 14, 15, 16)),
     ("躯干", (11, 12, 23, 24)),
@@ -64,7 +47,7 @@ def _keypoint_summary(observation: Mapping[str, Any]) -> str:
         return "未记录"
     valid_pairs = {
         idx: val
-        for idx in _TRACKED_JOINTS
+        for idx in DIAGNOSTIC_JOINT_LABELS
         if idx < len(ratios) and (val := _finite_ratio(ratios[idx])) is not None
     }
     if not valid_pairs:
@@ -76,7 +59,7 @@ def _keypoint_summary(observation: Mapping[str, Any]) -> str:
         if vals:
             group_parts.append(f"{title} {sum(vals) / len(vals):.0%}")
     low = sorted(
-        ((val, _TRACKED_JOINTS[idx]) for idx, val in valid_pairs.items() if val < 0.85),
+        ((val, DIAGNOSTIC_JOINT_LABELS[idx]) for idx, val in valid_pairs.items() if val < 0.85),
         key=lambda item: item[0],
     )
     low_note = ""

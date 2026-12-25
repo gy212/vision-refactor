@@ -5,6 +5,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 import re
+from types import MappingProxyType
 from typing import Any
 
 from core.evaluation.action_catalog import SEGMENT_LABELS
@@ -24,27 +25,29 @@ from core.reporting.practice_types import (
 )
 from core.reporting.timing_diagnostics import format_timing_diagnostics
 
-_DIAGNOSTIC_JOINTS = {
-    0: "鼻",
-    9: "左口角",
-    10: "右口角",
-    11: "左肩",
-    12: "右肩",
-    13: "左肘",
-    14: "右肘",
-    15: "左腕",
-    16: "右腕",
-    23: "左髋",
-    24: "右髋",
-    25: "左膝",
-    26: "右膝",
-    27: "左踝",
-    28: "右踝",
-    29: "左跟",
-    30: "右跟",
-    31: "左脚尖",
-    32: "右脚尖",
-}
+DIAGNOSTIC_JOINT_LABELS: Mapping[int, str] = MappingProxyType(
+    {
+        0: "鼻",
+        9: "左口角",
+        10: "右口角",
+        11: "左肩",
+        12: "右肩",
+        13: "左肘",
+        14: "右肘",
+        15: "左腕",
+        16: "右腕",
+        23: "左髋",
+        24: "右髋",
+        25: "左膝",
+        26: "右膝",
+        27: "左踝",
+        28: "右踝",
+        29: "左跟",
+        30: "右跟",
+        31: "左脚尖",
+        32: "右脚尖",
+    }
+)
 
 
 def format_fusion(check: Mapping[str, Any] | NormalizedCheck) -> str:
@@ -162,7 +165,7 @@ def _diagnostic_lines(model: NormalizedReportModel) -> list[str]:
         if isinstance(ratios, Sequence) and not isinstance(ratios, (str, bytes)):
             ratio_items = [
                 f"{name}{val:.0%}"
-                for index, name in _DIAGNOSTIC_JOINTS.items()
+                for index, name in DIAGNOSTIC_JOINT_LABELS.items()
                 if index < len(ratios) and (val := finite_float(ratios[index])) is not None
             ]
             if ratio_items:

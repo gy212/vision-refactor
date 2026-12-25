@@ -1,3 +1,13 @@
+## 2026-12-25: [refactor] 合并姿态诊断关节标签表与证据帧骨架连线定义
+
+- 问题：`core/reporting/text.py` 的 `_DIAGNOSTIC_JOINTS` 与 `apps/tk/views/practice_result/diagnostics.py` 的 `_TRACKED_JOINTS` 重复维护同一份 19 项 BlazePose 中文关节名称表；`core/reporting/evidence.py` 的 `SKELETON_BONES` 手工复制了 `core/pose/render.py` 已公开导出的 18 条 `BODY_CONNECTIONS` 身体连线。
+- 修改：
+  1. `core/reporting/text.py` 将 `_DIAGNOSTIC_JOINTS` 替换为 `MappingProxyType` 包装的只读常量 `DIAGNOSTIC_JOINT_LABELS: Mapping[int, str]`（保留原有 19 键插入顺序），并在 `core/reporting/__init__.py` 公开导出（含 `__all__`）。
+  2. `apps/tk/views/practice_result/diagnostics.py` 从 `core.reporting` 导入 `DIAGNOSTIC_JOINT_LABELS`，删除重复的 `_TRACKED_JOINTS` 并更新 `_keypoint_summary`。
+  3. `core/reporting/evidence.py` 从 `core.pose` 导入 `BODY_CONNECTIONS`，将 `SKELETON_BONES` 改为基于 `(*BODY_CONNECTIONS, (9, 10), (0, 9), (0, 10))` 组合的只读元组。
+  4. `tests/test_reporting_consistency.py` 新增回归测试 `test_diagnostic_joint_labels_and_skeleton_bones_single_source` 验证不可变性、19 项键顺序及骨架组合一致性。
+- 验证：通过 `scripts/check_format.py origin/main`、`ruff check core apps batch analysis scripts packaging`、`git -c core.whitespace=cr-at-eol diff --check origin/main`、门禁套件（`test_check_format.py`、`test_architecture.py`、`test_pose33_v3_golden.py`、`test_valid_mask_migration.py`、`test_tech_eval_contract.py`、`test_rule_availability.py`：`81 passed`）及受影响套件（`test_reporting_consistency.py`、`test_feedback_report.py`、`test_practice_result_views.py`、`test_feedback_result_panel.py`），并完成 `annotate_evidence_frame` 像素级等价验证。
+
 ## 2026-12-24: [perf] 考试批量 HTML 导出与历史场次枚举改走后台调度（Issue #122, 3/3）
 
 - 问题：`apps/tk/controllers/exam_review.py` 在 Tk 主线程同步渲染导出单人与批量考生 HTML，`apps/tk/views/exam_workspace/history_dialog.py` 在主线程同步调用 `list_exam_sessions` 与 `summarize_exam_session`，阻塞 UI 心跳且缺乏与 Excel 轻量快照隔离的 HTML 完整快照、逐人进度/取消/续导与历史扫盘两级取消机制；PR #158 首轮审查进一步指出 3 项 P0（导出目标路径守卫割裂与 L4 缺大小写防覆盖、练考双槽折叠加载器分叉且 `post()` 异常挂死 `wait_idle()`、`extract_evidence_frame` 吞 `Cancelled` 且提前建空目录兼伪证伪测试）与 5 项 P1（复核/重考重试导旧分与部分子集丢失、终态模态框先于复位与 `spawn` 前取消竞态、历史弹窗加载期双击越界与不安全默认 `post`、单人默认文件名未消毒、详情页顶栏导出按钮未联动禁用）。

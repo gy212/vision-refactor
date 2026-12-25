@@ -22,34 +22,18 @@ from PIL import Image
 from core.foundation.tasks import Cancelled, CancelToken
 from core.media.segment_layout import SegmentLayout
 from core.media.video_source import iter_frames_at, read_frame_at
+from core.pose import BODY_CONNECTIONS
 from core.reporting.practice_types import finite_float
 
 _logger = logging.getLogger(__name__)
 _DEFAULT_ITER_FRAMES_AT = iter_frames_at
 
-SKELETON_BONES = [
-    (11, 13),
-    (13, 15),
-    (12, 14),
-    (14, 16),
-    (11, 12),
-    (11, 23),
-    (12, 24),
-    (23, 24),
-    (23, 25),
-    (25, 27),
-    (27, 29),
-    (29, 31),
-    (27, 31),
-    (24, 26),
-    (26, 28),
-    (28, 30),
-    (30, 32),
-    (28, 32),
+SKELETON_BONES: tuple[tuple[int, int], ...] = (
+    *BODY_CONNECTIONS,
     (9, 10),
     (0, 9),
     (0, 10),
-]
+)
 
 
 def is_valid_point(pt: Any) -> bool:
