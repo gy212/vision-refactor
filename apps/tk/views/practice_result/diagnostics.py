@@ -7,7 +7,7 @@ from collections.abc import Mapping, Sequence
 import math
 from numbers import Real
 import tkinter as tk
-from tkinter import Text
+from tkinter import Text, ttk
 from typing import Any
 
 from core.media import VIEW_LABELS
@@ -161,6 +161,8 @@ class DiagnosticsAccordion:
         )
         self.toggle_btn.pack(side="left", fill="x", expand=True)
         self.content = tk.Frame(box, bg=STYLE_A["bg_card"])
+        self.content.columnconfigure(0, weight=1)
+        self.content.rowconfigure(0, weight=1)
         self.text = Text(
             self.content,
             height=9,
@@ -171,7 +173,21 @@ class DiagnosticsAccordion:
             relief="flat",
             bd=1,
         )
-        self.text.pack(fill="both", expand=True, pady=(6, 0))
+        self.text.configure(state="disabled")
+        self.scrollbar = ttk.Scrollbar(self.content, orient="vertical", command=self.text.yview)
+        self.text.configure(yscrollcommand=self.scrollbar.set)
+        self.text.bind("<Button-1>", lambda _event: self.text.focus_set())
+        self.text.grid(row=0, column=0, sticky="nsew", pady=(6, 0))
+        self.scrollbar.grid(row=0, column=1, sticky="ns", pady=(6, 0))
+
+    def _set_text(self, value: str) -> None:
+        self.text.configure(state="normal")
+        try:
+            self.text.delete("1.0", "end")
+            if value:
+                self.text.insert("1.0", value)
+        finally:
+            self.text.configure(state="disabled")
 
     def toggle(self) -> None:
         self.expanded = not self.expanded
@@ -183,10 +199,9 @@ class DiagnosticsAccordion:
             self.content.pack_forget()
 
     def show(self, model: NormalizedReportModel, *, mode: str | None = None) -> None:
-        self.text.delete("1.0", "end")
-        self.text.insert("1.0", "\n".join(diagnostics_lines(model, mode=mode)))
+        self._set_text("\n".join(diagnostics_lines(model, mode=mode)))
 
     def clear(self) -> None:
-        self.text.delete("1.0", "end")
+        self._set_text("")
         if self.expanded:
             self.toggle()

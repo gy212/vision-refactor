@@ -20,7 +20,6 @@ from typing import Any
 import cv2
 from PIL import Image, ImageTk
 
-from core.media import VIEW_LABELS as _VIEW_LABELS
 from core.reporting import (
     DEFAULT_RAW_FRAME_BUDGET_BYTES,
     EvidenceSelection,
@@ -47,6 +46,8 @@ from apps.tk.views.practice_result.evidence_formatting import (
 )
 from apps.tk.views.practice_result.evidence_zoom import EvidenceZoomWindows
 from apps.tk.views.practice_result.exam_view_types import ExamCheckViewInfo
+from apps.tk.views.practice_result.frame_box import FrameBox
+from apps.tk.views.practice_result.responsive import bind_wraplength
 from apps.tk.views.practice_result.style import FONT, STYLE_A, card, label
 
 logger = logging.getLogger(__name__)
@@ -54,58 +55,14 @@ logger = logging.getLogger(__name__)
 _PHOTO_CACHE_LIMIT = 30
 _DETAIL_EXPAND_TEXT = "▶ 展开详细数据与复核日志"
 _DETAIL_COLLAPSE_TEXT = "▼ 收起详细数据与复核日志"
-
-
-class _FrameBox:
-    """一路视角的证据帧：标题与画面。"""
-
-    def __init__(
-        self,
-        parent: tk.Misc,
-        view: str,
-        column: int,
-        on_zoom: Callable[[str], None] | None = None,
-    ) -> None:
-        self.view = view
-        self.view_label = _VIEW_LABELS[view]
-        self.box = card(parent, bg=STYLE_A["bg_page"], padx=4, pady=4)
-        self.box.grid(row=0, column=column, sticky="nsew", padx=(0, 3) if column == 0 else (3, 0))
-        self.title_var = StringVar(value=f"{self.view_label}视角")
-        label(self.box, size=8, bold=True, bg=STYLE_A["bg_page"], textvariable=self.title_var).pack(
-            anchor="w"
-        )
-        self.image_label = label(
-            self.box,
-            bg=STYLE_A["bg_page"],
-            fg=STYLE_A["text_secondary"],
-            text=f"暂无{self.view_label}画面",
-            width=28,
-            height=9,
-        )
-        self.image_label.pack(fill="both", expand=True, pady=2)
-        if on_zoom is not None:
-            self.image_label.bind("<Button-1>", lambda _event, v=view: on_zoom(v))
-        self.photo: ImageTk.PhotoImage | None = None  # 正在显示的画面，保持引用以免被回收
-
-    def reset(self) -> None:
-        self.photo = None
-        self.image_label.configure(image="", text=f"暂无{self.view_label}画面")
-        self.title_var.set(f"{self.view_label}视角")
-
-    def show_text(self, text: str) -> None:
-        self.photo = None
-        self.image_label.configure(image="", text=text)
-
-    def show_photo(self, photo: ImageTk.PhotoImage) -> None:
-        self.photo = photo
-        self.image_label.configure(image=photo, text="")
+_ZOOM_DECODE_ERROR = "无法解码该证据帧，原视频可能不可用或已损坏。"
 
 
 @dataclass(frozen=True)
 class _FrameDisplayMeta:
     """异步原帧解码期间暂存的视图渲染上下文（仅在 Tk 主线程消费）。"""
 
-    box: _FrameBox
+    box: FrameBox
     photo_key: PhotoCacheKey
     target: EvidenceZoomTarget
 
@@ -117,7 +74,7 @@ def _annotate_raw(raw_bgr: Any, target: EvidenceZoomTarget) -> Any:
     )
 
 
-def _apply_missing_view(box: _FrameBox, extra: int) -> None:
+def _apply_missing_view(box: FrameBox, extra: int) -> None:
     if extra > 0:
         box.title_var.set(f"{box.view_label}视角（本次未关联，其余{extra}张代表画面见导出报告）")
         box.show_text(f"本次无{box.view_label}有效证据帧")
@@ -170,34 +127,47 @@ class EvidenceView:
         *,
         raw_cache_budget_bytes: int = DEFAULT_RAW_FRAME_BUDGET_BYTES,
         post: Post | None = None,
+        on_zoom_error: Callable[[str], None] | None = None,
     ) -> None:
         self.frame = card(parent)
         self.frame.rowconfigure(2, weight=1)
         self.frame.columnconfigure(0, weight=1)
         self.name_var = StringVar(value="请从左侧选择检查项目查看依据")
-        label(
-            self.frame, size=11, bold=True, textvariable=self.name_var, anchor="w", justify="left"
-        ).pack(fill="x")
+        self.name_label = label(
+            self.frame,
+            size=11,
+            bold=True,
+            textvariable=self.name_var,
+            anchor="w",
+            justify="left",
+            wraplength=300,
+        )
+        self.name_label.pack(fill="x")
         self.meta_var = StringVar(value="")
-        label(
+        self.meta_label = label(
             self.frame,
             size=8,
             fg=STYLE_A["text_secondary"],
             textvariable=self.meta_var,
             anchor="w",
             justify="left",
-        ).pack(fill="x", pady=(2, 6))
+            wraplength=300,
+        )
+        self.meta_label.pack(fill="x", pady=(2, 6))
+        bind_wraplength(self.frame, (self.name_label, self.meta_label), padding=28)
         frames = tk.Frame(self.frame, bg=STYLE_A["bg_card"])
         frames.pack(fill="x", pady=(0, 6))
         frames.columnconfigure(0, weight=1)
         frames.columnconfigure(1, weight=1)
         self.boxes = {
-            "front": _FrameBox(frames, "front", 0, self.zoom_view),
-            "side": _FrameBox(frames, "side", 1, self.zoom_view),
+            "front": FrameBox(frames, "front", 0, self.zoom_view),
+            "side": FrameBox(frames, "side", 1, self.zoom_view),
         }
         basis = tk.Frame(self.frame, bg=STYLE_A["bg_card"])
         basis.pack(fill="x", pady=(0, 6))
         self._build_basis_section(basis)
+        self._on_zoom_error = on_zoom_error
+        self._last_zoom_error: str | None = None
         self._ui_thread_id = threading.get_ident()
         self._closed = False
         self._owned_dispatcher: UiDispatcher | None = None
@@ -236,10 +206,8 @@ class EvidenceView:
         return _guarded
 
     def _build_basis_section(self, basis: tk.Frame) -> None:
-        def _wrapped(parent: tk.Misc, var: StringVar, *, width: int = 480, **kw: Any) -> Any:
-            return label(
-                parent, textvariable=var, anchor="w", justify="left", wraplength=width, **kw
-            )
+        def _wrapped(parent: tk.Misc, var: StringVar, **kw: Any) -> Any:
+            return label(parent, textvariable=var, anchor="w", justify="left", wraplength=300, **kw)
 
         def _slot(parent: tk.Misc) -> tk.Frame:
             frame = tk.Frame(parent, bg=STYLE_A["bg_card"])
@@ -247,14 +215,21 @@ class EvidenceView:
             return frame
 
         self.standard_var = StringVar(value="动作标准：-")
-        _wrapped(basis, self.standard_var).pack(fill="x")
+        self.standard_label = _wrapped(basis, self.standard_var)
+        self.standard_label.pack(fill="x")
         self.reason_var = StringVar(value="判定依据：-")
-        _wrapped(basis, self.reason_var, fg=STYLE_A["text_secondary"]).pack(fill="x", pady=(2, 0))
+        self.reason_label = _wrapped(basis, self.reason_var, fg=STYLE_A["text_secondary"])
+        self.reason_label.pack(fill="x", pady=(2, 0))
         self.essential_var = StringVar(value="")
         self.essential_label = _wrapped(_slot(basis), self.essential_var)
         self.unit_note_var = StringVar(value="")
         self.unit_note_label = _wrapped(
             _slot(basis), self.unit_note_var, size=8, fg=STYLE_A["text_secondary"]
+        )
+        bind_wraplength(
+            basis,
+            (self.standard_label, self.reason_label, self.essential_label, self.unit_note_label),
+            padding=8,
         )
         detail_host = tk.Frame(basis, bg=STYLE_A["bg_card"])
         detail_host.pack(fill="x", pady=(4, 0))
@@ -278,12 +253,12 @@ class EvidenceView:
         self.detail_label = _wrapped(
             self.detail_box,
             self.detail_var,
-            width=468,
             size=8,
             bg=STYLE_A["bg_page"],
             fg=STYLE_A["text_secondary"],
         )
         self.detail_label.pack(fill="x")
+        bind_wraplength(detail_host, (self.detail_label,), padding=16)
 
     @property
     def photo_count(self) -> int:
@@ -419,13 +394,26 @@ class EvidenceView:
         if event is None or getattr(event, "widget", self.frame) is self.frame:
             self.close()
 
-    def _open_zoom_from_raw(self, target: EvidenceZoomTarget, raw_bgr: Any) -> Any:
+    def consume_zoom_error(self) -> str | None:
+        """读取并清除最近一次放大解码失败说明。"""
+        err, self._last_zoom_error = self._last_zoom_error, None
+        return err
+
+    def _report_zoom_error(self, message: str) -> None:
+        self._last_zoom_error = message
+        if self._on_zoom_error is not None and not self._closed and self._widget_exists():
+            self._on_zoom_error(message)
+
+    def _open_zoom_from_raw(self, view: str, target: EvidenceZoomTarget, raw_bgr: Any) -> Any:
         if self._closed or not self._widget_exists():
             return None
-        return self._zoom_windows.open(self.frame, target.caption, _annotate_raw(raw_bgr, target))
+        return self._zoom_windows.open(
+            self.frame, target.caption, _annotate_raw(raw_bgr, target), view_key=view
+        )
 
     def zoom_view(self, view: str | None = None) -> Any:
         """放大显示当前检查项证据帧：命中即开，原帧被驱逐时异步回读且不阻塞主线程。"""
+        self._last_zoom_error = None
         if view is not None and self._loader.is_view_loading(view):
             return None
         chosen_view = view if view in self._active_zoom else next(iter(self._active_zoom), None)
@@ -434,11 +422,16 @@ class EvidenceView:
         target = self._active_zoom[chosen_view]
         if target.fallback_bgr is not None:
             self._loader.cancel_zoom()
-            return self._zoom_windows.open(self.frame, target.caption, target.fallback_bgr)
+            return self._zoom_windows.open(
+                self.frame, target.caption, target.fallback_bgr, view_key=chosen_view
+            )
         opened: list[Any] = []
 
-        def _on_zoom_ready(_v: str, raw_bgr: Any) -> None:
-            win = self._open_zoom_from_raw(target, raw_bgr)
+        def _on_zoom_ready(v: str, raw_bgr: Any) -> None:
+            if raw_bgr is None:
+                self._report_zoom_error(_ZOOM_DECODE_ERROR)
+                return
+            win = self._open_zoom_from_raw(v, target, raw_bgr)
             if win is not None:
                 opened.append(win)
 
@@ -446,9 +439,11 @@ class EvidenceView:
             chosen_view, target.video_path, target.raw_key, _on_zoom_ready
         )
         if raw_bgr is not None:
-            return self._open_zoom_from_raw(target, raw_bgr)
-        if not pending and opened:
-            return opened[-1]
+            return self._open_zoom_from_raw(chosen_view, target, raw_bgr)
+        if not pending:
+            if opened:
+                return opened[-1]
+            self._report_zoom_error(_ZOOM_DECODE_ERROR)
         return None
 
     def prefetch_checks(

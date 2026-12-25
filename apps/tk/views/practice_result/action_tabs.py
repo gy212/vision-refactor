@@ -8,7 +8,9 @@ import tkinter as tk
 from tkinter import StringVar
 
 from apps.tk.views.practice_result.exam_view_types import ExamActionTab, format_points
+from apps.tk.views.practice_result.responsive import bind_wraplength
 from apps.tk.views.practice_result.style import FONT, STYLE_A, card, label, toggle_colors
+from apps.tk.views.practice_result.wrap_flow import WrapFlow
 
 
 def format_tab_button_text(tab: ExamActionTab) -> str:
@@ -57,23 +59,27 @@ class ActionTabBar:
             bg=STYLE_A["bg_card"],
             fg=STYLE_A["text_secondary"],
             text="考试动作：",
-        ).pack(side="left")
-        self.buttons_frame = tk.Frame(top_row, bg=STYLE_A["bg_card"])
+        ).pack(side="left", anchor="n", pady=(2, 0))
+        self.flow = WrapFlow(top_row, bg=STYLE_A["bg_card"], gap_x=4, gap_y=4)
+        self.buttons_frame = self.flow.frame
         self.buttons_frame.pack(side="left", fill="x", expand=True)
         self.buttons: dict[str, tk.Button] = {}
         self.subscore_var = StringVar(value="")
-        label(
+        self.subscore_label = label(
             self.frame,
             size=8,
             bg=STYLE_A["bg_card"],
             fg=STYLE_A["text_secondary"],
             textvariable=self.subscore_var,
             anchor="w",
-        ).pack(fill="x", pady=(4, 0))
+            justify="left",
+            wraplength=520,
+        )
+        self.subscore_label.pack(fill="x", pady=(4, 0))
+        bind_wraplength(self.frame, (self.subscore_label,), padding=24)
 
     def render(self, tabs: Sequence[ExamActionTab], selected_action: str) -> None:
-        for child in self.buttons_frame.winfo_children():
-            child.destroy()
+        self.flow.clear()
         self.buttons.clear()
         selected_tab: ExamActionTab | None = None
         for tab in tabs:
@@ -92,8 +98,9 @@ class ActionTabBar:
                 command=lambda act=tab.action: self._on_select(act),
                 **toggle_colors(active),
             )
-            btn.pack(side="left", padx=2)
+            self.flow.add(btn)
             self.buttons[tab.action] = btn
+        self.flow.relayout()
         if selected_tab is None and tabs:
             selected_tab = tabs[0]
         self.subscore_var.set(

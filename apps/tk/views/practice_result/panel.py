@@ -10,7 +10,7 @@ from collections.abc import Callable, Mapping, Sequence
 import logging
 from pathlib import Path
 import tkinter as tk
-from tkinter import Canvas, messagebox, ttk
+from tkinter import messagebox, ttk
 from typing import Any
 
 from core.foundation import outputs_dir
@@ -37,6 +37,7 @@ from apps.tk.views.practice_result.header import HeaderCard, HeadlineBanner
 from apps.tk.views.practice_result.overview import OverviewCards
 from apps.tk.views.practice_result.phase_bar import PhaseBar
 from apps.tk.views.practice_result.review_box import ReviewBox
+from apps.tk.views.practice_result.scroll_routing import build_scrolled_canvas
 from apps.tk.views.practice_result.style import FONT, STYLE_A, label, load_status_icons
 
 logger = logging.getLogger(__name__)
@@ -107,6 +108,9 @@ class FeedbackResultPanel(ttk.Frame):
         self.phase_bar = PhaseBar(self._content, self.select_phase)
         self._build_split(self._content)
         self.diagnostics = DiagnosticsAccordion(self._content)
+        self._scroll.add_nested_scrollable(self.check_list.tree)
+        self._scroll.add_nested_scrollable(self.diagnostics.text)
+        self._scroll.bind_subtree(self._content)
         self.actions = ActionBar(
             self,
             on_history=self.view_history,
@@ -154,27 +158,11 @@ class FeedbackResultPanel(ttk.Frame):
         self._top_subtitle_lbl.pack(side="right")
 
     def _build_scroll_area(self) -> tk.Frame:
-        """Canvas + 竖向滚动条的主内容区；鼠标在内容上时滚轮滚动。"""
-        container = tk.Frame(self, bg=STYLE_A["bg_page"])
+        """Canvas + 竖向滚动条的主内容区；滚轮路由限定在结果页容器内。"""
+        container, canvas, content, scroll = build_scrolled_canvas(self, bg=STYLE_A["bg_page"])
         container.grid(row=1, column=0, sticky="nsew")
-        container.columnconfigure(0, weight=1)
-        container.rowconfigure(0, weight=1)
-        canvas = Canvas(container, bg=STYLE_A["bg_page"], highlightthickness=0, borderwidth=0)
-        canvas.grid(row=0, column=0, sticky="nsew")
-        scroll = ttk.Scrollbar(container, orient="vertical", command=canvas.yview)
-        scroll.grid(row=0, column=1, sticky="ns")
-        canvas.configure(yscrollcommand=scroll.set)
-        content = tk.Frame(canvas, bg=STYLE_A["bg_page"], padx=10, pady=8)
-        window = canvas.create_window((0, 0), window=content, anchor="nw")
-        content.bind("<Configure>", lambda _e: canvas.configure(scrollregion=canvas.bbox("all")))
-        canvas.bind("<Configure>", lambda e: canvas.itemconfigure(window, width=e.width))
-
-        def _on_mousewheel(event: Any) -> None:
-            if event.delta:
-                canvas.yview_scroll(int(-1 * (event.delta / 120)), "units")
-
-        content.bind("<Enter>", lambda _e: self.bind_all("<MouseWheel>", _on_mousewheel))
-        content.bind("<Leave>", lambda _e: self.unbind_all("<MouseWheel>"))
+        self._scroll_canvas = canvas
+        self._scroll = scroll
         return content
 
     def _build_split(self, parent: tk.Misc) -> None:
@@ -186,9 +174,9 @@ class FeedbackResultPanel(ttk.Frame):
         split.rowconfigure(0, weight=1)
         self.check_list = CheckList(split, self.select_status, self._on_tree_select)
         self.check_list.frame.grid(row=0, column=0, sticky="nsew", padx=(0, 4))
-        self.evidence = EvidenceView(split, post=self._post)
+        self.evidence = EvidenceView(split, post=self._post, on_zoom_error=self._on_zoom_error)
         self.evidence.frame.grid(row=0, column=1, sticky="nsew", padx=(4, 0))
-        self.review_box = ReviewBox(self.evidence.frame, self.review)
+        self.review_box = ReviewBox(self.evidence.frame, self.review, on_zoom=self.zoom_evidence)
 
     # ------------------------------------------------------------------ 对外接口
     @property
@@ -246,7 +234,6 @@ class FeedbackResultPanel(ttk.Frame):
             self._top_title_lbl.configure(text=_EXAM_TOP_TITLE)
             self._top_subtitle_lbl.configure(text=subtitle)
             if self._on_exam_export_html is not None:
-                state = "normal" if self._exam_export_enabled else "disabled"
                 btn = self._add_exam_top_btn(
                     "导出 HTML 报告",
                     self._on_exam_export_html,
@@ -255,7 +242,7 @@ class FeedbackResultPanel(ttk.Frame):
                     side="right",
                     padx=(8, 0),
                 )
-                btn.configure(state=state)
+                btn.configure(state="normal" if self._exam_export_enabled else "disabled")
                 self._exam_export_btn = btn
             return
         if self._preview_btn is not None:
@@ -296,6 +283,7 @@ class FeedbackResultPanel(ttk.Frame):
         self.overview.show(model)
         self.headline.show(model)
         self.phase_bar.render(model.phases, model.counts.total_checks, self._phase)
+        self._scroll.bind_subtree(self.phase_bar.frame)
         self._refresh_checks()
         self.diagnostics.show(model, mode="practice")
 
@@ -337,9 +325,11 @@ class FeedbackResultPanel(ttk.Frame):
                 self._content, self.select_action, before=self.phase_bar.frame
             )
             self.action_tab_bar.render(tabs, self._selected_action)
+            self._scroll.bind_subtree(self.action_tab_bar.frame)
         else:
             self._destroy_action_tab_bar()
         self._render_exam_phase_bar()
+        self._scroll.bind_subtree(self.review_box.frame)
         self._refresh_checks()
         self.diagnostics.show(model, mode="exam")
 
@@ -385,6 +375,7 @@ class FeedbackResultPanel(ttk.Frame):
         self._phase = None
         if self.action_tab_bar is not None:
             self.action_tab_bar.render(self._action_tabs, action)
+            self._scroll.bind_subtree(self.action_tab_bar.frame)
         self._render_exam_phase_bar()
         self._refresh_checks()
 
@@ -396,6 +387,7 @@ class FeedbackResultPanel(ttk.Frame):
                 self._render_exam_phase_bar()
             else:
                 self.phase_bar.render(self._model.phases, self._model.counts.total_checks, phase)
+                self._scroll.bind_subtree(self.phase_bar.frame)
         self._refresh_checks()
 
     def select_status(self, status: str) -> None:
@@ -434,10 +426,17 @@ class FeedbackResultPanel(ttk.Frame):
         if self._on_exam_review is not None:
             self._on_exam_review(action, self._check_id, verdict_or_none, note)
 
+    def _on_zoom_error(self, msg: str) -> None:
+        messagebox.showinfo("放大看图", msg, parent=self)
+
     def zoom_evidence(self, view: str | None = None) -> Any:
         """放大查看当前检查项的证据帧。"""
         win = self.evidence.zoom_view(view)
-        if win is None and not self.evidence.has_pending_zoom():
+        if (
+            win is None
+            and not self.evidence.has_pending_zoom()
+            and not self.evidence.consume_zoom_error()
+        ):
             msg = (
                 "证据画面正在加载，请稍候再放大查看。"
                 if self.evidence.is_loading_frames()
@@ -486,6 +485,7 @@ class FeedbackResultPanel(ttk.Frame):
         active_checks = self._active_exam_checks()
         phases = build_exam_phases(active_checks, self._model.phases, check_meta=self._check_meta)
         self.phase_bar.render(phases, len(active_checks), self._phase)
+        self._scroll.bind_subtree(self.phase_bar.frame)
 
     def _refresh_checks(self) -> None:
         """按当前动作/阶段与状态重建检查项列表，并默认选中首个问题或待复核项。"""

@@ -9,6 +9,7 @@ import tkinter as tk
 from core.reporting import PhaseTimelineItem
 
 from apps.tk.views.practice_result.style import FONT, STYLE_A, label, toggle_colors
+from apps.tk.views.practice_result.wrap_flow import WrapFlow
 
 
 def phase_filter_key(phase: PhaseTimelineItem) -> str:
@@ -29,12 +30,13 @@ class PhaseBar:
             bg=STYLE_A["bg_page"],
             fg=STYLE_A["text_secondary"],
             text="动作阶段：",
-        ).pack(side="left")
-        self.buttons_frame = tk.Frame(self.frame, bg=STYLE_A["bg_page"])
+        ).pack(side="left", anchor="n", pady=(2, 0))
+        self.flow = WrapFlow(self.frame, bg=STYLE_A["bg_page"], gap_x=4, gap_y=4)
+        self.buttons_frame = self.flow.frame
         self.buttons_frame.pack(side="left", fill="x", expand=True)
 
     def _button(self, text: str, active: bool, phase: str | None) -> None:
-        tk.Button(
+        btn = tk.Button(
             self.buttons_frame,
             text=text,
             font=(FONT, 8),
@@ -45,7 +47,8 @@ class PhaseBar:
             cursor="hand2",
             command=lambda: self._on_select(phase),
             **toggle_colors(active),
-        ).pack(side="left", padx=2)
+        )
+        self.flow.add(btn)
 
     def render(
         self, phases: list[PhaseTimelineItem], total_checks: int, selected: str | None
@@ -57,7 +60,7 @@ class PhaseBar:
             star = " ★" if phase.candidate_count > 0 else ""
             key = phase_filter_key(phase)
             self._button(f"{phase.title}{star}", selected == key, key)
+        self.flow.relayout()
 
     def clear(self) -> None:
-        for child in self.buttons_frame.winfo_children():
-            child.destroy()
+        self.flow.clear()

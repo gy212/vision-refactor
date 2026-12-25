@@ -10,7 +10,7 @@ from __future__ import annotations
 import logging
 from collections.abc import Callable, Iterable
 from pathlib import Path
-from tkinter import Canvas, TclError, ttk
+from tkinter import Canvas, Listbox, Scrollbar, TclError, Text, ttk
 from typing import Any
 
 from apps.tk.views.capture_panel import CapturePanel
@@ -24,21 +24,16 @@ from apps.tk.views.status_panel import StatusPanel
 TEACHER_TITLE = "MediaPipe 动作识别（人体姿态 + 手部）"
 PRACTICE_TITLE = "学生练习（动作问题说明）"
 EXAM_TITLE = "考试模式（实时工作台）"
+_WHEEL_SEQUENCES = ("<MouseWheel>", "<Button-4>", "<Button-5>")
+_NESTED_SCROLL_KINDS = frozenset({"text", "listbox", "scrollbar", "treeview"})
 
 
 def _wheel_scroll_units(event: Any) -> int:
     delta = getattr(event, "delta", 0)
     if delta:
-        step = int(-1 * (delta / 120))
-        if step != 0:
-            return step
-        return -1 if delta > 0 else 1
+        return int(-1 * (delta / 120)) or (-1 if delta > 0 else 1)
     num = getattr(event, "num", None)
-    if num == 4:
-        return -1
-    if num == 5:
-        return 1
-    return 0
+    return -1 if num == 4 else (1 if num == 5 else 0)
 
 
 class MainWindow:
@@ -97,6 +92,7 @@ class MainWindow:
         self.secondary_block.pack(fill="x", pady=(0, 10))
         self.capture.build_secondary(self.secondary_block)
         self.status = StatusPanel(left, root=root)
+        self._bind_sidebar_wheel(self.left_container)
 
         self.preview = PreviewSurface(outer)
         self.preview.frame.grid(row=0, column=1, sticky="nsew")
@@ -126,15 +122,6 @@ class MainWindow:
         window = canvas.create_window((0, 0), window=inner, anchor="nw")
         inner.bind("<Configure>", lambda _event: canvas.configure(scrollregion=canvas.bbox("all")))
         canvas.bind("<Configure>", lambda event: canvas.itemconfigure(window, width=event.width))
-
-        def wheel(event: Any) -> None:
-            units = _wheel_scroll_units(event)
-            if units:
-                canvas.yview_scroll(units, "units")
-
-        for widget in (canvas, inner):
-            widget.bind("<Enter>", lambda _event: canvas.bind_all("<MouseWheel>", wheel))
-            widget.bind("<Leave>", lambda _event: canvas.unbind_all("<MouseWheel>"))
         self._guard_combobox_wheel()
         return inner
 
@@ -145,6 +132,45 @@ class MainWindow:
                 return True
             current = getattr(current, "master", None)
         return False
+
+    def _is_nested_sidebar_scrollable(self, widget: Any) -> bool:
+        if widget is self.left_canvas:
+            return False
+        base = ttk.Frame
+        for cls in (Canvas, Text, Listbox, Scrollbar, ttk.Treeview, ttk.Scrollbar):
+            if isinstance(cls, type) and cls is not base and isinstance(widget, cls):
+                return True
+        return getattr(widget, "kind", "") in _NESTED_SCROLL_KINDS
+
+    def _handle_sidebar_wheel(self, event: Any) -> str | None:
+        widget = getattr(event, "widget", None)
+        if widget is not None and not self._in_sidebar(widget):
+            return None
+        current = widget
+        while current is not None and current is not self.left_container:
+            if self._is_nested_sidebar_scrollable(current):
+                return None
+            current = getattr(current, "master", None)
+        units = _wheel_scroll_units(event)
+        if units:
+            self.left_canvas.yview_scroll(units, "units")
+            return "break"
+        return None
+
+    def _bind_sidebar_wheel(self, widget: Any) -> None:
+        if widget is None or self._is_nested_sidebar_scrollable(widget):
+            return
+        combo_cls = getattr(ttk, "Combobox", None)
+        is_combo = (
+            isinstance(combo_cls, type)
+            and combo_cls is not ttk.Frame
+            and isinstance(widget, combo_cls)
+        ) or getattr(widget, "kind", "") == "combobox"
+        if not is_combo:
+            for seq in _WHEEL_SEQUENCES:
+                widget.bind(seq, self._handle_sidebar_wheel)
+        for child in widget.winfo_children():
+            self._bind_sidebar_wheel(child)
 
     def handle_combobox_wheel(self, event: Any) -> str:
         """屏蔽 ``ttk.Combobox`` 默认滚轮改选；指针在左侧控制栏内时改为滚动侧栏。"""
