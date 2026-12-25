@@ -3,7 +3,9 @@
 
 UI 线程经 ``request_toggle()`` 切换状态；采集线程每帧调用 ``write_frame()``，由控制器按状态决定写或跳过；
 会话结束时 ``close_session()`` 释放 writer 并复位 idle。真实 I/O 经注入的 ``writer_factory`` 完成，
-内部以一把 ``threading.Lock`` 串行化所有状态与写盘操作。多路同边界录制由 ``SegmentRecorder`` 组合本类。
+内部以 ``threading.Lock`` + ``threading.Condition`` 仅保护状态转换与在途写入计数，在锁外执行
+``writer.write`` 与 ``writer.release``，避免阻塞 UI 轮询 ``snapshot()`` / ``state``。
+多路同边界录制由 ``SegmentRecorder`` 组合本类。
 writer 默认在首个 ``write_frame`` 里懒创建；摄像头录像线程改为在别的线程用自己的 writer 工厂预先打开，
 再经 ``attach_writer`` 交给控制器（打开不能占着取帧的线程，D-18），段末经 ``release_writer`` 释放并取回释放时的错误。
 P4 从 ``core/recording_controller.py`` 原样迁入。
@@ -79,7 +81,11 @@ class RecordingController:
 
         self._state: RecordingState = "idle"
         self._lock = threading.Lock()
+        self._cond = threading.Condition(self._lock)
         self._writer: Optional[VideoWriterLike] = None
+        self._writer_gen: int = 0
+        self._segment_gen: int = 0
+        self._in_flight: dict[int, int] = {}
         self._result_path: Optional[Path] = None
         self._session_active: bool = False
         self._fps: float = 30.0
@@ -101,6 +107,8 @@ class RecordingController:
             self._session_active = True
             self._state = "idle"
             self._writer = None
+            self._writer_gen += 1
+            self._segment_gen += 1
             self._result_path = None
             self._frames_written = 0
             self._last_error = None
@@ -157,49 +165,97 @@ class RecordingController:
             if not self._session_active or self._state != "recording" or self._writer is not None:
                 return False
             self._writer = writer
+            self._writer_gen += 1
             self._result_path = Path(actual_path)
             return True
 
     def write_frame(self, frame) -> None:
         """Worker 线程每帧调用：仅当状态为 recording 时写盘（首帧懒创建 writer）。
 
-        - 在锁内判定状态：仅 ``recording`` 写盘；``paused``/``idle`` 直接跳过且不
-          丢弃已写帧（需求 5.5/I4）。
-        - 首次写盘时经 ``_writer_factory`` 懒创建 writer，记录工厂返回的
-          ``actual_path`` 为 ``_result_path``（需求 5.3）。
-        - 写盘成功后 ``_frames_written += 1``。
-        - 创建或写入抛异常时进入错误处理：释放任何半开资源、``_writer=None``、
-          置 ``_last_error``、状态复位 ``idle``，异常不外泄到 worker 主循环（需求 5.11）。
+        - 短持锁判定状态、捕获或懒创建 writer 并登记在途写入计数；``paused``/``idle``
+          直接跳过且不丢弃已写帧（需求 5.5/I4）。
+        - 释放锁后执行 ``writer.write(frame)``，确保 ``snapshot()`` / ``state`` 不被编码
+          或管道背压阻塞。
+        - 写盘完成后重新持锁递减在途计数并唤醒等待释放的调用方：成功时递增
+          ``_frames_written``；抛异常时若仍持有该 writer，则摘除句柄、置 ``_last_error``、
+          状态复位 ``idle`` 并在锁外释放，异常不外泄到 worker 主循环（需求 5.11）。
         """
-        with self._lock:
+        with self._cond:
             # 仅录制中写盘；paused/idle 跳过，保留已写帧不丢弃（I4）。
             if self._state != "recording":
                 return
 
-            try:
-                # 首帧懒创建 writer：取工厂返回的 actual_path 作为落盘路径（编码回退可能改后缀）。
-                if self._writer is None:
+            # 首帧懒创建 writer：取工厂返回的 actual_path 作为落盘路径（编码回退可能改后缀）。
+            if self._writer is None:
+                try:
                     writer, actual_path, _codec = self._writer_factory(
                         self._path_provider(), self._fps, self._size
                     )
-                    self._writer = writer
-                    self._result_path = actual_path
+                except Exception as exc:  # noqa: BLE001 - 创建失败需复位并记录
+                    self._last_error = str(exc)
+                    self._state = "idle"
+                    return
+                self._writer = writer
+                self._writer_gen += 1
+                self._result_path = actual_path
 
-                self._writer.write(frame)
-                self._frames_written += 1
-            except Exception as exc:  # noqa: BLE001 - 任何创建/写入失败都需复位并记录
-                # 释放任何半开资源（创建成功但 write 失败，或工厂部分初始化）。
-                self._release_writer_best_effort("写帧异常复位")
-                self._last_error = str(exc)
-                self._state = "idle"
+            writer = self._writer
+            gen = self._writer_gen
+            seg_gen = self._segment_gen
+            self._in_flight[gen] = self._in_flight.get(gen, 0) + 1
 
-    def _release_writer_best_effort(self, stage: str) -> None:
-        if self._writer is not None:
-            try:
-                self._writer.release()
-            except Exception:
-                _logger.warning("录制%s阶段释放 writer 失败", stage, exc_info=True)
-            self._writer = None
+        write_exc: Optional[Exception] = None
+        completed = False
+        try:
+            writer.write(frame)
+            completed = True
+        except Exception as exc:  # noqa: BLE001 - 任何写入失败都需复位并记录
+            write_exc = exc
+        finally:
+            writer_to_release: Optional[VideoWriterLike] = None
+            with self._cond:
+                remaining = self._in_flight.get(gen, 1) - 1
+                if remaining <= 0:
+                    self._in_flight.pop(gen, None)
+                    self._cond.notify_all()
+                else:
+                    self._in_flight[gen] = remaining
+
+                still_owner = self._writer is writer and self._writer_gen == gen
+                if completed:
+                    if still_owner or self._segment_gen == seg_gen:
+                        self._frames_written += 1
+                elif write_exc is not None and still_owner:
+                    # 释放任何半开资源：摘除句柄、复位状态并在锁外释放，避免与并发停止重复释放。
+                    writer_to_release = self._writer
+                    self._writer = None
+                    self._writer_gen += 1
+                    self._last_error = str(write_exc)
+                    self._state = "idle"
+                    while self._in_flight.get(gen, 0) > 0:
+                        self._cond.wait()
+
+            if writer_to_release is not None:
+                self._release_writer_outside_lock(writer_to_release, "写帧异常复位")
+
+    @staticmethod
+    def _release_writer_outside_lock(writer: VideoWriterLike, stage: str) -> None:
+        try:
+            writer.release()
+        except Exception:
+            _logger.warning("录制%s阶段释放 writer 失败", stage, exc_info=True)
+
+    def _detach_writer_locked(self) -> Tuple[Optional[VideoWriterLike], int]:
+        writer = self._writer
+        gen = self._writer_gen
+        self._writer = None
+        if writer is not None:
+            self._writer_gen += 1
+        return writer, gen
+
+    def _wait_in_flight_locked(self, writer: Optional[VideoWriterLike], gen: int) -> None:
+        while writer is not None and self._in_flight.get(gen, 0) > 0:
+            self._cond.wait()
 
     def release_writer(self) -> Optional[str]:
         """释放当前 writer 并回到 idle（之后的 ``write_frame`` 跳过，不再懒创建），返回释放时的错误文字；
@@ -208,17 +264,19 @@ class RecordingController:
         录像 writer 在释放时才写完文件（如 ffmpeg 封装进程写 AVI 索引），这一步失败说明文件不完整，
         调用方据此判这一段失败；``stop_recording`` 的释放仍然吞掉错误。路径与帧数保留到 ``stop_recording``。
         """
-        with self._lock:
-            writer, self._writer = self._writer, None
+        with self._cond:
+            writer, gen = self._detach_writer_locked()
             if self._session_active:
                 self._state = "idle"
-            if writer is None:
-                return None
-            try:
-                writer.release()
-            except Exception as exc:  # noqa: BLE001 - 释放失败交给调用方判定
-                return str(exc) or type(exc).__name__
+            self._wait_in_flight_locked(writer, gen)
+
+        if writer is None:
             return None
+        try:
+            writer.release()
+        except Exception as exc:  # noqa: BLE001 - 释放失败交给调用方判定
+            return str(exc) or type(exc).__name__
+        return None
 
     def stop_recording(self) -> Optional[Path]:
         """结束当前录制片段：释放 writer 并将状态复位为 ``idle``，但**保持会话运行**。
@@ -227,40 +285,49 @@ class RecordingController:
         因此用户可在同一识别会话内再次「开始录制」生成新的文件片段。用于 UI 上独立的
         「结束录制」按钮（与会话级「停止」解耦）。
 
-        - 在锁内执行：无论当前为 ``recording``、``paused`` 还是 ``idle`` 都安全。
-        - 释放 writer（``release()`` 后置 ``_writer=None``），复位 ``_state='idle'``，
-          并清空本片段的 ``_result_path``、``_frames_written`` 与 ``_last_error``，
-          使同一会话内的下次录制干净开始。
+        - 锁内原子摘除 writer 并复位状态，等待在途写入结束后在锁外释放 writer；
+          无论当前为 ``recording``、``paused`` 还是 ``idle`` 都安全。
+        - 复位 ``_state='idle'``，并清空本片段的 ``_result_path``、``_frames_written`` 与
+          ``_last_error``，使同一会话内的下次录制干净开始。
         - 会话未运行时为 no-op，返回 ``None``。
         - 返回本片段实际写入路径（曾录制过则为该路径，否则 ``None``）。
         """
-        with self._lock:
+        with self._cond:
             if not self._session_active:
                 return None
             result_path = self._result_path
-            self._release_writer_best_effort("停止录制")
+            writer, gen = self._detach_writer_locked()
+            self._segment_gen += 1
             self._state = "idle"
             self._result_path = None
             self._frames_written = 0
             self._last_error = None
-            return result_path
+            self._wait_in_flight_locked(writer, gen)
+
+        if writer is not None:
+            self._release_writer_outside_lock(writer, "停止录制")
+        return result_path
 
     def close_session(self) -> Optional[Path]:
         """会话结束/停止：释放 writer、复位 idle，返回本会话实际写入路径或 None。
 
-        - 在锁内执行：无论当前为 ``recording``、``paused`` 还是 ``idle``，都释放
-          writer（调用 ``release()`` 后置 ``_writer=None``）、``_session_active=False``、
-          状态复位 ``idle``（需求 4.4/5.8）。
+        - 锁内原子摘除 writer、置 ``_session_active=False``、状态复位 ``idle`` 并清空
+          ``last_error``，等待在途写入结束后在锁外释放 writer（需求 4.4/5.8）。
         - ``release()`` 自身可能抛异常：防御性吞掉，确保 state/_writer 始终被复位。
         - 清空 ``last_error``，防止已结束会话的错误污染下一种输入模式。
         - 返回本会话实际写入路径：曾录制过则为 ``_result_path``，否则 ``None``。
         """
-        with self._lock:
-            self._release_writer_best_effort("关闭会话")
+        with self._cond:
+            result_path = self._result_path
+            writer, gen = self._detach_writer_locked()
             self._session_active = False
             self._state = "idle"
             self._last_error = None
-            return self._result_path
+            self._wait_in_flight_locked(writer, gen)
+
+        if writer is not None:
+            self._release_writer_outside_lock(writer, "关闭会话")
+        return result_path
 
     def snapshot(self) -> RecordingSnapshot:
         """返回不可变快照（state、result_path、frames_written、last_error）。"""
