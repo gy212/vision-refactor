@@ -262,6 +262,15 @@ class VideoSource:
         use_grab = opts.strict or stride > 1
         previous = -1
         while index <= end:
+            if index < opts.start:
+                if not self._capture.grab():
+                    self.exhausted = True
+                    return
+                self.frames_scanned += 1
+                if self._cancel is not None:
+                    self._cancel.raise_if_cancelled()
+                index += 1
+                continue
             if use_grab:
                 if not self._capture.grab():
                     self.exhausted = True
@@ -284,11 +293,10 @@ class VideoSource:
                         raise UndecodableFrame("视频存在不可解码的帧")
                     self.exhausted = True
                     return
-            if index >= opts.start:
-                shape = getattr(frame, "shape", None)
-                source_size = (int(shape[1]), int(shape[0])) if shape is not None else (0, 0)
-                previous = self._timestamp(index, previous)
-                yield Frame(index, previous, _resize(frame, opts.max_edge), source_size)
+            shape = getattr(frame, "shape", None)
+            source_size = (int(shape[1]), int(shape[0])) if shape is not None else (0, 0)
+            previous = self._timestamp(index, previous)
+            yield Frame(index, previous, _resize(frame, opts.max_edge), source_size)
             index += 1
 
     def read_at(self, index: int) -> np.ndarray | None:

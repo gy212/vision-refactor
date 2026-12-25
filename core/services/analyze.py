@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+from contextlib import nullcontext
 from dataclasses import replace
 from pathlib import Path
 from threading import Event
@@ -28,8 +29,16 @@ from core.evaluation.scoring.exam_pool import ExamPoolResult, score_exam_pools, 
 from core.evaluation.scoring.schemes import DUAL_STREAM, DUAL_TEMPLATE, Scheme
 from core.evaluation.techeval.evaluate import evaluate_video_full
 from core.evaluation.templates import COMPARE, load_template
+from core.pose.extract import (
+    FORMAL,
+    current_pose_cache,
+    formal_engine,
+    pose_cache,
+    pose_cache_key,
+)
 from core.pose.features import ProgressCb
 from core.pose.raw_series import extract_pose_raw_series
+from core.pose.sequence import PoseSequence
 from core.services.preview import export_match_preview
 
 __all__ = [
@@ -40,6 +49,19 @@ __all__ = [
     "score_segment",
     "tech_eval_video",
 ]
+
+
+def _lookup_cached_pose_sequence(
+    video_path: Path, pose_variant: str, workers: int
+) -> PoseSequence | None:
+    cache = current_pose_cache()
+    if cache is None:
+        return None
+    engine = formal_engine(pose_variant)
+    cached = cache.lookup(pose_cache_key(video_path, engine, FORMAL, workers), None)
+    if cached is None and workers > 1:
+        cached = cache.lookup(pose_cache_key(video_path, engine, FORMAL, 1), None)
+    return cached
 
 
 def compare_video(
@@ -59,14 +81,18 @@ def compare_video(
     stop_evt = stop_evt or Event()
     template = load_template(Path(template_path), COMPARE)
     video_path = Path(video_path)
-    seq, seq_mask, fps, _views, pv, workers_eff = template_features_with_mask(
-        template,
-        video_path,
-        pose_variant=pose_variant,
-        workers=workers,
-        progress_cb=progress_cb,
-        stop_evt=stop_evt,
-    )
+    pose_seq: PoseSequence | None = None
+    with pose_cache() if preview_out else nullcontext():
+        seq, seq_mask, fps, _views, pv, workers_eff = template_features_with_mask(
+            template,
+            video_path,
+            pose_variant=pose_variant,
+            workers=workers,
+            progress_cb=progress_cb,
+            stop_evt=stop_evt,
+        )
+        if preview_out:
+            pose_seq = _lookup_cached_pose_sequence(video_path, pv, workers_eff)
     video_label = f"video {video_path}"
     assert_feature_layout_match(
         template.features,
@@ -111,6 +137,7 @@ def compare_video(
             pose_variant=pv,
             progress_cb=progress_cb,
             stop_evt=stop_evt,
+            pose_sequence=pose_seq,
         )
         result = replace(result, preview_path=preview)
     return result
