@@ -102,6 +102,29 @@ def _grid_slots(selections: list[EvidenceSelection]) -> list[tuple[int, int, Evi
     return slots
 
 
+def available_evidence_selections(
+    record: Mapping[str, Any],
+    check: Mapping[str, Any] | NormalizedCheck,
+    *,
+    model: NormalizedReportModel | None = None,
+) -> tuple[NormalizedCheck, dict[str, dict], list[EvidenceSelection]]:
+    """复用公共报告模型选图及目录成员判定，返回可用证据引用列表（不触发视频解码）。"""
+    norm_check, catalog = resolve_model_and_check(record, check, model=model)
+    selections = [sel for sel in select_evidence(norm_check, catalog) if sel.ref in catalog]
+    return norm_check, catalog, selections
+
+
+def has_available_evidence(
+    record: Mapping[str, Any],
+    check: Mapping[str, Any] | NormalizedCheck,
+    *,
+    model: NormalizedReportModel | None = None,
+) -> bool:
+    """判断检查项是否存在可供证据窗展示的有效证据引用（不触发视频解码）。"""
+    _, _, selections = available_evidence_selections(record, check, model=model)
+    return bool(selections)
+
+
 class EvidenceWindow:
     """检查项的证据帧：复用公共报告模型选图、顺序抽帧并高亮测量关节。"""
 
@@ -114,8 +137,7 @@ class EvidenceWindow:
         *,
         model: NormalizedReportModel | None = None,
     ) -> None:
-        norm_check, catalog = resolve_model_and_check(record, check, model=model)
-        selections = [sel for sel in select_evidence(norm_check, catalog) if sel.ref in catalog]
+        norm_check, catalog, selections = available_evidence_selections(record, check, model=model)
         window = self.window = Toplevel(root)
         window.title("证据帧 · " + (norm_check.name or "未命名检查项"))
         window._photos = []

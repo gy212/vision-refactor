@@ -30,6 +30,7 @@ from apps.tk.controllers.practice_history import (
 )
 from apps.tk.views.evidence_window import (
     EvidenceWindow as EvidenceWindow,
+    has_available_evidence,
     resolve_model_and_check,
 )
 from apps.tk.views.widgets import EmptyTableOverlay, focus_window, window_exists
@@ -186,17 +187,25 @@ class HistoryWindow:
     def _can_act(self) -> bool:
         return self.exists() and not self.analysis.busy and not self._is_loading()
 
+    def _has_selected_evidence(self) -> bool:
+        check = self._selected_check()
+        if check is None or self.selected_record is None:
+            return False
+        return has_available_evidence(self.selected_record, check, model=self._selected_model)
+
     def sync_action_states(self) -> None:
         if not self.exists():
             return
         ok = not self.analysis.busy and not self._is_loading()
         has_rec = ok and self.selected_record is not None
+        has_check = has_rec and bool(self.check_tree.selection())
         exp = "normal" if has_rec and not self.controls.exporting else "disabled"
         rea = "normal" if ok and self.history_tree.selection() else "disabled"
-        rev = "normal" if has_rec and self.check_tree.selection() else "disabled"
+        rev = "normal" if has_check else "disabled"
+        ev = "normal" if has_check and self._has_selected_evidence() else "disabled"
         self.export_button.configure(state=exp)
         self.reanalyze_button.configure(state=rea)
-        self.evidence_button.configure(state=rev)
+        self.evidence_button.configure(state=ev)
         self.confirm_button.configure(state=rev)
         self.revoke_button.configure(state=rev)
 

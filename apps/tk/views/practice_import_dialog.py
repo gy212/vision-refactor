@@ -23,6 +23,7 @@ class PracticeVideoImportDialog:
     ) -> None:
         self._on_confirm = on_confirm
         self._on_close_cb = on_close
+        self._closed = False
         self._win = Toplevel(parent)
         self._win.title("导入旧视频")
         self._win.geometry("580x220")
@@ -90,13 +91,16 @@ class PracticeVideoImportDialog:
         return entry, browse_btn, clear_btn
 
     def is_open(self) -> bool:
-        return window_exists(self._win)
+        return not self._closed and window_exists(self._win)
 
     def focus(self) -> None:
         focus_window(self._win)
 
     def close(self) -> None:
-        if self.is_open():
+        if self._closed:
+            return
+        self._closed = True
+        if window_exists(self._win):
             self._win.destroy()
         if self._on_close_cb is not None:
             self._on_close_cb()

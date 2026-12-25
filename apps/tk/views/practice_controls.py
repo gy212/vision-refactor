@@ -91,6 +91,8 @@ class PracticeControls:
         self.history_window: HistoryWindow | None = None
         self.checks_dialog: PracticeChecksDialog | None = None
         self.import_dialog: PracticeVideoImportDialog | None = None
+        self._import_identity: dict[str, str] | None = None
+        self._import_generation = 0
         self.student_id = StringVar(root, value="")
         self.student_name = StringVar(root, value="")
         self.action = StringVar(
@@ -101,6 +103,9 @@ class PracticeControls:
         self.fields: list[tuple[Any, str]] = []
         self._build(parent)
         self.student_id.trace_add("write", self.identity_changed)
+        self.student_name.trace_add("write", self._import_context_changed)
+        self.action.trace_add("write", self._import_context_changed)
+        self.stance.trace_add("write", self._import_context_changed)
 
     def _build(self, parent: Any) -> None:
         frame = ttk.Frame(parent)
@@ -191,6 +196,7 @@ class PracticeControls:
     def identity_changed(self, *_args: object) -> None:
         had_current = self.analysis.current is not None
         self.analysis.invalidate()
+        self._close_import_dialog()
         self._close_history()
         self.exporter.invalidate()
         self._sync_export_button()
@@ -201,6 +207,10 @@ class PracticeControls:
                 self.on_identity_changed()
             except Exception:
                 _logger.warning("学员身份变更回调执行失败", exc_info=True)
+
+    def _import_context_changed(self, *_args: object) -> None:
+        """姓名、动作或实战式变化时关闭旧导入窗并作废其中已选视频，防止错绑归属。"""
+        self._close_import_dialog()
 
     def publish_record(self, record: dict, *, include_status: bool = True) -> None:
         if not self.is_open():
@@ -353,9 +363,12 @@ class PracticeControls:
         self.checks_dialog = None
 
     def _close_import_dialog(self) -> None:
-        if self.import_dialog is not None and self.import_dialog.is_open():
-            self.import_dialog.close()
+        self._import_generation += 1
+        dialog = self.import_dialog
         self.import_dialog = None
+        self._import_identity = None
+        if dialog is not None and dialog.is_open():
+            dialog.close()
 
     def close_dialogs(self) -> None:
         """关闭已打开的检查项设置弹窗、导入弹窗与个人历史窗口。"""
@@ -403,21 +416,68 @@ class PracticeControls:
             messagebox.showerror("导入旧视频", str(exc), parent=self.root)
             return
         if self.import_dialog is not None and self.import_dialog.is_open():
-            self.import_dialog.focus()
-            return
-        self.import_dialog = PracticeVideoImportDialog(
+            if self._import_identity == identity:
+                self.import_dialog.focus()
+                return
+            self._close_import_dialog()
+        self._import_generation += 1
+        generation = self._import_generation
+        expected_identity = dict(identity)
+        self._import_identity = expected_identity
+        dialog: PracticeVideoImportDialog | None = None
+
+        def _on_close() -> None:
+            if dialog is not None and self.import_dialog is dialog:
+                self.import_dialog = None
+                self._import_identity = None
+
+        dialog = PracticeVideoImportDialog(
             self.root,
-            on_confirm=lambda front, side: self._on_import_confirmed(identity, front, side),
-            on_close=self._clear_import_dialog,
+            on_confirm=lambda front, side: self._on_import_confirmed(
+                expected_identity, generation, front, side
+            ),
+            on_close=_on_close,
         )
+        self.import_dialog = dialog
 
-    def _clear_import_dialog(self) -> None:
-        self.import_dialog = None
-
-    def _on_import_confirmed(self, identity: dict, front: Path | None, side: Path | None) -> None:
+    def _on_import_confirmed(
+        self,
+        expected_identity: dict[str, str],
+        generation: int,
+        front: Path | None,
+        side: Path | None,
+    ) -> None:
         if not self.is_open() or (front is None and side is None):
             return
-        self.analyze_recording(identity, front, side)
+        if generation != self._import_generation:
+            messagebox.showwarning(
+                "导入旧视频",
+                "当前学员身份、动作或实战式已变化，已取消本次导入。请重新打开「导入旧视频」确认归属后再选择视频。",
+                parent=self.root,
+            )
+            return
+        try:
+            current_identity = self.identity()
+        except ValueError:
+            messagebox.showwarning(
+                "导入旧视频",
+                "当前学员身份、动作或实战式已变化，已取消本次导入。请重新打开「导入旧视频」确认归属后再选择视频。",
+                parent=self.root,
+            )
+            return
+        if current_identity != expected_identity:
+            messagebox.showwarning(
+                "导入旧视频",
+                "当前学员身份、动作或实战式已变化，已取消本次导入。请重新打开「导入旧视频」确认归属后再选择视频。",
+                parent=self.root,
+            )
+            return
+        try:
+            validate_action_checks(current_identity["action"], current_identity["stance"])
+        except ValueError as exc:
+            messagebox.showerror("导入旧视频", str(exc), parent=self.root)
+            return
+        self.analyze_recording(current_identity, front, side)
 
     def _on_export_succeeded(self, result: ExportResult) -> None:
         if not self.is_open():
