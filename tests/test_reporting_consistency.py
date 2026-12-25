@@ -8,12 +8,15 @@ from copy import deepcopy
 from dataclasses import replace
 from datetime import datetime, timezone
 from pathlib import Path
+from types import MappingProxyType
 from typing import Any
 
 import pytest
 
 from core.evaluation import STATE_LABELS
+from core.pose import BODY_CONNECTIONS
 from core.reporting import (
+    DIAGNOSTIC_JOINT_LABELS,
     PRACTICE_LEGACY_BACKEND_DESC,
     PRACTICE_MEDIAPIPE_BACKEND_DESC,
     REVIEW_LABELS,
@@ -32,6 +35,7 @@ from core.reporting import (
     render_html_report,
     render_report_text,
 )
+from core.reporting.evidence import SKELETON_BONES
 from core.reporting.saved_results import MISSING_CHECKS_NOTE
 
 from tests.practice_ownership_harness import (
@@ -747,3 +751,16 @@ def test_history_check_detail_and_lost_focus_fallback_reuse_model(
         assert hist.check_tree.selection() == ()
         assert "散打动作问题说明（不打分）" in hist.detail.get("1.0", "end")
         assert "替换后检查项" in hist.detail.get("1.0", "end")
+
+
+def test_diagnostic_joint_labels_and_skeleton_bones_single_source() -> None:
+    """诊断关节标签表不可变且保留 19 个关键点顺序，证据帧骨架由 BODY_CONNECTIONS 组合。"""
+    expected_keys = (0, 9, 10, 11, 12, 13, 14, 15, 16, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32)
+    assert isinstance(DIAGNOSTIC_JOINT_LABELS, MappingProxyType)
+    assert tuple(DIAGNOSTIC_JOINT_LABELS.keys()) == expected_keys
+    assert len(DIAGNOSTIC_JOINT_LABELS) == 19
+    with pytest.raises(TypeError):
+        DIAGNOSTIC_JOINT_LABELS[0] = "修改"  # type: ignore[index]
+
+    assert isinstance(SKELETON_BONES, tuple)
+    assert SKELETON_BONES == (*BODY_CONNECTIONS, (9, 10), (0, 9), (0, 10))
