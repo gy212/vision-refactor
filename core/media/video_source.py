@@ -24,6 +24,8 @@ from core.foundation.tasks import CancelToken
 _logger = logging.getLogger(__name__)
 DEFAULT_FPS = 30.0
 NO_END = 10**9  # 帧数未知时的"读到结尾"
+_EMPTY_FRAME = np.empty((0, 0, 3), dtype=np.uint8)
+_EMPTY_FRAME.setflags(write=False)
 
 
 class VideoError(RuntimeError):
@@ -65,6 +67,7 @@ class DecodeOptions:
     decode_threads: int | None = (
         None  # 仅作用于本文件解码器的线程上限，绝不修改全局 cv2.setNumThreads
     )
+    grab_only: bool = False  # True：仅 grab() 不解码像素，产出共享空帧与 source_size（帧计数）
 
     def __post_init__(self) -> None:
         _validate_decode_threads(self.decode_threads)
@@ -260,8 +263,38 @@ class VideoSource:
         stride = self.stride()
         total = self.meta.frame_count
         use_grab = opts.strict or stride > 1
+        grab_source_size = (int(self.meta.width), int(self.meta.height))
+        need_size_probe = opts.grab_only and (grab_source_size[0] <= 0 or grab_source_size[1] <= 0)
         previous = -1
         while index <= end:
+            if opts.grab_only:
+                if not self._capture.grab():
+                    self.exhausted = True
+                    return
+                self.frames_scanned += 1
+                if self._cancel is not None:
+                    self._cancel.raise_if_cancelled()
+                if need_size_probe:
+                    need_size_probe = False
+                    ok, probed = self._capture.retrieve()
+                    if ok and probed is not None:
+                        shape = getattr(probed, "shape", None)
+                        if shape is not None:
+                            grab_source_size = (int(shape[1]), int(shape[0]))
+                if index >= opts.start and (index % stride == 0 or index == total - 1):
+                    previous = self._timestamp(index, previous)
+                    yield Frame(index, previous, _EMPTY_FRAME, grab_source_size)
+                index += 1
+                continue
+            if index < opts.start and not opts.strict:
+                if not self._capture.grab():
+                    self.exhausted = True
+                    return
+                self.frames_scanned += 1
+                if self._cancel is not None:
+                    self._cancel.raise_if_cancelled()
+                index += 1
+                continue
             if use_grab:
                 if not self._capture.grab():
                     self.exhausted = True

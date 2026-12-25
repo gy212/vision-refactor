@@ -10,11 +10,13 @@ import cv2
 import numpy as np
 import pytest
 
+import core.media.video_source as vs_mod
 import core.media.writer as media_writer
 import core.workflows.exam.clip as exam_clip
 from core.evaluation import estimate_action_range, estimate_action_range_from_features
 from core.foundation.tasks import Cancelled, CancelToken
 from core.media import (
+    DecodeOptions,
     first_frame_ok,
     is_mjpeg_avi,
     open_recording_writer,
@@ -24,6 +26,7 @@ from core.media import (
 )
 from core.recording import StepContext, Transcode
 from core.workflows import ExamClipStep, align_frame_counts, prepare_exam_pair
+from core.workflows.exam.clip_scan import count_frames_up_to, stream_energy_first_n
 
 
 def test_align_frame_counts_min() -> None:
@@ -754,3 +757,124 @@ def test_cleanup_oserror_logs_warning_without_masking_primary_exception(
     messages = [rec.getMessage() for rec in caplog.records]
     assert any("front_exam.mp4" in m and "exam partial locked" in m for m in messages)
     assert any("side_exam.mp4" in m and "exam partial locked" in m for m in messages)
+
+
+def test_stream_energy_1080p_downscaled_matches_trim_bounds_and_preserves_source_size(
+    tmp_path: Path,
+) -> None:
+    video = tmp_path / "hd_1080p.avi"
+    w, h, total = 1920, 1080, 90
+    writer = cv2.VideoWriter(str(video), cv2.VideoWriter_fourcc(*"MJPG"), 30.0, (w, h))
+    assert writer.isOpened()
+    base = np.full((h, w, 3), 24, dtype=np.uint8)
+    for i in range(total):
+        frame = base.copy()
+        if 20 <= i < 55:
+            shift = ((i - 20) * 43) % (w - 320)
+            frame[200:840, shift : shift + 320] = (210, 175, 45)
+        writer.write(frame)
+    writer.release()
+
+    # 独立计算全分辨率基准能量并对照 estimate_action_range 裁剪边界
+    full_diffs: list[float] = []
+    prev_full: np.ndarray | None = None
+    with open_video(video, DecodeOptions(end=total - 1)) as src:
+        for fr in src:
+            gray = cv2.cvtColor(fr.bgr, cv2.COLOR_BGR2GRAY).astype(np.float32)
+            if prev_full is not None:
+                full_diffs.append(float(np.mean((gray - prev_full) ** 2) ** 0.5))
+            prev_full = gray
+    full_energy = np.asarray(full_diffs, dtype=np.float32)
+    ref_start, ref_end, _ = estimate_action_range(total, fps=30.0, energy=full_energy)
+
+    down_energy, count, fps, size = stream_energy_first_n(video, total)
+    assert count == total
+    assert fps == pytest.approx(30.0)
+    assert size == (w, h)
+    assert down_energy.shape == (total - 1,)
+    assert down_energy.dtype == np.float32
+
+    got_start, got_end, _ = estimate_action_range(total, fps=fps, energy=down_energy)
+    assert (got_start, got_end) == (ref_start, ref_end)
+    assert got_end < 80
+
+
+def test_count_frames_up_to_uses_grab_only_and_zero_meta_fallback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    video = _write_mjpeg_avi(tmp_path / "count_grab.avi", 20)
+    real_cap = vs_mod.cv2.VideoCapture
+
+    for zero_meta in (False, True):
+        calls = {"grab": 0, "read": 0, "retrieve": 0}
+
+        class _SpyCapture:
+            def __init__(self, path: str, *args, **kwargs) -> None:
+                self._inner = real_cap(path, *args, **kwargs)
+
+            def grab(self) -> bool:
+                calls["grab"] += 1
+                return self._inner.grab()
+
+            def read(self):
+                calls["read"] += 1
+                return self._inner.read()
+
+            def retrieve(self):
+                calls["retrieve"] += 1
+                return self._inner.retrieve()
+
+            def get(self, prop: int) -> float:
+                if zero_meta and prop in (cv2.CAP_PROP_FRAME_WIDTH, cv2.CAP_PROP_FRAME_HEIGHT):
+                    return 0.0
+                return self._inner.get(prop)
+
+            def __getattr__(self, name: str):
+                return getattr(self._inner, name)
+
+        monkeypatch.setattr(vs_mod.cv2, "VideoCapture", _SpyCapture)
+        count, fps, size = count_frames_up_to(video, 20)
+        assert count == 20
+        assert fps == pytest.approx(30.0)
+        assert size == (64, 48)
+        assert calls["grab"] == 20
+        assert calls["read"] == 0
+        assert calls["retrieve"] == (1 if zero_meta else 0)
+
+
+def test_video_source_pre_start_skip_uses_grab_only(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    video = _write_mjpeg_avi(tmp_path / "pre_start_skip.avi", 20)
+    real_cap = vs_mod.cv2.VideoCapture
+    calls = {"grab": 0, "read": 0, "retrieve": 0}
+
+    class _SpyCapture:
+        def __init__(self, path: str, *args, **kwargs) -> None:
+            self._inner = real_cap(path, *args, **kwargs)
+
+        def grab(self) -> bool:
+            calls["grab"] += 1
+            return self._inner.grab()
+
+        def read(self):
+            calls["read"] += 1
+            return self._inner.read()
+
+        def retrieve(self):
+            calls["retrieve"] += 1
+            return self._inner.retrieve()
+
+        def __getattr__(self, name: str):
+            return getattr(self._inner, name)
+
+    monkeypatch.setattr(vs_mod.cv2, "VideoCapture", _SpyCapture)
+    with open_video(video, DecodeOptions(start=7, end=12, seek=False, strict=False)) as source:
+        frames = list(source)
+        assert source.frames_scanned == 13
+
+    assert [f.index for f in frames] == list(range(7, 13))
+    assert [_decode_frame_index(f.bgr) for f in frames] == list(range(7, 13))
+    assert calls["grab"] == 7
+    assert calls["read"] == 6
+    assert calls["retrieve"] == 0
