@@ -1,11 +1,12 @@
 # -*- coding: utf-8 -*-
-"""跨视图复用的小控件：可折叠分区 ``CollapsibleSection``、进度条组 ``ProgressPanel`` 与视频帧缩略图槽 ``FramePreviewSlot``。"""
+"""跨视图复用的小控件：可折叠分区 ``CollapsibleSection``、可滚动容器 ``ScrollableFrame``、进度条组 ``ProgressPanel`` 与视频帧缩略图槽 ``FramePreviewSlot``。"""
 
 from __future__ import annotations
 
 import logging
+import tkinter as tk
 from collections.abc import Callable, Mapping, Sequence
-from tkinter import BooleanVar, DoubleVar, Scrollbar, StringVar, TclError, Text, ttk
+from tkinter import BooleanVar, Canvas, DoubleVar, Scrollbar, StringVar, TclError, Text, ttk
 from typing import Any
 
 import cv2
@@ -56,6 +57,123 @@ def focus_window(win: Any) -> None:
         win.focus_force()
     except TclError:
         logging.getLogger(__name__).debug("置顶聚焦弹窗失败", exc_info=True)
+
+
+_WHEEL_SEQUENCES = ("<MouseWheel>", "<Button-4>", "<Button-5>")
+
+
+def wheel_scroll_units(event: Any) -> int:
+    """将 Tk 鼠标滚轮事件（Windows ``delta`` / Linux ``Button-4/5``）换算为垂直滚动步数。"""
+    delta = getattr(event, "delta", 0)
+    if delta:
+        step = int(-1 * (delta / 120))
+        if step != 0:
+            return step
+        return -1 if delta > 0 else 1
+    num = getattr(event, "num", None)
+    if num == 4:
+        return -1
+    if num == 5:
+        return 1
+    return 0
+
+
+class ScrollableFrame:
+    """可垂直滚动的组合式容器：统一封装 Canvas、垂直滚动条、内嵌内容区与滚轮生命周期。"""
+
+    def __init__(
+        self,
+        parent: Any,
+        *,
+        bg: str | None = None,
+        canvas_width: int | None = None,
+        content_padding: Any = None,
+        content_padx: int | None = None,
+        content_pady: int | None = None,
+        wheel_target: Any = None,
+        use_tk_frame: bool = False,
+        frame_cls: Any = None,
+        canvas_cls: Any = None,
+        scrollbar_cls: Any = None,
+    ) -> None:
+        styled = (
+            use_tk_frame or bg is not None or content_padx is not None or content_pady is not None
+        )
+        resolved_frame = (tk.Frame if styled else ttk.Frame) if frame_cls is None else frame_cls
+        resolved_canvas = Canvas if canvas_cls is None else canvas_cls
+        resolved_scrollbar = ttk.Scrollbar if scrollbar_cls is None else scrollbar_cls
+
+        container_kwargs: dict[str, Any] = {}
+        if bg is not None:
+            container_kwargs["bg"] = bg
+        self.container = resolved_frame(parent, **container_kwargs)
+        self.container.columnconfigure(0, weight=1)
+        self.container.rowconfigure(0, weight=1)
+
+        canvas_kwargs: dict[str, Any] = {"highlightthickness": 0, "borderwidth": 0}
+        if bg is not None:
+            canvas_kwargs["bg"] = bg
+        if canvas_width is not None:
+            canvas_kwargs["width"] = canvas_width
+        self.canvas = resolved_canvas(self.container, **canvas_kwargs)
+        self.canvas.grid(row=0, column=0, sticky="nsew")
+
+        self.scrollbar = resolved_scrollbar(
+            self.container, orient="vertical", command=self.canvas.yview
+        )
+        self.scrollbar.grid(row=0, column=1, sticky="ns")
+        self.canvas.configure(yscrollcommand=self.scrollbar.set)
+
+        content_kwargs: dict[str, Any] = {}
+        if bg is not None:
+            content_kwargs["bg"] = bg
+        if content_padding is not None:
+            content_kwargs["padding"] = content_padding
+        if content_padx is not None:
+            content_kwargs["padx"] = content_padx
+        if content_pady is not None:
+            content_kwargs["pady"] = content_pady
+        self.content = resolved_frame(self.canvas, **content_kwargs)
+        self._window_id = self.canvas.create_window((0, 0), window=self.content, anchor="nw")
+
+        self.content.bind("<Configure>", self._sync_scrollregion)
+        self.canvas.bind("<Configure>", self._sync_content_width)
+
+        if wheel_target is not None:
+            for seq in _WHEEL_SEQUENCES:
+                wheel_target.bind(seq, self._on_wheel)
+        else:
+            self.container.bind("<Enter>", self._bind_global_wheel)
+            self.container.bind("<Leave>", self._unbind_global_wheel)
+            self.canvas.bind("<Destroy>", self._unbind_global_wheel)
+
+    def _sync_scrollregion(self, _event: Any = None) -> None:
+        if window_exists(self.canvas):
+            self.canvas.configure(scrollregion=self.canvas.bbox("all") or (0, 0, 0, 0))
+
+    def _sync_content_width(self, event: Any) -> None:
+        if window_exists(self.canvas):
+            self.canvas.itemconfigure(self._window_id, width=event.width)
+
+    def _on_wheel(self, event: Any) -> None:
+        if not window_exists(self.canvas):
+            return
+        units = wheel_scroll_units(event)
+        if units:
+            self.canvas.yview_scroll(units, "units")
+
+    def _bind_global_wheel(self, _event: Any = None) -> None:
+        if not window_exists(self.canvas):
+            return
+        for seq in _WHEEL_SEQUENCES:
+            self.canvas.bind_all(seq, self._on_wheel)
+
+    def _unbind_global_wheel(self, _event: Any = None) -> None:
+        for seq in _WHEEL_SEQUENCES:
+            try:
+                self.canvas.unbind_all(seq)
+            except TclError:
+                logging.getLogger(__name__).debug("解绑滚轮事件失败", exc_info=True)
 
 
 def _button_width(title: str) -> int:

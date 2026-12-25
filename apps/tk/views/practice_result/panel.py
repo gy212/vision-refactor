@@ -10,7 +10,7 @@ from collections.abc import Callable, Mapping, Sequence
 import logging
 from pathlib import Path
 import tkinter as tk
-from tkinter import Canvas, messagebox, ttk
+from tkinter import messagebox, ttk
 from typing import Any
 
 from core.foundation import outputs_dir
@@ -38,6 +38,7 @@ from apps.tk.views.practice_result.overview import OverviewCards
 from apps.tk.views.practice_result.phase_bar import PhaseBar
 from apps.tk.views.practice_result.review_box import ReviewBox
 from apps.tk.views.practice_result.style import FONT, STYLE_A, label, load_status_icons
+from apps.tk.views.widgets import ScrollableFrame
 
 logger = logging.getLogger(__name__)
 
@@ -99,7 +100,15 @@ class FeedbackResultPanel(ttk.Frame):
         self._exam_export_btn: tk.Button | None = None
         self._exam_export_enabled = True
         self._build_top_bar(on_switch_to_preview)
-        self._content = self._build_scroll_area()
+        scroll_area = ScrollableFrame(
+            self,
+            bg=STYLE_A["bg_page"],
+            content_padx=10,
+            content_pady=8,
+            use_tk_frame=True,
+        )
+        scroll_area.container.grid(row=1, column=0, sticky="nsew")
+        self._content = scroll_area.content
         self.header = HeaderCard(self._content)
         self.overview = OverviewCards(self._content, self._icons)
         self.headline = HeadlineBanner(self._content)
@@ -152,30 +161,6 @@ class FeedbackResultPanel(ttk.Frame):
             text=_PRACTICE_TOP_SUBTITLE,
         )
         self._top_subtitle_lbl.pack(side="right")
-
-    def _build_scroll_area(self) -> tk.Frame:
-        """Canvas + 竖向滚动条的主内容区；鼠标在内容上时滚轮滚动。"""
-        container = tk.Frame(self, bg=STYLE_A["bg_page"])
-        container.grid(row=1, column=0, sticky="nsew")
-        container.columnconfigure(0, weight=1)
-        container.rowconfigure(0, weight=1)
-        canvas = Canvas(container, bg=STYLE_A["bg_page"], highlightthickness=0, borderwidth=0)
-        canvas.grid(row=0, column=0, sticky="nsew")
-        scroll = ttk.Scrollbar(container, orient="vertical", command=canvas.yview)
-        scroll.grid(row=0, column=1, sticky="ns")
-        canvas.configure(yscrollcommand=scroll.set)
-        content = tk.Frame(canvas, bg=STYLE_A["bg_page"], padx=10, pady=8)
-        window = canvas.create_window((0, 0), window=content, anchor="nw")
-        content.bind("<Configure>", lambda _e: canvas.configure(scrollregion=canvas.bbox("all")))
-        canvas.bind("<Configure>", lambda e: canvas.itemconfigure(window, width=e.width))
-
-        def _on_mousewheel(event: Any) -> None:
-            if event.delta:
-                canvas.yview_scroll(int(-1 * (event.delta / 120)), "units")
-
-        content.bind("<Enter>", lambda _e: self.bind_all("<MouseWheel>", _on_mousewheel))
-        content.bind("<Leave>", lambda _e: self.unbind_all("<MouseWheel>"))
-        return content
 
     def _build_split(self, parent: tk.Misc) -> None:
         """左栏检查项列表（约 40%），右栏证据与复核（约 60%）。"""

@@ -5,7 +5,7 @@ from __future__ import annotations
 
 import inspect
 from collections.abc import Callable, Collection, Iterable, Mapping
-from tkinter import BooleanVar, Canvas, StringVar, Toplevel, messagebox, ttk
+from tkinter import BooleanVar, StringVar, Toplevel, messagebox, ttk
 from typing import Any
 
 from core.evaluation import DEFAULT_STANCE, FeedbackConfig
@@ -24,7 +24,7 @@ from apps.tk.controllers.practice_checks import (
     zero_enabled_actions,
 )
 from apps.tk.controllers.shared_settings import commit_shared_rules_and_deductions
-from apps.tk.views.widgets import focus_window, window_exists
+from apps.tk.views.widgets import ScrollableFrame, focus_window, window_exists
 
 DeductionSaveCallback = Callable[[tuple[str, ...], float, dict[str, float]], None]
 
@@ -108,8 +108,9 @@ class PracticeChecksDialog:
         self._build_header(outer)
         if self.show_deductions:
             self._build_deduction_bar(outer)
-        content = self._build_scroll_area(outer)
-        self._build_groups(content, initial_disabled, initial_deductions)
+        scroll_area = ScrollableFrame(outer, content_padding=(0, 0, 6, 0), wheel_target=self._win)
+        scroll_area.container.pack(fill="both", expand=True)
+        self._build_groups(scroll_area.content, initial_disabled, initial_deductions)
         self._build_footer(outer)
         self._update_summary()
         self._win.protocol("WM_DELETE_WINDOW", self.close)
@@ -143,35 +144,6 @@ class PracticeChecksDialog:
             bar, text="清空单项扣分", command=self.clear_custom_deductions
         )
         self.clear_deductions_btn.pack(side="right")
-
-    def _build_scroll_area(self, outer: ttk.Frame) -> ttk.Frame:
-        container = ttk.Frame(outer)
-        container.pack(fill="both", expand=True)
-        container.columnconfigure(0, weight=1)
-        container.rowconfigure(0, weight=1)
-        canvas = Canvas(container, highlightthickness=0, borderwidth=0)
-        canvas.grid(row=0, column=0, sticky="nsew")
-        scroll = ttk.Scrollbar(container, orient="vertical", command=canvas.yview)
-        scroll.grid(row=0, column=1, sticky="ns")
-        canvas.configure(yscrollcommand=scroll.set)
-        content = ttk.Frame(canvas, padding=(0, 0, 6, 0))
-        window = canvas.create_window((0, 0), window=content, anchor="nw")
-        content.bind("<Configure>", lambda _e: canvas.configure(scrollregion=canvas.bbox("all")))
-        canvas.bind("<Configure>", lambda e: canvas.itemconfigure(window, width=e.width))
-
-        def _on_mousewheel(event: Any) -> None:
-            if event.delta:
-                self._scroll_canvas(canvas, -1 if event.delta > 0 else 1)
-
-        self._win.bind("<MouseWheel>", _on_mousewheel)
-        self._win.bind("<Button-4>", lambda _e: self._scroll_canvas(canvas, -1))
-        self._win.bind("<Button-5>", lambda _e: self._scroll_canvas(canvas, 1))
-        return content
-
-    @staticmethod
-    def _scroll_canvas(canvas: Canvas, units: int) -> None:
-        if canvas.winfo_exists():
-            canvas.yview_scroll(units, "units")
 
     def _build_groups(
         self,

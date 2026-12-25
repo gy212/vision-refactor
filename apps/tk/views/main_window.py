@@ -20,25 +20,11 @@ from apps.tk.views.practice_result import FeedbackResultPanel
 from apps.tk.views.preview_surface import PreviewSurface
 from apps.tk.views.recording_panel import RecordingPanel
 from apps.tk.views.status_panel import StatusPanel
+from apps.tk.views.widgets import ScrollableFrame, wheel_scroll_units, window_exists
 
 TEACHER_TITLE = "MediaPipe 动作识别（人体姿态 + 手部）"
 PRACTICE_TITLE = "学生练习（动作问题说明）"
 EXAM_TITLE = "考试模式（实时工作台）"
-
-
-def _wheel_scroll_units(event: Any) -> int:
-    delta = getattr(event, "delta", 0)
-    if delta:
-        step = int(-1 * (delta / 120))
-        if step != 0:
-            return step
-        return -1 if delta > 0 else 1
-    num = getattr(event, "num", None)
-    if num == 4:
-        return -1
-    if num == 5:
-        return 1
-    return 0
 
 
 class MainWindow:
@@ -64,7 +50,18 @@ class MainWindow:
         outer.columnconfigure(0, weight=0)
         outer.columnconfigure(1, weight=1)
         outer.rowconfigure(0, weight=1)
-        left = self._build_scroll_area(outer)
+        scroll_area = ScrollableFrame(
+            outer,
+            canvas_width=360,
+            frame_cls=ttk.Frame,
+            canvas_cls=Canvas,
+            scrollbar_cls=ttk.Scrollbar,
+        )
+        scroll_area.container.grid(row=0, column=0, sticky="ns", padx=(0, 12))
+        self.left_container = scroll_area.container
+        self.left_canvas = scroll_area.canvas
+        left = self.controls_inner = scroll_area.content
+        self._guard_combobox_wheel()
 
         primary = self.primary = ttk.Labelframe(left, text="主要操作", padding=10)
         primary.pack(fill="x", pady=(0, 10))
@@ -110,34 +107,6 @@ class MainWindow:
         )
         self.result_panel.grid_remove()
 
-    def _build_scroll_area(self, outer: Any) -> Any:
-        """左列：Canvas + 垂直滚动条 + 内嵌 Frame；指针在控制区内时鼠标滚轮滚动。"""
-        container = self.left_container = ttk.Frame(outer)
-        container.grid(row=0, column=0, sticky="ns", padx=(0, 12))
-        container.rowconfigure(0, weight=1)
-        canvas = self.left_canvas = Canvas(
-            container, width=360, highlightthickness=0, borderwidth=0
-        )
-        canvas.grid(row=0, column=0, sticky="ns")
-        scroll = ttk.Scrollbar(container, orient="vertical", command=canvas.yview)
-        scroll.grid(row=0, column=1, sticky="ns")
-        canvas.configure(yscrollcommand=scroll.set)
-        inner = self.controls_inner = ttk.Frame(canvas)
-        window = canvas.create_window((0, 0), window=inner, anchor="nw")
-        inner.bind("<Configure>", lambda _event: canvas.configure(scrollregion=canvas.bbox("all")))
-        canvas.bind("<Configure>", lambda event: canvas.itemconfigure(window, width=event.width))
-
-        def wheel(event: Any) -> None:
-            units = _wheel_scroll_units(event)
-            if units:
-                canvas.yview_scroll(units, "units")
-
-        for widget in (canvas, inner):
-            widget.bind("<Enter>", lambda _event: canvas.bind_all("<MouseWheel>", wheel))
-            widget.bind("<Leave>", lambda _event: canvas.unbind_all("<MouseWheel>"))
-        self._guard_combobox_wheel()
-        return inner
-
     def _in_sidebar(self, widget: Any) -> bool:
         current = widget
         while current is not None:
@@ -148,8 +117,8 @@ class MainWindow:
 
     def handle_combobox_wheel(self, event: Any) -> str:
         """屏蔽 ``ttk.Combobox`` 默认滚轮改选；指针在左侧控制栏内时改为滚动侧栏。"""
-        if self._in_sidebar(getattr(event, "widget", None)):
-            units = _wheel_scroll_units(event)
+        if self._in_sidebar(getattr(event, "widget", None)) and window_exists(self.left_canvas):
+            units = wheel_scroll_units(event)
             if units:
                 self.left_canvas.yview_scroll(units, "units")
         return "break"
