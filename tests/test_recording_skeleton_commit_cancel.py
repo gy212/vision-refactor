@@ -546,7 +546,7 @@ def test_real_8frame_dual_pipeline_fsync_cancel_keeps_raw_and_normal_matches_h26
 
     monkeypatch.setattr(annotate_mod, "create_engine", make_engine)
 
-    # 1. 首次 skeleton 提交 fsync 期间取消：在 ValidateVideos 后快照初转原始 MP4，验证取消后逐字节零变动
+    # 1. 首次 skeleton 提交 fsync 期间取消：单趟直接读原始 AVI，快照原始 AVI 验证取消后逐字节零变动
     seg_cancel = _write_test_recording_pair(tmp_path / "cancel_run", "20261214_100000_000001", 8)
     plan_cancel = build_segment_plan(
         seg_cancel, PlanSettings(record_skeleton=True, auto_compare=False)
@@ -554,20 +554,33 @@ def test_real_8frame_dual_pipeline_fsync_cancel_keeps_raw_and_normal_matches_h26
     seg_dir = seg_cancel.directory
     assert seg_dir is not None
     raw_snapshots: dict[str, bytes] = {}
-    raw_sigs: dict[str, tuple[int, int, int, float, str, str]] = {}
+    raw_frame_hashes: dict[str, str] = {}
     in_commit = threading.Event()
     fsync_hit = threading.Event()
     release_fsync = threading.Event()
     real_commit = skeleton_mod.atomic_commit_staged
     real_fsync = atomic_io.os.fsync
 
+    def _raw_frames_sha(path: Path) -> str:
+        cap = cv2.VideoCapture(str(path))
+        hasher = hashlib.sha256()
+        try:
+            while True:
+                ok, frame = cap.read()
+                if not ok:
+                    break
+                hasher.update(frame.tobytes())
+        finally:
+            cap.release()
+        return hasher.hexdigest()
+
     def on_update_cancel(update: SegmentUpdate) -> None:
         updates_cancel.append(update)
         if update.status == "rendering":
             for view in ("front", "side"):
-                mp4 = seg_dir / f"{view}.mp4"
-                raw_snapshots[view] = mp4.read_bytes()
-                raw_sigs[view] = _h264_video_signature(mp4)
+                avi = seg_dir / f"{view}.avi"
+                raw_snapshots[view] = avi.read_bytes()
+                raw_frame_hashes[view] = _raw_frames_sha(avi)
 
     def mark_commit(*args, **kwargs):
         in_commit.set()
@@ -600,14 +613,15 @@ def test_real_8frame_dual_pipeline_fsync_cancel_keeps_raw_and_normal_matches_h26
     monkeypatch.setattr(skeleton_mod, "atomic_commit_staged", real_commit)
     monkeypatch.setattr(atomic_io.os, "fsync", real_fsync)
 
-    _assert_clean_cancelled_raw(
-        seg_dir,
-        seg_dir / "front.mp4",
-        seg_dir / "side.mp4",
-        raw_snapshots["front"],
-        raw_snapshots["side"],
-        updates_cancel,
-    )
+    terms_cancel = _terminal_updates(updates_cancel)
+    assert len(terms_cancel) == 1
+    assert terms_cancel[0].status == "cancelled" and terms_cancel[0].error_code == "app_closing"
+    payload_cancel = json.loads((seg_dir / "result.json").read_text(encoding="utf-8"))
+    assert payload_cancel["status"] == "cancelled"
+    assert payload_cancel["error"]["code"] == "app_closing"
+    assert sorted(p.name for p in seg_dir.iterdir()) == ["front.avi", "result.json", "side.avi"]
+    assert (seg_dir / "front.avi").read_bytes() == raw_snapshots["front"]
+    assert (seg_dir / "side.avi").read_bytes() == raw_snapshots["side"]
     assert pool_cancel.idle
     assert active_engines and all(engine.closed for engine in active_engines)
     _assert_no_leaked_finalizer_threads(baseline_threads)
@@ -649,9 +663,8 @@ def test_real_8frame_dual_pipeline_fsync_cancel_keeps_raw_and_normal_matches_h26
 
     assert outputs["parallel"] == outputs["sequential"]
     for view in ("front", "side"):
-        # 成片确已绘制标注：解码像素与 H.264 裸码流均区别于原片
-        assert outputs["parallel"][view][4] != raw_sigs[view][4]
-        assert outputs["parallel"][view][5] != raw_sigs[view][5]
+        # 成片确已绘制标注：解码像素区别于原始 AVI
+        assert outputs["parallel"][view][4] != raw_frame_hashes[view]
 
     # 3. 容差与敏感度反证：仅改 MP4 容器创建时间（整文件字节变化）仍判定一致；改动标注像素必检出差异
     front_mp4 = output_paths["parallel"]["front"]

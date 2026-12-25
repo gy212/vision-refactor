@@ -468,6 +468,8 @@ def test_finalize_preserves_frozen_bundle_ffmpeg_lookup_and_verbatim_params(
         "20",
         "-pix_fmt",
         "yuv420p",
+        "-threads",
+        str(media_writer.ffmpeg_encode_threads()),
     ]
     assert [p.name for p in out_dir.iterdir()] == ["out.mp4"]
 

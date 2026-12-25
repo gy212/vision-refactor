@@ -534,7 +534,15 @@ def test_segment_finalizer_exam_clip_step_mid_scan_recording_yield_end_to_end(
             return Terminal("completed", "done")
 
     updates: list[SegmentUpdate] = []
-    finalizer = SegmentFinalizer(on_update=updates.append, is_recording=recording_active.is_set)
+    recording_was_active_at_transcode = threading.Event()
+
+    def on_update(update: SegmentUpdate) -> None:
+        updates.append(update)
+        if update.status == "transcoding" and recording_active.is_set():
+            recording_was_active_at_transcode.set()
+            recording_active.clear()
+
+    finalizer = SegmentFinalizer(on_update=on_update, is_recording=recording_active.is_set)
     try:
         seg = dual_segment(
             f"seg_{is_static}",
@@ -551,13 +559,14 @@ def test_segment_finalizer_exam_clip_step_mid_scan_recording_yield_end_to_end(
         assert finalizer.submit(seg, plan)
         assert finalizer.wait_idle(60.0)
     finally:
+        recording_active.clear()
         finalizer.close(5.0)
 
     assert updates and updates[-1].status == "completed"
     payload = json.loads((seg_dir / "result.json").read_text(encoding="utf-8"))
     assert payload["status"] == "completed"
     assert not any("exam_clip_failed" in w for w in payload["warnings"])
-    assert recording_active.is_set() and front_closed.is_set()
+    assert recording_was_active_at_transcode.is_set() and front_closed.is_set()
     assert side_reads_after_flip_before_front_done == []
     assert open_counts == {front_avi: 1, side_avi: 1}
     assert len(side_wrappers) == 1 and len(side_wrappers[0].reader_threads) == 1

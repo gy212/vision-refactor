@@ -43,4 +43,20 @@ def ffmpeg_executable() -> str:
     return _bundled() or shutil.which("ffmpeg") or _imageio_ffmpeg() or "ffmpeg"
 
 
-__all__ = ["NO_WINDOW", "ffmpeg_executable"]
+_STDERR_TAIL_CHARS = 400
+
+
+def read_stderr_tail(process, stderr, *, max_chars: int = _STDERR_TAIL_CHARS) -> str:
+    """读取已退出 ffmpeg 子进程的 stderr 末尾摘要（进程仍在运行时返回空串）。"""
+    if process.poll() is None:
+        return ""
+    try:
+        stderr.flush()
+        stderr.seek(0)
+        text = stderr.read().decode("utf-8", errors="replace").strip()
+    except (OSError, ValueError):
+        return ""
+    return " ".join(text[-max_chars:].split())
+
+
+__all__ = ["NO_WINDOW", "ffmpeg_executable", "read_stderr_tail"]
