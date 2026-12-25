@@ -5,12 +5,13 @@
 - 阶段只进不退：进入 ``annotated`` 后不再接受 ``raw`` 帧（加载期裸帧泵与正式循环的交接）。
 - 界面显示一帧后调用 ``mark_rendered``，供启动耗时统计与 runner 的"首帧已显示"等待。
 """
+
 from __future__ import annotations
 
 import threading
 import time
 from dataclasses import dataclass
-from typing import Callable, Mapping
+from collections.abc import Callable, Mapping
 
 import cv2
 import numpy as np
@@ -58,7 +59,9 @@ class PreviewFrame:
 class PreviewStore:
     """一次会话的预览槽。``publish`` 在 runner 线程调用，``take_newer``/``mark_rendered`` 在界面线程调用。"""
 
-    def __init__(self, token: int, target_size: TargetSize, *, metrics: StartupMetrics | None = None) -> None:
+    def __init__(
+        self, token: int, target_size: TargetSize, *, metrics: StartupMetrics | None = None
+    ) -> None:
         self.token = token
         self.metrics = metrics
         self._target_size = target_size
@@ -83,21 +86,27 @@ class PreviewStore:
                 if self._slot is not None and self._slot.stage != stage:
                     self._slot = None
 
-    def publish(self, stage: str, frames: Mapping[str, np.ndarray], actions: Mapping[str, str]) -> bool:
+    def publish(
+        self, stage: str, frames: Mapping[str, np.ndarray], actions: Mapping[str, str]
+    ) -> bool:
         """转换并写入一帧；会话已关闭或阶段与当前不符时丢弃，返回是否写入。"""
         if stage not in _RANK:
             raise ValueError(f"unsupported preview stage: {stage}")
         with self._lock:
             if self._closed or stage != self._stage:
                 return False
-        images = {role: fit_preview_rgb(frame, self._target_size(role)) for role, frame in frames.items()}
+        images = {
+            role: fit_preview_rgb(frame, self._target_size(role)) for role, frame in frames.items()
+        }
         sizes = {role: (int(frame.shape[1]), int(frame.shape[0])) for role, frame in frames.items()}
         now = time.monotonic()
         with self._lock:
             if self._closed or stage != self._stage:
                 return False
             self._seq += 1
-            self._slot = PreviewFrame(self.token, self._seq, stage, images, sizes, dict(actions), now)
+            self._slot = PreviewFrame(
+                self.token, self._seq, stage, images, sizes, dict(actions), now
+            )
         if self.metrics is not None:
             self.metrics.mark("first_pair_enqueued", now)
             if stage == "annotated":

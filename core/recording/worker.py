@@ -29,10 +29,10 @@ import math
 import threading
 import time
 from collections import deque
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import Any, Callable, Protocol
+from typing import Any, Protocol
 
 from core.foundation import normalize_camera_device_id
 from core.foundation.tasks import CancelToken, TaskGroup

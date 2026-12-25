@@ -8,7 +8,8 @@
 from __future__ import annotations
 
 import threading
-from typing import Any, Mapping
+from typing import Any
+from collections.abc import Mapping
 
 from core.media.camera.slot import WarmupSlot
 from core.media.camera.spec import (

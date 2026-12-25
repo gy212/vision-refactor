@@ -5,7 +5,8 @@ from __future__ import annotations
 
 import inspect
 from numbers import Integral
-from typing import Any, Callable, Final
+from typing import Any, Final
+from collections.abc import Callable
 
 from core.media.camera.slot import WarmupSlot
 from core.media.camera.spec import ROLES, CameraWarmupError, CaptureSpec

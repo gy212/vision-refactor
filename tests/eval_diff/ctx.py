@@ -1,9 +1,11 @@
 """差分用例共享的运行上下文：录制函数、视频与模板、工作目录，以及 fixture/真实视频两种模式的取数方式。"""
+
 from __future__ import annotations
 
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any
+from collections.abc import Callable
 
 import numpy as np
 

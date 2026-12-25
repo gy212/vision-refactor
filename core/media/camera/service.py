@@ -11,7 +11,8 @@
 from __future__ import annotations
 
 import logging
-from typing import Any, Callable, Mapping
+from typing import Any
+from collections.abc import Callable, Mapping
 
 from core.foundation import diag, normalize_camera_device_id
 from core.foundation.tasks import Cancelled, CancelToken, TaskGroup, TaskHandle
