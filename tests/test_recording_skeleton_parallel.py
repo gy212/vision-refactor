@@ -472,7 +472,7 @@ def test_finalizer_shares_single_transcode_slot_across_lanes_and_back_to_back_se
         actual.write_bytes(source.read_bytes() + b"|skel")
         return actual
 
-    def make_segment_and_plan(seg_id: str):
+    def make_segment_and_plan(seg_id: str, *, record_skeleton: bool):
         seg_dir = tmp_path / seg_id
         seg_dir.mkdir(parents=True)
         front = seg_dir / "front.avi"
@@ -481,14 +481,18 @@ def test_finalizer_shares_single_transcode_slot_across_lanes_and_back_to_back_se
         side.write_bytes(f"{seg_id}-side".encode())
         seg = dual_segment(seg_id, seg_dir, front, side)
         deps = StepDeps(transcode=shared_transcode, video_validator=lambda p: p.is_file())
-        skel = RenderSkeleton(
-            ENGINE, render=render, transcode=shared_transcode, validator=lambda p: p.is_file()
+        skel = (
+            RenderSkeleton(
+                ENGINE, render=render, transcode=shared_transcode, validator=lambda p: p.is_file()
+            )
+            if record_skeleton
+            else None
         )
         steps = dual_segment_steps(
-            record_skeleton=True, auto_compare=False, deps=deps, skeleton=skel
+            record_skeleton=record_skeleton, auto_compare=False, deps=deps, skeleton=skel
         )
         return seg, ProcessingPlan(
-            steps, result=ResultSpec(record_skeleton=True, auto_compare=False)
+            steps, result=ResultSpec(record_skeleton=record_skeleton, auto_compare=False)
         )
 
     def on_update(update: SegmentUpdate) -> None:
@@ -498,8 +502,8 @@ def test_finalizer_shares_single_transcode_slot_across_lanes_and_back_to_back_se
 
     finalizer = SegmentFinalizer(on_update=on_update)
     try:
-        seg1, plan1 = make_segment_and_plan("seg1")
-        seg2, plan2 = make_segment_and_plan("seg2")
+        seg1, plan1 = make_segment_and_plan("seg1", record_skeleton=True)
+        seg2, plan2 = make_segment_and_plan("seg2", record_skeleton=False)
         assert finalizer.submit(seg1, plan1)
         assert seg1_skel_in_transcode.wait(3.0)
         assert finalizer.submit(seg2, plan2)
@@ -518,11 +522,14 @@ def test_finalizer_shares_single_transcode_slot_across_lanes_and_back_to_back_se
         u.segment_id: u.status for u in updates if u.status in {"skipped", "failed", "cancelled"}
     }
     assert terminals == {"seg1": "skipped", "seg2": "skipped"}
-    for seg_id in ("seg1", "seg2"):
-        seg_dir = tmp_path / seg_id
-        assert sorted(p.name for p in seg_dir.iterdir()) == ["front.mp4", "result.json", "side.mp4"]
-        assert (seg_dir / "front.mp4").read_bytes() == f"{seg_id}-front|mp4|skel|mp4".encode()
-        assert (seg_dir / "side.mp4").read_bytes() == f"{seg_id}-side|mp4|skel|mp4".encode()
+    seg1_dir = tmp_path / "seg1"
+    assert sorted(p.name for p in seg1_dir.iterdir()) == ["front.mp4", "result.json", "side.mp4"]
+    assert (seg1_dir / "front.mp4").read_bytes() == b"seg1-front|skel|mp4"
+    assert (seg1_dir / "side.mp4").read_bytes() == b"seg1-side|skel|mp4"
+    seg2_dir = tmp_path / "seg2"
+    assert sorted(p.name for p in seg2_dir.iterdir()) == ["front.mp4", "result.json", "side.mp4"]
+    assert (seg2_dir / "front.mp4").read_bytes() == b"seg2-front|mp4"
+    assert (seg2_dir / "side.mp4").read_bytes() == b"seg2-side|mp4"
     assert not _skeleton_threads()
 
 

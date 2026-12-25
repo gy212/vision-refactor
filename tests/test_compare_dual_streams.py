@@ -688,11 +688,11 @@ def test_recording_service_exam_guard_switches_parallel_by_foreground_state(tmp_
 
     seg_num = [0]
 
-    def gated_transcode(path: Path, _stop: Event) -> Path:
-        if seg_num[0] == 2:
+    def gated_validator(_path: Path) -> bool:
+        if seg_num[0] == 2 and not transcode_waiting.is_set():
             transcode_waiting.set()
             assert transcode_gate.wait(3.0)
-        return path
+        return True
 
     def on_update(update) -> None:
         if update.status == "completed":
@@ -702,8 +702,8 @@ def test_recording_service_exam_guard_switches_parallel_by_foreground_state(tmp_
                 completed[idx].set()
 
     deps = StepDeps(
-        transcode=gated_transcode,
-        video_validator=lambda _p: True,
+        transcode=lambda path, _stop: path,
+        video_validator=gated_validator,
         model_available=lambda: True,
     )
 

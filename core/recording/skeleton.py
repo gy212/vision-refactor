@@ -20,6 +20,13 @@ from pathlib import Path
 from core.foundation.atomic_io import atomic_commit_staged
 from core.foundation.paths import models_dir
 from core.foundation.tasks import Cancelled, CancelToken, TaskGroup, from_stopped
+from core.media import (
+    VideoError,
+    first_frame_ok,
+    is_h264_mp4,
+    open_h264_pipe_writer,
+    probe_video,
+)
 from core.pose import EngineSpec, annotate_video, can_parallel_pose_pair
 from core.recording.steps import (
     VIEW_LABELS,
@@ -30,7 +37,6 @@ from core.recording.steps import (
     TranscodeFn,
     VideoValidator,
     default_transcode,
-    default_video_validator,
 )
 
 _logger = logging.getLogger(__name__)
@@ -40,10 +46,45 @@ SkeletonRenderer = Callable[
 ]  # (源, 目标, 引擎, 取消) -> 实际路径
 
 
+def default_skeleton_validator(path: Path) -> bool:
+    """校验暂存骨架成片为有效 H.264 MP4（avc1/avc3）、首帧可解码且帧数 > 0。"""
+    path = Path(path)
+    if not path.is_file() or path.stat().st_size <= 0:
+        return False
+    if not is_h264_mp4(path):
+        return False
+    if not first_frame_ok(path):
+        return False
+    try:
+        return probe_video(path).frame_count > 0
+    except VideoError:
+        return False
+
+
 def default_skeleton_renderer(
-    source: Path, target: Path, engine: EngineSpec, cancel: CancelToken
+    source: Path,
+    target: Path,
+    engine: EngineSpec,
+    cancel: CancelToken,
+    *,
+    stop_evt: threading.Event | None = None,
 ) -> Path:
-    path, _codec, _frames = annotate_video(source, target, engine, cancel=cancel)
+    def open_writer(path: Path, *, fps: float, size: tuple[int, int]):
+        return open_h264_pipe_writer(
+            path,
+            fps=fps,
+            size=size,
+            stop_evt=stop_evt,
+            cancel_check=lambda: cancel.cancelled,
+        )
+
+    path, _codec, _frames = annotate_video(
+        source,
+        target,
+        engine,
+        cancel=cancel,
+        open_writer=open_writer,
+    )
     return path
 
 
@@ -172,7 +213,8 @@ class RenderSkeleton:
     engine: EngineSpec
     render: SkeletonRenderer = default_skeleton_renderer
     transcode: TranscodeFn = default_transcode
-    validator: VideoValidator = default_video_validator
+    validator: VideoValidator = default_skeleton_validator
+    fallback_transcode: bool = True
     lane: Lane = "analysis"
 
     def run(self, ctx: StepContext, cancel: CancelToken) -> Terminal | None:
@@ -184,7 +226,7 @@ class RenderSkeleton:
         if not ctx.views:
             return None
 
-        sources = {view: Path(ctx.video(view)) for view in ctx.views}
+        sources = {view: Path(ctx.sources[view]) for view in ctx.views}
         keep_sources = set(sources.values())
         view_temps = {view: _initial_temps(sources[view]) for view in ctx.views}
         stop_evt = _LinkedStopEvent(ctx.stop_evt, stopped)
@@ -202,6 +244,14 @@ class RenderSkeleton:
             self._validate_all(ctx, staged, cancel, stopped)
             self._raise_if_cancelled(ctx, cancel, stopped)
             targets = self._commit_all(ctx, staged, cancel, stopped)
+        except (Cancelled, InterruptedError):
+            _cleanup_view_temps(view_temps, keep=keep_sources)
+            raise
+        except Exception:
+            _cleanup_view_temps(view_temps, keep=keep_sources)
+            if self.fallback_transcode:
+                self._fallback_transcode_raw(ctx, sources, cancel)
+            raise
         except BaseException:
             _cleanup_view_temps(view_temps, keep=keep_sources)
             raise
@@ -213,6 +263,41 @@ class RenderSkeleton:
             if targets[view] != sources[view]:
                 _remove((sources[view],), keep=set(targets.values()))
         return None
+
+    def _fallback_transcode_raw(
+        self,
+        ctx: StepContext,
+        sources: dict[str, Path],
+        cancel: CancelToken,
+    ) -> None:
+        """骨架成片失败后对保留的原始 AVI 执行回退转码，交付可用的原始 H.264 MP4。"""
+        if cancel.cancelled or ctx.stop_evt.is_set():
+            return
+        for view in ctx.views:
+            if cancel.cancelled or ctx.stop_evt.is_set():
+                raise Cancelled(cancel.reason or "骨架成片已取消")
+            source = sources[view]
+            if source.suffix.lower() != ".avi" or not source.is_file():
+                continue
+            label = VIEW_LABELS.get(view, view)
+            try:
+                with ctx.transcode_gate.acquire(
+                    cancel,
+                    stop_evt=ctx.stop_evt,
+                    yield_while=ctx.foreground_recording,
+                ):
+                    final_path = self.transcode(source, ctx.stop_evt)
+            except (Cancelled, InterruptedError) as exc:
+                raise Cancelled(cancel.reason or "骨架成片已取消") from exc
+            except Exception as exc:
+                _logger.warning("骨架成片失败后回退转码失败（%s）：%s", source, exc)
+                continue
+            if final_path is None:
+                continue
+            final_path = Path(final_path)
+            ctx.videos[view] = final_path
+            if final_path.suffix.lower() == ".avi":
+                ctx.warnings.append(f"{label}录像 H.264 回退转码失败，已保留原始 AVI")
 
     def _raise_if_cancelled(
         self, ctx: StepContext, cancel: CancelToken, stopped: CancelToken
@@ -314,6 +399,32 @@ class RenderSkeleton:
     ) -> _StagedView:
         stopped.raise_if_cancelled()
         preferred = source.with_name(f"{source.stem}.skeleton.mp4")
+        if self.render is default_skeleton_renderer:
+            with ctx.transcode_gate.acquire(
+                stopped,
+                stop_evt=stop_evt,
+                yield_while=ctx.foreground_recording,
+            ):
+                try:
+                    rendered = Path(
+                        default_skeleton_renderer(
+                            source, preferred, self.engine, stopped, stop_evt=stop_evt
+                        )
+                    )
+                except (Cancelled, InterruptedError):
+                    raise
+                except Exception as exc:
+                    raise _stage_error(view, "渲染", exc) from exc
+            temporaries.append(rendered)
+            stopped.raise_if_cancelled()
+            if stop_evt.is_set():
+                raise Cancelled(stopped.reason or "骨架成片已取消")
+            if rendered.suffix.lower() != ".mp4":
+                raise _stage_error(
+                    view, "渲染", f"H.264 管道编码失败，禁止交付非 MP4 成片：{rendered.name}"
+                )
+            return _StagedView(view=view, source=source, final=rendered)
+
         try:
             rendered = Path(self.render(source, preferred, self.engine, stopped))
         except (Cancelled, InterruptedError):
@@ -410,5 +521,6 @@ __all__ = [
     "RenderSkeleton",
     "SkeletonRenderer",
     "default_skeleton_renderer",
+    "default_skeleton_validator",
     "skeleton_engine",
 ]

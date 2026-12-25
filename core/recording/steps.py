@@ -309,7 +309,11 @@ class Transcode:
             return None
         label = VIEW_LABELS.get(view, view)
         source = Path(source)
-        with ctx.transcode_gate.acquire(cancel, stop_evt=ctx.stop_evt):
+        with ctx.transcode_gate.acquire(
+            cancel,
+            stop_evt=ctx.stop_evt,
+            yield_while=ctx.foreground_recording,
+        ):
             try:
                 final_path = self.transcode(source, ctx.stop_evt)
             except (Cancelled, InterruptedError):
@@ -537,8 +541,9 @@ def dual_segment_steps(
     foreground_recording: RecordingActiveFn | bool | None = None,
     exam_config: ExamScoringConfig | None = None,
 ) -> tuple[Step, ...]:
-    """双路片段：检查 → 转码 → 校验 →（``skeleton`` 给出时）骨架成片 →（自动比对开启时）考试评分。
+    """双路片段：检查 →（无骨架时转码）→ 校验 →（``skeleton`` 给出时）单趟骨架成片 →（自动比对开启时）考试评分。
     考试计划在前面加裁剪步骤；带骨架或关闭自动比对的片段由 ``CompareGate`` 跳过比对。"""
+    transcode = () if skeleton is not None else (Transcode(deps.transcode),)
     rendered = () if skeleton is None else (skeleton,)
     recording_flag = (
         deps.foreground_recording if foreground_recording is None else foreground_recording
@@ -549,7 +554,7 @@ def dual_segment_steps(
         resolved_front, resolved_side = _exam_config_templates(exam_config)
     return (
         CheckRecording(),
-        Transcode(deps.transcode),
+        *transcode,
         ValidateVideos(deps.video_validator),
         *rendered,
         CompareGate(
@@ -573,7 +578,5 @@ def dual_segment_steps(
 def single_segment_steps(
     deps: StepDeps = StepDeps(), *, skeleton: Step | None = None
 ) -> tuple[Step, ...]:
-    """单路片段：转码（V-4）；``skeleton`` 给出时再生成骨架成片（D-26）。"""
-    return (
-        (Transcode(deps.transcode),) if skeleton is None else (Transcode(deps.transcode), skeleton)
-    )
+    """单路片段：无骨架时转码（V-4）；``skeleton`` 给出时直接单趟生成骨架成片（D-26）。"""
+    return (Transcode(deps.transcode),) if skeleton is None else (skeleton,)

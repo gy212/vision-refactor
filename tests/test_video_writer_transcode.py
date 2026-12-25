@@ -116,6 +116,8 @@ def test_transcode_to_h264_runs_ffmpeg_and_removes_avi(tmp_path: Path, monkeypat
         "20",
         "-pix_fmt",
         "yuv420p",
+        "-threads",
+        str(video_writer.ffmpeg_encode_threads()),
     ]
     assert check is True
     assert timeout == video_writer.FFMPEG_TRANSCODE_TIMEOUT_S
@@ -522,3 +524,98 @@ def test_transcode_to_h264_keyboard_interrupt_cleans_temp_and_keeps_avi(
     assert src.read_bytes() == b"avi"
     assert existing_dst.read_bytes() == b"existing"
     assert list(tmp_path.glob(".recording.*.tmp.mp4")) == []
+
+
+def test_ffmpeg_encode_threads_is_bounded_and_deterministic(monkeypatch) -> None:
+    monkeypatch.setattr(video_writer, "process_available_cpus", lambda: None)
+    assert video_writer.ffmpeg_encode_threads() == 1
+    assert video_writer.ffmpeg_encode_threads(1) == 1
+    assert video_writer.ffmpeg_encode_threads(2) == 1
+    assert video_writer.ffmpeg_encode_threads(4) == 2
+    assert video_writer.ffmpeg_encode_threads(8) == 4
+    assert video_writer.ffmpeg_encode_threads(32) == video_writer.FFMPEG_MAX_ENCODE_THREADS
+    monkeypatch.setattr(video_writer, "process_available_cpus", lambda: 6)
+    assert video_writer.ffmpeg_encode_threads() == 3
+
+
+def test_h264_pipe_writer_encodes_valid_h264_mp4_with_threads_cap(tmp_path: Path) -> None:
+    import numpy as np
+
+    from core.media import first_frame_ok, is_h264_mp4, probe_video
+
+    out = tmp_path / "piped.mp4"
+    cmd = video_writer.h264_pipe_command("ffmpeg", fps=30.0, size=(32, 24), out_path=out, threads=2)
+    assert "-c:v" in cmd and cmd[cmd.index("-c:v") + 1] == "libx264"
+    assert "-pix_fmt" in cmd and "yuv420p" in cmd
+    assert "-threads" in cmd and cmd[cmd.index("-threads") + 1] == "2"
+
+    writer, actual, codec = video_writer.open_h264_pipe_writer(out, fps=30.0, size=(32, 24))
+    assert actual == out and codec == "H264"
+    for idx in range(5):
+        writer.write(np.full((24, 32, 3), idx * 40, dtype=np.uint8))
+    writer.release()
+
+    assert out.is_file() and out.stat().st_size > 0
+    assert is_h264_mp4(out)
+    assert first_frame_ok(out)
+    assert probe_video(out).frame_count == 5
+
+
+def test_h264_pipe_writer_cancellation_terminates_ffmpeg_and_cleans_temp(
+    tmp_path: Path, monkeypatch
+) -> None:
+    import io
+    import time
+
+    import numpy as np
+
+    class _FakeHangingProcess:
+        def __init__(self, out_file: Path) -> None:
+            self.stdin = io.BytesIO()
+            self._rc: int | None = None
+            self.terminated = False
+            self.killed = False
+            self._out_file = out_file
+
+        def poll(self) -> int | None:
+            return self._rc
+
+        def terminate(self) -> None:
+            self.terminated = True
+            self._rc = -15
+
+        def kill(self) -> None:
+            self.killed = True
+            self._rc = -9
+
+        def wait(self, timeout=None):
+            if self._rc is None:
+                raise subprocess.TimeoutExpired("ffmpeg", timeout or 0.05)
+            return self._rc
+
+    created: list[_FakeHangingProcess] = []
+
+    def fake_popen(command, **_kwargs):
+        out_file = Path(command[-1])
+        out_file.write_bytes(b"partial-h264")
+        proc = _FakeHangingProcess(out_file)
+        created.append(proc)
+        return proc
+
+    monkeypatch.setattr(video_writer.subprocess, "Popen", fake_popen)
+    stop_evt = threading.Event()
+    out = tmp_path / "cancel.mp4"
+    writer, actual, _codec = video_writer.open_h264_pipe_writer(
+        out, fps=30.0, size=(32, 24), stop_evt=stop_evt
+    )
+    writer.write(np.zeros((24, 32, 3), dtype=np.uint8))
+    assert actual.exists()
+
+    t0 = time.monotonic()
+    stop_evt.set()
+    with pytest.raises(InterruptedError):
+        writer.write(np.zeros((24, 32, 3), dtype=np.uint8))
+    writer.release()
+    assert time.monotonic() - t0 < video_writer._FFMPEG_TERMINATE_TIMEOUT_S
+    assert created and created[0].terminated
+    assert not actual.exists()

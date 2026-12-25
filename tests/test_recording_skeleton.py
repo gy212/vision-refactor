@@ -130,12 +130,13 @@ def test_plans_render_skeleton_only_when_recording_skeleton():
             record_skeleton=True, auto_compare=False, pose_variant="heavy", enable_hands=False
         ),
     )
-    assert [type(s) for s in single.steps] == [Transcode, RenderSkeleton]
-    assert single.steps[1].engine == skeleton_engine("heavy", False)
+    assert [type(s) for s in single.steps] == [RenderSkeleton]
+    assert single.steps[0].engine == skeleton_engine("heavy", False)
     assert not single.finish_on_close  # 成片可能很久：关窗时取消，保留原始录像
 
     dual = build_segment_plan(_segment(True), PlanSettings(record_skeleton=True, auto_compare=True))
     kinds = [type(s).__name__ for s in dual.steps]
+    assert "Transcode" not in kinds
     assert kinds.index("RenderSkeleton") == kinds.index("ValidateVideos") + 1
     assert kinds.index("CompareGate") == kinds.index("RenderSkeleton") + 1
     assert dual.steps[kinds.index("RenderSkeleton")].engine.enable_hands is False
@@ -274,3 +275,190 @@ def test_cli_camera_out_keeps_raw_when_rendered_video_is_unreadable(tmp_path, mo
     assert export.delivered_path is None
     assert export.error is not None and str(raw) in export.error
     assert "不存在或为空" in export.error or "不可解码" in export.error
+
+
+def test_transcode_one_yields_while_foreground_recording_and_resumes(tmp_path: Path) -> None:
+    """Transcode._one 在前台录像活跃期间退让，录像结束后立即恢复执行。"""
+    src = tmp_path / "front.avi"
+    src.write_bytes(b"raw-avi")
+    recording = threading.Event()
+    recording.set()
+    transcode_started = threading.Event()
+    done = threading.Event()
+    errors: list[BaseException] = []
+
+    def fake_transcode(path: Path, _stop: threading.Event) -> Path:
+        assert not recording.is_set(), "前台录像期间不得启动初次转码"
+        transcode_started.set()
+        out = path.with_suffix(".mp4")
+        out.write_bytes(b"mp4-data")
+        path.unlink()
+        return out
+
+    ctx = StepContext(
+        "record_yield",
+        tmp_path,
+        ("front",),
+        {"front": src},
+        {"front": 4},
+        {},
+        threading.Event(),
+        lambda *_a: None,
+        foreground_recording=recording.is_set,
+    )
+    step = Transcode(fake_transcode)
+
+    def worker() -> None:
+        try:
+            step.run(ctx, CancelToken())
+        except BaseException as exc:
+            errors.append(exc)
+        finally:
+            done.set()
+
+    thread = threading.Thread(target=worker)
+    thread.start()
+    try:
+        assert not transcode_started.wait(0.12)
+        recording.clear()
+        assert done.wait(2.0)
+    finally:
+        recording.clear()
+        thread.join(2.0)
+
+    assert not errors
+    assert transcode_started.is_set()
+    assert ctx.video("front") == tmp_path / "front.mp4"
+    assert (tmp_path / "front.mp4").read_bytes() == b"mp4-data"
+
+
+@pytest.mark.parametrize("views", [("front",), ("front", "side")])
+def test_single_pass_skeleton_invokes_ffmpeg_once_per_view_and_removes_raw_avi(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, views: tuple[str, ...]
+) -> None:
+    """单摄/双摄骨架成片直接从原始 MJPEG AVI 单趟管道编码 H.264，每路至多启动一次 ffmpeg 并删原始 AVI。"""
+    import core.media.writer as media_writer
+
+    monkeypatch.setattr(annotate_mod, "create_engine", lambda _spec: FakeEngine())
+    sources = {view: _video(tmp_path / f"{view}.avi", frames=6) for view in views}
+    ctx = StepContext(
+        "record_single_pass",
+        tmp_path,
+        views,
+        sources,
+        {v: 6 for v in views},
+        {},
+        threading.Event(),
+        lambda *_a: None,
+    )
+
+    ffmpeg_commands: list[list[str]] = []
+    real_popen = media_writer.subprocess.Popen
+    real_run = media_writer.subprocess.run
+
+    def spy_popen(command, *args, **kwargs):
+        ffmpeg_commands.append(list(command))
+        return real_popen(command, *args, **kwargs)
+
+    def spy_run(command, *args, **kwargs):
+        ffmpeg_commands.append(list(command))
+        return real_run(command, *args, **kwargs)
+
+    monkeypatch.setattr(media_writer.subprocess, "Popen", spy_popen)
+    monkeypatch.setattr(media_writer.subprocess, "run", spy_run)
+
+    step = RenderSkeleton(ENGINE)
+    assert step.run(ctx, CancelToken()) is None
+
+    assert len(ffmpeg_commands) == len(views)
+    for cmd in ffmpeg_commands:
+        assert "-c:v" in cmd and cmd[cmd.index("-c:v") + 1] == "libx264"
+        assert "-pix_fmt" in cmd and "yuv420p" in cmd
+        assert "-threads" in cmd
+    for view in views:
+        target = tmp_path / f"{view}.mp4"
+        assert ctx.video(view) == target
+        assert target.is_file() and is_h264_mp4(target)
+        assert not (tmp_path / f"{view}.avi").exists()
+    assert sorted(p.name for p in tmp_path.iterdir()) == sorted(f"{v}.mp4" for v in views)
+
+
+@pytest.mark.parametrize("fallback_transcode", [True, False])
+def test_skeleton_render_failure_falls_back_to_raw_h264_mp4_when_enabled(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fallback_transcode: bool
+) -> None:
+    """渲染失败时清理暂存件并上报 skeleton_render_failed；启用回退转码时交付原始 H.264 MP4，禁用时保留原始 AVI。"""
+
+    class _BoomEngine:
+        def annotate(self, _frame, *, timestamp_ms=None):
+            raise RuntimeError("pose boom")
+
+        def close(self) -> None:
+            pass
+
+    monkeypatch.setattr(annotate_mod, "create_engine", lambda _spec: _BoomEngine())
+    raw_avi = _video(tmp_path / "front.avi", frames=5)
+    ctx = StepContext(
+        "record_fallback",
+        tmp_path,
+        ("front",),
+        {"front": raw_avi},
+        {"front": 5},
+        {},
+        threading.Event(),
+        lambda *_a: None,
+    )
+    step = RenderSkeleton(ENGINE, fallback_transcode=fallback_transcode)
+    with pytest.raises(PostprocessError) as exc_info:
+        step.run(ctx, CancelToken())
+
+    assert exc_info.value.code == "skeleton_render_failed"
+    assert not list(tmp_path.glob("*.skeleton.*"))
+    if fallback_transcode:
+        delivered = tmp_path / "front.mp4"
+        assert ctx.video("front") == delivered
+        assert delivered.is_file() and is_h264_mp4(delivered)
+        assert not raw_avi.exists()
+    else:
+        assert raw_avi.is_file()
+        assert not (tmp_path / "front.mp4").exists()
+
+
+def test_skeleton_single_pass_cancellation_stops_ffmpeg_and_keeps_raw_avi(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """单趟骨架渲染中途取消时终止 ffmpeg 管道、删除暂存件且原始 AVI 完好保留。"""
+    token = CancelToken()
+
+    class _CancellingEngine:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        def annotate(self, frame, *, timestamp_ms=None):
+            self.calls += 1
+            if self.calls == 2:
+                token.cancel("app_close")
+            return frame.copy(), []
+
+        def close(self) -> None:
+            pass
+
+    monkeypatch.setattr(annotate_mod, "create_engine", lambda _spec: _CancellingEngine())
+    raw_avi = _video(tmp_path / "front.avi", frames=6)
+    raw_bytes = raw_avi.read_bytes()
+    ctx = StepContext(
+        "record_cancel_avi",
+        tmp_path,
+        ("front",),
+        {"front": raw_avi},
+        {"front": 6},
+        {},
+        threading.Event(),
+        lambda *_a: None,
+    )
+    step = RenderSkeleton(ENGINE)
+    with pytest.raises(Cancelled):
+        step.run(ctx, token)
+
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["front.avi"]
+    assert raw_avi.read_bytes() == raw_bytes
