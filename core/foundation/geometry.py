@@ -3,10 +3,8 @@
 
 数值口径沿用合并前各调用方的实现（eps、dtype 与运算顺序逐位一致），golden 依赖这一点。
 """
-
 from __future__ import annotations
 
-import math
 from typing import Literal
 
 import numpy as np
@@ -24,17 +22,12 @@ def landmark_xy(lm: np.ndarray, idx: int) -> np.ndarray:
 
 def angle_deg(a: np.ndarray, b: np.ndarray, c: np.ndarray) -> float:
     """∠ABC（度），2D 点。零向量时分母取 1e-9，结果为 90°。"""
-    bax = float(a[0]) - float(b[0])
-    bay = float(a[1]) - float(b[1])
-    bcx = float(c[0]) - float(b[0])
-    bcy = float(c[1]) - float(b[1])
-    denom = math.hypot(bax, bay) * math.hypot(bcx, bcy) + 1e-9
-    cosang = (bax * bcx + bay * bcy) / denom
-    if cosang < -1.0:
-        cosang = -1.0
-    elif cosang > 1.0:
-        cosang = 1.0
-    return math.degrees(math.acos(cosang))
+    ba = a - b
+    bc = c - b
+    denom = float(np.linalg.norm(ba) * np.linalg.norm(bc) + 1e-9)
+    cosang = float(np.dot(ba, bc) / denom)
+    cosang = float(np.clip(cosang, -1.0, 1.0))
+    return float(np.degrees(np.arccos(cosang)))
 
 
 def distance(a: np.ndarray, b: np.ndarray) -> float:

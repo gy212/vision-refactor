@@ -1,10 +1,11 @@
 # -*- coding: utf-8 -*-
 """向量化姿态后处理与渲染开关的单元测试：覆盖视角分数批量核、HOLD_LAST_INVALID、
-PreviewLandmarkSmoother、_normalize_body_core_sequence、render_pose 开关与 angle_deg。"""
+PreviewLandmarkSmoother、body_core_v1 批量归一化与提取、render_pose 开关与 angle_deg 临界判定。"""
 
 from __future__ import annotations
 
 import math
+from pathlib import Path
 from types import SimpleNamespace
 
 import numpy as np
@@ -12,12 +13,36 @@ import pytest
 
 import core.live.stages as stages_mod
 import core.pose.annotate as annotate_mod
+import core.pose.backends.body_core as body_core_mod
 import core.pose.render as render_mod
+from core.evaluation import FeedbackConfig, series_from_raw
+from core.evaluation.practice import evaluate_series
+from core.evaluation.rules.spec import RuleContext
+from core.evaluation.rules.stance_rules import measure_stance_knee
 from core.foundation.geometry import angle_deg
 from core.live.stages import FramePacket, LabelsStage, StageContext
 from core.media import PRIMARY, SECONDARY
 from core.pose import (
     BODY_CORE_V1,
+    L_ANKLE,
+    L_ELBOW,
+    L_FOOT_INDEX,
+    L_HEEL,
+    L_HIP,
+    L_KNEE,
+    L_SHOULDER,
+    L_WRIST,
+    MOUTH_L,
+    MOUTH_R,
+    NOSE,
+    R_ANKLE,
+    R_ELBOW,
+    R_FOOT_INDEX,
+    R_HEEL,
+    R_HIP,
+    R_KNEE,
+    R_SHOULDER,
+    R_WRIST,
     Coords,
     EngineSpec,
     GapPolicy,
@@ -27,11 +52,12 @@ from core.pose import (
     SourceMeta,
     annotate_video,
     normalize_pose_body_core_v1,
+    normalize_pose_body_core_v1_batch,
     pose_view_score,
     pose_view_score_batch,
     render_pose,
 )
-from core.pose.backends.body_core import _normalize_body_core_sequence
+from core.pose.backends import extract_body_core_features
 from core.pose.engine import PipelineConfig, PoseEngine
 from core.pose.sequence import SegmentWarmup
 
@@ -161,35 +187,49 @@ def test_pose_sequence_raw_hold_last_invalid_gaps_and_visibility_zeroing() -> No
 
 
 # --------------------------------------------------------------------------- #
-# 3) _normalize_body_core_sequence batch parity
+# 3) normalize_pose_body_core_v1_batch & extract_body_core_features batch parity
 # --------------------------------------------------------------------------- #
-def test_normalize_body_core_sequence_matches_per_frame_reference() -> None:
+def test_normalize_body_core_batch_and_extract_match_per_frame_reference(monkeypatch) -> None:
     lm = _make_landmarks(10, seed=41)
     mask = np.ones((10, 33), dtype=bool)
     mask[0, BODY_CORE_V1.source_indices[0]] = False  # leading invalid frame
     mask[4, BODY_CORE_V1.source_indices[5]] = False  # middle invalid frame
     lm[7, 11, 0] = np.nan  # NaN anchor
 
-    got_feats, got_valid = _normalize_body_core_sequence(lm, valid_mask=mask)
+    core_idx = np.asarray(BODY_CORE_V1.source_indices, dtype=int)
+    detected = np.all(mask[:, core_idx], axis=1)
+    batch_feats, batch_ok = normalize_pose_body_core_v1_batch(
+        lm,
+        detected=detected,
+        valid_mask=mask,
+    )
 
     zero = np.zeros(BODY_CORE_V1.shape, dtype=np.float32)
-    core_idx = np.asarray(BODY_CORE_V1.source_indices, dtype=int)
     ref_list: list[np.ndarray] = []
-    ref_valid = 0
+    ref_ok = np.zeros((len(lm),), dtype=bool)
     for t in range(len(lm)):
-        f = (
-            normalize_pose_body_core_v1(lm[t], valid_mask=mask[t])
-            if bool(np.all(mask[t, core_idx]))
-            else None
-        )
+        f = normalize_pose_body_core_v1(lm[t], valid_mask=mask[t]) if bool(detected[t]) else None
         if f is None:
             f = ref_list[-1].copy() if ref_list else zero.copy()
         else:
-            ref_valid += 1
+            ref_ok[t] = True
+            assert np.array_equal(batch_feats[t], f)
         ref_list.append(f)
     ref_feats = np.stack(ref_list, axis=0).astype(np.float32)
 
-    assert got_valid == ref_valid
+    assert np.array_equal(batch_ok, ref_ok)
+
+    monkeypatch.setattr(
+        body_core_mod,
+        "extract_pose_raw",
+        lambda *_a, **_kw: (lm, {"fps": 30.0, "valid_mask": mask}),
+    )
+    got_feats, got_fps, got_meta = extract_body_core_features(
+        Path("synthetic.mp4"),
+        backend="mediapipe",
+    )
+    assert got_fps == 30.0
+    assert got_meta["backend"] == "mediapipe"
     assert np.array_equal(got_feats, ref_feats)
     assert np.all(got_feats[0] == 0.0)
 
@@ -447,22 +487,82 @@ def test_annotate_video_passes_in_place_and_no_classify(tmp_path, monkeypatch) -
 
 
 # --------------------------------------------------------------------------- #
-# 6) angle_deg scalar parity
+# 6) angle_deg float32 precision & shared knee-angle boundary parity
 # --------------------------------------------------------------------------- #
-def test_angle_deg_scalar_matches_numpy_reference() -> None:
-    rng = np.random.default_rng(99)
-    for _ in range(200):
-        a = rng.uniform(-100.0, 100.0, size=(2,)).astype(np.float32)
-        b = rng.uniform(-100.0, 100.0, size=(2,)).astype(np.float32)
-        c = rng.uniform(-100.0, 100.0, size=(2,)).astype(np.float32)
-        ba64 = a.astype(np.float64) - b.astype(np.float64)
-        bc64 = c.astype(np.float64) - b.astype(np.float64)
-        denom64 = float(np.linalg.norm(ba64) * np.linalg.norm(bc64) + 1e-9)
-        ref64 = float(
-            np.degrees(np.arccos(float(np.clip(float(np.dot(ba64, bc64) / denom64), -1.0, 1.0))))
-        )
-        assert angle_deg(a, b, c) == pytest.approx(ref64, abs=1e-11)
+def _make_knee_boundary_sequence(ankle_x: float, n_frames: int = 24) -> np.ndarray:
+    arr = np.zeros((n_frames, 33, 4), dtype=np.float32)
+    coords = {
+        NOSE: (0.50, 0.10),
+        MOUTH_L: (0.48, 0.13),
+        MOUTH_R: (0.52, 0.13),
+        L_SHOULDER: (0.42, 0.28),
+        R_SHOULDER: (0.58, 0.28),
+        L_ELBOW: (0.40, 0.42),
+        R_ELBOW: (0.60, 0.42),
+        L_WRIST: (0.44, 0.12),
+        R_WRIST: (0.56, 0.12),
+        L_HIP: (0.50, 0.55),
+        L_KNEE: (0.50, 0.73),
+        L_ANKLE: (ankle_x, 0.93),
+        R_HIP: (0.55, 0.55),
+        R_KNEE: (0.58, 0.73),
+        R_ANKLE: (0.55, 0.93),
+        L_HEEL: (0.49, 0.95),
+        R_HEEL: (0.56, 0.95),
+        L_FOOT_INDEX: (0.52, 0.96),
+        R_FOOT_INDEX: (0.53, 0.96),
+    }
+    for idx, (x, y) in coords.items():
+        arr[:, idx, 0] = x
+        arr[:, idx, 1] = y
+        arr[:, idx, 3] = 0.95
+    return arr
 
+
+@pytest.mark.parametrize(
+    ("ankle_x", "expected_deg", "expected_bad_frames", "expected_status"),
+    [
+        (0.50345, 179.011662, 24, "candidate"),
+        (0.503491, 179.000049, 24, "candidate"),
+        (0.50355, 178.983167, 0, "not_observed"),
+    ],
+)
+def test_angle_deg_preserves_float32_knee_boundary_verdicts(
+    ankle_x: float,
+    expected_deg: float,
+    expected_bad_frames: int,
+    expected_status: str,
+) -> None:
+    hip = np.array([0.5, 0.55], dtype=np.float32)
+    knee = np.array([0.5, 0.73], dtype=np.float32)
+    ankle = np.array([ankle_x, 0.93], dtype=np.float32)
+    got_deg = angle_deg(hip, knee, ankle)
+    assert got_deg == pytest.approx(expected_deg, abs=1e-5)
+
+    cfg = FeedbackConfig()
+    assert cfg.stance_knee_max == 179.0
+    assert (got_deg > cfg.stance_knee_max) is (expected_bad_frames > 0)
+
+    seq = _make_knee_boundary_sequence(ankle_x, n_frames=24)
+    meta = {"width": 100, "height": 100, "fps": 30.0, "start_frame": 0}
+    series = series_from_raw(seq, meta)
+    mask = series["valid_mask"]
+    for action in ("stance", "front_straight", "front_hook"):
+        bad, valid, _details = measure_stance_knee(
+            seq,
+            mask,
+            RuleContext(view="side", action=action, stance="left", params=cfg),
+        )
+        assert int(np.count_nonzero(valid)) == 24
+        assert int(np.count_nonzero(bad & valid)) == expected_bad_frames
+
+        res = evaluate_series(action, "left", {"front": series, "side": series}, cfg)
+        by_phase = {c["phase"]: c["status"] for c in res["checks"] if c["code"] == "stance_knee"}
+        assert by_phase["start"] == expected_status
+        assert by_phase["end"] == expected_status
+
+
+def test_angle_deg_zero_vector_and_nan() -> None:
     assert angle_deg(np.array([0.0, 0.0]), np.array([0.0, 0.0]), np.array([1.0, 0.0])) == 90.0
     assert math.isnan(
         angle_deg(np.array([np.nan, 0.0]), np.array([0.0, 0.0]), np.array([1.0, 0.0]))
