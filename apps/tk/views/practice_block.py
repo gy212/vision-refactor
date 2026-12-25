@@ -11,12 +11,11 @@ from tkinter import StringVar, Text, ttk
 from typing import Any
 
 from apps.tk.controllers.practice import READY_TEXT
+from apps.tk.controllers.practice_analysis import DEFAULT_MODEL
+from apps.tk.controllers.ui_copy import practice_intro_text
 from apps.tk.views.practice_controls import PracticeControls
 
-_INTRO = (
-    "仅指出动作问题，不打分；MediaPipe Lite 本机CPU运行。骨架、手部、自动比对、在线识别由学生练习模式"
-    "锁定为关闭，不改你的设置"
-)
+_INTRO = practice_intro_text(DEFAULT_MODEL)
 
 
 class _Hooks:

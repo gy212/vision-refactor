@@ -667,7 +667,7 @@ class TestMalformedRecordRobustness:
             model = build_report_model(record)
             assert model.header.revision == 1
             out = render_html_report(record)
-            assert "Rev 1" in out
+            assert "第 1 版" in out
 
         for good_rev, expected in ((2, 2), (3.0, 3), ("4", 4)):
             record = make_html_test_record()

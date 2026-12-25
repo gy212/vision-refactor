@@ -24,6 +24,7 @@ from tkinter import (
 )
 
 from apps.tk.controllers.compare import CompareController, usable_template
+from apps.tk.controllers.ui_copy import invalid_template_message
 from apps.tk.views.widgets import (
     CollapsibleSection,
     ProgressPanel,
@@ -295,8 +296,7 @@ class CompareDialog:
         if invalid:
             messagebox.showerror(
                 "模板无效",
-                f"{Path(path).name} 不是可用的 heavy + pose33_v3 模板，已跳过。\n"
-                "请用 make_template.py --pose heavy 生成后再添加。",
+                invalid_template_message(Path(path).name, builder_button="从视频制作模板…"),
                 parent=self._win,
             )
         elif usable is not None and self.is_open():

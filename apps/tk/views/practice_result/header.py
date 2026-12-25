@@ -6,7 +6,7 @@ from __future__ import annotations
 import tkinter as tk
 from tkinter import StringVar
 
-from core.reporting import NormalizedReportModel
+from core.reporting import NormalizedReportModel, format_revision_label
 
 from apps.tk.views.practice_result.exam_view_types import ExamScoreBanner
 from apps.tk.views.practice_result.style import STYLE_A, card, label
@@ -46,9 +46,7 @@ class HeaderCard:
             f"动作：{header.action_label}（{header.stance_label}） · "
             f"时间：{header.created_at_local} · 编号：{header.record_id[:8]}…"
         )
-        self.sub_var.set(
-            f"算法规则：{header.rule_version} · 结果版本：rev{header.revision} · {header.backend_description}"
-        )
+        self.sub_var.set(f"记录版本：{format_revision_label(header.revision)}")
 
     def show_exam(self, model: NormalizedReportModel, banner: ExamScoreBanner) -> None:
         header = model.header
@@ -61,12 +59,7 @@ class HeaderCard:
         parts.append(f"时间：{header.created_at_local}")
         self.meta_var.set(" · ".join(parts))
 
-        sub_parts = [f"算法规则：{header.rule_version}"]
-        if banner.exam_run_id:
-            sub_parts.append(f"场次：{banner.exam_run_id}")
-        if header.backend_description:
-            sub_parts.append(header.backend_description)
-        self.sub_var.set(" · ".join(sub_parts))
+        self.sub_var.set(f"场次：{banner.exam_run_id}" if banner.exam_run_id else "")
 
     def clear(self) -> None:
         self.meta_var.set("尚未加载记录")

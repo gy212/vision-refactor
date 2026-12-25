@@ -1,3 +1,13 @@
+## 2026-12-25: [refactor] 统一桌面端与报告的状态术语及中文提示文案
+
+- 问题：桌面端弹窗与视图存在面向 Windows EXE 用户的 CLI 死胡同提示（`make_template.py --pose heavy`、`pose33_v3`）、直接拼接的内部英文状态/错误码（`result_write_failed`、`self.session.phase`、`processing`、`unable`、`ROI`）、与实际默认模型 `Full（精细分析）` 冲突的 `MediaPipe Lite` 说明、考试概览待复核为 0 时被 `or` 回退误显为 `unable_count` 的缺陷，以及结果页头部重复展示规则版本/后端和结果页、HTML 报告、纯文本报告之间状态标签与 `(守恒)`、`Rev N`、`候选问题` 等工程用语漂移。
+- 修改（严守分层边界、零 `core/` 依赖 `tkinter`、零控制器逆向导入视图、控制器 ≤ 400 行与三态结果语义不变）：
+  1. **报告层统一词汇单一事实来源（`core/reporting/practice_types.py`、`core/reporting/__init__.py`）**：补充导出 `AUDIT_LABELS`、`PRACTICE_REVIEW_PENDING_LABEL`、`EXAM_MACHINE_VIOLATION_LABEL`、`REPORT_SECTION_TITLES`、`PRACTICE_STATUS_FILTER_LABELS`、`EXAM_STATUS_FILTER_LABELS` 与 `format_revision_label()`（`第 N 版`）。
+  2. **纯 Python 桌面文案模块（`apps/tk/controllers/ui_copy.py`）**：新建零 `tkinter` 依赖模块，集中提供无效模板内置引导（指向「制作模板…」/「从视频制作模板…」）、录后处理 `error_code` 中文翻译（未知码不泄漏原始英文串）、练习顶部说明/分析状态/报错与考试重考提示文案。
+  3. **桌面控制器与视图收口**：`template_pools.py` 与 `compare_dialog.py` 改用共享无效模板引导；`recording_status.py` 通过 `format_recording_error` 翻译错误码；`exam.py` 将 `self.session.phase` 统一经 `phase_label()` 转中文；`exam_rules.py` 更新 `NO_SCOREBOOK_TEXT` 并去除 `(processing)`；`practice_block.py` 对齐 `DEFAULT_MODEL`、`practice_analysis.py` 简化分析状态与报错文案；`roi_overlay.py` 去除 `ROI` 改称「站位框」；`diagnostics.py` 去除 `（unable）`；`header.py` 精简头部避免与折叠诊断区重复展示 `rule_version`、`rev` 和 `backend_description`；`overview.py` 修复 `needs_review_count is not None` 判定使 0 项准确显示 `0 项`，并与 `check_list.py` 一起直接消费 `core.reporting` 规范标签。
+  4. **HTML 与纯文本报告统一**：`practice_sections.py`、`exam_sections.py`、`text.py`、`no_candidates.html`、`revoked_section.html` 统一消费 `core.reporting` 规范标签与 `format_revision_label()`，移除 `(守恒)`、`Rev N`、`候选问题`、`未见异常`、`未完成判断` 等漂移措辞；同步更新 15 份 HTML 黄金基准、结果页快照基准及受影响测试断言，新增 `tests/test_ui_report_copy_alignment.py`。
+- 验证：`scripts/check_format.py origin/main`、`ruff check core apps batch analysis scripts packaging`、`git -c core.whitespace=cr-at-eol diff --check origin/main` 全通过；架构/格式/黄金/契约及全部受影响报告与桌面 UI 套件（`392 passed`）全绿。
+
 ## 2026-12-24: [perf] 考试批量 HTML 导出与历史场次枚举改走后台调度（Issue #122, 3/3）
 
 - 问题：`apps/tk/controllers/exam_review.py` 在 Tk 主线程同步渲染导出单人与批量考生 HTML，`apps/tk/views/exam_workspace/history_dialog.py` 在主线程同步调用 `list_exam_sessions` 与 `summarize_exam_session`，阻塞 UI 心跳且缺乏与 Excel 轻量快照隔离的 HTML 完整快照、逐人进度/取消/续导与历史扫盘两级取消机制；PR #158 首轮审查进一步指出 3 项 P0（导出目标路径守卫割裂与 L4 缺大小写防覆盖、练考双槽折叠加载器分叉且 `post()` 异常挂死 `wait_idle()`、`extract_evidence_frame` 吞 `Cancelled` 且提前建空目录兼伪证伪测试）与 5 项 P1（复核/重考重试导旧分与部分子集丢失、终态模态框先于复位与 `spawn` 前取消竞态、历史弹窗加载期双击越界与不安全默认 `post`、单人默认文件名未消毒、详情页顶栏导出按钮未联动禁用）。

@@ -19,9 +19,12 @@ from core.reporting.html.sanitize import safe_clean
 from core.reporting.html.timeline import generate_phase_timeline_svg
 from core.reporting.issue_groups import group_action_issues
 from core.reporting.practice_types import (
+    PRACTICE_REVIEW_PENDING_LABEL,
     REVIEW_LABELS,
+    STATUS_LABELS,
     NormalizedCheck,
     NormalizedReportModel,
+    format_revision_label,
 )
 
 
@@ -30,15 +33,15 @@ def _count_pills(model: NormalizedReportModel, fill_fn: Callable[..., str]) -> s
     pills = [
         (
             "count-pill pill-candidate",
-            f"{status_icon('candidate', 16)} 发现疑似问题：<strong>{counts.candidate_count}</strong>项",
+            f"{status_icon('candidate', 16)} {STATUS_LABELS['candidate']}：<strong>{counts.candidate_count}</strong>项",
         ),
         (
             "count-pill pill-not-observed",
-            f"{status_icon('not_observed', 16)} 已检查未发现：<strong>{counts.not_observed_count}</strong>项",
+            f"{status_icon('not_observed', 16)} {STATUS_LABELS['not_observed']}：<strong>{counts.not_observed_count}</strong>项",
         ),
         (
             "count-pill pill-unable",
-            f"{status_icon('unable', 16)} 暂无法判断：<strong>{counts.unable_count}</strong>项",
+            f"{status_icon('unable', 16)} {STATUS_LABELS['unable']}：<strong>{counts.unable_count}</strong>项",
         ),
     ]
     lines = [fill_fn("count_pill", css_class=cls, content=content) for cls, content in pills]
@@ -56,7 +59,7 @@ def _count_pills(model: NormalizedReportModel, fill_fn: Callable[..., str]) -> s
         fill_fn(
             "count_pill",
             css_class="count-pill",
-            content=f"检查项总计：<strong>{counts.total_checks}</strong>项 (守恒)",
+            content=f"检查项总计：<strong>{counts.total_checks}</strong>项",
         )
     )
     return "\n".join(lines)
@@ -87,7 +90,7 @@ def _issue_card(
     review_badge = (
         f'<span class="issue-tag tag-confirmed">{REVIEW_LABELS["confirmed"]}</span>'
         if check.review == "confirmed"
-        else '<span class="issue-tag tag-pending">待教师复核</span>'
+        else f'<span class="issue-tag tag-pending">{PRACTICE_REVIEW_PENDING_LABEL}</span>'
     )
     return fill_fn(
         "issue_card",
@@ -259,7 +262,7 @@ def practice_template_fields(
         "report_heading": "散打学生练习分析图文报告",
         "student_label": "学员",
         "header_extra": "",
-        "revision_line": f"记录版本：Rev {header.revision}",
+        "revision_line": f"记录版本：{format_revision_label(header.revision)}",
         "score_summary_section": "",
         "count_pills": _count_pills(model, fill_fn),
         "timeline_section": (

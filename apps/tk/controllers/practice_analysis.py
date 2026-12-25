@@ -23,6 +23,11 @@ from core.reporting import format_report, practice_report_renderers
 from core.foundation import Epoch, TaskGroup, load_practice_disabled_checks
 from core.services import HistoryStore
 
+from apps.tk.controllers.ui_copy import (
+    PRACTICE_ANALYSIS_ERROR_TEXT,
+    PRACTICE_ANALYZING_TEXT,
+)
+
 Post = Callable[[Callable[[], Any]], Any]
 
 MODEL_CHOICES = {
@@ -31,7 +36,7 @@ MODEL_CHOICES = {
     "Heavy（较慢）": "heavy",
 }
 DEFAULT_MODEL = "Full（精细分析）"
-ANALYZING_TEXT = "正在用MediaPipe CPU提取关键点并检查规则，完成后保存到个人历史…"
+ANALYZING_TEXT = PRACTICE_ANALYZING_TEXT
 CANCELLED_TEXT = "分析已取消"
 SKIPPED_SAVED_TEXT = "原记录已保存，当前学员未更新显示"
 SKIPPED_STALE_TEXT = "分析结果已跳过（当前学员已切换）"
@@ -44,7 +49,7 @@ def analysis_error_text(exc: Exception) -> str:
         return "分析已取消"
     if isinstance(exc, (ValueError, FileNotFoundError, PermissionError)):
         return str(exc)
-    return "分析或保存失败，请检查MediaPipe模型、视频和保存目录后重试。"
+    return PRACTICE_ANALYSIS_ERROR_TEXT
 
 
 def same_record_id(current: Any, updated: Mapping[str, Any] | None) -> bool:

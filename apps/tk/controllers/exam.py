@@ -100,7 +100,7 @@ class ExamController:
         if self.on_sync is not None:
             self.on_sync()
         elif self.view.is_open():
-            self.view.set_phase(f"阶段：{self.session.phase}")
+            self.view.set_phase(f"阶段：{rules.phase_label(self.session.phase)}")
 
     def apply_timing_config(self, timing: ExamSessionConfig) -> None:
         """更新考试节拍参数；空闲阶段同步更新进退场检测门控。"""
@@ -120,7 +120,8 @@ class ExamController:
             return False
         if self.session.phase in IDLE_PHASES and not self.awaiting_dual_start:
             return True
-        self.view.error("无法导入", f"当前阶段 {self.session.phase}，请先中止当前考试再更换名单")
+        phase_text = rules.phase_label(self.session.phase)
+        self.view.error("无法导入", f"当前阶段「{phase_text}」，请先中止当前考试再更换名单")
         return False
 
     def import_roster(self, path: Path) -> None:

@@ -20,6 +20,7 @@ from core.recording import (
 from core.workflows import PlanSettings, PreflightContext, SegmentIntent, build_segment_plan
 
 from apps.tk.controllers.flags import LiveFlags
+from apps.tk.controllers.ui_copy import format_recording_error
 
 EMPTY_SCORES = "正面：-　侧面：-　综合：-"
 
@@ -64,7 +65,7 @@ def compare_display(update: SegmentUpdate) -> tuple[str, str | None, str]:
         )
         return label, scores, ""
     if update.status in TERMINAL_STATUSES:
-        detail = f"{update.error_code}：{update.message}" if update.error_code else update.message
+        detail = format_recording_error(update.error_code, update.message)
         return label, EMPTY_SCORES, detail
     return label, None, ""
 

@@ -401,7 +401,8 @@ def test_retest_and_start_refusal_texts() -> None:
     row = SimpleNamespace(
         candidate=SimpleNamespace(name="甲"), status="processing", attempt_index=1
     )
-    assert "processing" in exam_mod.retest_refusal(row, [row])
+    refusal = exam_mod.retest_refusal(row, [row])
+    assert refusal is not None and "后台评分" in refusal and "processing" not in refusal
     row.status = "completed"
     assert exam_mod.retest_refusal(row, [row]) is None
     assert exam_mod.roi_problem((0.5, 0.0, 0.4, 1.0)) is not None
