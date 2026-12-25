@@ -120,9 +120,12 @@ def checks_summary_text(enabled: int, total: int, *, show_deductions: bool = Fal
     if show_deductions:
         return (
             f"已启用 {enabled} / {total} 项"
-            "（与练习共用启用开关；下方可为每条规则单独设置扣分，留空用默认扣分）"
+            "（练习与考试共用启用开关；下方可为每条规则单独设置扣分，留空用默认扣分）"
         )
-    return f"已启用 {enabled} / {total} 项（全局统一生效，自动作用于所有包含对应阶段的练习动作）"
+    return (
+        f"已启用 {enabled} / {total} 项"
+        "（全局统一生效，同时作用于所有包含对应阶段的练习动作与考试规则评分）"
+    )
 
 
 def validate_and_save_checks(

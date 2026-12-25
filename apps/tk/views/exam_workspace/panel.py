@@ -307,6 +307,7 @@ class ExamWorkspacePanel:
             has_scorebook=self._has_scorebook,
             can_resume=self._can_resume,
             starting=self._starting,
+            selected_row_openable=self.run.selected_row_openable(),
         )
         resume_mode = self._can_resume and self._phase in {"ready", "aborted", "idle"}
         self.run.apply_button_states(states, resume_mode=resume_mode)

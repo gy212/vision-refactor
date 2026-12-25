@@ -32,7 +32,8 @@ from apps.tk.controllers.practice_history import (
 )
 from apps.tk.views.practice_checks_dialog import PracticeChecksDialog
 from apps.tk.views.practice_history import HistoryWindow
-from apps.tk.views.widgets import video_filetypes, window_exists
+from apps.tk.views.practice_import_dialog import PracticeVideoImportDialog
+from apps.tk.views.widgets import window_exists
 
 _logger = logging.getLogger(__name__)
 
@@ -89,6 +90,7 @@ class PracticeControls:
         )
         self.history_window: HistoryWindow | None = None
         self.checks_dialog: PracticeChecksDialog | None = None
+        self.import_dialog: PracticeVideoImportDialog | None = None
         self.student_id = StringVar(root, value="")
         self.student_name = StringVar(root, value="")
         self.action = StringVar(
@@ -230,6 +232,7 @@ class PracticeControls:
         self.checks_button.configure(state="disabled" if locked else "normal")
         if locked:
             self._close_checks_dialog()
+            self._close_import_dialog()
         self.import_button.configure(state="disabled" if locked else "normal")
         self.history_button.configure(state="disabled" if locked else "normal")
         self._sync_export_button()
@@ -349,10 +352,16 @@ class PracticeControls:
             self.checks_dialog.close()
         self.checks_dialog = None
 
+    def _close_import_dialog(self) -> None:
+        if self.import_dialog is not None and self.import_dialog.is_open():
+            self.import_dialog.close()
+        self.import_dialog = None
+
     def close_dialogs(self) -> None:
-        """关闭已打开的检查项设置弹窗与个人历史窗口。"""
+        """关闭已打开的检查项设置弹窗、导入弹窗与个人历史窗口。"""
         self.exporter.invalidate()
         self._close_checks_dialog()
+        self._close_import_dialog()
         self._close_history()
 
     def is_open(self) -> bool:
@@ -393,24 +402,22 @@ class PracticeControls:
         except ValueError as exc:
             messagebox.showerror("导入旧视频", str(exc), parent=self.root)
             return
-        front = filedialog.askopenfilename(
-            parent=self.root,
-            title="选择正面原视频（没有可取消，下一步选择侧面）",
-            filetypes=video_filetypes(),
-        )
-        if not self.is_open():
+        if self.import_dialog is not None and self.import_dialog.is_open():
+            self.import_dialog.focus()
             return
-        side = filedialog.askopenfilename(
-            parent=self.root,
-            title="选择对应侧面视频（取消表示缺少侧面）",
-            filetypes=video_filetypes(),
+        self.import_dialog = PracticeVideoImportDialog(
+            self.root,
+            on_confirm=lambda front, side: self._on_import_confirmed(identity, front, side),
+            on_close=self._clear_import_dialog,
         )
-        if not self.is_open():
+
+    def _clear_import_dialog(self) -> None:
+        self.import_dialog = None
+
+    def _on_import_confirmed(self, identity: dict, front: Path | None, side: Path | None) -> None:
+        if not self.is_open() or (front is None and side is None):
             return
-        if front or side:
-            self.analyze_recording(
-                identity, Path(front) if front else None, Path(side) if side else None
-            )
+        self.analyze_recording(identity, front, side)
 
     def _on_export_succeeded(self, result: ExportResult) -> None:
         if not self.is_open():

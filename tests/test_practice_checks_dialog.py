@@ -100,7 +100,8 @@ def test_validate_deduction_config_and_save_payload():
     assert d_val == 4.0
     assert d_map == {cid_b: 0.0}
     assert "留空用默认扣分" in checks_summary_text(148, 149, show_deductions=True)
-    assert "练习动作" in checks_summary_text(148, 149, show_deductions=False)
+    summary_practice = checks_summary_text(148, 149, show_deductions=False)
+    assert "练习动作" in summary_practice and "考试" in summary_practice
 
 
 def test_practice_checks_dialog_single_committer_headless(monkeypatch, headless_tk):

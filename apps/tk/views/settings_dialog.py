@@ -36,10 +36,12 @@ class SettingsDialog:
         current_pose: str = "full",
         hands_enabled: bool = False,
         rule_controller: RuleThresholdsController | None = None,
+        on_open_benchmark: Callable[[], None] | None = None,
     ) -> None:
         resolved_rule_ctrl = (
             RuleThresholdsController() if rule_controller is None else rule_controller
         )
+        self._on_open_benchmark = on_open_benchmark
         self._win = Toplevel(parent)
         self._win.title("设置")
         self._win.geometry("780x660")
@@ -78,11 +80,22 @@ class SettingsDialog:
 
         footer = ttk.Frame(outer)
         footer.pack(fill="x", pady=(8, 0))
+        self.benchmark_btn = ttk.Button(
+            footer,
+            text="录制性能测试…",
+            command=self._open_benchmark,
+            state="normal" if self._on_open_benchmark is not None else "disabled",
+        )
+        self.benchmark_btn.pack(side="left")
         self.close_btn = ttk.Button(footer, text="关闭", width=10, command=self.request_close)
         self.close_btn.pack(side="right")
 
         self.refresh_states()
         self._win.protocol("WM_DELETE_WINDOW", self._on_close)
+
+    def _open_benchmark(self) -> None:
+        if self.is_open() and self._on_open_benchmark is not None:
+            self._on_open_benchmark()
 
     def is_open(self) -> bool:
         return window_exists(self._win)

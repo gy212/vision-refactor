@@ -9,6 +9,7 @@ from typing import Any
 
 from apps.tk.controllers.exam_async import ExamHtmlExportState
 from apps.tk.controllers.exam_rules import format_score_table_row, phase_label
+from apps.tk.views.widgets import EmptyTableOverlay
 
 SCORE_COLUMNS: tuple[tuple[str, str, int], ...] = (
     ("order", "序号", 44),
@@ -177,6 +178,9 @@ class ExamRunSection:
         x_scroll.grid(row=1, column=0, sticky="ew")
         self.tree.bind("<<TreeviewSelect>>", self._handle_selection_change)
         self.tree.bind("<Double-1>", self._handle_double_click)
+        self.empty_overlay = EmptyTableOverlay(
+            self.tree, "暂无考生记录，请先导入名单或打开历史场次"
+        )
 
     def _build_export_bar(self) -> None:
         bar = ttk.Frame(self.frame)
@@ -312,6 +316,7 @@ class ExamRunSection:
             in {"completed", "skipped", "failed", "superseded"}
         )
         self.progress_var.set(f"进度：{done}/{len(rows)}")
+        self.empty_overlay.sync(bool(rows))
 
     def apply_button_states(self, states: Mapping[str, bool], *, resume_mode: bool = False) -> None:
         """按 ``exam_button_states`` 输出的布尔映射统一切换全部控制按钮状态。"""
@@ -355,6 +360,10 @@ class ExamRunSection:
     def selected_row_index(self) -> int | None:
         row_id = self.selected_row_id()
         return self._row_index_by_id.get(row_id) if row_id is not None else None
+
+    def selected_row_openable(self) -> bool:
+        row_id = self.selected_row_id()
+        return row_id is not None and row_id in self._openable_row_ids
 
     def selected(self) -> tuple[str, str] | None:
         row_id = self.selected_row_id()

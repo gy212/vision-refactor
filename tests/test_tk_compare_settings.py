@@ -277,11 +277,15 @@ def test_dialogs_build_and_close_on_real_tk(monkeypatch):
 def test_practice_controls_import_and_export_abort_when_window_closes(
     monkeypatch, headless_tk, tmp_path
 ):
-    with headless_tk.modules("apps.tk.views.practice_controls", "apps.tk.views.widgets") as (
-        (controls_mod, widgets_mod),
+    with headless_tk.modules(
+        "apps.tk.views.practice_controls",
+        "apps.tk.views.practice_import_dialog",
+        "apps.tk.views.widgets",
+    ) as (
+        (controls_mod, import_dlg_mod, widgets_mod),
         tcl_error,
     ):
-        headless_tk.patch_widgets(controls_mod, widgets_mod, tcl_error=tcl_error)
+        headless_tk.patch_widgets(controls_mod, import_dlg_mod, widgets_mod, tcl_error=tcl_error)
 
         def build_controls():
             root = headless_tk.widget(tcl_error=tcl_error)
@@ -305,36 +309,32 @@ def test_practice_controls_import_and_export_abort_when_window_closes(
             )
             return root, controls, analyzed, statuses, exported
 
-        # 1) 第一次 askopenfilename 期间关窗：不再弹第二次框，不抛 TclError，也不分析
+        # 1) 导入弹窗选择正面视频期间关窗：不抛 TclError，不启动分析
         root1, ctrl1, analyzed1, _, _ = build_controls()
+
         ask_calls1: list[str] = []
 
-        def close_on_first(**kwargs):
+        def close_on_browse(**kwargs):
             ask_calls1.append(kwargs["title"])
-            if len(ask_calls1) >= 2:
-                raise tcl_error("second filedialog must not open on destroyed root")
             root1.destroy()
-            return ""
+            return str(tmp_path / "front.mp4")
 
-        monkeypatch.setattr(controls_mod.filedialog, "askopenfilename", close_on_first)
+        monkeypatch.setattr(import_dlg_mod.filedialog, "askopenfilename", close_on_browse)
         ctrl1.import_video()
+        assert ctrl1.import_dialog is not None and ctrl1.import_dialog.is_open()
+        ctrl1.import_dialog.choose_front()
         assert len(ask_calls1) == 1
         assert analyzed1 == []
 
-        # 2) 第一次选了正面，第二次 askopenfilename 期间关窗：即使前路有路径也不触发 analyze_recording
+        # 2) 已选正面视频但主窗关闭后再确认导入：不触发 analyze_recording
         root2, ctrl2, analyzed2, _, _ = build_controls()
-        ask_calls2: list[str] = []
-
-        def close_on_second(**kwargs):
-            ask_calls2.append(kwargs["title"])
-            if len(ask_calls2) == 1:
-                return str(tmp_path / "front.mp4")
-            ctrl2.close()
-            return str(tmp_path / "side.mp4")
-
-        monkeypatch.setattr(controls_mod.filedialog, "askopenfilename", close_on_second)
         ctrl2.import_video()
-        assert len(ask_calls2) == 2
+        dlg2 = ctrl2.import_dialog
+        assert dlg2 is not None and dlg2.is_open()
+        dlg2.front_var.set(str(tmp_path / "front.mp4"))
+        dlg2._sync_start_button()
+        ctrl2.close()
+        assert dlg2.confirm() is False
         assert analyzed2 == []
 
         # 3) export 的 asksaveasfilename 期间销毁窗口：不导出、不改状态、不弹框

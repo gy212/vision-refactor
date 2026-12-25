@@ -130,11 +130,17 @@ def exam_button_states(
     has_scorebook: bool,
     can_resume: bool,
     starting: bool = False,
+    selected_row_openable: bool | None = None,
 ) -> dict[str, bool]:
     """按当前考场阶段与上下文返回全部操作按钮与配置锁的启禁用状态。"""
     norm_phase = (phase or "idle").strip()
     if norm_phase not in EXAM_PHASE_LABELS:
         raise ValueError(f"未知考试阶段：{phase!r}")
+    openable = (
+        bool(has_selected_row)
+        if selected_row_openable is None
+        else bool(has_selected_row and selected_row_openable)
+    )
     if starting:
         return {
             "start": False,
@@ -149,9 +155,9 @@ def exam_button_states(
             "open_history": False,
             "edit_roi": False,
             "export_excel": bool(has_scorebook),
-            "export_html": bool(has_scorebook and has_selected_row),
+            "export_html": bool(has_scorebook and openable),
             "export_batch_html": bool(has_scorebook),
-            "open_detail": bool(has_scorebook and has_selected_row),
+            "open_detail": bool(has_scorebook and openable),
         }
     idle_phase = norm_phase in IDLE_PHASES
     active_phase = not idle_phase
@@ -175,9 +181,9 @@ def exam_button_states(
         "open_history": idle_phase,
         "edit_roi": idle_phase,
         "export_excel": bool(has_scorebook),
-        "export_html": bool(has_scorebook and has_selected_row),
+        "export_html": bool(has_scorebook and openable),
         "export_batch_html": bool(has_scorebook),
-        "open_detail": bool(has_scorebook and has_selected_row),
+        "open_detail": bool(has_scorebook and openable),
     }
 
 

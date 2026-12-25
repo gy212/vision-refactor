@@ -199,10 +199,17 @@ def test_t3_sibling_entries_on_saved_error_and_closed_callback(
         h.set_identity("001", "学员甲")
         front, side = h.make_videos("t3e")
         existing = h.add_stored_record("001", "学员甲", "历史原摘要", tag="t3e_hist")
-        picks = iter([str(front), str(side)])
-        monkeypatch.setattr(h.controls_mod.filedialog, "askopenfilename", lambda **_k: next(picks))
+
+        def _trigger_import() -> None:
+            h.controls.import_video()
+            dlg = h.controls.import_dialog
+            assert dlg is not None
+            dlg.front_var.set(str(front))
+            dlg.side_var.set(str(side))
+            assert dlg.confirm() is True
+
         for label, trigger in (
-            ("导入旧结果", h.controls.import_video),
+            ("导入旧结果", _trigger_import),
             ("重分析旧结果", lambda: h.controls.reanalyze(existing["id"])),
             (
                 "直接任务旧结果",
