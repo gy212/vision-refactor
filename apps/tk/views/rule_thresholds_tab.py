@@ -3,10 +3,9 @@
 
 from __future__ import annotations
 
-import logging
 from collections.abc import Callable
 from dataclasses import dataclass
-from tkinter import Canvas, StringVar, TclError, messagebox, ttk
+from tkinter import Canvas, StringVar, messagebox, ttk
 from typing import Any
 
 from core.evaluation import ThresholdSpec
@@ -15,9 +14,9 @@ from apps.tk.controllers.rule_thresholds import (
     RuleThresholdsController,
     format_default_and_range,
 )
+from apps.tk.views.scroll_wheel import bind_scoped_wheel
 from apps.tk.views.widgets import window_exists
 
-_logger = logging.getLogger(__name__)
 _ALL_GROUPS_OPTION = "all"
 _MAX_ERROR_LINES = 8
 
@@ -31,18 +30,6 @@ class _RowWidgets:
     badge_lbl: ttk.Label
     var: StringVar
     entry: ttk.Entry
-
-
-def _scroll_units_from_event(event: Any) -> int:
-    delta = getattr(event, "delta", 0)
-    if delta:
-        return -1 if delta > 0 else 1
-    num = getattr(event, "num", None)
-    if num == 4:
-        return -1
-    if num == 5:
-        return 1
-    return 0
 
 
 class RuleThresholdsTab:
@@ -164,27 +151,7 @@ class RuleThresholdsTab:
         self._bind_wheel(container, canvas)
 
     def _bind_wheel(self, container: ttk.Frame, canvas: Canvas) -> None:
-        def _on_wheel(event: Any) -> None:
-            if not window_exists(canvas):
-                return
-            units = _scroll_units_from_event(event)
-            if units:
-                canvas.yview_scroll(units, "units")
-
-        def _enter(_event: Any) -> None:
-            for seq in ("<MouseWheel>", "<Button-4>", "<Button-5>"):
-                canvas.bind_all(seq, _on_wheel)
-
-        def _unbind(_event: Any = None) -> None:
-            for seq in ("<MouseWheel>", "<Button-4>", "<Button-5>"):
-                try:
-                    canvas.unbind_all(seq)
-                except TclError:
-                    _logger.debug("解绑规则参数页滚轮事件失败", exc_info=True)
-
-        container.bind("<Enter>", _enter)
-        container.bind("<Leave>", _unbind)
-        canvas.bind("<Destroy>", _unbind)
+        self._wheel_handler = bind_scoped_wheel(container, canvas)
 
     def _build_groups(self) -> None:
         for gid, glabel, items in self.controller.groups():

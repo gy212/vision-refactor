@@ -11,7 +11,6 @@ from pathlib import Path
 from typing import Any
 from tkinter import (
     IntVar,
-    Listbox,
     Scrollbar,
     StringVar,
     TclError,
@@ -24,6 +23,7 @@ from tkinter import (
 )
 
 from apps.tk.controllers.compare import CompareController, usable_template
+from apps.tk.views.template_pool_list import TemplatePoolList
 from apps.tk.views.widgets import (
     CollapsibleSection,
     ProgressPanel,
@@ -99,15 +99,13 @@ class CompareDialog:
 
         pool_row = ttk.Frame(body)
         pool_row.pack(fill="x")
-        lb_box = ttk.Frame(pool_row)
-        lb_box.pack(side="left", fill="both", expand=True)
-        self.template_listbox = Listbox(
-            lb_box, height=5, selectmode="extended", exportselection=False
+        self._pool_list = TemplatePoolList(
+            pool_row,
+            height=5,
+            empty_text="暂无模板，点击右侧「添加模板…」或从视频制作模板",
         )
-        self.template_listbox.pack(side="left", fill="both", expand=True)
-        pool_sb = Scrollbar(lb_box, command=self.template_listbox.yview)
-        pool_sb.pack(side="right", fill="y")
-        self.template_listbox.configure(yscrollcommand=pool_sb.set)
+        self._pool_list.frame.pack(side="left", fill="both", expand=True)
+        self.template_listbox = self._pool_list.listbox
 
         pool_btns = ttk.Frame(pool_row)
         pool_btns.pack(side="left", fill="y", padx=(8, 0))
@@ -223,8 +221,8 @@ class CompareDialog:
             self.add_template(str(res.path))
 
     def pool_paths(self) -> list[str]:
-        """当前模板池中的所有路径（去空）。"""
-        return [s for s in self.template_listbox.get(0, "end") if str(s).strip()]
+        """当前模板池中的所有完整路径（去空）。"""
+        return [str(p) for p in self._pool_list.paths()]
 
     def _add_templates(self) -> None:
         if not self.is_open():
@@ -243,11 +241,10 @@ class CompareDialog:
             self.add_template(p)
 
     def _remove_selected_templates(self) -> None:
-        for i in reversed(self.template_listbox.curselection()):
-            self.template_listbox.delete(i)
+        self._pool_list.remove_selected()
 
     def _clear_templates(self) -> None:
-        self.template_listbox.delete(0, "end")
+        self._pool_list.clear()
 
     def start_compare(self) -> None:
         if not self.is_open() or self.controller.busy:
@@ -300,7 +297,7 @@ class CompareDialog:
                 parent=self._win,
             )
         elif usable is not None and self.is_open():
-            self.template_listbox.insert("end", usable)
+            self._pool_list.add_path(usable)
 
     def show_progress(self, stage: str, done: int, total: int) -> None:
         self._progress.show(stage, done, total)

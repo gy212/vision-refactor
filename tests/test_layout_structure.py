@@ -1,24 +1,21 @@
 # -*- coding: utf-8 -*-
-"""控制区布局结构断言单元测试（任务 9.4）。
-
-设计来源：``.kiro/specs/ui-layout-redesign/design.md``
-（Architecture「控制区布局结构」图、Components 2「主窗口布局」）。
+"""控制区布局结构断言单元测试。
 
 本文件在**真实 Tk 控件树**上断言左侧控制区的布局结构：
   1. ``controls_inner`` 顶层分区顺序为
-     [Primary Labelframe(主要操作), Separator, Secondary Labelframe(次要选项),
-      Status Labelframe(状态)]（需求 1.2、1.4）。
-  2. Primary_Controls 恰好按垂直顺序排列五项核心控件：
-     camera_combo → model_combo → start_btn → record_btn → compare_btn，
-     且均为 Primary Labelframe 的后代（需求 1.1、1.3）。
-  3. Separator 位于 Primary 与 Secondary 之间（需求 1.2）。
-  4. Secondary 组位于 Primary 组之后，workers_spin 为 Secondary 的后代（需求 1.4）。
-  5. Sanity：root.minsize() == (800, 600)。
+     [Primary Labelframe(主要操作), Status Labelframe(状态),
+      Recording Frame(可折叠录制与模板), Separator, Secondary Frame(可折叠次要选项)]。
+  2. Primary_Controls 按垂直顺序排列核心控件：
+     camera_combo → model_combo → start_btn → compare_btn → exam_btn → student_practice_btn，
+     且均为 Primary Labelframe 的后代。
+  3. 1100x720 启动时，摄像头选择、三大模式入口按钮与 StatusPanel 主状态均位于可视折叠线以上。
+  4. Separator 位于 Recording 与 Secondary 之间；Secondary 默认折叠且包含 workers_spin。
+  5. 切换学生练习 / 考试模式并退出后，主侧栏分区顺序完整恢复。
+  6. Sanity：root.minsize() == (800, 600)。
 
 无显示环境（无 DISPLAY / TclError）时整体 ``pytest.skip``。
-
-_Requirements: 1.1, 1.2, 1.3, 1.4_
 """
+
 from __future__ import annotations
 
 import sys
@@ -29,31 +26,18 @@ import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 
-# ---------------------------------------------------------------------------
-# 夹具：构造真实 Tk root + DesktopApp，无显示环境跳过
-# ---------------------------------------------------------------------------
-
-
 @pytest.fixture
 def app():
-    """构造隐藏的 Tk root 与 App；无显示环境时 skip。
-
-    teardown 调用 root.destroy()；不调用 mainloop。
-    """
+    """构造隐藏的 Tk root 与 App；无显示环境时 skip。"""
     from tests.tk_app_doubles import build_app, tk_root
 
     root = tk_root()
     application = build_app(root)
-    root.update_idletasks()  # 计算几何后再读取 winfo_*
+    root.update_idletasks()
     try:
         yield application
     finally:
         root.destroy()
-
-
-# ---------------------------------------------------------------------------
-# 辅助函数
-# ---------------------------------------------------------------------------
 
 
 def _is_descendant(widget, ancestor) -> bool:
@@ -69,104 +53,96 @@ def _is_descendant(widget, ancestor) -> bool:
     return False
 
 
-def _find_labelframe(slaves, text):
-    """在 pack_slaves 列表中查找 cget('text') 匹配的 ttk.Labelframe。"""
-    from tkinter import ttk
-
-    for child in slaves:
-        if isinstance(child, ttk.Labelframe):
-            try:
-                if child.cget("text") == text:
-                    return child
-            except Exception:
-                continue
-    return None
-
-
-# ---------------------------------------------------------------------------
-# 测试
-# ---------------------------------------------------------------------------
-
-
 def test_controls_inner_section_order(app):
-    """controls_inner 顶层分区顺序：Primary → Separator → Secondary → Status
-    （需求 1.2、1.4）。"""
+    """controls_inner 顶层分区顺序：Primary → Status → Recording → Separator → Secondary。"""
     from tkinter import ttk
 
     slaves = app.window.controls_inner.pack_slaves()
 
-    # 至少包含四个顶层分区。
-    assert len(slaves) >= 4, f"顶层分区数量不足：{slaves}"
-
-    # index 0：Primary Labelframe（主要操作）。
+    assert len(slaves) >= 5, f"顶层分区数量不足：{slaves}"
+    assert slaves[0] is app.window.primary
     assert isinstance(slaves[0], ttk.Labelframe)
     assert slaves[0].cget("text") == "主要操作"
 
-    # index 1：Separator。
-    assert isinstance(slaves[1], ttk.Separator)
+    assert slaves[1] is app.window.status.frame
+    assert isinstance(slaves[1], ttk.Labelframe)
+    assert slaves[1].cget("text") == "状态"
 
-    # index 2：Secondary Labelframe（次要选项）。
-    assert isinstance(slaves[2], ttk.Labelframe)
-    assert slaves[2].cget("text") == "次要选项"
-
-    # index 3：Status Labelframe（状态）。
-    assert isinstance(slaves[3], ttk.Labelframe)
-    assert slaves[3].cget("text") == "状态"
+    assert slaves[2] is app.window.recording.frame
+    assert slaves[3] is app.window.primary_secondary_separator
+    assert isinstance(slaves[3], ttk.Separator)
+    assert slaves[4] is app.window.secondary_block
 
 
-def test_primary_controls_five_in_vertical_order(app):
-    """Primary_Controls 恰好五项核心控件，按垂直顺序排列且均为 Primary 组后代
-    （需求 1.1、1.3）。"""
-    app.root.update_idletasks()
+def test_primary_controls_in_vertical_order_and_above_fold_at_1100x720(app):
+    """核心入口按垂直顺序排列，且在 1100x720 启动时全部位于可视折叠线以上。"""
+    app.root.geometry("1100x720")
+    app.root.deiconify()
+    app.root.update()
 
     ordered = [
         app.window.capture.camera_combo,
+        app.window.capture.camera_combo_2,
         app.window.capture.model_combo,
         app.window.capture.start_btn,
-        app.window.recording.record_btn,
         app.window.compare_btn,
+        app.window.exam_btn,
+        app.window.student_practice_btn,
     ]
-
-    # 定位 Primary Labelframe。
-    primary = _find_labelframe(app.window.controls_inner.pack_slaves(), "主要操作")
-    assert primary is not None, "未找到 Primary Labelframe（主要操作）"
-
-    # 每项均为 Primary 组的后代（需求 1.1）。
     for widget in ordered:
-        assert _is_descendant(widget, primary), f"{widget} 不是 Primary 组后代"
+        assert _is_descendant(widget, app.window.primary), f"{widget} 不是 Primary 组后代"
 
-    # 垂直顺序：winfo_rooty 严格递增（需求 1.3）。
     ys = [w.winfo_rooty() for w in ordered]
     for prev, cur in zip(ys, ys[1:]):
-        assert prev < cur, f"五项核心控件垂直顺序不满足严格递增：{ys}"
+        assert prev < cur, f"核心控件垂直顺序不满足严格递增：{ys}"
+
+    canvas = app.window.left_canvas
+    canvas_top = canvas.winfo_rooty()
+    canvas_bottom = canvas_top + canvas.winfo_height()
+    assert canvas.winfo_height() > 0
+
+    for widget in (
+        app.window.capture.camera_combo,
+        app.window.capture.camera_combo_2,
+        app.window.compare_btn,
+        app.window.exam_btn,
+        app.window.student_practice_btn,
+        app.window.status.frame,
+    ):
+        bottom = widget.winfo_rooty() + widget.winfo_height()
+        assert bottom <= canvas_bottom, (
+            f"控件 {widget} 底部 {bottom} 超出 1100x720 侧栏可视底边 {canvas_bottom}"
+        )
 
 
-def test_separator_between_primary_and_secondary(app):
-    """分隔线存在且位于 Primary 与 Secondary 之间（index 1）（需求 1.2）。"""
-    from tkinter import ttk
-
-    assert isinstance(app.window.primary_secondary_separator, ttk.Separator)
-
-    slaves = app.window.controls_inner.pack_slaves()
-    assert slaves[1] is app.window.primary_secondary_separator
-    # Primary 在前（index 0），Secondary 在后（index 2）。
-    assert app.window.primary_secondary_separator is slaves[1]
-
-
-def test_secondary_below_primary_and_contains_workers(app):
-    """Secondary 组位于 Primary 组之后，workers_spin 为 Secondary 后代（需求 1.4）。"""
+def test_separator_and_collapsible_sections_default_collapsed(app):
+    """录制区与次要选项默认折叠，分隔线位于两者之间，workers_spin 为 Secondary 后代。"""
     app.root.update_idletasks()
 
+    assert not app.window.recording.section.is_expanded()
+    assert not app.window.secondary_section.is_expanded()
+    assert not app.window.status.detail_section.is_expanded()
+
     slaves = app.window.controls_inner.pack_slaves()
-    primary = _find_labelframe(slaves, "主要操作")
-    secondary = _find_labelframe(slaves, "次要选项")
-    assert primary is not None and secondary is not None
+    assert slaves[3] is app.window.primary_secondary_separator
+    assert app.window.secondary_block.winfo_rooty() > app.window.primary.winfo_rooty()
+    assert _is_descendant(app.window.capture.workers_spin, app.window.secondary_block)
 
-    # Secondary 组的 y 位置在 Primary 组之后（需求 1.4）。
-    assert secondary.winfo_rooty() > primary.winfo_rooty()
 
-    # workers_spin 为 Secondary 组后代。
-    assert _is_descendant(app.window.capture.workers_spin, secondary)
+def test_mode_switch_restores_sidebar_section_order(app):
+    """切换学生练习与考试模式并退出后，侧栏分区顺序与启动一致。"""
+    expected = list(app.window.controls_inner.pack_slaves())
+
+    app.window.show_practice(True)
+    assert app.window.recording.frame not in app.window.controls_inner.pack_slaves()
+    assert app.window.secondary_block not in app.window.controls_inner.pack_slaves()
+    app.window.show_practice(False)
+    assert list(app.window.controls_inner.pack_slaves()) == expected
+
+    app.window.show_exam(True)
+    assert app.window.recording.frame not in app.window.controls_inner.pack_slaves()
+    app.window.show_exam(False)
+    assert list(app.window.controls_inner.pack_slaves()) == expected
 
 
 def test_minsize_sanity(app):

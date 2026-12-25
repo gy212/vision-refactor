@@ -5,7 +5,17 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Callable, Mapping, Sequence
-from tkinter import BooleanVar, DoubleVar, Scrollbar, StringVar, TclError, Text, ttk
+from tkinter import (
+    BooleanVar,
+    DoubleVar,
+    Listbox as Listbox,
+    Scrollbar,
+    StringVar,
+    TclError,
+    Text,
+    Toplevel as Toplevel,
+    ttk,
+)
 from typing import Any
 
 import cv2
@@ -67,10 +77,18 @@ def _button_width(title: str) -> int:
 class CollapsibleSection:
     """带切换按钮的折叠分区：``header`` 放切换按钮，``content`` 放分区内容。"""
 
-    def __init__(self, parent: ttk.Frame, title: str, expanded: bool = False) -> None:
+    def __init__(
+        self,
+        parent: ttk.Frame,
+        title: str,
+        expanded: bool = False,
+        *,
+        on_toggle: Callable[[bool], None] | None = None,
+    ) -> None:
         self.parent = parent
         self._title = title
         self._expanded = BooleanVar(value=expanded)
+        self._on_toggle = on_toggle
 
         self.header = ttk.Frame(parent)
         self._toggle_btn = ttk.Button(
@@ -89,14 +107,30 @@ class CollapsibleSection:
         arrow = "▾" if self._expanded.get() else "▸"
         return f"{arrow} {self._title}"
 
-    def _toggle(self) -> None:
-        self._expanded.set(not self._expanded.get())
-        self._toggle_btn.configure(text=self._toggle_text())
-
-        if self._expanded.get():
+    def _pack_content(self) -> None:
+        try:
+            header_packed = self.header.winfo_manager() == "pack"
+        except (TclError, AttributeError):
+            header_packed = False
+        if header_packed:
+            self.content.pack(fill="x", pady=(4, 0), after=self.header)
+        else:
             self.content.pack(fill="x", pady=(4, 0))
+
+    def set_expanded(self, expanded: bool) -> None:
+        """显式展开或收起分区，并触发状态回调。"""
+        target = bool(expanded)
+        self._expanded.set(target)
+        self._toggle_btn.configure(text=self._toggle_text())
+        if target:
+            self._pack_content()
         else:
             self.content.pack_forget()
+        if self._on_toggle is not None:
+            self._on_toggle(target)
+
+    def _toggle(self) -> None:
+        self.set_expanded(not self._expanded.get())
 
     def toggle(self) -> None:
         """展开或收起。"""
@@ -108,6 +142,8 @@ class CollapsibleSection:
 
     def pack_header(self, **kwargs) -> None:
         self.header.pack(**kwargs)
+        if self._expanded.get():
+            self._pack_content()
 
     def is_expanded(self) -> bool:
         return self._expanded.get()

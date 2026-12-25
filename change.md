@@ -1,3 +1,13 @@
+## 2026-12-25: [fix] 重排主侧栏、折叠模板池并隔离滚轮事件
+
+- 问题：`apps/tk/views/main_window.py` 在 1100x720 默认窗口中将常展开的 `RecordingPanel`（含双模板池）堆叠在三大模式按钮与 `StatusPanel` 之上，导致核心入口与状态被挤出首屏；`apps/tk/views/recording_panel.py` 与 `apps/tk/views/compare_dialog.py` 直接在 `Listbox` 展示完整路径且缺少水平/垂直滚动条、空态提示与悬停完整路径提示；`main_window.py` 与 `rule_thresholds_tab.py` 使用全局 `bind_all`/`unbind_all` 绑定滚轮，导致打开并关闭规则参数页签后主侧栏滚轮失效，且 `main_window.py` 缺少 Linux `<Button-4>`/`<Button-5>` 支持。
+- 修改：
+  1. **作用域滚轮分发（`apps/tk/views/scroll_wheel.py`）**：新增 `wheel_scroll_units` 与 `bind_scoped_wheel`，改为按 `winfo_toplevel()` 注册窗口级 `<MouseWheel>`/`<Button-4>`/`<Button-5>` 分发并仅滚动悬停控件所属 `Canvas`，销毁时仅注销自身，彻底移除 `main_window.py` 与 `rule_thresholds_tab.py` 的 `bind_all`/`unbind_all`。
+  2. **可复用模板池列表（`apps/tk/views/template_pool_list.py`、`apps/tk/views/widgets.py`）**：新增 `format_template_labels` 与 `TemplatePoolList`（内部保存完整 `Path`、列表展示文件名并对重名项追加父目录名、内置纵横滚动条、空状态提示与悬停完整路径 Tooltip），接入 `RecordingPanel` 与 `CompareDialog`，保持 `pool_paths`/`add_pool_path`/`remove_selected` 完整路径契约与 `user_prefs.json` 格式不变；扩展 `CollapsibleSection` 支持 `on_toggle` 与 `set_expanded`。
+  3. **主侧栏重排与折叠分区（`apps/tk/views/main_window.py`、`apps/tk/views/status_panel.py`、`apps/tk/views/recording_panel.py`）**：将左侧控制区调整为「主要操作（摄像头 + 预览模型/启停 + 动作分析/考试模式/学生练习）→ 紧凑状态区（主状态常显、教师详细状态折叠）→ 可折叠录制与模板区（标题实时展示录制/锁定状态与正/侧模板数量）→ 分隔线 → 默认折叠的次要选项」，并在模式切换与折叠切换时同步 `left_canvas` `scrollregion`。
+  4. **测试覆盖**：更新 `tests/test_layout_structure.py` 对齐新侧栏顺序、1100x720 首屏可见性与模式往返恢复；新增 `tests/test_sidebar_redesign.py` 覆盖文件名消歧、双滚动条、空态提示、悬停路径、录制摘要标题、画布滚动域与跨窗口作用域滚轮隔离。
+- 验证：通过 `scripts/check_format.py origin/main --head HEAD`、`ruff check core apps batch analysis scripts packaging`、`git -c core.whitespace=cr-at-eol diff --check origin/main HEAD`、`tests/test_architecture.py`、`tests/test_check_format.py`、黄金/契约套件（47 passed）以及 Xvfb 真 Tk 回归套件（`tests/test_layout_structure.py`、`tests/test_sidebar_redesign.py`、`tests/test_ui_controls.py`、`tests/test_tk_compare_settings.py`、`tests/test_rule_thresholds_ui.py`、`tests/test_exam_workspace_views.py`、`tests/test_template_builder_ui.py`，96 passed），并截图核验 1100x720 首屏与展开态布局。
+
 ## 2026-12-24: [perf] 考试批量 HTML 导出与历史场次枚举改走后台调度（Issue #122, 3/3）
 
 - 问题：`apps/tk/controllers/exam_review.py` 在 Tk 主线程同步渲染导出单人与批量考生 HTML，`apps/tk/views/exam_workspace/history_dialog.py` 在主线程同步调用 `list_exam_sessions` 与 `summarize_exam_session`，阻塞 UI 心跳且缺乏与 Excel 轻量快照隔离的 HTML 完整快照、逐人进度/取消/续导与历史扫盘两级取消机制；PR #158 首轮审查进一步指出 3 项 P0（导出目标路径守卫割裂与 L4 缺大小写防覆盖、练考双槽折叠加载器分叉且 `post()` 异常挂死 `wait_idle()`、`extract_evidence_frame` 吞 `Cancelled` 且提前建空目录兼伪证伪测试）与 5 项 P1（复核/重考重试导旧分与部分子集丢失、终态模态框先于复位与 `spawn` 前取消竞态、历史弹窗加载期双击越界与不安全默认 `post`、单人默认文件名未消毒、详情页顶栏导出按钮未联动禁用）。
