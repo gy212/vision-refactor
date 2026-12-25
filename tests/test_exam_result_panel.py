@@ -498,22 +498,35 @@ def test_exam_view_types_pure_filtering_badges_and_review_buttons(monkeypatch):
         assert evt_mod.exam_check_row_values(c_adj_viol)[1:] == ("-7.5分", "考官判违规")
 
         # 动态复核按钮矩阵
-        assert [b[0] for b in evt_mod.exam_review_buttons_for_check(c_viol)] == [
+        assert [
+            b[0] for b in evt_mod.exam_review_buttons_for_info(evt_mod.read_check_exam_info(c_viol))
+        ] == [
             "撤销扣分（改判通过）",
             "确认违规",
         ]
-        assert [b[0] for b in evt_mod.exam_review_buttons_for_check(c_unable)] == [
+        assert [
+            b[0]
+            for b in evt_mod.exam_review_buttons_for_info(evt_mod.read_check_exam_info(c_unable))
+        ] == [
             "判为违规（补扣分）",
             "判为通过（不扣分）",
         ]
-        assert [b[0] for b in evt_mod.exam_review_buttons_for_check(c_pass)] == [
+        assert [
+            b[0] for b in evt_mod.exam_review_buttons_for_info(evt_mod.read_check_exam_info(c_pass))
+        ] == [
             "补判违规（扣分）",
         ]
-        assert [b[0] for b in evt_mod.exam_review_buttons_for_check(c_revoked)] == [
+        assert [
+            b[0]
+            for b in evt_mod.exam_review_buttons_for_info(evt_mod.read_check_exam_info(c_revoked))
+        ] == [
             "补判违规（扣分）",
             "恢复机判",
         ]
-        assert [b[0] for b in evt_mod.exam_review_buttons_for_check(c_adj_viol)] == [
+        assert [
+            b[0]
+            for b in evt_mod.exam_review_buttons_for_info(evt_mod.read_check_exam_info(c_adj_viol))
+        ] == [
             "撤销扣分（改判通过）",
             "确认违规",
             "恢复机判",

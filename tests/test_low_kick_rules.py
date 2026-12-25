@@ -29,13 +29,10 @@ from core.evaluation.action_catalog import (  # noqa: E402
 )
 from core.evaluation.action_timing import NEEDS_KICK_SIDE, NEEDS_SIDE, shared_timeline  # noqa: E402
 from core.evaluation.body_sides import sides_for_stance  # noqa: E402
-from core.evaluation.kick_events import (  # noqa: E402
-    kick_repetitions,
-    segment_kick_events,
-)
+from core.evaluation.kick_events import segment_kick_events  # noqa: E402
 from core.evaluation.measures.feet import (  # noqa: E402
     measure_foot_forward_displacement,
-    measure_rear_foot_overtake,
+    measure_rear_foot_overtake_frames,
 )
 from core.evaluation.measures.guard import measure_guard_elbow_flare  # noqa: E402
 from core.evaluation.measures.kicks import (  # noqa: E402
@@ -325,24 +322,28 @@ def test_kick_checks_enabled_across_all_models():
 def test_kick_side_repetition_splitting_and_exam_pool_compat():
     for stance in ("left", "right"):
         lm_side, meta = _make_kick_sequence(stance=stance, view="side", n_kicks=2)
-        reps = kick_repetitions(series_from_raw(lm_side, meta), "step_front_low_kick", stance)
+        reps = segment_kick_events(series_from_raw(lm_side, meta), "step_front_low_kick", stance)
         assert len(reps) == 2
 
     lm_single, meta = _make_kick_sequence(stance="left", view="side", n_kicks=1)
     assert (
-        len(kick_repetitions(series_from_raw(lm_single, meta), "step_front_low_kick", "left")) == 1
+        len(segment_kick_events(series_from_raw(lm_single, meta), "step_front_low_kick", "left"))
+        == 1
     )
 
     lm_head, meta = _make_kick_sequence(
         stance="left", view="side", n_kicks=2, missing_head_frames=12
     )
-    assert len(kick_repetitions(series_from_raw(lm_head, meta), "step_front_low_kick", "left")) == 2
+    assert (
+        len(segment_kick_events(series_from_raw(lm_head, meta), "step_front_low_kick", "left")) == 2
+    )
 
     lm_masked, meta = _make_kick_sequence(
         stance="left", view="side", n_kicks=2, mask_ankle_on_first_peak=True
     )
     assert (
-        len(kick_repetitions(series_from_raw(lm_masked, meta), "step_front_low_kick", "left")) == 2
+        len(segment_kick_events(series_from_raw(lm_masked, meta), "step_front_low_kick", "left"))
+        == 2
     )
 
     lm_inplace, meta = _make_kick_sequence(
@@ -394,16 +395,21 @@ def test_kick_geometry_thresholds_and_anti_swap_masking():
     # pad_step_overtake：允许两脚并齐(=0.0)，>0.20 判超越
     lm_flush = lm.copy()
     lm_flush[:, 28, 0] = 0.60
-    bad, valid, _ = measure_rear_foot_overtake(
+    bad, valid, _ = measure_rear_foot_overtake_frames(
         lm_flush, mask, 28, 27, overtake_max=0.20, facing=1.0, mode="tail_median"
     )
-    assert isinstance(valid, np.ndarray) and valid.shape == (n,) and valid.all() and not bad
+    assert (
+        isinstance(valid, np.ndarray)
+        and valid.shape == (n,)
+        and valid.all()
+        and not bool(bad.any())
+    )
     lm_over = lm.copy()
     lm_over[:, 28, 0] = 0.70  # (0.70 - 0.60) / 0.30 = 0.33 > 0.20
-    bad, valid, _ = measure_rear_foot_overtake(
+    bad, valid, _ = measure_rear_foot_overtake_frames(
         lm_over, mask, 28, 27, overtake_max=0.20, facing=1.0, mode="tail_median"
     )
-    assert isinstance(valid, np.ndarray) and valid.shape == (n,) and valid.all() and bad
+    assert isinstance(valid, np.ndarray) and valid.shape == (n,) and valid.all() and bool(bad.any())
 
     # pad_step_pause：落稳停顿 > 0.60s 违规
     t_long = np.linspace(0.0, 1.2, 36)

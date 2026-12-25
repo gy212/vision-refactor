@@ -377,35 +377,6 @@ def measure_rear_foot_overtake_frames(
     return bad_mask, full_ok, {label: (metric, "倍上身长")}
 
 
-def measure_rear_foot_overtake(
-    lm: np.ndarray,
-    mask: np.ndarray,
-    rear_ankle: int,
-    front_ankle: int,
-    *,
-    overtake_max: float = 0.20,
-    facing: float | None = None,
-    mode: str = "tail_median",
-    label: str = "后脚越前距离",
-    min_tail_valid: int = 3,
-    min_tail_ratio: float = OVERTAKE_MIN_TAIL_RATIO,
-) -> tuple[bool, np.ndarray, dict[str, tuple[float, str]]]:
-    """公共后脚超越前脚测量：统一取步法落稳尾窗（末 10 帧有效帧尾部中位），避免迈步途中错判。"""
-    bad_mask, valid_mask, details = measure_rear_foot_overtake_frames(
-        lm,
-        mask,
-        rear_ankle,
-        front_ankle,
-        overtake_max=overtake_max,
-        facing=facing,
-        mode=mode,
-        label=label,
-        min_tail_valid=min_tail_valid,
-        min_tail_ratio=min_tail_ratio,
-    )
-    return bool(bad_mask.any()), valid_mask, details
-
-
 def measure_step_feet_together(
     lm: np.ndarray,
     mask: np.ndarray,
@@ -540,34 +511,3 @@ def measure_step_landing_frames(
         pass_mask &= cov
     max_observed = max(lag for _, lag, _, _ in measured)
     return invalid, pass_mask, {label: (max_observed, "秒")}
-
-
-def measure_step_landing_lag(
-    lm: np.ndarray,
-    mask: np.ndarray,
-    times: np.ndarray,
-    front_ankle: int,
-    rear_ankle: int,
-    *,
-    front_peak: float | None,
-    rear_peak: float | None,
-    max_lag: float = 0.20,
-    min_step_disp: float = 0.15,
-    facing: float | None = None,
-    min_valid_ratio: float = 0.6,
-) -> tuple[bool, np.ndarray, dict[str, tuple[float, str]]]:
-    """脚步落稳同步测量：对比前后脚落稳时刻与对应出拳峰值时刻的最大正向滞后。"""
-    bad_mask, valid_mask, details = measure_step_landing_frames(
-        lm,
-        mask,
-        times,
-        front_ankle,
-        rear_ankle,
-        front_peak=front_peak,
-        rear_peak=rear_peak,
-        max_lag=max_lag,
-        min_step_disp=min_step_disp,
-        facing=facing,
-        min_valid_ratio=min_valid_ratio,
-    )
-    return bool(bad_mask.any()), valid_mask, details

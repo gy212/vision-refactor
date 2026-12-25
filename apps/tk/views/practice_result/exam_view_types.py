@@ -361,15 +361,6 @@ def exam_review_buttons_for_info(
     return tuple(buttons)
 
 
-def exam_review_buttons_for_check(
-    check: NormalizedCheck,
-    *,
-    check_meta: Mapping[str, Mapping[str, Any]] | None = None,
-) -> tuple[tuple[str, str | None, str], ...]:
-    """按当前检查项有效状态与人工改判记录生成动态操作按钮 ``(文案, verdict_or_none, kind)``。"""
-    return exam_review_buttons_for_info(read_check_exam_info(check, check_meta))
-
-
 def _phase_matches_active(
     item: PhaseTimelineItem,
     active_ids: set[str],

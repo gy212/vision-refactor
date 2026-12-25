@@ -21,9 +21,14 @@ from core.evaluation import (
     score_exam_pools,
     score_from_avg_cost,
 )
+from core.evaluation.scoring.exam_clock import (
+    build_equal_partition,
+    project_partition_to_clock,
+    resolve_view_clock,
+    unify_multi_action_partitions,
+)
 from core.evaluation.scoring.exam_pool import rule_target
 from core.evaluation.scoring.exam_targets import evaluate_exam_actions
-from core.evaluation.scoring.exam_windows import compute_multi_action_subwindows
 from core.pose import Pose33RawSeries, normalize_pose_xy_v3_batch
 from core.pose.extract import FORMAL, current_pose_cache, formal_engine, pose_cache, pose_cache_key
 from core.pose.sequence import PoseSequence, SourceMeta
@@ -488,7 +493,7 @@ def test_missing_round_occluded_round_and_zero_overlap_coverage_guards(tmp_path:
 def test_direct_subwindow_and_evaluate_actions_refuse_opposite_or_disjoint_fusion(
     tmp_path: Path,
 ) -> None:
-    """直调 compute_multi_action_subwindows / evaluate_exam_actions / recalculate 均保持 SSOT 护栏。"""
+    """直调 unify_multi_action_partitions / evaluate_exam_actions / recalculate 均保持 SSOT 护栏。"""
     raw_300 = Pose33RawSeries(np.zeros((300, 33, 4), dtype=np.float32), {"fps": 30.0})
     front_m = {
         "front_straight": type("M", (), {"start_frame": 10, "end_frame": 55, "fps": 30.0})(),
@@ -498,10 +503,15 @@ def test_direct_subwindow_and_evaluate_actions_refuse_opposite_or_disjoint_fusio
         "front_straight": type("M", (), {"start_frame": 200, "end_frame": 245, "fps": 30.0})(),
         "rear_straight": type("M", (), {"start_frame": 10, "end_frame": 55, "fps": 30.0})(),
     }
-    sw, fw, s_col, f_col = compute_multi_action_subwindows(
-        ("front_straight", "rear_straight"), front_m, side_m, raw_300, raw_300
+    fc = resolve_view_clock(raw_300, None, front_m)
+    sc = resolve_view_clock(raw_300, None, side_m)
+    agreed, cands, meta = unify_multi_action_partitions(
+        ("front_straight", "rear_straight"), front_m, side_m, fc, sc
     )
-    assert s_col is True and f_col is True
+    assert agreed is None and meta["order_conflict"] is True and len(cands) == 2
+    eq_part = build_equal_partition(("front_straight", "rear_straight"), fc, sc)
+    sw = project_partition_to_clock(("front_straight", "rear_straight"), eq_part, sc)
+    fw = project_partition_to_clock(("front_straight", "rear_straight"), eq_part, fc)
     assert sw == fw == {"front_straight": (0, 149), "rear_straight": (150, 299)}
 
     # 直调 evaluate_exam_actions 传入不相交的未预对齐明细，绝不静默求均值
