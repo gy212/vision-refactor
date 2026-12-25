@@ -62,7 +62,7 @@ class CompareDialog:
         self.status_var = StringVar(value="就绪")
         self.result_var = StringVar(value="")
         self.progress_text_var = StringVar(value="")
-        self._action_rows: list[tuple[ttk.Label, ttk.Label]] = []
+        self._action_rows: list[ttk.Frame] = []
         self.last_score: float | None = None
 
         # 后台线程只经 UiDispatcher 回到 Tk 线程；窗口已关时丢弃
@@ -151,7 +151,7 @@ class CompareDialog:
         step3.pack(fill="x", pady=(12, 0))
         btn_row = ttk.Frame(step3)
         btn_row.pack(fill="x")
-        self.start_btn = ttk.Button(btn_row, text="═══ 开始分析 ═══", command=self.start_compare)
+        self.start_btn = ttk.Button(btn_row, text="开始分析", command=self.start_compare)
         self.start_btn.pack(side="left", fill="x", expand=True)
         self.stop_btn = ttk.Button(
             btn_row, text="停止", command=self.controller.stop, state="disabled"
@@ -186,7 +186,7 @@ class CompareDialog:
         json_section.pack_header(fill="x", pady=(10, 0))
         raw_box = ttk.Frame(json_section.content)
         raw_box.pack(fill="both", expand=True, pady=(4, 0))
-        self.raw_text = Text(raw_box, height=10, wrap="none")
+        self.raw_text = Text(raw_box, height=10, wrap="none", state="disabled")
         self.raw_text.pack(side="left", fill="both", expand=True)
         sb = Scrollbar(raw_box, command=self.raw_text.yview)
         sb.pack(side="right", fill="y")
@@ -312,8 +312,10 @@ class CompareDialog:
         self.result_var.set(text)
 
     def set_raw(self, text: str) -> None:
+        self.raw_text.configure(state="normal")
         self.raw_text.delete("1.0", "end")
         self.raw_text.insert("1.0", text)
+        self.raw_text.configure(state="disabled")
 
     def set_running(self, running: bool) -> None:
         state = "disabled" if running else "normal"
@@ -363,11 +365,10 @@ class CompareDialog:
                 foreground=score_color(score),
             )
             score_lbl.pack(side="right")
-            self._action_rows.append((name_lbl, score_lbl))
+            self._action_rows.append(row)
         self.result_var.set(match_info)
 
     def _clear_action_rows(self) -> None:
-        for name_lbl, score_lbl in self._action_rows:
-            name_lbl.destroy()
-            score_lbl.destroy()
+        for row in self._action_rows:
+            row.destroy()
         self._action_rows = []

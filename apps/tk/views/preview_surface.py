@@ -28,6 +28,7 @@ _HEADER_STYLES: dict[str, tuple[str, str]] = {
     SECONDARY: ("#0F766E", "#FFFFFF"),
 }
 _ROTATE_HINT = "点击画面顺时针旋转 90°"
+_ROI_EDIT_HINT = "拖动黄框调整站位区域（编辑期间暂不旋转）"
 _EMPTY_SUFFIX = " · 暂无画面"
 
 
@@ -60,12 +61,13 @@ class PreviewSurface:
         self._primary_source_size: tuple[int, int] | None = None
 
         self.role_headers: dict[str, Any] = {}
+        self._hint_labels: dict[str, Any] = {}
         primary_pane = self._build_pane(frame, PRIMARY)
         secondary_pane = self._build_pane(frame, SECONDARY)
         self.panes: dict[str, Any] = {PRIMARY: primary_pane, SECONDARY: secondary_pane}
 
         primary_canvas = self.primary_canvas = Canvas(
-            primary_pane, highlightthickness=0, borderwidth=0, bg="#111827", cursor="hand2"
+            primary_pane, highlightthickness=0, borderwidth=0, bg="#111827"
         )
         self._primary_image_id = primary_canvas.create_image(0, 0, anchor="center")
         self._primary_empty_id = primary_canvas.create_text(
@@ -77,9 +79,7 @@ class PreviewSurface:
             font=("Microsoft YaHei UI", 11),
         )
         self.roi_overlay = RoiOverlay(primary_canvas)
-        secondary_label = ttk.Label(
-            secondary_pane, text=_empty_text(SECONDARY), anchor="center", cursor="hand2"
-        )
+        secondary_label = ttk.Label(secondary_pane, text=_empty_text(SECONDARY), anchor="center")
         self.labels: dict[str, Any] = {PRIMARY: primary_canvas, SECONDARY: secondary_label}
 
         primary_canvas.grid(row=1, column=0, sticky="nsew")
@@ -99,6 +99,7 @@ class PreviewSurface:
         self.dual_visible = False
         self.layout = "stacked"
         self.set_dual_visible(False)
+        self._sync_hints()
 
     def _build_pane(self, parent: Any, role: str) -> Any:
         pane = ttk.Frame(parent)
@@ -117,11 +118,29 @@ class PreviewSurface:
             font=("Microsoft YaHei UI", 9, "bold"),
         )
         badge.pack(side="left")
-        ttk.Label(
-            bar, text=_ROTATE_HINT, foreground="#6B7280", font=("Microsoft YaHei UI", 8)
-        ).pack(side="right")
+        hint = ttk.Label(bar, text="", foreground="#6B7280", font=("Microsoft YaHei UI", 8))
+        hint.pack(side="right")
         self.role_headers[role] = badge
+        self._hint_labels[role] = hint
         return pane
+
+    def _sync_hints(self) -> None:
+        """按当前是否处于 ROI 编辑态与是否有实时画面同步两路提示文案与鼠标手势。"""
+        if self.roi_overlay.editable:
+            self._hint_labels[PRIMARY].configure(text=_ROI_EDIT_HINT)
+        elif self._last_primary_pil is not None:
+            self._hint_labels[PRIMARY].configure(text=_ROTATE_HINT)
+            self.primary_canvas.configure(cursor="hand2")
+        else:
+            self._hint_labels[PRIMARY].configure(text="")
+            self.primary_canvas.configure(cursor="")
+
+        if self.dual_visible and SECONDARY in self._photos:
+            self._hint_labels[SECONDARY].configure(text=_ROTATE_HINT)
+            self.labels[SECONDARY].configure(cursor="hand2")
+        else:
+            self._hint_labels[SECONDARY].configure(text="")
+            self.labels[SECONDARY].configure(cursor="")
 
     def size_of(self, role: str) -> tuple[int, int]:
         return self._sizes[role]
@@ -137,6 +156,7 @@ class PreviewSurface:
         """开启或关闭主摄预览上的可视化站位黄框 ROI 交互编辑模式。"""
         self.roi_overlay.set_editable(enabled, roi_norm, on_change, show_readonly=show_readonly)
         self._sync_primary_viewport()
+        self._sync_hints()
 
     def set_roi(self, roi_norm: Sequence[float]) -> None:
         """程序更新主摄预览显示的站位 ROI（不触发用户编辑回调）。"""
@@ -193,6 +213,7 @@ class PreviewSurface:
         self.primary_canvas.itemconfigure(self._primary_empty_id, text=_empty_text(PRIMARY))
         self.labels[SECONDARY].configure(image="", text=_empty_text(SECONDARY))
         self._sync_primary_viewport()
+        self._sync_hints()
 
     def _on_primary_press(self, event: Any) -> None:
         if self.roi_overlay.on_press(event.x, event.y):
@@ -222,6 +243,7 @@ class PreviewSurface:
         if visible:
             self.panes[SECONDARY].grid()
             self.set_layout(self.layout)
+            self._sync_hints()
             return
         # 仅 grid_remove() 不会释放旧行/列权重，空轨道仍会挤占主预览；坐标和四个权重一起复位。
         self.layout = "stacked"
@@ -229,6 +251,7 @@ class PreviewSurface:
         self.panes[SECONDARY].grid_configure(row=1, column=0, sticky="nsew", padx=0, pady=0)
         self.panes[SECONDARY].grid_remove()
         self._weights(rows=(1, 0), columns=(1, 0))
+        self._sync_hints()
 
     def set_layout(self, layout: str) -> None:
         """切换双摄布局：竖画面左右、其他情况上下。"""
@@ -271,3 +294,4 @@ class PreviewSurface:
             layout = choose_dual_preview_layout(sizes[PRIMARY], sizes[SECONDARY])
             if layout != self.layout:
                 self.set_layout(layout)
+        self._sync_hints()

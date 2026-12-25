@@ -58,6 +58,39 @@ def focus_window(win: Any) -> None:
         logging.getLogger(__name__).debug("置顶聚焦弹窗失败", exc_info=True)
 
 
+class EmptyTableOverlay:
+    """空表格占位提示：无数据行时在 ``ttk.Treeview`` 中央覆盖显示柔和提示，有行时自动隐藏。"""
+
+    def __init__(self, tree: Any, text: str) -> None:
+        self._tree = tree
+        self.label = ttk.Label(
+            tree,
+            text=text,
+            foreground="#6B7280",
+            anchor="center",
+            justify="center",
+        )
+        self._visible = False
+        self.sync()
+
+    @property
+    def visible(self) -> bool:
+        return self._visible
+
+    def set_text(self, text: str) -> None:
+        self.label.configure(text=text)
+
+    def sync(self, has_rows: bool | None = None) -> bool:
+        empty = (not bool(self._tree.get_children())) if has_rows is None else (not has_rows)
+        if empty:
+            self.label.place(relx=0.5, rely=0.55, anchor="center")
+            self._visible = True
+        else:
+            self.label.place_forget()
+            self._visible = False
+        return self._visible
+
+
 def _button_width(title: str) -> int:
     """按全角 2 栏、半角 1 栏估算 ttk.Button 宽度，避免中文标题被截断。"""
     display = sum(2 if ord(ch) > 127 else 1 for ch in title)

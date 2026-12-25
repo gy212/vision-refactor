@@ -299,7 +299,7 @@ class SessionController:
                 self.status(f"运行中…（双摄首个标注帧 {elapsed_ms:.0f} ms）")
 
     def set_running_controls(self, running: bool) -> None:
-        """运行态控件联动：运行中禁用摄像头与模型选择、开始键置「停止」；未运行恢复并显示「就绪」。
+        """运行态控件联动：运行中禁用摄像头与模型选择、开始键置「运行中」；未运行恢复并显示「就绪」。
 
         录制控件由录制控制器按 ``flags.recording_ready`` 联动；动作分析按钮始终可用。
         """
@@ -314,7 +314,7 @@ class SessionController:
         self.recording.session_running(running)
         self.view.compare_btn.configure(state="normal")
         capture.start_btn.configure(
-            state="disabled" if running else "normal", text="停止" if running else "开始"
+            state="disabled" if running else "normal", text="运行中" if running else "开始"
         )
         capture.stop_btn.configure(state="normal" if running else "disabled")
         if not running:

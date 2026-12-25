@@ -18,7 +18,7 @@ from apps.tk.controllers.exam_async import (
     inspect_exam_directory,
 )
 from apps.tk.controllers.exam_rules import phase_label, scoring_mode_label
-from apps.tk.views.widgets import focus_window, window_exists
+from apps.tk.views.widgets import EmptyTableOverlay, focus_window, window_exists
 
 _HISTORY_COLUMNS: tuple[tuple[str, str, int], ...] = (
     ("time", "时间", 145),
@@ -226,6 +226,7 @@ class ExamHistoryDialog:
         scroll.grid(row=0, column=1, sticky="ns")
         self.tree.bind("<<TreeviewSelect>>", self._sync_buttons)
         self.tree.bind("<Double-1>", lambda _e: self.open_review())
+        self.empty_overlay = EmptyTableOverlay(self.tree, "当前目录暂无历史考试场次")
 
     def _build_footer(self, outer: ttk.Frame) -> None:
         bar = ttk.Frame(outer)
@@ -367,6 +368,7 @@ class ExamHistoryDialog:
             self.tree.insert("", "end", iid=iid, values=format_history_session_row(entry))
         if self._entries:
             self.tree.selection_set("session_0")
+        self.empty_overlay.sync(bool(self._entries))
 
     def selected_entry(self) -> HistorySessionEntry | None:
         sel = self.tree.selection()

@@ -241,7 +241,9 @@ def test_start_resets_stale_match_text_and_enters_running_controls(root):
     assert len(app.session.live.started) == 1 and not app.session.live.started[0].dual
     capture = app.window.capture
     assert _state(capture.stop_btn) == "normal"
-    assert _state(capture.start_btn) == "disabled" and str(capture.start_btn.cget("text")) == "停止"
+    assert (
+        _state(capture.start_btn) == "disabled" and str(capture.start_btn.cget("text")) == "运行中"
+    )
     assert app.flags.recording_ready is True  # 单摄开始即可录制
 
 
@@ -401,7 +403,7 @@ def test_render_shows_nothing_after_stop_requested(root):
 
 # ---------------------------------------------------------------- 运行态控件
 def test_running_controls_when_running_and_back(root):
-    """运行中禁用摄像头与模型选择、录制按钮启用并置「开始录制」、开始键置「停止」；动作分析始终可用。"""
+    """运行中禁用摄像头与模型选择、录制按钮启用并置「开始录制」、开始键置「运行中」；动作分析始终可用。"""
     app = build_app(root, live=FakeLive("running"))
     app.cameras.entries = [CameraEntry(label="摄像头 0", index=0)]
     app.flags.recording_ready = True
@@ -413,7 +415,9 @@ def test_running_controls_when_running_and_back(root):
     assert _state(panel.auto_compare_scale) == "normal"  # 自动比对滑块运行中可快速切换
     assert _state(panel.record_btn) == "normal" and str(panel.record_btn.cget("text")) == "开始录制"
     assert _state(app.window.compare_btn) == "normal"
-    assert str(capture.start_btn.cget("text")) == "停止" and _state(capture.start_btn) == "disabled"
+    assert (
+        str(capture.start_btn.cget("text")) == "运行中" and _state(capture.start_btn) == "disabled"
+    )
     assert _state(capture.stop_btn) == "normal"
     assert _state(capture.refresh_btn) == "disabled"
 
@@ -436,7 +440,7 @@ def test_dual_loading_keeps_record_control_disabled(root):
     app.flags.recording_ready = False
     app.session.set_running_controls(True)
     assert _state(app.window.recording.record_btn) == "disabled"
-    assert str(app.window.capture.start_btn.cget("text")) == "停止"
+    assert str(app.window.capture.start_btn.cget("text")) == "运行中"
 
 
 # ---------------------------------------------------------------- 旋转

@@ -74,7 +74,7 @@ def test_checks_button_text_counts_from_pref_and_ignores_unknown_ids():
     save_practice_disabled_checks([all_ids[0], all_ids[2], "stale:unknown:id"])
     assert checks_button_text() == "检查项设置（已开 142/144 项）"
     assert checks_summary_text(142, 144) == (
-        "已启用 142 / 144 项（全局统一生效，自动作用于所有包含对应阶段的练习动作）"
+        "已启用 142 / 144 项（全局统一生效，同时作用于所有包含对应阶段的练习动作与考试规则评分）"
     )
 
 

@@ -217,6 +217,7 @@ class DesktopApp:
                 self.ui.post,
                 current_pose=c.pose_var.get(),
                 hands_enabled=bool(c.enable_hands_var.get()),
+                on_open_benchmark=self.open_benchmark,
             ),
         )
 
