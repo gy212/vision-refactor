@@ -59,6 +59,8 @@ class PracticeControls:
         self._closing = False
         self.io_tasks = TaskGroup("practice-io")
         self._history_seq = 0
+        self._export_loading_text = ""
+        self._prev_export_status = ""
         self.set_busy, self.show_result, self.set_status = (
             set_busy,
             show_result,
@@ -170,9 +172,20 @@ class PracticeControls:
     def wait_background_idle(self, timeout: float = 1.5) -> bool:
         return self.io_tasks.wait_idle(timeout)
 
+    def _current_status(self) -> str | None:
+        holder = getattr(self.set_status, "__self__", None)
+        getter = getattr(holder, "get", None)
+        return str(getter()) if callable(getter) else None
+
     def _sync_export_button(self) -> None:
         if not self.is_open():
             return
+        if not self.exporting and self._export_loading_text:
+            loading = self._export_loading_text
+            self._export_loading_text = ""
+            cur = self._current_status()
+            if not self.busy and (cur is None or cur == loading):
+                self.set_status(self._prev_export_status)
         enabled = bool(self.current) and not self.busy and not self.exporting
         self.export_button.configure(state="normal" if enabled else "disabled")
         if self.history_window is not None and self.history_window.exists():
@@ -415,6 +428,7 @@ class PracticeControls:
     def _on_export_succeeded(self, result: ExportResult) -> None:
         if not self.is_open():
             return
+        self._export_loading_text = ""
         self.set_status(f"报告已成功导出至：{result.path.name}")
         messagebox.showinfo(
             "导出成功",
@@ -426,6 +440,7 @@ class PracticeControls:
     def _on_export_failed(self, failure: ExportFailure) -> None:
         if not self.is_open():
             return
+        self._export_loading_text = ""
         self.set_status(f"报告导出失败：{failure.error}")
         messagebox.showerror("导出失败", str(failure.error), parent=self.root)
 
@@ -448,7 +463,12 @@ class PracticeControls:
         )
         if not self.is_open() or not destination:
             return
-        self.exporter.start_export(current, Path(destination), expected_epoch=expected_epoch)
+        dest_path = Path(destination)
+        if self.exporter.start_export(current, dest_path, expected_epoch=expected_epoch):
+            prev = self._current_status()
+            self._prev_export_status = "" if prev is None else prev
+            self._export_loading_text = f"正在导出图文报告：{dest_path.name}…"
+            self.set_status(self._export_loading_text)
 
     def open_history(self) -> None:
         if not self.is_open():

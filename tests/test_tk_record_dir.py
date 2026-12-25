@@ -421,7 +421,8 @@ def test_t5_typed_existing_dir_commits_on_return_and_focus_out(monkeypatch, head
         app.window.recording.record_dir_var.set("")
         entry.bindings["<FocusOut>"][-1](SimpleNamespace(widget=entry))
         assert app.recording.commit_record_dir() == dir_c
-        assert app.window.recording.record_dir_var.get() == ""
+        assert app.window.recording.record_dir_var.get() == str(dir_c)
+        assert "录制目录不能为空" in app.window.status.status_var.get()
         assert app.recording.record_dir() == dir_c
         segment, _snap_seg = _begin_and_end(app)
         assert segment.meta.base_dir == dir_c
@@ -451,11 +452,12 @@ def test_t6_typed_uncreated_dir_does_not_overwrite_confirmed_until_begin(
         app.window.recording.record_dir_var.set(str(b_new))
         assert app.recording.commit_record_dir() == dir_a
         assert app.recording.record_base_dir == dir_a
-        assert app.window.recording.record_dir_var.get() == str(b_new)
+        assert app.window.recording.record_dir_var.get() == str(dir_a)
+        assert "录制目录不存在" in app.window.status.status_var.get()
         assert save_calls == []
         assert prefs_file.read_bytes() == before_bytes
         assert load_record_dir() == dir_a
-        assert app.recording.record_dir() == b_new
+        assert app.recording.record_dir() == dir_a
 
         app.window.recording.record_dir_var.set("")
         assert app.recording.record_dir() == dir_a

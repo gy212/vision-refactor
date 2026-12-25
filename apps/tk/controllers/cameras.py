@@ -125,6 +125,7 @@ class CameraController:
         self.set_refresh_enabled()
         self.view.camera_combo.configure(state="disabled")
         self.view.camera_combo_2.configure(state="disabled")
+        self._set_status("正在扫描可用摄像头…")
         self.service.refresh(
             on_done=lambda snapshot: self._post(
                 lambda: self.apply_entries(list(snapshot.devices), snapshot.ok)
@@ -197,6 +198,8 @@ class CameraController:
             )
             self.view.camera_choice.set(pri_label)
             self.view.camera_choice_2.set(sec_label)
+            if not resolved.notice:
+                self._set_status(f"已检测到 {len(entries)} 个可用摄像头")
             # 两个选择都稳定后再统一同步预热，避免先按旧的第二路选择启动一次无效预热。
             self._select(pri_label, rewarm=rewarm)
             if resolved.notice:
@@ -209,6 +212,7 @@ class CameraController:
         self.view.camera_combo.configure(values=[], state="disabled")
         self.view.camera_choice.set("")
         self.view.source_hint_var.set("未检测到可用摄像头")
+        self._set_status("未检测到可用摄像头")
         if self.source.kind == "camera":
             self.source.clear()
         self.release_warmups()

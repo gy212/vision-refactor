@@ -53,11 +53,13 @@ def commit_typed(
     flags: LiveFlags,
     *,
     save: Callable[[Path | str], None] = save_record_dir,
+    on_status: Callable[[str], None] | None = None,
 ) -> Path:
-    """确认手填的已存在目录；空值、非法或尚未创建的路径不覆写输入框、不改已确认目录与偏好。"""
+    """确认手填的已存在目录；空值、非法或不存在时回退输入框为已确认目录并提示原因。"""
     if flags.closing or not panel.is_open():
         return confirmed
-    resolved, valid = resolve_record_dir(panel.record_dir_var.get(), confirmed)
+    raw = str(panel.record_dir_var.get() or "").strip()
+    resolved, valid = resolve_record_dir(raw, confirmed)
     if valid and _is_existing_dir(resolved):
         return _apply(
             panel,
@@ -66,6 +68,14 @@ def commit_typed(
             persist=(resolved != confirmed),
             save=save,
         )
+    _apply(panel, confirmed, sync_ui=True, persist=False, save=save)
+    if on_status is not None:
+        if not raw:
+            on_status("录制目录不能为空，已恢复为当前保存目录。")
+        elif not valid:
+            on_status(f"录制目录路径无效：{raw}，已恢复为当前保存目录。")
+        else:
+            on_status(f"录制目录不存在：{resolved}，已恢复为当前保存目录。")
     return confirmed
 
 

@@ -53,6 +53,7 @@ class SettingsDialog:
         self.status_var = StringVar(value="就绪")
         self.progress_text_var = StringVar(value="")
         self.current_model_var = StringVar(value="")
+        self._indeterminate = False
         # 每个模型一行的控件引用：key -> dict(spec, state_var, btn)
         self._rows: dict[str, dict] = {}
 
@@ -130,6 +131,10 @@ class SettingsDialog:
         self.download_all_btn.pack(side="left")
         self.refresh_btn = ttk.Button(bulk_row, text="刷新状态", command=self.refresh_states)
         self.refresh_btn.pack(side="left", padx=(8, 0))
+        self.cancel_btn = ttk.Button(
+            bulk_row, text="取消下载", command=self.cancel_download, state="disabled"
+        )
+        self.cancel_btn.pack(side="left", padx=(8, 0))
 
     def _build_status(self, outer: ttk.Frame) -> None:
         status_frame = ttk.Labelframe(outer, text="状态", padding=10)
@@ -161,17 +166,40 @@ class SettingsDialog:
             return
         self.controller.download(missing)
 
+    def cancel_download(self) -> None:
+        if self.controller.cancel_download() and self.is_open():
+            self.cancel_btn.configure(state="disabled")
+
+    def _stop_indeterminate(self) -> None:
+        if self._indeterminate:
+            if self.is_open():
+                self.progress_bar.stop()
+                self.progress_bar.configure(mode="determinate", maximum=100.0)
+            self._indeterminate = False
+
     def close(self) -> None:
         """无弹窗直接停止下载并销毁设置窗口（供主窗退出收尾调用）。"""
+        self._stop_indeterminate()
         self.controller.close()
         if self.is_open():
             self._win.destroy()
 
     def request_close(self) -> bool:
-        """关闭前检查规则参数是否有未保存更改，返回是否已完成关闭。"""
+        """关闭前检查活动下载与规则参数未保存更改，返回是否已完成关闭。"""
         if not self.is_open():
             self.close()
             return True
+        if self.controller.busy:
+            confirm = messagebox.askyesno(
+                "下载进行中",
+                "模型正在下载中，关闭窗口将中断当前下载。是否确认关闭？",
+                parent=self._win,
+            )
+            if not self.is_open():
+                self.close()
+                return True
+            if not confirm:
+                return False
         if self.rule_thresholds_tab.is_dirty():
             choice = messagebox.askyesnocancel(
                 "未保存的更改",
@@ -214,20 +242,27 @@ class SettingsDialog:
             info["btn"].configure(state=state)
         self.download_all_btn.configure(state=state)
         self.refresh_btn.configure(state=state)
+        self.cancel_btn.configure(state="disabled" if enabled else "normal")
+        if enabled:
+            self._stop_indeterminate()
 
     def set_status(self, text: str) -> None:
         self.status_var.set(text)
 
     def set_progress(self, downloaded: int, total: int | None) -> None:
-        self.progress_bar.configure(mode="determinate", maximum=100.0)
-        if total and total > 0:
+        if total is not None and total > 0:
+            self._stop_indeterminate()
+            self.progress_bar.configure(mode="determinate", maximum=100.0)
             pct = (downloaded / total) * 100.0
             self.progress_bar["value"] = pct
             self.progress_text_var.set(
                 f"{downloaded / 1024 / 1024:.1f} / {total / 1024 / 1024:.1f} MB（{pct:.0f}%）"
             )
         else:
-            self.progress_bar["value"] = 0.0
+            if not self._indeterminate:
+                self.progress_bar.configure(mode="indeterminate", maximum=100.0)
+                self.progress_bar.start(10)
+                self._indeterminate = True
             self.progress_text_var.set(f"{downloaded / 1024 / 1024:.1f} MB…")
 
     def show_download_errors(self, detail: str) -> None:

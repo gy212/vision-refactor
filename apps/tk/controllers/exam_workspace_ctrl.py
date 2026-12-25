@@ -185,7 +185,15 @@ class ExamWorkspaceController:
         path = self.panel.ask_save_template()
         if not path or not self.is_open():
             return
-        wf.write_import_template(path)
+        try:
+            wf.write_import_template(path)
+        except PermissionError as exc:
+            reason = "目标模板文件可能正被 Excel 占用，或目标目录无写入权限"
+            self.error("保存模板失败", f"{reason}，请检查后重试。\n{exc}")
+            return
+        except Exception as exc:
+            self.error("保存模板失败", str(exc))
+            return
         self.info("完成", f"已保存：{path}")
 
     def on_import_roster(self) -> None:
