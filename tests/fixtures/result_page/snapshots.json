@@ -1,196 +1,196 @@
 {
-  "with_video": [
-    [
-      "loaded",
-      "4445b943cf50a8d35eb8d82bb8734de296dcd942df75a675f551246fb24ce6b8"
-    ],
-    [
-      "phase:start",
-      "aa9759396b527c9fe8cb84ad561efe594a0bc44144fcf2b4c602eca6e91adb2a"
-    ],
-    [
-      "phase:motion",
-      "e4c02d22bb78799f9b4d4e78b29021c564bf596d174d56ecf3381dd9b547c58e"
-    ],
-    [
-      "phase:finish",
-      "7acbb7d9afb7b22105cb7f4acc0d830b5a51f8152ce7a274d3ef647133fcc496"
-    ],
-    [
-      "phase:end",
-      "3ea6e824e2e7cc1dd633e7cce8714df40492ac5d3c923c5133bab048e3ba24df"
-    ],
-    [
-      "phase:segment",
-      "e00ca5af2dad882d184092f358f9afb8eb4770dd495625276c7827b2331e2e7a"
-    ],
-    [
-      "phase:None",
-      "4445b943cf50a8d35eb8d82bb8734de296dcd942df75a675f551246fb24ce6b8"
-    ],
-    [
-      "status:candidate",
-      "3d3d280ddcce3a2ef579ba45d3329a5ac7ef6b91cbff9b04fd56041285ce5603"
-    ],
-    [
-      "status:not_observed",
-      "b77f21997a1b4d019cbafa2d3af075b129fe9115eebf982d1d8cb072947fcbf8"
-    ],
-    [
-      "status:unable",
-      "8df2eae5397852a4c99a1c3ecea30d19da5a9a151e02e3d151eadc09b3ea4114"
-    ],
-    [
-      "status:revoked",
-      "1ec18cfc0369d5c9739d6f8cbe6a0ebbb7b4abdfab9b491937df282e85bd010f"
-    ],
-    [
-      "status:all",
-      "60ceecd234a06071f1fd14dd624393086ae88159f9b2761d7bc447b89a2ad702"
-    ],
-    [
-      "check:stance:start:front:stance_elbow",
-      "60ceecd234a06071f1fd14dd624393086ae88159f9b2761d7bc447b89a2ad702"
-    ],
-    [
-      "check:front_straight:motion:front:guard_low",
-      "3856091c3578fe27eb098328c9e3c0b7aad33d10684c7cd753548729dc8467f9"
-    ],
-    [
-      "check:rear_straight:motion:front:guard_back",
-      "55e077a5363914baa11123e67d8d4e4546450e7af1c87267989424f2f0fd94c2"
-    ],
-    [
-      "check:rear_straight:finish:front:hip_turn",
-      "0bfe1a68d2efa14b5f7e640aee4eafbae47df3721df687bdfef681b6a59b57e0"
-    ],
-    [
-      "check:stance:end:front:stance_knee",
-      "6e4511514914cd540a54b1feea0f03f5fc7590c707075c007f689bac5cab23d0"
-    ],
-    [
-      "check:front_straight:finish:front:punch_extension",
-      "e5fade404854c72dcc99a1e663fad7a92338bc4b71a765dae619fb56e5131884"
-    ],
-    [
-      "cleared",
-      "0e6a8c55a556043c1df2d54074882cfd4cacbfc4c62ec8e36c42f65997a223d2"
-    ]
-  ],
   "clean": [
     [
       "loaded",
-      "ad1beef2da47fc76e0a181b7d45bfc09a1753a3831e61dc1828fef4c960766e3"
+      "b020558edb679b4640a9849eb7cfbd313a68dd3f9f35845d6fcd18a3ab0e1e0f"
     ],
     [
       "phase:start",
-      "81a344f99564d9239e8a4879b1a851fecb7cde159aca61541235c84760292fc3"
+      "1371e6f8d85dfdf747f0b497a231c406bc2279af4c99c82eb0428e45c18c8b7a"
     ],
     [
       "phase:motion",
-      "9525753c52fb28ab4b9a85cda34b70caf96aa55cb56cc4c908e92efec7aff4a8"
+      "4f7b695980331e510d5946892c326546dad03a724729c0d2ad0fd336cedf8a89"
     ],
     [
       "phase:finish",
-      "9525753c52fb28ab4b9a85cda34b70caf96aa55cb56cc4c908e92efec7aff4a8"
+      "4f7b695980331e510d5946892c326546dad03a724729c0d2ad0fd336cedf8a89"
     ],
     [
       "phase:end",
-      "a65441923bfc68252455288a055de00c243d76522dae87eb782c04b413e9f519"
+      "fb1aa6c2b27ad89822492341d2c1efa7c8b6966805a1cdd7938411dabf6ded28"
     ],
     [
       "phase:segment",
-      "9525753c52fb28ab4b9a85cda34b70caf96aa55cb56cc4c908e92efec7aff4a8"
+      "4f7b695980331e510d5946892c326546dad03a724729c0d2ad0fd336cedf8a89"
     ],
     [
       "phase:None",
-      "ad1beef2da47fc76e0a181b7d45bfc09a1753a3831e61dc1828fef4c960766e3"
+      "b020558edb679b4640a9849eb7cfbd313a68dd3f9f35845d6fcd18a3ab0e1e0f"
     ],
     [
       "status:candidate",
-      "b0b96f8836256c3991ae28b973df35edb4d3cdc4d1a5978d6404c47c2395554a"
+      "7a4c2b457766d50c667fd3d50e273bc4230f10ef9cb04edde6c76bc86e52aa7b"
     ],
     [
       "status:not_observed",
-      "128f58145ae063be769910d3364e9ef019380b58c10506fa173da08f96d3ef6f"
+      "c781e7d2ac0ce15bd8042da0b7b7c4de1dba8bd559cce8763e3f77e0f33d78cc"
     ],
     [
       "status:unable",
-      "90be482fd0373d6d6aef4056f0ab82edd1faf5506159690e30132fc6eecd6182"
+      "147a4c31f9b89138a1c83a73f208e41c2987d6b50e49c9ab4fb01a83c3d4eb2e"
     ],
     [
       "status:revoked",
-      "80be73e108e99f5058a57e88c4dd6591968b41aafb3040411a351afa4fd817d0"
+      "64337f46b2eb4b03b1e2c5726536738f1e02bd73f148c2fdbc8d6ceff133ece3"
     ],
     [
       "status:all",
-      "c7a9b84fef2bfe3cd910ebe1434160376c974b5037c06b2dc397e493fffd92d4"
+      "d8dea1ff415ff7dcd1f10924546cfdb59c8da7363da126f68555e45131d2087e"
     ],
     [
       "check:stance:start:front:stance_elbow",
-      "c7a9b84fef2bfe3cd910ebe1434160376c974b5037c06b2dc397e493fffd92d4"
+      "d8dea1ff415ff7dcd1f10924546cfdb59c8da7363da126f68555e45131d2087e"
     ],
     [
       "cleared",
-      "0e6a8c55a556043c1df2d54074882cfd4cacbfc4c62ec8e36c42f65997a223d2"
+      "3232cd3dd5ad78176f264e65154d235bf84d1c3d3fe89275486d42e1708d34e9"
     ]
   ],
   "revoked_only": [
     [
       "loaded",
-      "12ff2ed3f7a10dad539cfdd33ac6f062b9a478dbe69366e6590d3329f8cb40e6"
+      "7b032c6698f85b6ef9253926ac4e67cf2188371b6bba073c4693a6d38198158e"
     ],
     [
       "phase:start",
-      "8e4a30e372ed996c72ffdd4a38c789a89e56e15c4c0ce928920c6a8b68f8c6e8"
+      "9f15d6a38d6153412d86dc89bff2659dda61e0f465f1b56d38e64eff47e62949"
     ],
     [
       "phase:motion",
-      "11d1ce01d9057bbfcbb07ea8bd1c6f56b0bf25c6a627510c0f7458434927220c"
+      "52aae44e79db5444adbbc280a958ac0344fd34d8dfcd07699b72f8890e5d1c6d"
     ],
     [
       "phase:finish",
-      "6f4478625d52b1e62cd42b83383e7a71de7541bbfb4c38fc4a9f90955a60c686"
+      "9554e426b22bba916309016c6bc5260f396743d3d53c3120da1c97b9ec34c360"
     ],
     [
       "phase:end",
-      "5eebccfc766c024344fe5215075297719a16f9f5e5a04f7c19fb2b93f99835f4"
+      "deee7868b8a211639b38ec763fd4ce31ee460481ab9765a410e8557c60931c28"
     ],
     [
       "phase:segment",
-      "6f4478625d52b1e62cd42b83383e7a71de7541bbfb4c38fc4a9f90955a60c686"
+      "9554e426b22bba916309016c6bc5260f396743d3d53c3120da1c97b9ec34c360"
     ],
     [
       "phase:None",
-      "12ff2ed3f7a10dad539cfdd33ac6f062b9a478dbe69366e6590d3329f8cb40e6"
+      "7b032c6698f85b6ef9253926ac4e67cf2188371b6bba073c4693a6d38198158e"
     ],
     [
       "status:candidate",
-      "ceaf93c7f286bf30aef36c05a34e31c327b838efe2c3bd5a28216e2bdeb7cc97"
+      "59f40543e14976d7d5267fa533d19bd6bdf99e0d7a824efc59bcc2f068c426d3"
     ],
     [
       "status:not_observed",
-      "f35029e4982e1b8cd57e670e40a59de4f055dc04032532ab7f2f3a82459556f1"
+      "2b66a2f846c458d7a5cd131e0648780197c2a3c8d6d2c73add2127a3e4c4d44b"
     ],
     [
       "status:unable",
-      "740ee55c64f39b376b7fe2f872cb2157be77c9cbb1f2a7fd31b97df1edb19a63"
+      "c20c0c934a8ecb9a92f3eb33579fe18f436b74fc36f3b21bc59f6bd064016a61"
     ],
     [
       "status:revoked",
-      "31fcbcd9e11959538c3b5fa94dbcfe0fa024c2442eeda61cb167c8959ee64d13"
+      "5358d3af7d81043ce35938ae1a222fbf5a767a3164d4af045a8063cd98aaedf8"
     ],
     [
       "status:all",
-      "5bc2951ac4f2861eb0d6280f32e88c6c9b147a80d91965006d86cd87b9542775"
+      "92eae3ad7788df4475c41c754c850a97920298cde395f3ff66c34ddf566a2e65"
     ],
     [
       "check:x",
-      "5bc2951ac4f2861eb0d6280f32e88c6c9b147a80d91965006d86cd87b9542775"
+      "92eae3ad7788df4475c41c754c850a97920298cde395f3ff66c34ddf566a2e65"
     ],
     [
       "cleared",
-      "0e6a8c55a556043c1df2d54074882cfd4cacbfc4c62ec8e36c42f65997a223d2"
+      "3232cd3dd5ad78176f264e65154d235bf84d1c3d3fe89275486d42e1708d34e9"
+    ]
+  ],
+  "with_video": [
+    [
+      "loaded",
+      "8df333573e5fef8e8e3d6c2f341e16d745d6b127d295ce9b63e929b5c4310be0"
+    ],
+    [
+      "phase:start",
+      "ea38f5c17dfc2b856fc91c2d20ccb12d648898758a62a441a1d1acc760db4aae"
+    ],
+    [
+      "phase:motion",
+      "2863a74580b9f4233faded1974af79d3ff3a016538917b511c4a092456ba9ff4"
+    ],
+    [
+      "phase:finish",
+      "2f45308913b5438d0c810d9cb794e12b8d15852504b06b5b05a2ec958b5ca108"
+    ],
+    [
+      "phase:end",
+      "8f76db5b0be18f5c7b74217e41199728b741392f573d366d178a3b64f9a59cab"
+    ],
+    [
+      "phase:segment",
+      "37e62ba1de3430606beb6df17d54f672ed6007802c88d446067f94fed6f10d85"
+    ],
+    [
+      "phase:None",
+      "8df333573e5fef8e8e3d6c2f341e16d745d6b127d295ce9b63e929b5c4310be0"
+    ],
+    [
+      "status:candidate",
+      "9df9f299d8b70db131058de9e6638aadcc7854fde608a379d64c1442a3bb9c36"
+    ],
+    [
+      "status:not_observed",
+      "06136a8b274546738e9a4236dd7c15b13b90ae58bfe4c0661e464e161666dcc2"
+    ],
+    [
+      "status:unable",
+      "2a53d9f9e9234096ba9d18b6803df899d75cf06dd9d2c8c7f1cacc7d5c46b374"
+    ],
+    [
+      "status:revoked",
+      "55f0284030dd7e261bff72c9eccc777920f36be35f6cb0d891edbc1361430e14"
+    ],
+    [
+      "status:all",
+      "ef35091512248f7c21056f9b5f083691b33928ea4e953d83523c84d187303233"
+    ],
+    [
+      "check:stance:start:front:stance_elbow",
+      "ef35091512248f7c21056f9b5f083691b33928ea4e953d83523c84d187303233"
+    ],
+    [
+      "check:front_straight:motion:front:guard_low",
+      "ba537fec75e186b8cf93a07e0647a63e683c9f5ba704bea71dcceeb4434abc7e"
+    ],
+    [
+      "check:rear_straight:motion:front:guard_back",
+      "b9eaffd36ac3a51cf605b6f8f6f4f9bdcd03bf8c67c975b197efdf3db26fe52e"
+    ],
+    [
+      "check:rear_straight:finish:front:hip_turn",
+      "4dfa118fb3b1a6ee041e056b1e3c5b4c26ecbbe4bbc17466e499c0072ce5de2f"
+    ],
+    [
+      "check:stance:end:front:stance_knee",
+      "0ddd19ddece84a4233845b3e98df0b77cd258374eb37f2c1495d59bb021e4ce6"
+    ],
+    [
+      "check:front_straight:finish:front:punch_extension",
+      "065d22a044569da6d9418992d1af15502e3795800534d81ce78caeab5ed95d41"
+    ],
+    [
+      "cleared",
+      "3232cd3dd5ad78176f264e65154d235bf84d1c3d3fe89275486d42e1708d34e9"
     ]
   ]
 }

@@ -15,6 +15,8 @@ from typing import Any
 from core.foundation import save_template_pools
 from core.recording import try_load_heavy_template
 
+from apps.tk.controllers.ui_copy import invalid_templates_message
+
 _logger = logging.getLogger(__name__)
 
 
@@ -89,9 +91,7 @@ class TemplatePools:
         if rejected and self._alive():
             messagebox.showerror(
                 "部分模板无效",
-                "以下文件不是可用的 heavy + pose33_v3 模板，已跳过：\n"
-                + "\n".join(rejected)
-                + "\n请用 make_template.py --pose heavy 生成后再添加。",
+                invalid_templates_message(rejected, builder_button="制作模板…"),
                 parent=self.panel.root,
             )
 

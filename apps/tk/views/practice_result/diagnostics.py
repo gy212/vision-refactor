@@ -18,7 +18,7 @@ from apps.tk.views.practice_result.style import FONT, STYLE_A, card
 COLLAPSED_HEADER_TEXT = "▶ 分析依据与技术诊断（后端 / 分辨率与帧率 / 关键点比例 / 时间对应与分段）"
 EXPANDED_HEADER_TEXT = "▼ 收起分析依据与技术诊断"
 _PRACTICE_FOOTER = "【注】本系统所有指标均基于几何投影与规则判定，不产生扣分或总成绩，仅供学员动作辅导与教师复核参考。"
-_EXAM_FOOTER = "【注】本场考试基于双摄几何测量、规则扣分与/或模板匹配计分；无法判断项（unable）不自动扣分，请结合正侧证据帧由考官复核裁定。"
+_EXAM_FOOTER = "【注】本场考试基于双摄几何测量、规则扣分与/或模板匹配计分；暂无法判断项不自动扣分，请结合正侧证据帧由考官复核裁定。"
 _UNIT_LEGEND = "【单位说明】报告中“1 倍上身长”指肩到胯的躯干长度。"
 
 _TRACKED_JOINTS: Mapping[int, str] = {

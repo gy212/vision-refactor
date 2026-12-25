@@ -8,15 +8,15 @@ from tkinter import StringVar
 
 from PIL import ImageTk
 
-from core.reporting import NormalizedReportModel
+from core.reporting import STATUS_LABELS, NormalizedReportModel
 
 from apps.tk.views.practice_result.exam_view_types import ExamScoreBanner, format_points
 from apps.tk.views.practice_result.style import STYLE_A, card, label
 
 _CARDS = [
-    ("candidate", "发现疑似问题"),
-    ("not_observed", "已检查未发现"),
-    ("unable", "暂无法判断"),
+    ("candidate", STATUS_LABELS["candidate"]),
+    ("not_observed", STATUS_LABELS["not_observed"]),
+    ("unable", STATUS_LABELS["unable"]),
 ]
 
 
@@ -152,9 +152,9 @@ class OverviewCards:
             count_row.columnconfigure(idx, weight=1, uniform="exam_count")
         for idx, (key, title, icon_key) in enumerate(
             (
-                ("violation", "违规扣分", "candidate"),
-                ("pass", "通过", "not_observed"),
-                ("unable", "待复核（暂无法判断）", "unable"),
+                ("violation", STATUS_LABELS["violation"], "candidate"),
+                ("pass", STATUS_LABELS["pass"], "not_observed"),
+                ("unable", f"待复核（{STATUS_LABELS['unable']}）", "unable"),
             )
         ):
             token = STYLE_A[key]
@@ -224,9 +224,12 @@ class OverviewCards:
         )
         self.exam_count_labels["violation"].configure(text=f"{banner.violation_count} 项")
         self.exam_count_labels["pass"].configure(text=f"{banner.pass_count} 项")
-        self.exam_count_labels["unable"].configure(
-            text=f"{banner.needs_review_count or banner.unable_count} 项"
+        review_count = (
+            banner.needs_review_count
+            if banner.needs_review_count is not None
+            else banner.unable_count
         )
+        self.exam_count_labels["unable"].configure(text=f"{review_count} 项")
         notes: list[str] = []
         if banner.similarity_unavailable_reason:
             notes.append(f"模板相似度不可用：{banner.similarity_unavailable_reason}")

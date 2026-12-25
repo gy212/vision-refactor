@@ -8,7 +8,11 @@ import tkinter as tk
 from tkinter import ttk
 from typing import Any
 
-from core.reporting import NormalizedCheck
+from core.reporting import (
+    EXAM_STATUS_FILTER_LABELS,
+    PRACTICE_STATUS_FILTER_LABELS,
+    NormalizedCheck,
+)
 
 from apps.tk.views.practice_result.exam_view_types import (
     exam_check_row_values,
@@ -16,21 +20,9 @@ from apps.tk.views.practice_result.exam_view_types import (
 )
 from apps.tk.views.practice_result.style import FONT, STYLE_A, card, toggle_colors
 
-STATUS_FILTERS = [
-    ("all", "全部"),
-    ("candidate", "疑似问题"),
-    ("not_observed", "未见异常"),
-    ("unable", "无法判断"),
-    ("revoked", "已撤销"),
-]
+STATUS_FILTERS = list(PRACTICE_STATUS_FILTER_LABELS)
 
-EXAM_STATUS_FILTERS = [
-    ("all", "全部"),
-    ("violation", "违规扣分"),
-    ("unable", "暂无法判断"),
-    ("pass", "通过"),
-    ("reviewed", "已改判"),
-]
+EXAM_STATUS_FILTERS = list(EXAM_STATUS_FILTER_LABELS)
 
 
 def _matches_phase(check: NormalizedCheck, phase: str) -> bool:

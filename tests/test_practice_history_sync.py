@@ -55,7 +55,7 @@ def test_t4_review_from_result_panel_syncs_all_views_and_html(harness: PracticeH
     _assert_five_views(
         h, record_id=rec_id, revision=2, status_text="已确认", check_review="confirmed"
     )
-    h.assert_exports_contain("t4", rec_id, "Rev 2", "已确认", "王老师")
+    h.assert_exports_contain("t4", rec_id, "第 2 版", "已确认", "王老师")
 
 
 def test_t5_review_from_history_window_syncs_all_views_and_html(harness: PracticeHarness):
@@ -79,7 +79,7 @@ def test_t5_review_from_history_window_syncs_all_views_and_html(harness: Practic
         h, record_id=rec_id, revision=3, status_text="已撤销", check_review="revoked"
     )
     assert hist.check_tree.item(CAND_ID, "values")[3] == REVIEW_LABELS["revoked"]
-    h.assert_exports_contain("t5", rec_id, "Rev 3", "已撤销", "李老师")
+    h.assert_exports_contain("t5", rec_id, "第 3 版", "已撤销", "李老师")
 
 
 def test_t6_history_independence_cross_review_reanalyze_and_exam_isolation(
@@ -119,7 +119,7 @@ def test_t6_history_independence_cross_review_reanalyze_and_exam_isolation(
         ("history", rec2["id"], rec1["id"]),
     ):
         html = h.export_html(entry, filename=f"t6_{entry}.html")
-        assert keep in html and "Rev 2" in html and drop not in html
+        assert keep in html and "第 2 版" in html and drop not in html
 
     h.store.reset_counts()
     detail_before = hist.detail.get("1.0", "end")

@@ -311,7 +311,7 @@ class RoiOverlay:
         roi = self._roi_norm
         suffix = " · 拖拽框选或调边角" if self._editable else ""
         text = (
-            f"{VIEW_LABELS['front']}站位 ROI "
+            f"{VIEW_LABELS['front']}站位框 "
             f"({roi[0]:.2f}, {roi[1]:.2f})-({roi[2]:.2f}, {roi[3]:.2f}){suffix}"
         )
         text_id = self._canvas.create_text(

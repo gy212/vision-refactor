@@ -15,11 +15,16 @@ from core.reporting import practice_model
 from core.reporting.exam_model import build_exam_report_model
 from core.reporting.measurement_display import format_check_detail_text
 from core.reporting.practice_types import (
+    AUDIT_LABELS,
+    PRACTICE_REVIEW_PENDING_LABEL,
+    REPORT_SECTION_TITLES,
+    STATUS_LABELS,
     ActionReportSection,
     NormalizedCheck,
     NormalizedReportModel,
     clean_text,
     finite_float,
+    format_revision_label,
     parse_nonneg_int,
 )
 from core.reporting.timing_diagnostics import format_timing_diagnostics
@@ -370,7 +375,7 @@ def _format_practice_model_text(
         "散打动作问题说明（不打分）",
         f"学生：{h.student_id} {h.student_name}".strip(),
         f"动作：{h.action_label}；{h.stance_label}",
-        f"记录时间：{h.created_at_local}；保存至：{h.expires_at_local}；记录版本：Rev {h.revision}",
+        f"记录时间：{h.created_at_local}；保存至：{h.expires_at_local}；记录版本：{format_revision_label(h.revision)}",
         f"规则版本：{h.rule_version}",
         h.backend_description,
     ]
@@ -390,14 +395,16 @@ def _format_practice_model_text(
             "分析方式：正侧面按动作/检查项及有效帧比例加权；仅适用单视角公式的项目单独注明。"
         )
     lines.append(
-        f"统计：疑似问题 {c.candidate_count} 项；未见异常 {c.not_observed_count} 项；"
-        f"暂无法判断 {c.unable_count} 项；已撤销 {c.revoked_count} 项"
+        f"统计：{STATUS_LABELS['candidate']} {c.candidate_count} 项；"
+        f"{STATUS_LABELS['not_observed']} {c.not_observed_count} 项；"
+        f"{STATUS_LABELS['unable']} {c.unable_count} 项；"
+        f"{AUDIT_LABELS['revoked']} {c.revoked_count} 项"
     )
     if model.diagnostics:
         lines.extend(_diagnostic_lines(model))
     lines += ["", "动作问题："]
     for i, item in enumerate(model.candidate_checks, 1):
-        state = item.review_display or "待教师确认"
+        state = item.review_display or PRACTICE_REVIEW_PENDING_LABEL
         _append_check_entry(
             lines,
             f"{i}. {item.segment_label} / {item.phase_label} / {item.body_part}：{item.name}（{state}）",
@@ -407,10 +414,14 @@ def _format_practice_model_text(
             use_attached_summary=use_attached_summary,
         )
     if not model.candidate_checks:
-        lines.append("当前没有未撤销的候选问题；不代表所有项目均合格。")
+        lines.append(REPORT_SECTION_TITLES["practice_no_candidates"])
     for title, bucket, prefix in (
-        ("未完成判断的项目：", model.unable_checks, ""),
-        ("已撤销的候选项目：", model.revoked_checks, "[已撤销] "),
+        (f"{REPORT_SECTION_TITLES['practice_unable']}：", model.unable_checks, ""),
+        (
+            f"{REPORT_SECTION_TITLES['practice_revoked']}：",
+            model.revoked_checks,
+            f"[{AUDIT_LABELS['revoked']}] ",
+        ),
     ):
         if not bucket:
             continue
@@ -427,7 +438,7 @@ def _format_practice_model_text(
     if model.needs_rerecord and practice_model.RERECORD_HINT not in subtitle:
         lines += ["", practice_model.RERECORD_HINT]
     if model.fusion_method or model.not_observed_checks:
-        lines += ["", "已检查未发现的问题项（不代表全部动作合格）："]
+        lines += ["", f"{REPORT_SECTION_TITLES['practice_not_observed']}（不代表全部动作合格）："]
         for item in model.not_observed_checks:
             _append_check_entry(
                 lines,

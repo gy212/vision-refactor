@@ -665,7 +665,8 @@ def test_feedback_result_panel_exam_mode_full_workflow_and_practice_roundtrip(
         assert "不打分" not in visible_texts
         diag_text = panel.diagnostics.text.get("1.0", "end")
         assert "不产生扣分" not in diag_text
-        assert "无法判断项（unable）不自动扣分" in diag_text
+        assert "暂无法判断项不自动扣分" in diag_text
+        assert "unable" not in diag_text
 
         # 返回成绩表 / 导出 HTML 报告按钮唯一且可用；练习底部按钮已隐藏
         back_btns = _find_buttons(panel, "返回成绩表")

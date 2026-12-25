@@ -31,18 +31,14 @@ from apps.tk.controllers.exam_display import (
     session_banner_text,
 )
 from apps.tk.controllers.shared_settings import read_timing_config, roi_problem
+from apps.tk.controllers.ui_copy import (
+    EXAM_NO_SCOREBOOK_TEXT,
+    exam_retest_processing_text,
+)
 
 RETESTABLE = frozenset({"completed", "failed", "skipped", "superseded", "cancelled"})
 
-NO_SCOREBOOK_TEXT = (
-    "尚无本场成绩台账，无法重考。\n\n"
-    "正确顺序：\n"
-    "1. 双摄主界面点「开始」\n"
-    "2. 本面板点「开始考试」产生场次与成绩表\n"
-    "3. 考生考完（或失败/跳过）后，选中该考生点「重考」\n"
-    "4. 若整场已结束/中止，再点一次「开始考试」才会叫到重考行\n\n"
-    "说明：仅恢复名单不会恢复旧成绩；关闭面板后重考记录不自动续接。"
-)
+NO_SCOREBOOK_TEXT = EXAM_NO_SCOREBOOK_TEXT
 NO_SELECTION_TEXT = (
     "请先在列表中点选一名考生（已完成 / 失败 / 跳过），再点重考。\n"
     "考试进行中未选中时，默认对当前叫号考生操作。"
@@ -95,7 +91,7 @@ def retest_refusal(row: ExamResultRow, same_student: Sequence[ExamResultRow]) ->
     """设计 §7.6：failed / skipped / completed（不满意）才补考；纯 pending 无需重考。可以重考时返回 None。"""
     name = row.candidate.name
     if row.status == "processing":
-        return f"{name} 正在后台比对评分（processing），请待出分后再重考。"
+        return exam_retest_processing_text(name)
     if row.status == "recording":
         return (
             f"{name} 正在录制。请先「强制结束」或「跳过当前」，"

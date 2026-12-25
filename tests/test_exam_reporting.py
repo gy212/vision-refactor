@@ -575,7 +575,7 @@ def test_review_overrides_and_unable_death_reason_preserved():
         "通过：<strong>1</strong>项",
         "暂无法判断：<strong>1</strong>项",
         "已撤销违规：<strong>1</strong>项",
-        "检查项总计：<strong>4</strong>项 (守恒)",
+        "检查项总计：<strong>4</strong>项",
         "扣 7 分",
         "考官判违规",
         "考官判通过",

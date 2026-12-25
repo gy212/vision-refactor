@@ -55,7 +55,7 @@ def test_compare_display_covers_completed_terminal_and_in_progress():
     failed = SegmentUpdate(
         segment_id="record_1", status="failed", message="转码失败", error_code="transcode_error"
     )
-    assert compare_display(failed) == ("自动比对：失败", EMPTY_SCORES, "transcode_error：转码失败")
+    assert compare_display(failed) == ("自动比对：失败", EMPTY_SCORES, "视频转码失败：转码失败")
 
     running = SegmentUpdate(segment_id="record_1", status="comparing", message="running")
     assert compare_display(running) == ("自动比对：正在比对", None, "")

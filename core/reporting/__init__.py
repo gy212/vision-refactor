@@ -59,6 +59,12 @@ from core.reporting.practice_model import (
     group_checks_by_reason,
 )
 from core.reporting.practice_types import (
+    AUDIT_LABELS,
+    EXAM_MACHINE_VIOLATION_LABEL,
+    EXAM_STATUS_FILTER_LABELS,
+    PRACTICE_REVIEW_PENDING_LABEL,
+    PRACTICE_STATUS_FILTER_LABELS,
+    REPORT_SECTION_TITLES,
     REVIEW_LABELS,
     SCORING_MODE_LABELS,
     STATUS_LABELS,
@@ -75,6 +81,7 @@ from core.reporting.practice_types import (
     clean_text,
     format_export_datetime,
     format_local_datetime,
+    format_revision_label,
     parse_nonneg_int,
 )
 from core.reporting.renderers import ReportRenderer, practice_report_renderers
@@ -88,11 +95,14 @@ from core.reporting.text import (
 from core.reporting.timing_diagnostics import format_timing_diagnostics
 
 __all__ = [
+    "AUDIT_LABELS",
     "ActionReportSection",
     "CheckMeasurementView",
     "CheckViewSelector",
     "DEFAULT_ESTIMATED_FRAME_BYTES",
     "DEFAULT_RAW_FRAME_BUDGET_BYTES",
+    "EXAM_MACHINE_VIOLATION_LABEL",
+    "EXAM_STATUS_FILTER_LABELS",
     "EvidenceFramePrefetcher",
     "ExamScoreSummary",
     "FrameDeliveryCallback",
@@ -104,7 +114,10 @@ __all__ = [
     "PhaseTimelineItem",
     "PRACTICE_LEGACY_BACKEND_DESC",
     "PRACTICE_MEDIAPIPE_BACKEND_DESC",
+    "PRACTICE_REVIEW_PENDING_LABEL",
+    "PRACTICE_STATUS_FILTER_LABELS",
     "EvidenceSelection",
+    "REPORT_SECTION_TITLES",
     "REVIEW_LABELS",
     "RawFrameCache",
     "RawFrameKey",
@@ -137,6 +150,7 @@ __all__ = [
     "format_local_datetime",
     "format_measurement_view_text",
     "format_report",
+    "format_revision_label",
     "format_timing_diagnostics",
     "frame_to_data_uri",
     "freeze_raw_frame",

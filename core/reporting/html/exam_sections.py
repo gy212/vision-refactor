@@ -23,7 +23,10 @@ from core.reporting.html.sanitize import safe_clean
 from core.reporting.html.timeline import generate_phase_timeline_svg
 from core.reporting.issue_groups import group_action_issues
 from core.reporting.practice_types import (
+    EXAM_MACHINE_VIOLATION_LABEL,
+    REPORT_SECTION_TITLES,
     REVIEW_LABELS,
+    STATUS_LABELS,
     STATUS_STYLE,
     ActionReportSection,
     ExamScoreSummary,
@@ -118,33 +121,29 @@ def render_exam_count_pills(model: NormalizedReportModel, fill_fn: Callable[...,
     pills = [
         (
             "count-pill pill-violation",
-            f"{status_icon('violation', 16)} 违规扣分：<strong>{counts.candidate_count}</strong>项",
+            f"{status_icon('violation', 16)} {STATUS_LABELS['violation']}：<strong>{counts.candidate_count}</strong>项",
         ),
         (
             "count-pill pill-pass",
-            f"{status_icon('pass', 16)} 通过：<strong>{counts.not_observed_count}</strong>项",
+            f"{status_icon('pass', 16)} {STATUS_LABELS['pass']}：<strong>{counts.not_observed_count}</strong>项",
         ),
         (
             "count-pill pill-unable",
-            f"{status_icon('unable', 16)} 暂无法判断：<strong>{counts.unable_count}</strong>项",
+            f"{status_icon('unable', 16)} {STATUS_LABELS['unable']}：<strong>{counts.unable_count}</strong>项",
         ),
     ]
     lines = [fill_fn("count_pill", css_class=cls, content=content) for cls, content in pills]
     if counts.revoked_count > 0:
+        rev_label = REPORT_SECTION_TITLES["exam_revoked_pill"]
         lines.append(
             fill_fn(
                 "count_pill",
                 css_class="count-pill pill-revoked",
-                content=f"{status_icon('revoked', 16)} 已撤销违规：<strong>{counts.revoked_count}</strong>项",
+                content=f"{status_icon('revoked', 16)} {rev_label}：<strong>{counts.revoked_count}</strong>项",
             )
         )
-    lines.append(
-        fill_fn(
-            "count_pill",
-            css_class="count-pill",
-            content=f"检查项总计：<strong>{counts.total_checks}</strong>项 (守恒)",
-        )
-    )
+    total_html = f"检查项总计：<strong>{counts.total_checks}</strong>项"
+    lines.append(fill_fn("count_pill", css_class="count-pill", content=total_html))
     return "\n".join(lines)
 
 
@@ -159,7 +158,7 @@ def _violation_badge_html(check: NormalizedCheck) -> str:
     elif check.review == "confirmed":
         rev_badge = f'<span class="issue-tag tag-confirmed">{REVIEW_LABELS["confirmed"]}</span>'
     else:
-        rev_badge = '<span class="issue-tag tag-violation">机判违规</span>'
+        rev_badge = f'<span class="issue-tag tag-violation">{EXAM_MACHINE_VIOLATION_LABEL}</span>'
     return ded_badge + rev_badge
 
 

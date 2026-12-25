@@ -51,6 +51,45 @@ AUDIT_LABELS: Mapping[str, str] = MappingProxyType(
     }
 )
 
+PRACTICE_REVIEW_PENDING_LABEL = "待教师复核"
+EXAM_MACHINE_VIOLATION_LABEL = "机判违规"
+
+REPORT_SECTION_TITLES: Mapping[str, str] = MappingProxyType(
+    {
+        "practice_candidate": "需要关注的问题项",
+        "practice_unable": "暂无法判断的项目",
+        "practice_revoked": "教师已撤销的项目",
+        "practice_not_observed": "已检查未发现问题的项目",
+        "practice_no_candidates": "当前没有未撤销的疑似问题；不代表全部动作标准合格。",
+        "practice_revoked_note": (
+            "说明：以下项目原为系统标记的疑似问题，经教师复核确认为误报并撤销，已从待关注列表中移出。"
+        ),
+        "exam_revoked_pill": "已撤销违规",
+    }
+)
+
+PRACTICE_STATUS_FILTER_LABELS: tuple[tuple[str, str], ...] = (
+    ("all", "全部"),
+    ("candidate", STATUS_LABELS["candidate"]),
+    ("not_observed", STATUS_LABELS["not_observed"]),
+    ("unable", STATUS_LABELS["unable"]),
+    ("revoked", AUDIT_LABELS["revoked"]),
+)
+
+EXAM_STATUS_FILTER_LABELS: tuple[tuple[str, str], ...] = (
+    ("all", "全部"),
+    ("violation", STATUS_LABELS["violation"]),
+    ("unable", STATUS_LABELS["unable"]),
+    ("pass", STATUS_LABELS["pass"]),
+    ("reviewed", "已改判"),
+)
+
+
+def format_revision_label(revision: int) -> str:
+    """将记录修订号格式化为面向教师的中文版本文案。"""
+    return f"第 {int(revision)} 版"
+
+
 SCORING_MODE_LABELS: Mapping[str, str] = MappingProxyType(
     {
         "rules_only": "纯规则扣分",

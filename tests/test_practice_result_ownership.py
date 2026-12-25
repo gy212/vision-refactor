@@ -66,7 +66,7 @@ def test_t1_identity_unchanged_publishes_and_exports_rev1(harness: PracticeHarne
     h.assert_idle()
 
     h.open_and_select_history(rec_id)
-    h.assert_exports_contain("t1", rec_id, "Rev 1", "001")
+    h.assert_exports_contain("t1", rec_id, "第 1 版", "001")
 
 
 def test_t2_switch_student_after_stop_preserves_ownership_and_recovers(
@@ -105,7 +105,7 @@ def test_t2_switch_student_after_stop_preserves_ownership_and_recovers(
         assert h.block.status_var.get() == "问题说明已保存"
         assert "回评摘要" in h.block.result_text
         h.open_and_select_history(rec_a["id"])
-        h.assert_exports_contain("t2", rec_a["id"], "Rev 2")
+        h.assert_exports_contain("t2", rec_a["id"], "第 2 版")
 
 
 def test_t3_mid_analysis_switch_queued_invalidate_and_cancel_retry(

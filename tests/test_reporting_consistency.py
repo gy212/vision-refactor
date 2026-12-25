@@ -176,8 +176,8 @@ def _assert_entry_parity(record: dict[str, Any]) -> None:
     assert model.header.rule_version in html
     assert model.header.created_at_local in html
     assert model.header.backend_description in html
-    assert f"疑似问题 {model.counts.candidate_count} 项" in txt_from_record
-    assert "未见异常 1 项" in txt_from_record
+    assert f"发现疑似问题 {model.counts.candidate_count} 项" in txt_from_record
+    assert "已检查未发现问题 1 项" in txt_from_record
 
 
 def test_full_record_matches_across_model_text_html_and_history(
@@ -378,8 +378,8 @@ def test_review_revisions_stay_synced_across_text_history_and_html(
             html = h.export_html("history", filename=f"rev_{expected_rev}.html")
             assert text_rec == text_model
             assert updated["revision"] == expected_rev
-            assert f"Rev {expected_rev}" in text_rec
-            assert f"Rev {expected_rev}" in html
+            assert f"第 {expected_rev} 版" in text_rec
+            assert f"第 {expected_rev} 版" in html
             assert teacher in text_rec and reason in text_rec
             assert teacher in html and reason in html
             assert hist.check_tree.item(CAND_ID, "values")[3] == label
