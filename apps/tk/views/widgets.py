@@ -114,11 +114,12 @@ class CollapsibleSection:
 
 
 class ProgressPanel:
-    """可隐藏的 determinate 进度条 + 状态文案，供比对与制模弹窗共用。"""
+    """可隐藏的 determinate / indeterminate 进度条 + 状态文案，供比对与制模弹窗共用。"""
 
     def __init__(self, parent: ttk.Frame, text_var: StringVar) -> None:
         self.frame = ttk.Frame(parent)
         self.text_var = text_var
+        self._indeterminate = False
         self.bar = ttk.Progressbar(
             self.frame, orient="horizontal", mode="determinate", maximum=100.0
         )
@@ -126,17 +127,28 @@ class ProgressPanel:
         ttk.Label(self.frame, textvariable=self.text_var).pack(anchor="w", pady=(4, 0))
         self.hide()
 
+    def _stop_indeterminate(self) -> None:
+        if self._indeterminate:
+            self.bar.stop()
+            self._indeterminate = False
+            self.bar.configure(mode="determinate", maximum=100.0)
+
     def show(self, stage: str, done: int, total: int, *, pady: tuple[int, int] = (8, 0)) -> None:
         self.frame.pack(fill="x", pady=pady)
-        self.bar.configure(mode="determinate", maximum=float(total) if total > 0 else 100.0)
         if total > 0:
+            self._stop_indeterminate()
+            self.bar.configure(mode="determinate", maximum=float(total))
             self.bar["value"] = float(done)
             self.text_var.set(f"{stage}：{done}/{total}（{(done / total) * 100.0:.1f}%）")
         else:
-            self.bar["value"] = 0.0
+            if not self._indeterminate:
+                self.bar.configure(mode="indeterminate", maximum=100.0)
+                self.bar.start(10)
+                self._indeterminate = True
             self.text_var.set(f"{stage}…")
 
     def hide(self) -> None:
+        self._stop_indeterminate()
         self.frame.pack_forget()
 
 

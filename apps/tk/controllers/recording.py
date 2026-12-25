@@ -303,9 +303,10 @@ class RecordingController:
 
     # ------------------------------------------------------------------ 保存目录
     def commit_record_dir(self) -> Path:
-        """手填已存在目录后更新已确认根目录与偏好；空值、非法或未创建路径保持原样。"""
+        st = getattr(getattr(self.view, "status", None), "status_var", None)
+        cb, save = (st.set if st is not None else None), save_record_dir
         self.record_base_dir = rec_dir.commit_typed(
-            self.view.recording, self.record_base_dir, self.flags, save=save_record_dir
+            self.view.recording, self.record_base_dir, self.flags, save=save, on_status=cb
         )
         return self.record_base_dir
 

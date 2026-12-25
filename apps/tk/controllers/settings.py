@@ -121,6 +121,14 @@ class SettingsController:
         self._tasks.spawn("download", lambda _token: self._run(list(specs)), owner="settings")
         return True
 
+    def cancel_download(self) -> bool:
+        """请求中断当前下载任务（不销毁窗口）；无任务时返回 False。"""
+        if not self.busy:
+            return False
+        self._stop_evt.set()
+        self._status("正在取消下载…")
+        return True
+
     def close(self) -> None:
         self._stop_evt.set()
 
@@ -132,7 +140,8 @@ class SettingsController:
         try:
             for spec in specs:
                 if self._stop_evt.is_set():
-                    break
+                    self._status("下载已取消。")
+                    return
                 self._status(f"正在下载：{spec.label} …")
                 try:
                     self._download(
