@@ -53,7 +53,7 @@ def test_unable_keeps_actual_frames_and_missing_points_across_outputs(monkeypatc
     assert "未能判定的取帧" in rendered
     assert "左脚尖0/" in rendered
     assert "查看所选画面与测量" not in rendered
-    assert "<script" not in rendered
+    assert "<script src" not in rendered
     assert f"<strong>标准：</strong>{practice['standard']}" in rendered
     assert f"暂无法判断：{practice['reason']}" in rendered
     assert "未采集到有效物理测量值（详见无法判断原因）" in rendered

@@ -17,7 +17,7 @@ from core.foundation.atomic_io import (
 )
 from core.foundation.tasks import CancelToken
 from core.reporting.exam_model import build_exam_report_model
-from core.reporting.html.renderer import render_model_html
+from core.reporting.html.renderer import DEFAULT_MAX_IMAGE_EDGE, render_model_html
 from core.reporting.practice_types import NormalizedReportModel
 
 
@@ -35,7 +35,7 @@ def render_exam_html(
     rule_version: str = "",
     backend_description: str = "",
     exam_config: Mapping[str, Any] | ExamScoringConfig | None = None,
-    max_image_edge: int = 480,
+    max_image_edge: int = DEFAULT_MAX_IMAGE_EDGE,
     max_images: int | None = None,
     generated_at: datetime | str | None = None,
     cancel_token: CancelToken | None = None,
@@ -89,7 +89,7 @@ def export_exam_html(
     rule_version: str = "",
     backend_description: str = "",
     exam_config: Mapping[str, Any] | ExamScoringConfig | None = None,
-    max_image_edge: int = 480,
+    max_image_edge: int = DEFAULT_MAX_IMAGE_EDGE,
     max_images: int | None = None,
     generated_at: datetime | str | None = None,
     cancel_token: CancelToken | None = None,

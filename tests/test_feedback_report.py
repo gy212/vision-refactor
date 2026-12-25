@@ -515,7 +515,7 @@ def test_render_html_report_self_contained(tmp_path):
     # 1. Pure offline verification: zero external http/https requests
     assert "http://" not in html_text, "Found external http:// link in HTML report!"
     assert "https://" not in html_text, "Found external https:// link in HTML report!"
-    assert "<script" not in html_text, "Found javascript tag in HTML report!"
+    assert "<script src" not in html_text, "Found external javascript tag in HTML report!"
 
     # 2. Base64 JPEG data URI embedded
     assert "data:image/jpeg;base64," in html_text

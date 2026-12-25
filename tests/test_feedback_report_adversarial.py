@@ -396,11 +396,11 @@ class TestLargeEvidenceSimulation:
         assert "图片数量已达上限" not in out
         assert "已省略次要截图" not in out
 
-        # 校验真实解码后的缩略图长边不超过默认 max_image_edge=480（从 1920x1080 真实降采样）
+        # 校验真实解码后的缩略图长边不超过默认 max_image_edge=900（从 1920x1080 真实降采样）
         for encoded in (b64_matches[0], b64_matches[-1]):
             with Image.open(io.BytesIO(base64.b64decode(encoded))) as img:
-                assert max(img.size) <= 480
-                assert img.size == (480, 270)
+                assert max(img.size) <= 900
+                assert img.size == (900, 506)
 
         # 显式传入 max_images=8 时仍按预算截断并展示准确省略说明；max_images=0 嵌入 0 张
         capped = render_html_report(record, history_root=history_root, max_images=8)

@@ -53,6 +53,45 @@ from core.reporting.practice_types import (
 _logger = logging.getLogger(__name__)
 _TEMPLATE_DIR = Path(__file__).resolve().parent / "templates"
 _DEFAULT_EXTRACT_EVIDENCE_FRAME = extract_evidence_frame
+DEFAULT_MAX_IMAGE_EDGE = 900
+
+_LIGHTBOX_SECTION = (
+    '  <dialog id="evidence-lightbox" class="evidence-lightbox no-print" '
+    'aria-modal="true" aria-labelledby="evidence-lightbox-caption">\n'
+    '    <div class="evidence-lightbox-frame">\n'
+    '      <div class="evidence-lightbox-bar">\n'
+    '        <div id="evidence-lightbox-caption" class="evidence-lightbox-caption"></div>\n'
+    '        <button type="button" class="evidence-lightbox-close" aria-label="关闭大图">关闭 ×</button>\n'
+    "      </div>\n"
+    '      <div class="evidence-lightbox-body">\n'
+    '        <img id="evidence-lightbox-img" src="" alt="">\n'
+    "      </div>\n"
+    "    </div>\n"
+    "  </dialog>\n"
+    "  <script>\n"
+    "  (function () {\n"
+    '    var dlg = document.getElementById("evidence-lightbox");\n'
+    '    var img = document.getElementById("evidence-lightbox-img");\n'
+    '    var cap = document.getElementById("evidence-lightbox-caption");\n'
+    '    if (!dlg || !img || !cap || typeof dlg.showModal !== "function") return;\n'
+    '    var closeBtn = dlg.querySelector(".evidence-lightbox-close");\n'
+    '    document.addEventListener("click", function (e) {\n'
+    '      var btn = e.target && e.target.closest ? e.target.closest("[data-lightbox-trigger]") : null;\n'
+    "      if (!btn) return;\n"
+    '      var thumb = btn.querySelector("img");\n'
+    "      if (!thumb) return;\n"
+    "      img.src = thumb.currentSrc || thumb.src;\n"
+    '      img.alt = thumb.alt || "";\n'
+    '      cap.textContent = thumb.alt || "";\n'
+    "      if (!dlg.open) dlg.showModal();\n"
+    "    });\n"
+    '    if (closeBtn) closeBtn.addEventListener("click", function () { dlg.close(); });\n'
+    '    dlg.addEventListener("click", function (e) {\n'
+    "      if (e.target === dlg) dlg.close();\n"
+    "    });\n"
+    "  })();\n"
+    "  </script>\n"
+)
 
 
 @lru_cache(maxsize=None)
@@ -88,6 +127,7 @@ class _EvidenceEmbedder:
         self.max_images = max_images
         self._cancel_token = cancel_token
         self._embedded = 0
+        self.rendered_images = 0
         self._video_paths: dict[str, Path | None] = {}
         self._cache: dict[tuple[str, int, tuple[int, ...]], str] = {}
         self._failed_frames: set[tuple[str, int]] = set()
@@ -278,6 +318,7 @@ def _evidence_grid(check: NormalizedCheck, embedder: _EvidenceEmbedder) -> str:
     for selected in select_evidence(check, embedder.catalog):
         data_uri, caption = embedder.data_uri(selected)
         if data_uri:
+            embedder.rendered_images += 1
             boxes.append(_fill("evidence_image", src=data_uri, caption=safe_clean(caption)))
         else:
             boxes.append(_fill("evidence_placeholder", caption=safe_clean(caption)))
@@ -385,7 +426,7 @@ def render_model_html(
     record: dict | None = None,
     history_root: Path | None = None,
     video_paths: Mapping[str, Path | str] | None = None,
-    max_image_edge: int = 480,
+    max_image_edge: int = DEFAULT_MAX_IMAGE_EDGE,
     max_images: int | None = None,
     generated_at: datetime | str | None = None,
     use_attached_views: bool = False,
@@ -450,6 +491,7 @@ def render_model_html(
         headline_title=safe_clean(model.headline.title),
         headline_subtitle=safe_clean(model.headline.subtitle),
         custom_threshold_section=sanitize.format_custom_threshold_section(header, _fill),
+        lightbox_section=_LIGHTBOX_SECTION if embedder.rendered_images > 0 else "",
         **mode_fields,
     )
 
@@ -458,7 +500,7 @@ def render_html_report(
     record: dict,
     *,
     history_root: Path | None = None,
-    max_image_edge: int = 480,
+    max_image_edge: int = DEFAULT_MAX_IMAGE_EDGE,
     max_images: int | None = None,
     generated_at: datetime | str | None = None,
     cancel_token: CancelToken | None = None,
