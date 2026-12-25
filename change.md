@@ -1,3 +1,11 @@
+## 2026-12-25: [perf] ProcessCamera 改为 3 槽 RawArray 环形缓冲与后台连续采集
+
+- 问题：`core/media/camera/capture_process.py` 的 `ProcessCamera` 采用单槽 `RawArray` 与半双工 `Pipe` 锁步协议，子进程在每帧采集前阻塞等待主进程 `"read"` 指令，双 1080p30 实时会话中驱动采集被 IPC 往返串行化，引入额外帧延迟与抖动。
+- 修改（严守零改动 `core/evaluation/rules/`、不引入命名 `SharedMemory`、保持 Windows `spawn` / PyInstaller 单文件 EXE `freeze_support()` 兼容及 `CameraPool`/`CameraLease`/`CaptureReader` 契约不变）：
+  1. **3 槽 `RawArray` 环形缓冲与共享状态头（`core/media/camera/capture_process.py`）**：`ProcessCamera.__init__` 分配 `3 * max(width * height, 1920 * 1080) * 3` 字节 3 槽像素缓冲及 48 字节 `RawArray("B", 48)` 共享状态头（含父进程固定槽 `_STATE_PINNED`、停采标志 `_STATE_STOP`、合并唤醒标志 `_STATE_NOTIFY`、元数据顺序锁与每槽顺序锁）。`_capture_worker` 保持模块顶层函数与可 pickle 参数，发出 `"ready"` 后进入后台连续采集循环，按轮转避开最新已发布槽与父进程固定槽覆盖最旧未读槽，并通过合并式非阻塞管道通知唤醒主进程。`read_with_time()` 首次读返回 0 号槽预钉的已验证首帧，后续读通过固定槽与拷贝前后双重代次校验保证零撕裂帧并拷贝为独立 C 连续数组（`flags.c_contiguous`、`flags.owndata`）；`interrupt()`/`release()` 置位停采标志并发送 `"close"`，保留有界 `join`/`terminate`/`kill` 回收链路。
+  2. **专项测试覆盖（`tests/test_camera_capture.py`）**：修正 `FakeCapture` 在后台连续采集下的 `uint8` 溢出截断并更新首/次帧断言，新增 `test_ring_buffer_allocates_three_slots`、`test_continuous_background_capture_delivers_freshest_frame` 与 `test_slow_parent_never_observes_torn_frames` 验证 3 槽分配、后台流水线取最新帧与慢读零撕裂。
+- 验证：通过 `scripts/check_format.py origin/main`、`ruff check core apps batch analysis scripts packaging`、`git -c core.whitespace=cr-at-eol diff --check origin/main`、CI 门禁套件（`test_check_format.py`、`test_architecture.py`、`test_pose33_v3_golden.py`、`test_valid_mask_migration.py`、`test_tech_eval_contract.py`、`test_rule_availability.py`：`81 passed`）以及摄像头相关套件（`test_camera_capture.py`、`test_camera_reader.py`、`test_camera_warmup.py`、`test_camera_service.py`、`test_camera_enum.py`）。
+
 ## 2026-12-24: [perf] 考试批量 HTML 导出与历史场次枚举改走后台调度（Issue #122, 3/3）
 
 - 问题：`apps/tk/controllers/exam_review.py` 在 Tk 主线程同步渲染导出单人与批量考生 HTML，`apps/tk/views/exam_workspace/history_dialog.py` 在主线程同步调用 `list_exam_sessions` 与 `summarize_exam_session`，阻塞 UI 心跳且缺乏与 Excel 轻量快照隔离的 HTML 完整快照、逐人进度/取消/续导与历史扫盘两级取消机制；PR #158 首轮审查进一步指出 3 项 P0（导出目标路径守卫割裂与 L4 缺大小写防覆盖、练考双槽折叠加载器分叉且 `post()` 异常挂死 `wait_idle()`、`extract_evidence_frame` 吞 `Cancelled` 且提前建空目录兼伪证伪测试）与 5 项 P1（复核/重考重试导旧分与部分子集丢失、终态模态框先于复位与 `spawn` 前取消竞态、历史弹窗加载期双击越界与不安全默认 `post`、单人默认文件名未消毒、详情页顶栏导出按钮未联动禁用）。
