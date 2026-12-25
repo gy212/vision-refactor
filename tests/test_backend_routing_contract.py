@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import ast
+from enum import StrEnum
 import sys
 from pathlib import Path
 
@@ -25,6 +26,7 @@ from core.pose.backends import (  # noqa: E402
     FEATURE_LAYOUT_POSE33,
     ModelAvailability,
     QualityProfile,
+    ScoreMode,
     TaskType,
     route_backend,
     route_for_analysis,
@@ -281,3 +283,44 @@ def test_no_hybrid_runtime_code_path_exists():
     )
     assert decision.backend == BACKEND_MEDIAPIPE
     assert "yolo_body_mp_pose_supplement" not in decision.model_profile
+
+
+def test_backend_contract_enums_use_strenum_value_str():
+    for enum_cls in (TaskType, QualityProfile, ScoreMode):
+        assert issubclass(enum_cls, StrEnum)
+        for member in enum_cls:
+            assert str(member) == member.value
+            assert f"{member}" == member.value
+
+
+def test_route_backend_accepts_task_type_and_score_mode_enum_members_directly():
+    formal_decision = route_backend(
+        BackendRouteRequest(
+            task_type=TaskType.FORMAL_SCORE,
+            enable_hands=False,
+            score_mode=ScoreMode.FORMAL,
+            model_availability=ModelAvailability(
+                yolo_supported=True, yolo_realtime=True, yolo26l=True
+            ),
+        )
+    )
+
+    assert formal_decision.backend == BACKEND_MEDIAPIPE
+    assert formal_decision.feature_layout == FEATURE_LAYOUT_POSE33
+    assert formal_decision.model_profile == "pose_only"
+    assert formal_decision.score_authorized is True
+
+    hands_formal_decision = route_backend(
+        BackendRouteRequest(
+            task_type=TaskType.REALTIME_PREVIEW,
+            enable_hands=True,
+            score_mode=ScoreMode.FORMAL,
+            model_availability=ModelAvailability(
+                yolo_supported=True, yolo_realtime=True, yolo26l=True
+            ),
+        )
+    )
+
+    assert hands_formal_decision.backend == BACKEND_MEDIAPIPE
+    assert hands_formal_decision.model_profile == "pose_full_with_hands"
+    assert hands_formal_decision.score_authorized is True

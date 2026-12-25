@@ -9,7 +9,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import dataclass, field, replace
-from enum import Enum
+from enum import StrEnum
 
 import numpy as np
 
@@ -94,7 +94,7 @@ def _forward_fill_features(
     return out
 
 
-class GapPolicy(str, Enum):
+class GapPolicy(StrEnum):
     """未检出姿态的帧怎么补（设计文档 §6.2 的表）。"""
 
     ZERO = "zero"  # 全 0，自然被判为无效（tech_eval、练习分析）
@@ -104,7 +104,7 @@ class GapPolicy(str, Enum):
     NAN = "nan"  # 视角分数：记为 NaN（tech_eval）
 
 
-class Coords(str, Enum):
+class Coords(StrEnum):
     NORMALIZED = "normalized"  # MediaPipe 归一化坐标：x/宽、y/高
     ASPECT_CORRECTED = "aspect_corrected"  # x、z 乘宽高比，统一为图像高度单位（练习分析 v4）
 
