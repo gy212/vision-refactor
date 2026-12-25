@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""一维信号：移动平均、最长连续段、连续段切分、截尾均值、运动能量与活动区间的唯一实现。
+"""一维信号：移动平均、局部中值滤波、短暂缺失插值、最长连续段、连续段切分、截尾均值、运动能量与活动区间的唯一实现。
 
 数值口径沿用合并前各调用方的实现；调用方之间的差异（窗口奇数化、输出 dtype）写成参数。
 """
@@ -30,6 +30,41 @@ def smooth_1d(x: np.ndarray, k: int, *, odd: bool = True, dtype=np.float32) -> n
         return x.astype(dtype, copy=True)
     kernel = np.ones(k, dtype=np.float32) / float(k)
     return np.convolve(x.astype(dtype), kernel, mode="same").astype(dtype)
+
+
+def median_filter_1d(arr: np.ndarray, k: int = 3) -> np.ndarray:
+    """对有限值做局部中值滤波以抑制单帧抖动；窗口内至少有 2 个有限值时取中位数。"""
+    n = len(arr)
+    out = arr.copy()
+    half = k // 2
+    for i in range(n):
+        win = arr[max(0, i - half) : min(n, i + half + 1)]
+        fin = win[np.isfinite(win)]
+        if len(fin) >= 2:
+            out[i] = float(np.median(fin))
+    return out
+
+
+def interpolate_short_gaps(arr: np.ndarray, max_gap: int = 5) -> np.ndarray:
+    """仅对不超过 max_gap 帧的短暂缺失做线性插值，长缺口保留 NaN。"""
+    out = arr.copy()
+    n = len(out)
+    fin = np.isfinite(out)
+    if fin.sum() < 2:
+        return out
+    i = 0
+    while i < n:
+        if fin[i]:
+            i += 1
+            continue
+        j = i
+        while j < n and not fin[j]:
+            j += 1
+        gap = j - i
+        if i > 0 and j < n and gap <= max_gap:
+            out[i:j] = np.linspace(out[i - 1], out[j], gap + 2)[1:-1]
+        i = j
+    return out
 
 
 def longest_segment(mask: np.ndarray) -> tuple[int, int] | None:

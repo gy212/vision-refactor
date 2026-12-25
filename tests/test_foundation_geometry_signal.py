@@ -12,9 +12,11 @@ from core.foundation import (
     distance,
     find_active_range,
     frame_pair_motion_energy,
+    interpolate_short_gaps,
     landmark_xy,
     longest_segment,
     masked_motion_energy,
+    median_filter_1d,
     motion_energy,
     smooth_1d,
     torso_length,
@@ -152,3 +154,49 @@ def test_masked_and_frame_pair_motion_energy_shared_contract():
         masked_motion_energy(feats, np.ones((10, 4), dtype=np.float32))
     with pytest.raises(ValueError, match="形状"):
         masked_motion_energy(feats, np.ones((10, 3), dtype=bool))
+
+
+def test_median_filter_1d_suppresses_spike_and_handles_nans():
+    arr = np.array([1.0, 1.0, 9.0, 1.0, 1.0], dtype=float)
+    out = median_filter_1d(arr, k=3)
+    assert out is not arr
+    assert np.allclose(out, [1.0, 1.0, 1.0, 1.0, 1.0])
+
+    # 窗口内至少 2 个有限值时取局部中位数；不足 2 个有限值时保留原值（含 NaN）
+    with_nan = np.array([np.nan, 2.0, np.nan, 6.0, np.nan, np.nan], dtype=float)
+    nan_out = median_filter_1d(with_nan, k=3)
+    assert np.isnan(nan_out[0])
+    assert nan_out[1] == pytest.approx(2.0)
+    assert nan_out[2] == pytest.approx(4.0)
+    assert nan_out[3] == pytest.approx(6.0)
+    assert np.isnan(nan_out[4])
+    assert np.isnan(nan_out[5])
+
+    assert median_filter_1d(np.array([], dtype=float), k=3).size == 0
+
+
+def test_interpolate_short_gaps_boundaries_and_max_gap():
+    # 端点 NaN 不外推；<= max_gap 线性插值；> max_gap 保留 NaN
+    arr = np.array(
+        [np.nan, 0.0, np.nan, np.nan, 3.0, np.nan, np.nan, np.nan, 10.0, np.nan],
+        dtype=float,
+    )
+    out = interpolate_short_gaps(arr, max_gap=2)
+    assert out is not arr
+    assert np.isnan(out[0])
+    assert np.allclose(out[1:5], [0.0, 1.0, 2.0, 3.0])
+    assert np.all(np.isnan(out[5:8]))
+    assert out[8] == pytest.approx(10.0)
+    assert np.isnan(out[9])
+
+    # 刚好等于 max_gap 的缺口应被线性插值
+    exact = np.array([0.0, np.nan, np.nan, np.nan, 4.0], dtype=float)
+    assert np.allclose(interpolate_short_gaps(exact, max_gap=3), [0.0, 1.0, 2.0, 3.0, 4.0])
+    assert np.all(np.isnan(interpolate_short_gaps(exact, max_gap=2)[1:4]))
+
+    # 少于 2 个有限值或空输入原样返回副本
+    one_fin = np.array([np.nan, 5.0, np.nan], dtype=float)
+    one_out = interpolate_short_gaps(one_fin, max_gap=5)
+    assert one_out is not one_fin
+    assert np.isnan(one_out[0]) and one_out[1] == pytest.approx(5.0) and np.isnan(one_out[2])
+    assert interpolate_short_gaps(np.array([], dtype=float), max_gap=5).size == 0

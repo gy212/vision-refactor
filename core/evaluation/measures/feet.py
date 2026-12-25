@@ -7,10 +7,11 @@ from dataclasses import dataclass
 
 import numpy as np
 
-from core.evaluation.body_sides import facing_direction
+from core.evaluation.body_sides import infer_facing_direction
 from core.evaluation.measures.arms import segment_lengths
 from core.evaluation.measures.torso import chain_torso, shoulder_width
 from core.evaluation.paired_torso import STEP_SIDE_VIEW_PROJECTION_RATIO
+from core.foundation.signal import interpolate_short_gaps, median_filter_1d
 from core.pose.landmarks import (
     L_FOOT_INDEX,
     L_HEEL,
@@ -127,51 +128,6 @@ def _resolve_times(n_frames: int, times_or_dt: np.ndarray | float | None) -> np.
     return np.arange(n_frames, dtype=float) * dt
 
 
-def _infer_facing(lm: np.ndarray, mask: np.ndarray) -> float | None:
-    """从窗口逐帧统计面朝方向，返回 +1.0（朝右）或 -1.0（朝左）。"""
-    dirs = [
-        d for row, mask_row in zip(lm, mask) if (d := facing_direction(row, mask_row)) is not None
-    ]
-    if not dirs:
-        return None
-    return 1.0 if sum(dirs) >= 0.0 else -1.0
-
-
-def _median_filter_1d(arr: np.ndarray, k: int = 3) -> np.ndarray:
-    """对有限值做局部中值滤波，抑制单帧标签抖动。"""
-    out = arr.copy()
-    half = k // 2
-    n = len(arr)
-    for i in range(n):
-        win = arr[max(0, i - half) : min(n, i + half + 1)]
-        fin = win[np.isfinite(win)]
-        if len(fin) >= 2:
-            out[i] = float(np.median(fin))
-    return out
-
-
-def _interpolate_short_gaps(arr: np.ndarray, max_gap: int = 4) -> np.ndarray:
-    """仅对不超过 max_gap 帧的短暂缺失做线性插值，长缺口保留 NaN。"""
-    out = arr.copy()
-    fin = np.isfinite(out)
-    if fin.sum() < 2:
-        return out
-    n = len(out)
-    i = 0
-    while i < n:
-        if fin[i]:
-            i += 1
-            continue
-        j = i
-        while j < n and not fin[j]:
-            j += 1
-        gap = j - i
-        if i > 0 and j < n and gap <= max_gap:
-            out[i:j] = np.linspace(out[i - 1], out[j], gap + 2)[1:-1]
-        i = j
-    return out
-
-
 def foot_forward_progression(
     lm: np.ndarray,
     mask: np.ndarray,
@@ -185,7 +141,7 @@ def foot_forward_progression(
     n = len(lm)
     invalid = np.zeros(n, dtype=bool)
     empty = np.array([], dtype=float)
-    dir_x = _infer_facing(lm, mask) if facing is None else facing
+    dir_x = infer_facing_direction(lm, mask) if facing is None else facing
     if n == 0 or dir_x is None or dir_x == 0:
         return FootProgression(False, invalid, 0.0, empty, empty, empty)
     torso = chain_torso(lm, mask)
@@ -195,7 +151,7 @@ def foot_forward_progression(
     # 先在原始坐标做平滑并求窗内净位移，再用整个窗口统一的躯干中位尺度归一化。
     ref_torso = float(np.median(torso[ok]))
     raw_x = np.where(ok, lm[:, ankle, 0] * float(dir_x), np.nan)
-    x_sm = _median_filter_1d(_interpolate_short_gaps(raw_x, max_gap=4), k=3)
+    x_sm = median_filter_1d(interpolate_short_gaps(raw_x, max_gap=4), k=3)
     fin_idx = np.flatnonzero(np.isfinite(x_sm))
     if fin_idx.size == 0:
         return FootProgression(False, invalid, 0.0, empty, empty, empty)
@@ -351,7 +307,7 @@ def measure_rear_foot_overtake_frames(
         raise ValueError(f"不支持的后脚越前聚合模式: {mode!r}")
     n = len(lm)
     invalid = np.zeros(n, dtype=bool)
-    dir_x = _infer_facing(lm, mask) if facing is None else facing
+    dir_x = infer_facing_direction(lm, mask) if facing is None else facing
     if n == 0 or dir_x is None or dir_x == 0:
         return invalid, invalid.copy(), {label: (float("nan"), "倍上身长")}
     full_torso = chain_torso(lm, mask)

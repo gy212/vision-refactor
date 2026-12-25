@@ -5,10 +5,11 @@ from __future__ import annotations
 
 import numpy as np
 
-from core.evaluation.body_sides import facing_direction, sides_for_stance
+from core.evaluation.body_sides import infer_facing_direction, sides_for_stance
 from core.evaluation.measures.arms import series_angles
 from core.evaluation.measures.kicks import kicking_leg_side_safe
 from core.foundation.geometry import torso_length
+from core.foundation.signal import interpolate_short_gaps, median_filter_1d
 
 _ENTER_TH = 0.25
 _EXIT_TH = 0.14
@@ -20,41 +21,6 @@ _TOE_FALLBACK_TH = 0.25
 _EXT_LIFT_RATIO = 0.50
 _EXT_RATIO = 0.80
 _EXT_KNEE_DEG = 155.0
-
-
-def _median_filter(arr: np.ndarray, k: int = 3) -> np.ndarray:
-    """对有限值做局部中值滤波以抑制单帧左右腿标签互换。"""
-    n = len(arr)
-    out = arr.copy()
-    half = k // 2
-    for i in range(n):
-        win = arr[max(0, i - half) : min(n, i + half + 1)]
-        fin = win[np.isfinite(win)]
-        if len(fin) >= 2:
-            out[i] = float(np.median(fin))
-    return out
-
-
-def _interpolate_gaps(arr: np.ndarray, max_gap: int = 5) -> np.ndarray:
-    """仅对不超过 max_gap 帧的短暂缺失做线性插值，长缺口保留 NaN。"""
-    out = arr.copy()
-    n = len(out)
-    fin = np.isfinite(out)
-    if fin.sum() < 2:
-        return out
-    i = 0
-    while i < n:
-        if fin[i]:
-            i += 1
-            continue
-        j = i
-        while j < n and not fin[j]:
-            j += 1
-        gap = j - i
-        if i > 0 and j < n and gap <= max_gap:
-            out[i:j] = np.linspace(out[i - 1], out[j], gap + 2)[1:-1]
-        i = j
-    return out
 
 
 def _baseline_offset(values: np.ndarray, low_limit: float = 0.28) -> float:
@@ -70,7 +36,7 @@ def _safe_torso(lm: np.ndarray, mask: np.ndarray, raw_torso: np.ndarray | None) 
     ok = torso > 1e-4
     vals = torso[ok]
     ref = float(np.median(vals)) if len(vals) else 0.25
-    filled = _interpolate_gaps(np.where(ok, torso, np.nan), max_gap=6)
+    filled = interpolate_short_gaps(np.where(ok, torso, np.nan), max_gap=6)
     return np.where(np.isfinite(filled) & (filled > 1e-4), filled, ref)
 
 
@@ -92,7 +58,7 @@ def _normalized_height_diff(
 ) -> tuple[np.ndarray, np.ndarray, float]:
     valid = mask[:, kick_idx] & mask[:, sup_idx]
     raw = np.where(valid, (lm[:, sup_idx, 1] - lm[:, kick_idx, 1]) / torso, np.nan)
-    filled = _interpolate_gaps(_median_filter(raw, 3), max_gap=5)
+    filled = interpolate_short_gaps(median_filter_1d(raw, 3), max_gap=5)
     base = _baseline_offset(filled, low_limit)
     return raw, filled - base, base
 
@@ -108,10 +74,7 @@ def _leg_extension_signal(
 ) -> tuple[np.ndarray, np.ndarray]:
     """侧面踢腿前向伸展信号（抗左右腿互换）：分别返回脚尖与脚踝相对踢腿髋伸展序列，无朝向退欧氏距离。"""
     safe_mask = kicking_leg_side_safe(lm, mask, ka, sa, torso)
-    dirs = [d for row, m_row in zip(lm, mask) if (d := facing_direction(row, m_row)) is not None]
-    facing: float | None = None
-    if dirs:
-        facing = 1.0 if sum(dirs) >= 0.0 else -1.0
+    facing = infer_facing_direction(lm, mask)
     if facing is not None:
         toe_ext = np.where(
             safe_mask[:, kt] & safe_mask[:, kh],
@@ -173,7 +136,9 @@ def _prepare_signals(
     _, _, _, _, sk, sa, _, _ = sides_for_stance(sup_role, stance)
 
     sup_raw, sup_rel, base_sup = _normalized_height_diff(lm, mask, torso, sa, ka, 0.28)
-    abs_fill = _interpolate_gaps(_median_filter(np.abs(sup_raw) - abs(base_sup), 3), max_gap=5)
+    abs_fill = interpolate_short_gaps(
+        median_filter_1d(np.abs(sup_raw) - abs(base_sup), 3), max_gap=5
+    )
     seg_sig = np.where(
         np.isfinite(sup_rel) & np.isfinite(abs_fill),
         np.maximum(sup_rel, abs_fill * 0.9),

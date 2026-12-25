@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import numpy as np
 
-from core.evaluation.body_sides import facing_direction
+from core.evaluation.body_sides import infer_facing_direction
 from core.evaluation.rules.spec import RuleContext
 from core.foundation.signal import contiguous_runs
 
@@ -22,19 +22,10 @@ def resolve_window_facing(
     baseline_mask: np.ndarray,
 ) -> float | None:
     """优先依据起始护位确定面朝方向，缺失时回退到当前窗逐帧投票。"""
-    base_dirs = [
-        d
-        for row, m_row in zip(baseline, baseline_mask)
-        if (d := facing_direction(row, m_row)) is not None
-    ]
-    if len(base_dirs) >= 3:
-        return 1.0 if sum(base_dirs) >= 0.0 else -1.0
-    win_dirs = [
-        d for row, m_row in zip(lm, mask) if (d := facing_direction(row, m_row)) is not None
-    ]
-    if not win_dirs:
-        return None
-    return 1.0 if sum(win_dirs) >= 0.0 else -1.0
+    base_dir = infer_facing_direction(baseline, baseline_mask, min_votes=3)
+    if base_dir is not None:
+        return base_dir
+    return infer_facing_direction(lm, mask, min_votes=1)
 
 
 def resolve_window_times(win_orig: np.ndarray, ctx: RuleContext) -> np.ndarray:
