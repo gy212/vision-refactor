@@ -6,6 +6,7 @@
 - ``infer_front_leg``：技术指标按逐帧朝向推断哪只脚在前（原 ``tech_eval._infer_front_leg_side``）；
 - ``infer_kick_leg``：考试踢腿质量按踝的帧间位移判定踢腿腿（原 ``kick_quality._kick_stand_sides``）。
 """
+
 from __future__ import annotations
 
 import numpy as np
@@ -94,7 +95,24 @@ def facing_direction(lm: np.ndarray, mask_row: np.ndarray) -> float | None:
     return 1.0 if dx >= 0.0 else -1.0
 
 
-def foot_edges_x(lm: np.ndarray, mask_row: np.ndarray, *, side: str, dir_x: float) -> tuple[float, float] | None:
+def infer_facing_direction(
+    lm: np.ndarray,
+    mask: np.ndarray,
+    *,
+    min_votes: int = 1,
+) -> float | None:
+    """按窗口逐帧面朝方向多数投票，有效帧少于 ``min_votes`` 返回 None，否则平票与朝右返回 +1.0、朝左返回 -1.0。"""
+    dirs = [
+        d for row, mask_row in zip(lm, mask) if (d := facing_direction(row, mask_row)) is not None
+    ]
+    if not dirs or len(dirs) < min_votes:
+        return None
+    return 1.0 if sum(dirs) >= 0.0 else -1.0
+
+
+def foot_edges_x(
+    lm: np.ndarray, mask_row: np.ndarray, *, side: str, dir_x: float
+) -> tuple[float, float] | None:
     """一只脚沿面朝方向的前后缘 x（跟、脚尖都有效时取二者，否则退到踝）；乘 ``dir_x`` 后"越大越靠前"。"""
     if side.upper() == "L":
         heel, toe, ankle = L_HEEL, L_FOOT_INDEX, L_ANKLE
@@ -138,6 +156,7 @@ def infer_front_leg(landmarks: np.ndarray, valid_mask: np.ndarray, *, fallback: 
 
 def infer_kick_leg(landmarks: np.ndarray, valid: np.ndarray) -> tuple[int, int, int, int]:
     """窗口内踝的帧间位移大的一侧是踢腿腿；返回 ``(踢腿踝, 踢腿膝, 支撑髋, 支撑膝)``。"""
+
     def _travel(ankle_idx: int) -> float:
         ys = np.array(
             [float(landmarks[i, ankle_idx, 1]) for i in range(len(landmarks)) if valid[i]],

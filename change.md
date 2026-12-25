@@ -1,3 +1,13 @@
+## 2026-12-25: [refactor] 收敛评估层重复的一维信号原语与面朝投票辅助函数
+
+- 问题：`core/evaluation/kick_events.py`（`_median_filter`、`_interpolate_gaps`）与 `core/evaluation/measures/feet.py`（`_median_filter_1d`、`_interpolate_short_gaps`）重复实现了完全一致的有限值一维中值滤波与受限 NaN 缺口线性插值；`core/evaluation/kick_events.py`、`core/evaluation/measures/feet.py`（`_infer_facing`）与 `core/evaluation/rules/window_context.py`（`resolve_window_facing`）三处重复实现了逐帧 `facing_direction` 多数投票逻辑，存在静默数值漂移风险。
+- 修改（零行为漂移、零架构豁免新增、严格遵守 L0→L3 分层与 `__init__.py` 仅导入与 `__all__` 约束）：
+  1. **L0 信号原语下沉与导出**：在 `core/foundation/signal.py` 新增 `median_filter_1d(arr, k=3)` 与 `interpolate_short_gaps(arr, max_gap=5)`，并在 `core/foundation/__init__.py` 导出。
+  2. **L3 序列面朝投票收敛与导出**：在 `core/evaluation/body_sides.py` 新增 `infer_facing_direction(lm, mask, *, min_votes=1)`，并在 `core/evaluation/__init__.py` 导出。
+  3. **三处调用方迁移与删旧**：`core/evaluation/kick_events.py` 物理删除 `_median_filter` 与 `_interpolate_gaps`，改调共享函数并保持 `max_gap=6` / `max_gap=5` 及先滤波后插值顺序；`core/evaluation/measures/feet.py` 物理删除 `_infer_facing`、`_median_filter_1d` 与 `_interpolate_short_gaps`，改调共享函数并保持 `max_gap=4`、`k=3` 及先插值后滤波顺序；`core/evaluation/rules/window_context.py` 的 `resolve_window_facing` 收口为先调用 `infer_facing_direction(baseline, baseline_mask, min_votes=3)` 再回退 `infer_facing_direction(lm, mask, min_votes=1)`。
+  4. **单元测试补充**：在 `tests/test_foundation_geometry_signal.py` 补充 `median_filter_1d` 与 `interpolate_short_gaps` 边界测试，新建 `tests/test_body_sides.py` 覆盖 `infer_facing_direction`（平票返回 `1.0`、`min_votes` 阈值、空输入返回 `None`）与 `resolve_window_facing` 基线优先与回退逻辑。
+- 验证：通过 `scripts/check_format.py origin/main`、`ruff check core apps batch analysis scripts packaging`、`git -c core.whitespace=cr-at-eol diff --check origin/main`、架构/格式/黄金/契约及低鞭腿/摆拳/步法/实战式规则回归套件（174 passed）。
+
 ## 2026-12-24: [perf] 考试批量 HTML 导出与历史场次枚举改走后台调度（Issue #122, 3/3）
 
 - 问题：`apps/tk/controllers/exam_review.py` 在 Tk 主线程同步渲染导出单人与批量考生 HTML，`apps/tk/views/exam_workspace/history_dialog.py` 在主线程同步调用 `list_exam_sessions` 与 `summarize_exam_session`，阻塞 UI 心跳且缺乏与 Excel 轻量快照隔离的 HTML 完整快照、逐人进度/取消/续导与历史扫盘两级取消机制；PR #158 首轮审查进一步指出 3 项 P0（导出目标路径守卫割裂与 L4 缺大小写防覆盖、练考双槽折叠加载器分叉且 `post()` 异常挂死 `wait_idle()`、`extract_evidence_frame` 吞 `Cancelled` 且提前建空目录兼伪证伪测试）与 5 项 P1（复核/重考重试导旧分与部分子集丢失、终态模态框先于复位与 `spawn` 前取消竞态、历史弹窗加载期双击越界与不安全默认 `post`、单人默认文件名未消毒、详情页顶栏导出按钮未联动禁用）。
