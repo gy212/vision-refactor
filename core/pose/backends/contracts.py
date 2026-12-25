@@ -4,7 +4,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from enum import Enum
+from enum import StrEnum
 from typing import Any
 
 from core.pose.layouts import BODY_CORE_V1, POSE33_V3
@@ -45,7 +45,7 @@ YOLO_VALIDITY_POLICY = "confidence_thr"
 YOLO_REALTIME_TARGET_POLICY = "select_main_person_largest_box_highest_score"
 
 
-class TaskType(str, Enum):
+class TaskType(StrEnum):
     REALTIME_PREVIEW = "realtime_preview"
     OFFLINE_BODY_ANALYSIS = "offline_body_analysis"
     FORMAL_SCORE = "formal_score"
@@ -53,14 +53,14 @@ class TaskType(str, Enum):
     BATCH_BODY_CORE = "batch_body_core"
 
 
-class QualityProfile(str, Enum):
+class QualityProfile(StrEnum):
     DEFAULT = "default"
     REALTIME = "realtime"
     HIGH_QUALITY = "high_quality"
     EXTREME = "extreme"
 
 
-class ScoreMode(str, Enum):
+class ScoreMode(StrEnum):
     NONE = "none"
     PREVIEW = "preview"
     INTERNAL = "internal"

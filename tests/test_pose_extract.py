@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import sys
 from dataclasses import replace
+from enum import StrEnum
 from pathlib import Path
 
 import cv2
@@ -597,3 +598,11 @@ def test_can_parallel_pose_pair_enforces_cpu_and_memory_budgets(monkeypatch):
         can_parallel_pose_pair(available_gb=True)  # type: ignore[arg-type]
     with pytest.raises(TypeError):
         can_parallel_pose_pair(min_available_gb=False)  # type: ignore[arg-type]
+
+
+def test_pose_sequence_enums_use_strenum_value_str():
+    for enum_cls in (GapPolicy, Coords):
+        assert issubclass(enum_cls, StrEnum)
+        for member in enum_cls:
+            assert str(member) == member.value
+            assert f"{member}" == member.value
