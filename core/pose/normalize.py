@@ -496,6 +496,24 @@ def _transform_xy_points(
     return out.astype(np.float32, copy=False)
 
 
+def normalize_pose_body_core_v1_batch(
+    landmarks: np.ndarray,
+    detected: np.ndarray | None = None,
+    *,
+    valid_mask: np.ndarray | None = None,
+    valid_conf_thr: float = DEFAULT_VALID_CONF_THR,
+) -> tuple[np.ndarray, np.ndarray]:
+    """批量版 ``body_core_v1`` 姿态归一化，与单帧 ``normalize_pose_body_core_v1`` 逐位一致。"""
+    out, ok, _j_ok = _normalize_v3_selected_batch(
+        landmarks,
+        BODY_CORE_V1.source_indices,
+        detected,
+        valid_mask=valid_mask,
+        valid_conf_thr=valid_conf_thr,
+    )
+    return out, ok
+
+
 def normalize_pose_body_core_v1(
     pose_landmarks,
     *,

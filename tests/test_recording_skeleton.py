@@ -183,9 +183,11 @@ class FakeEngine:
         self.stamps: list[int] = []
         self.closed = False
 
-    def annotate(self, frame, *, timestamp_ms=None):
+    def annotate(
+        self, frame, *, timestamp_ms=None, in_place: bool = False, classify_actions: bool = True
+    ):
         self.stamps.append(timestamp_ms)
-        out = frame.copy()
+        out = frame if in_place else frame.copy()
         out[:, :8] = 255
         return out, []
 

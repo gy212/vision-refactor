@@ -13,10 +13,13 @@
 One Euro 比固定 EMA 更适合动作识别：静止时强平滑，快速动作（出拳/踢腿）时自动放松，
 减少峰值被抹平与拖影。参数 ``beta`` 是控制快动作拖影的主旋钮。
 """
+
 from __future__ import annotations
 
 import math
 from dataclasses import dataclass
+
+import numpy as np
 
 
 @dataclass(frozen=True)
@@ -33,41 +36,6 @@ class SmoothedLandmark:
 def _alpha(cutoff: float, dt: float) -> float:
     tau = 1.0 / (2.0 * math.pi * cutoff)
     return 1.0 / (1.0 + tau / dt)
-
-
-class _OneEuroScalar:
-    """单标量通道的 One Euro 滤波器。"""
-
-    __slots__ = ("min_cutoff", "beta", "d_cutoff", "_x_hat", "_dx_hat", "_init")
-
-    def __init__(self, min_cutoff: float, beta: float, d_cutoff: float) -> None:
-        self.min_cutoff = float(min_cutoff)
-        self.beta = float(beta)
-        self.d_cutoff = float(d_cutoff)
-        self._x_hat = 0.0
-        self._dx_hat = 0.0
-        self._init = False
-
-    def reset(self) -> None:
-        self._x_hat = 0.0
-        self._dx_hat = 0.0
-        self._init = False
-
-    def filter(self, x: float, dt: float) -> float:
-        if not self._init:
-            self._x_hat = x
-            self._dx_hat = 0.0
-            self._init = True
-            return x
-        dx = (x - self._x_hat) / dt
-        a_d = _alpha(self.d_cutoff, dt)
-        dx_hat = a_d * dx + (1.0 - a_d) * self._dx_hat
-        cutoff = self.min_cutoff + self.beta * abs(dx_hat)
-        a = _alpha(cutoff, dt)
-        x_hat = a * x + (1.0 - a) * self._x_hat
-        self._x_hat = x_hat
-        self._dx_hat = dx_hat
-        return x_hat
 
 
 class PreviewLandmarkSmoother:
@@ -93,23 +61,35 @@ class PreviewLandmarkSmoother:
         vis_thr: float = 0.3,  # ponytail: 对齐 draw_skeleton 的 0.3 绘制门限——画什么就平滑什么
         num_points: int = 33,
     ) -> None:
+        self._min_cutoff = float(min_cutoff)
+        self._beta = float(beta)
+        self._d_cutoff = float(d_cutoff)
         self.vis_thr = float(vis_thr)
-        self._pts = [
-            (
-                _OneEuroScalar(min_cutoff, beta, d_cutoff),
-                _OneEuroScalar(min_cutoff, beta, d_cutoff),
-                _OneEuroScalar(min_cutoff, beta, d_cutoff),
-            )
-            for _ in range(int(num_points))
-        ]
+        self._n = int(num_points)
+        self._x_hat = np.zeros((self._n, 3), dtype=np.float64)
+        self._dx_hat = np.zeros((self._n, 3), dtype=np.float64)
+        self._init = np.zeros((self._n,), dtype=bool)
+        self._all_init = False
         self._prev_ms: float | None = None
 
     def reset(self) -> None:
-        for fx, fy, fz in self._pts:
-            fx.reset()
-            fy.reset()
-            fz.reset()
+        self._x_hat.fill(0.0)
+        self._dx_hat.fill(0.0)
+        self._init.fill(False)
+        self._all_init = False
         self._prev_ms = None
+
+    def _filter_step(
+        self, x: np.ndarray, x_prev: np.ndarray, dx_prev: np.ndarray, dt: float
+    ) -> tuple[np.ndarray, np.ndarray]:
+        dx = (x - x_prev) / dt
+        a_d = _alpha(self._d_cutoff, dt)
+        dx_hat = a_d * dx + (1.0 - a_d) * dx_prev
+        cutoff = self._min_cutoff + self._beta * np.abs(dx_hat)
+        tau = 1.0 / (2.0 * math.pi * cutoff)
+        a = 1.0 / (1.0 + tau / dt)
+        x_hat = a * x + (1.0 - a) * x_prev
+        return x_hat, dx_hat
 
     def feed(self, pose_landmarks, *, timestamp_ms: float | int | None):
         """喂入一帧 raw landmarks，返回平滑后的列表（与输入等长）。
@@ -131,21 +111,67 @@ class PreviewLandmarkSmoother:
             if dt <= 0.0:
                 dt = 1e-3  # ponytail: clamp 非单调/重复时间戳；One Euro 需 dt>0
 
-        n = len(self._pts)
-        out = []
-        for i, lm in enumerate(pose_landmarks):
-            vis = float(getattr(lm, "visibility", 1.0))
-            if i < n and vis >= self.vis_thr:
-                fx, fy, fz = self._pts[i]
-                x = fx.filter(float(lm.x), dt)
-                y = fy.filter(float(lm.y), dt)
-                z = fz.filter(float(getattr(lm, "z", 0.0)), dt)
-                out.append(SmoothedLandmark(x, y, z, vis))
-            else:
-                if i < n:
-                    fx, fy, fz = self._pts[i]
-                    fx.reset()
-                    fy.reset()
-                    fz.reset()
-                out.append(lm)  # 原样透传：不伪造有效点
+        raw_list = (
+            pose_landmarks if isinstance(pose_landmarks, (list, tuple)) else list(pose_landmarks)
+        )
+        m = min(len(raw_list), self._n)
+        if m == 0:
+            return list(raw_list)
+
+        vis_thr = self.vis_thr
+        vis_vals = [float(getattr(raw_list[i], "visibility", 1.0)) for i in range(m)]
+        all_vis = all(v >= vis_thr for v in vis_vals)
+
+        if all_vis and m == self._n and self._all_init:
+            x = np.array(
+                [(lm.x, lm.y, getattr(lm, "z", 0.0)) for lm in raw_list[:m]],
+                dtype=np.float64,
+            )
+            x_hat, dx_hat = self._filter_step(x, self._x_hat, self._dx_hat, dt)
+            self._x_hat = x_hat
+            self._dx_hat = dx_hat
+            out = [
+                SmoothedLandmark(sx, sy, sz, v) for (sx, sy, sz), v in zip(x_hat.tolist(), vis_vals)
+            ]
+            if len(raw_list) > m:
+                out.extend(raw_list[m:])
+            return out
+
+        out = list(raw_list)
+        vis_arr = np.asarray(vis_vals, dtype=np.float64)
+        visible = vis_arr >= vis_thr
+        inv_idx = np.flatnonzero(~visible)
+        if inv_idx.size > 0:
+            self._init[inv_idx] = False
+            self._x_hat[inv_idx] = 0.0
+            self._dx_hat[inv_idx] = 0.0
+            self._all_init = False
+
+        vis_idx = np.flatnonzero(visible)
+        if vis_idx.size == 0:
+            return out
+
+        vis_py = vis_idx.tolist()
+        xyz = np.array(
+            [(raw_list[i].x, raw_list[i].y, getattr(raw_list[i], "z", 0.0)) for i in vis_py],
+            dtype=np.float64,
+        )
+        is_init = self._init[vis_idx]
+        first = ~is_init
+        if first.any():
+            f_idx = vis_idx[first]
+            self._x_hat[f_idx] = xyz[first]
+            self._dx_hat[f_idx] = 0.0
+            self._init[f_idx] = True
+        if is_init.any():
+            c_idx = vis_idx[is_init]
+            x_hat, dx_hat = self._filter_step(
+                xyz[is_init], self._x_hat[c_idx], self._dx_hat[c_idx], dt
+            )
+            self._x_hat[c_idx] = x_hat
+            self._dx_hat[c_idx] = dx_hat
+
+        self._all_init = bool(self._init.all())
+        for idx, (sx, sy, sz) in zip(vis_py, self._x_hat[vis_idx].tolist()):
+            out[idx] = SmoothedLandmark(sx, sy, sz, vis_vals[idx])
         return out
