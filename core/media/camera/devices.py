@@ -12,9 +12,8 @@ from __future__ import annotations
 import logging
 import sys
 from collections import Counter
-from collections.abc import Sequence
+from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass
-from typing import Callable, Iterator
 
 from core.foundation import normalize_camera_device_id
 from core.foundation.tasks import TaskGroup

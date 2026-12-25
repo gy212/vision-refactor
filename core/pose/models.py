@@ -29,7 +29,7 @@ import threading
 import urllib.request
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Callable
+from collections.abc import Callable
 
 from core.foundation.atomic_io import atomic_target
 from core.foundation.paths import models_dir

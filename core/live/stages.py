@@ -11,7 +11,8 @@ from __future__ import annotations
 
 import logging
 from dataclasses import dataclass, field
-from typing import Callable, Protocol
+from typing import Protocol
+from collections.abc import Callable
 
 from core.evaluation import MatchResult, OnlineActionMatcher, load_template_library
 from core.foundation.paths import models_dir, templates_dir

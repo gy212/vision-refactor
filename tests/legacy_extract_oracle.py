@@ -4,13 +4,14 @@
 只在 tests/ 中使用，配合 golden harness 回放，证明新的 ``extract_pose_sequence`` 与旧循环逐元素一致。
 P9 随门面一并删除。
 """
+
 from __future__ import annotations
 
 import math
 import time
 from pathlib import Path
 from threading import Event, Lock, Thread
-from typing import Callable
+from collections.abc import Callable
 
 import cv2
 import numpy as np
@@ -77,7 +78,9 @@ def _extract_pose_features(
             models_dir_path = models_dir()
             pipe = MediaPipePipeline(
                 models_dir=models_dir_path,
-                cfg=PipelineConfig(pose_variant=pose_variant, running_mode="video", enable_hands=False),
+                cfg=PipelineConfig(
+                    pose_variant=pose_variant, running_mode="video", enable_hands=False
+                ),
             )
             feats: list[np.ndarray] = []
             views: list[float] | None = [] if compute_view else None
@@ -443,12 +446,26 @@ def extract_series(path: Path, cfg, stopped: Callable[[], bool], pipeline_factor
             raise ValueError("视频没有可读取的帧，请重新录制")
         lm = np.stack(points)
         mask = derive_valid_mask(lm) & np.isfinite(lm[:, :, :3]).all(axis=2)
-        mask &= (lm[:, :, 0] >= 0) & (lm[:, :, 0] <= w / h) & (lm[:, :, 1] >= 0) & (lm[:, :, 1] <= 1)
-        return {"landmarks": lm, "valid_mask": mask, "frames": frames, "times": times,
-                "capture": {"sourceFps": fps, "sourceFrames": index, "analyzedFrames": len(frames),
-                            "stride": stride, "width": w, "height": h,
-                            "inferenceWidth": frame.shape[1], "inferenceHeight": frame.shape[0],
-                            "analysisSeconds": round(time.monotonic() - started, 3)}}
+        mask &= (
+            (lm[:, :, 0] >= 0) & (lm[:, :, 0] <= w / h) & (lm[:, :, 1] >= 0) & (lm[:, :, 1] <= 1)
+        )
+        return {
+            "landmarks": lm,
+            "valid_mask": mask,
+            "frames": frames,
+            "times": times,
+            "capture": {
+                "sourceFps": fps,
+                "sourceFrames": index,
+                "analyzedFrames": len(frames),
+                "stride": stride,
+                "width": w,
+                "height": h,
+                "inferenceWidth": frame.shape[1],
+                "inferenceHeight": frame.shape[0],
+                "analysisSeconds": round(time.monotonic() - started, 3),
+            },
+        }
     finally:
         cap.release()
         if pipe is not None:

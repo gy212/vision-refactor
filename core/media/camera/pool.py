@@ -17,7 +17,8 @@ from __future__ import annotations
 
 import threading
 import time
-from typing import Any, Callable, Final, Mapping
+from typing import Any, Final
+from collections.abc import Callable, Mapping
 
 from core.media.camera.capture_process import ProcessCamera
 from core.media.camera.lease import CameraLease, LeaseClaimMixin

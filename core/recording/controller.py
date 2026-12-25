@@ -13,10 +13,11 @@ from __future__ import annotations
 
 import logging
 import threading
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
-from typing import Callable, Literal, Optional, Protocol, Tuple
+from typing import Literal, Protocol
 
 from core.foundation.paths import outputs_dir
 from core.media.writer import open_video_writer
@@ -40,7 +41,7 @@ class VideoWriterLike(Protocol):
 
 # writer 工厂签名：给定目标路径 / fps / size，返回 (writer, 实际落盘路径, codec 标签)。
 # 默认绑定到 core.media.writer.open_video_writer。
-WriterFactory = Callable[[Path, float, Tuple[int, int]], Tuple[VideoWriterLike, Path, str]]
+WriterFactory = Callable[[Path, float, tuple[int, int]], tuple[VideoWriterLike, Path, str]]
 
 
 @dataclass(frozen=True)
@@ -48,9 +49,9 @@ class RecordingSnapshot:
     """不可变快照，供 UI 线程刷新状态显示。"""
 
     state: RecordingState
-    result_path: Optional[Path]
+    result_path: Path | None
     frames_written: int
-    last_error: Optional[str]
+    last_error: str | None
 
 
 def _default_path_provider() -> Path:
@@ -60,8 +61,8 @@ def _default_path_provider() -> Path:
 
 
 def _default_writer_factory(
-    path: Path, fps: float, size: Tuple[int, int]
-) -> Tuple[VideoWriterLike, Path, str]:
+    path: Path, fps: float, size: tuple[int, int]
+) -> tuple[VideoWriterLike, Path, str]:
     """默认 writer 工厂：绑定 ``core.media.writer.open_video_writer``。"""
     return open_video_writer(path, fps=fps, size=size)
 
@@ -79,13 +80,13 @@ class RecordingController:
 
         self._state: RecordingState = "idle"
         self._lock = threading.Lock()
-        self._writer: Optional[VideoWriterLike] = None
-        self._result_path: Optional[Path] = None
+        self._writer: VideoWriterLike | None = None
+        self._result_path: Path | None = None
         self._session_active: bool = False
         self._fps: float = 30.0
-        self._size: Tuple[int, int] = (0, 0)
+        self._size: tuple[int, int] = (0, 0)
         self._frames_written: int = 0
-        self._last_error: Optional[str] = None
+        self._last_error: str | None = None
 
     @property
     def state(self) -> RecordingState:
@@ -93,7 +94,7 @@ class RecordingController:
         with self._lock:
             return self._state
 
-    def begin_session(self, *, fps: float, size: Tuple[int, int]) -> None:
+    def begin_session(self, *, fps: float, size: tuple[int, int]) -> None:
         """会话启动：登记本次会话写入参数，状态保持 idle，不创建 writer（懒创建）。"""
         with self._lock:
             self._fps = fps
@@ -105,7 +106,7 @@ class RecordingController:
             self._frames_written = 0
             self._last_error = None
 
-    def update_session_size(self, *, size: Tuple[int, int]) -> bool:
+    def update_session_size(self, *, size: tuple[int, int]) -> bool:
         """在 writer 懒创建前用首帧真实尺寸修正会话参数。
 
         摄像头驱动上报的 ``CAP_PROP_FRAME_WIDTH/HEIGHT`` 可能与实际帧不一致。
@@ -118,7 +119,7 @@ class RecordingController:
             return True
 
     @property
-    def session_size(self) -> Tuple[int, int]:
+    def session_size(self) -> tuple[int, int]:
         """当前会话登记的输出尺寸（writer 目标宽高）。"""
         with self._lock:
             return self._size
@@ -201,7 +202,7 @@ class RecordingController:
                 _logger.warning("录制%s阶段释放 writer 失败", stage, exc_info=True)
             self._writer = None
 
-    def release_writer(self) -> Optional[str]:
+    def release_writer(self) -> str | None:
         """释放当前 writer 并回到 idle（之后的 ``write_frame`` 跳过，不再懒创建），返回释放时的错误文字；
         没有错误或没有 writer 时为 None。
 
@@ -220,7 +221,7 @@ class RecordingController:
                 return str(exc) or type(exc).__name__
             return None
 
-    def stop_recording(self) -> Optional[Path]:
+    def stop_recording(self) -> Path | None:
         """结束当前录制片段：释放 writer 并将状态复位为 ``idle``，但**保持会话运行**。
 
         与 ``close_session`` 的区别：本方法不结束会话（``_session_active`` 保持 True），
@@ -245,7 +246,7 @@ class RecordingController:
             self._last_error = None
             return result_path
 
-    def close_session(self) -> Optional[Path]:
+    def close_session(self) -> Path | None:
         """会话结束/停止：释放 writer、复位 idle，返回本会话实际写入路径或 None。
 
         - 在锁内执行：无论当前为 ``recording``、``paused`` 还是 ``idle``，都释放

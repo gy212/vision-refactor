@@ -15,7 +15,8 @@ import threading
 import time
 import traceback
 from dataclasses import dataclass, field
-from typing import Callable, Mapping, Protocol
+from typing import Protocol
+from collections.abc import Callable, Mapping
 
 import numpy as np
 

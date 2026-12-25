@@ -15,11 +15,11 @@
 
 各条正确性属性的属性测试（Property 1–6）由后续任务 3.2–3.7 追加到本文件。
 """
+
 from __future__ import annotations
 
 import sys
 from pathlib import Path
-from typing import List, Optional, Tuple
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
@@ -52,21 +52,19 @@ class FakeWriter:
     def __init__(
         self,
         *,
-        raise_on_write: Optional[int] = None,
+        raise_on_write: int | None = None,
         raise_on_release: bool = False,
     ) -> None:
         self.raise_on_write = raise_on_write
         self.raise_on_release = raise_on_release
         self.write_calls = 0
         self.release_calls = 0
-        self.frames: List[object] = []
+        self.frames: list[object] = []
 
     def write(self, frame) -> None:
         self.write_calls += 1
         if self.raise_on_write is not None and self.write_calls == self.raise_on_write:
-            raise RuntimeError(
-                f"FakeWriter: 模拟第 {self.write_calls} 次 write 失败"
-            )
+            raise RuntimeError(f"FakeWriter: 模拟第 {self.write_calls} 次 write 失败")
         self.frames.append(frame)
 
     def release(self) -> None:
@@ -99,9 +97,9 @@ class FakeWriterFactory:
         self,
         *,
         raise_on_create: bool = False,
-        raise_on_write: Optional[int] = None,
+        raise_on_write: int | None = None,
         raise_on_release: bool = False,
-        actual_suffix: Optional[str] = None,
+        actual_suffix: str | None = None,
         codec: str = "fake",
     ) -> None:
         self.raise_on_create = raise_on_create
@@ -110,15 +108,15 @@ class FakeWriterFactory:
         self.actual_suffix = actual_suffix
         self.codec = codec
         self.create_calls = 0
-        self.writers: List[FakeWriter] = []
+        self.writers: list[FakeWriter] = []
 
     @property
-    def last_writer(self) -> Optional[FakeWriter]:
+    def last_writer(self) -> FakeWriter | None:
         return self.writers[-1] if self.writers else None
 
     def __call__(
-        self, path: Path, fps: float, size: Tuple[int, int]
-    ) -> Tuple[FakeWriter, Path, str]:
+        self, path: Path, fps: float, size: tuple[int, int]
+    ) -> tuple[FakeWriter, Path, str]:
         self.create_calls += 1
         if self.raise_on_create:
             raise RuntimeError("FakeWriterFactory: 模拟 writer 创建失败")
@@ -138,9 +136,9 @@ class FakeWriterFactory:
 def make_fake_writer_factory(
     *,
     raise_on_create: bool = False,
-    raise_on_write: Optional[int] = None,
+    raise_on_write: int | None = None,
     raise_on_release: bool = False,
-    actual_suffix: Optional[str] = None,
+    actual_suffix: str | None = None,
     codec: str = "fake",
 ) -> FakeWriterFactory:
     """便捷构造器：返回一个 ``FakeWriterFactory`` 实例（见其文档）。"""
@@ -198,7 +196,7 @@ class ReferenceModel:
         self,
         *,
         raise_on_create: bool = False,
-        raise_on_write: Optional[int] = None,
+        raise_on_write: int | None = None,
     ) -> None:
         self.raise_on_create = raise_on_create
         self.raise_on_write = raise_on_write
@@ -211,10 +209,10 @@ class ReferenceModel:
         # writer_write_attempts：对 writer.write 的尝试次数（含抛错那次），
         # 用于与 FakeWriter.write_calls 对照。
         self.writer_write_attempts = 0
-        self.last_error: Optional[str] = None
-        self.result_path: Optional[Path] = None
+        self.last_error: str | None = None
+        self.result_path: Path | None = None
 
-    def begin_session(self, *, fps: float = 30.0, size: Tuple[int, int] = (0, 0)) -> None:
+    def begin_session(self, *, fps: float = 30.0, size: tuple[int, int] = (0, 0)) -> None:
         self.session_active = True
         self.state = "idle"
         self.writer_created = False
@@ -234,7 +232,7 @@ class ReferenceModel:
             self.state = "recording"
         return self.state
 
-    def write_frame(self, frame=None, *, result_path: Optional[Path] = None) -> None:
+    def write_frame(self, frame=None, *, result_path: Path | None = None) -> None:
         """对照控制器 write_frame 的预期效果。
 
         ``result_path`` 为该会话 path_provider/工厂应产出的确定性落盘路径，仅在首帧
@@ -255,10 +253,7 @@ class ReferenceModel:
 
         # writer 已就绪：尝试写入。
         self.writer_write_attempts += 1
-        if (
-            self.raise_on_write is not None
-            and self.writer_write_attempts == self.raise_on_write
-        ):
+        if self.raise_on_write is not None and self.writer_write_attempts == self.raise_on_write:
             # 写入失败：释放并复位 idle，记录错误。
             self.last_error = "write failed"
             self.writer_created = False
@@ -267,7 +262,7 @@ class ReferenceModel:
 
         self.expected_writes += 1
 
-    def close_session(self) -> Optional[Path]:
+    def close_session(self) -> Path | None:
         self.session_active = False
         self.state = "idle"
         self.last_error = None
@@ -347,10 +342,10 @@ def test_fixture_smoke_write_failure_resets() -> None:
 
 def test_first_frame_size_overrides_reported_capture_size_before_writer_creation() -> None:
     """首帧真实尺寸应覆盖不可靠的 CAP_PROP 尺寸，但 writer 创建后不得再变更。"""
-    create_args: list[tuple[Path, float, Tuple[int, int]]] = []
+    create_args: list[tuple[Path, float, tuple[int, int]]] = []
     writer = FakeWriter()
 
-    def _factory(path: Path, fps: float, size: Tuple[int, int]):
+    def _factory(path: Path, fps: float, size: tuple[int, int]):
         create_args.append((Path(path), fps, size))
         return writer, Path(path), "fake"
 
@@ -375,12 +370,14 @@ def test_attached_writer_is_used_instead_of_a_lazy_open() -> None:
     factory = make_fake_writer_factory(actual_suffix=".avi")
     rc = _make_controller(factory)
     rc.begin_session(fps=25.0, size=(64, 48))
-    writer, actual, _codec = make_fake_writer_factory(actual_suffix=".avi")(Path("seg/front.mp4"), 25.0, (64, 48))
+    writer, actual, _codec = make_fake_writer_factory(actual_suffix=".avi")(
+        Path("seg/front.mp4"), 25.0, (64, 48)
+    )
 
-    assert rc.attach_writer(writer, actual) is False                               # 不在录制中：不接收
+    assert rc.attach_writer(writer, actual) is False  # 不在录制中：不接收
     assert rc.request_toggle() == "recording"
     assert rc.attach_writer(writer, actual) is True
-    assert rc.attach_writer(FakeWriter(), actual) is False                         # 已有 writer：不接收
+    assert rc.attach_writer(FakeWriter(), actual) is False  # 已有 writer：不接收
     rc.write_frame("f1")
     rc.write_frame("f2")
     assert factory.create_calls == 0 and writer.frames == ["f1", "f2"]
@@ -395,7 +392,9 @@ def test_release_writer_reports_the_release_error_and_stops_writing() -> None:
     factory = make_fake_writer_factory()
     rc = _make_controller(factory)
     rc.begin_session(fps=30.0, size=(64, 48))
-    failing, actual, _codec = make_fake_writer_factory(raise_on_release=True)(Path("seg/front.avi"), 30.0, (64, 48))
+    failing, actual, _codec = make_fake_writer_factory(raise_on_release=True)(
+        Path("seg/front.avi"), 30.0, (64, 48)
+    )
     assert rc.request_toggle() == "recording" and rc.attach_writer(failing, actual)
     rc.write_frame("f1")
 
@@ -451,13 +450,20 @@ def test_reference_model_matches_controller_on_simple_sequence() -> None:
     model.begin_session(fps=30.0, size=(10, 10))
 
     # 动作序列：toggle, write, write, toggle(pause), write, toggle(resume), write
-    rc.request_toggle(); model.request_toggle()
-    rc.write_frame(object()); model.write_frame(result_path=DEFAULT_FAKE_PATH)
-    rc.write_frame(object()); model.write_frame(result_path=DEFAULT_FAKE_PATH)
-    rc.request_toggle(); model.request_toggle()
-    rc.write_frame(object()); model.write_frame(result_path=DEFAULT_FAKE_PATH)
-    rc.request_toggle(); model.request_toggle()
-    rc.write_frame(object()); model.write_frame(result_path=DEFAULT_FAKE_PATH)
+    rc.request_toggle()
+    model.request_toggle()
+    rc.write_frame(object())
+    model.write_frame(result_path=DEFAULT_FAKE_PATH)
+    rc.write_frame(object())
+    model.write_frame(result_path=DEFAULT_FAKE_PATH)
+    rc.request_toggle()
+    model.request_toggle()
+    rc.write_frame(object())
+    model.write_frame(result_path=DEFAULT_FAKE_PATH)
+    rc.request_toggle()
+    model.request_toggle()
+    rc.write_frame(object())
+    model.write_frame(result_path=DEFAULT_FAKE_PATH)
 
     assert rc.state == model.state
     assert rc.snapshot().frames_written == model.expected_writes
@@ -669,8 +675,8 @@ def test_property3_single_session_single_file(actions) -> None:
     rc.begin_session(fps=30.0, size=(16, 16))
     model.begin_session(fps=30.0, size=(16, 16))
 
-    seen_result_path: Optional[Path] = None  # 一旦设定即应保持稳定。
-    first_writer: Optional[FakeWriter] = None  # 会话内首个（也应是唯一）writer 实例。
+    seen_result_path: Path | None = None  # 一旦设定即应保持稳定。
+    first_writer: FakeWriter | None = None  # 会话内首个（也应是唯一）writer 实例。
 
     for action in actions:
         prev_state = rc.state
@@ -843,15 +849,12 @@ def test_property5_writer_and_path_lifecycle(actions) -> None:
 
         # 不变式一：空闲态绝不持有打开的 writer 句柄。
         if rc.state == "idle":
-            assert rc._writer is None, (
-                "idle 态仍持有 writer 句柄，违反 writer 生命周期不变式"
-            )
+            assert rc._writer is None, "idle 态仍持有 writer 句柄，违反 writer 生命周期不变式"
 
         # 不变式二：录制/暂停且已写入至少一帧 ⇒ result_path 非空。
         if rc.state in ("recording", "paused") and snap.frames_written >= 1:
             assert snap.result_path is not None, (
-                f"状态 {rc.state} 且已写入 {snap.frames_written} 帧，"
-                "但 result_path 仍为 None"
+                f"状态 {rc.state} 且已写入 {snap.frames_written} 帧，但 result_path 仍为 None"
             )
 
 
@@ -869,9 +872,7 @@ def test_property5_writer_and_path_lifecycle(actions) -> None:
 # 失败场景策略：二选一注入 —— 工厂创建时抛错，或 writer 第 N 次 write 抛错。
 _FAILURE_CONFIG = st.one_of(
     st.fixed_dictionaries({"kind": st.just("create")}),
-    st.fixed_dictionaries(
-        {"kind": st.just("write"), "n": st.integers(min_value=1, max_value=5)}
-    ),
+    st.fixed_dictionaries({"kind": st.just("write"), "n": st.integers(min_value=1, max_value=5)}),
 )
 
 
@@ -913,9 +914,7 @@ def test_property6_error_condition_resets(failure, actions) -> None:
         try:
             rc.write_frame(object())
         except Exception as exc:  # noqa: BLE001 - 任何外泄都视为属性违反
-            raise AssertionError(
-                f"write_frame 让注入异常外泄到调用方：{exc!r}"
-            )
+            raise AssertionError(f"write_frame 让注入异常外泄到调用方：{exc!r}")
 
         if state_before == "recording" and rc.state == "idle":
             # 触发了错误条件复位：断言完整复位语义。

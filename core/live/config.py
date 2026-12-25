@@ -11,7 +11,8 @@ from __future__ import annotations
 import threading
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Callable, Generic, Literal, Mapping, TypeVar
+from typing import Generic, Literal, TypeVar
+from collections.abc import Callable, Mapping
 
 from core.media import PRIMARY, ROLES, SECONDARY, CaptureSpec
 
