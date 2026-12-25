@@ -28,6 +28,9 @@ outputs/
 build/
 dist/
 *.exe
+*.egg-info/
+core/evaluation/matching/_dtw_native*.so
+core/evaluation/matching/_dtw_native*.pyd
 _pip_*.log
 /desktop.log
 
