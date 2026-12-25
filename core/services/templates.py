@@ -68,6 +68,7 @@ class _StagedTemplate:
     start_i: int
     end_i: int
     fps: float
+    pose_sequence: PoseSequence | None = None
 
 
 def _progress_adapter(progress_cb: ProgressCb | None) -> ProgressFn | None:
@@ -277,6 +278,7 @@ def create_template_from_video(
                 start_i=start_i,
                 end_i=end_i,
                 fps=fps,
+                pose_sequence=pose_seq,
             )
         ],
         pose_variant=pose_variant,
@@ -340,6 +342,7 @@ def _stage_npz_and_previews(
             pose_variant=pose_variant,
             progress_cb=progress_cb,
             stop_evt=stop_evt,
+            pose_sequence=item.pose_sequence,
         )
         tmp_cleanup.append(actual_tmp)
         final_prev, stale_prev = _preview_target_and_stale(item.target, actual_tmp)
@@ -520,7 +523,11 @@ def create_template_pair(
                 validate_quality=validate_quality,
                 bounds_fn=bounds_fn,
             )
-            staged.append(_StagedTemplate(view, video_path, paths[view], *payload))
+            staged.append(
+                _StagedTemplate(
+                    view, video_path, paths[view], *payload, pose_sequence=sequences[view]
+                )
+            )
 
     return _commit_staged_pair(
         staged,

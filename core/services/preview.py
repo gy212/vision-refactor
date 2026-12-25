@@ -14,6 +14,7 @@ from core.media.writer import transcode_to_h264
 from core.pose.annotate import annotate_video
 from core.pose.extract import formal_engine
 from core.pose.features import ProgressCb
+from core.pose.sequence import PoseSequence
 
 
 def _cleanup_partial_preview(*paths: Path) -> None:
@@ -46,6 +47,7 @@ def write_pose_preview(
     progress_cb: ProgressCb | None = None,
     stop_evt: Event | None = None,
     keep_partial: bool = False,
+    pose_sequence: PoseSequence | None = None,
 ) -> tuple[Path, str]:
     """把 ``[start_frame, end_frame]`` 逐帧推理并画骨架写成预览视频；非 MP4 回退输出自动尝试转码为 H.264 MP4。"""
     if stop_evt is not None and stop_evt.is_set():
@@ -73,6 +75,7 @@ def write_pose_preview(
                 cancel=cancel,
                 progress=progress,
                 keep_partial=keep_partial,
+                pose_sequence=pose_sequence,
             )
         except Cancelled:
             raise InterruptedError("预览导出已取消") from None
@@ -121,6 +124,7 @@ def export_match_preview(
     progress_cb: ProgressCb | None = None,
     stop_evt: Event | None = None,
     keep_partial: bool = False,
+    pose_sequence: PoseSequence | None = None,
 ) -> Path:
     """导出匹配/模板片段骨架预览视频并返回实际落盘路径（AVI 回退会自动转码为 H.264 MP4）。"""
     path, _codec = write_pose_preview(
@@ -132,5 +136,6 @@ def export_match_preview(
         progress_cb=progress_cb,
         stop_evt=stop_evt,
         keep_partial=keep_partial,
+        pose_sequence=pose_sequence,
     )
     return path

@@ -40,6 +40,7 @@ def _norm_key(path) -> str:
     避免 Windows 下 'golden://x' 被 Path 规整成 'golden:\\x' 后对不上。"""
     return str(Path(str(path)))
 
+
 # P2 起"解码 → 推理"只有 core.pose.extract 一处，引擎由它构造。
 import core.pose.extract as _extract
 
@@ -49,7 +50,9 @@ import core.pose.extract as _extract
 _VIDEO_REGISTRY: dict[str, tuple[np.ndarray, float, int, int]] = {}
 
 
-def register_video(path, landmarks: np.ndarray, *, fps: float = 30.0, width: int = 1280, height: int = 720) -> str:
+def register_video(
+    path, landmarks: np.ndarray, *, fps: float = 30.0, width: int = 1280, height: int = 720
+) -> str:
     """把一段 (T,33,4) 序列注册为“可被 VideoCapture 打开的视频”，返回其 key。"""
     key = _norm_key(path)
     arr = np.asarray(landmarks, dtype=np.float32)
@@ -87,16 +90,27 @@ class _FakeVideoCapture:
             raise RuntimeError(f"golden harness 未注册的视频路径：{key}")
         self._seq, self._fps, self._w, self._h = _VIDEO_REGISTRY[key]
         self._idx = 0
+        self._last_idx: int | None = None
 
     def isOpened(self) -> bool:  # noqa: N802 (匹配 cv2 接口)
         return True
 
-    def read(self):
+    def grab(self) -> bool:
         if self._idx >= int(self._seq.shape[0]):
-            return False, None
-        frame = _FakeFrame(self._seq[self._idx])
+            return False
+        self._last_idx = self._idx
         self._idx += 1
-        return True, frame
+        return True
+
+    def retrieve(self):
+        if self._last_idx is None or self._last_idx >= int(self._seq.shape[0]):
+            return False, None
+        return True, _FakeFrame(self._seq[self._last_idx])
+
+    def read(self):
+        if not self.grab():
+            return False, None
+        return self.retrieve()
 
     def get(self, prop):
         if prop == cv2.CAP_PROP_FPS:
