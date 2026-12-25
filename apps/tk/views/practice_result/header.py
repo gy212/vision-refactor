@@ -9,6 +9,7 @@ from tkinter import StringVar
 from core.reporting import NormalizedReportModel
 
 from apps.tk.views.practice_result.exam_view_types import ExamScoreBanner
+from apps.tk.views.practice_result.responsive import bind_wraplength
 from apps.tk.views.practice_result.style import STYLE_A, card, label
 
 _TITLE_COLORS = {
@@ -26,18 +27,27 @@ class HeaderCard:
         self.frame = card(parent)
         self.frame.pack(fill="x", pady=(0, 8))
         self.meta_var = StringVar(value="尚未加载记录")
-        label(self.frame, size=10, textvariable=self.meta_var, anchor="w", justify="left").pack(
-            fill="x"
+        self.meta_label = label(
+            self.frame,
+            size=10,
+            textvariable=self.meta_var,
+            anchor="w",
+            justify="left",
+            wraplength=520,
         )
+        self.meta_label.pack(fill="x")
         self.sub_var = StringVar(value="")
-        label(
+        self.sub_label = label(
             self.frame,
             size=8,
             fg=STYLE_A["text_secondary"],
             textvariable=self.sub_var,
             anchor="w",
             justify="left",
-        ).pack(fill="x", pady=(2, 0))
+            wraplength=520,
+        )
+        self.sub_label.pack(fill="x", pady=(2, 0))
+        bind_wraplength(self.frame, (self.meta_label, self.sub_label), padding=28)
 
     def show(self, model: NormalizedReportModel) -> None:
         header = model.header
@@ -87,17 +97,20 @@ class HeadlineBanner:
             textvariable=self.title_var,
             anchor="w",
             justify="left",
+            wraplength=520,
         )
         self.title_label.pack(fill="x")
         self.sub_var = StringVar(value="")
-        label(
+        self.sub_label = label(
             self.frame,
             fg=STYLE_A["text_secondary"],
             textvariable=self.sub_var,
             anchor="w",
             justify="left",
-            wraplength=850,
-        ).pack(fill="x", pady=(3, 0))
+            wraplength=520,
+        )
+        self.sub_label.pack(fill="x", pady=(3, 0))
+        bind_wraplength(self.frame, (self.title_label, self.sub_label), padding=28)
 
     def show(self, model: NormalizedReportModel) -> None:
         self.title_var.set(model.headline.title)

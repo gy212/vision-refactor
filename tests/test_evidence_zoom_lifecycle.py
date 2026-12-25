@@ -469,18 +469,19 @@ def test_headless_multi_window_partial_close_and_record_switch(
         w_f, w_s = panel.evidence.zoom_view("front"), panel.evidence.zoom_view("side")
         panel.select_check("front_straight:motion:front:b")
         w_o = panel.evidence.zoom_view("front")
-        names = {str(w.zoom_photo) for w in (w_f, w_s, w_o)}
-        refs = [weakref.ref(w.zoom_photo) for w in (w_f, w_s, w_o)]
+        assert w_o is w_f
+        assert panel.evidence.zoom_window_count == 2
+        names = {str(w.zoom_photo) for w in (w_f, w_s)}
+        refs = [weakref.ref(w.zoom_photo) for w in (w_f, w_s)]
         w_f.destroy()
         gc.collect()
-        assert panel.evidence.zoom_window_count == 2
-        assert w_s.winfo_exists() and w_o.winfo_exists()
+        assert panel.evidence.zoom_window_count == 1
+        assert w_s.winfo_exists()
         assert str(w_s.zoom_photo) in state.tcl_images
-        assert str(w_o.zoom_photo) in state.tcl_images
         panel.set_record(_practice_record("2" * 32, "S2"), record_dir=d2)
         assert panel.evidence.wait_prefetch_idle(timeout=5.0)
         gc.collect()
-        assert not w_s.winfo_exists() and not w_o.winfo_exists()
+        assert not w_s.winfo_exists()
         assert panel.evidence.zoom_window_count == 0
         assert names.isdisjoint(state.tcl_images)
         assert all(r() is None for r in refs)
@@ -545,7 +546,15 @@ def test_headless_idempotent_cleanup_fault_isolation_and_partial_open_rollback(
     with _sim_tk_env(monkeypatch) as (_tk, state, ev_mod, _panel_mod, root):
         view = ev_mod.EvidenceView(root)
         _load_frames(view, rec_dir, "0" * 32)
-        w1, w2, w3 = view.zoom_view("front"), view.zoom_view("side"), view.zoom_view("front")
+        w1 = view.zoom_view("front")
+        w2 = view.zoom_view("side")
+        assert view.zoom_view("front") is w1
+        w3 = view._zoom_windows.open(
+            view.frame,
+            "额外视角",
+            np.full((32, 32, 3), (90, 90, 240), dtype=np.uint8),
+            view_key="extra",
+        )
         state.fail_winfo_ids.add(id(w1))
         state.fail_destroy_ids.add(id(w2))
         view.clear()

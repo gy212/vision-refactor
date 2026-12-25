@@ -29,16 +29,25 @@ _BUTTON_STYLES: dict[str, dict[str, str]] = {
 class ReviewBox:
     """复核操作区：默认保持练习布局；考试模式按选中项动态生成复核改判按钮。"""
 
-    def __init__(self, parent: tk.Misc, on_decide: Callable[[str], None]) -> None:
+    def __init__(
+        self,
+        parent: tk.Misc,
+        on_decide: Callable[[str], None],
+        *,
+        on_zoom: Callable[[], None] | None = None,
+    ) -> None:
         bg = STYLE_A["accent_blue_bg"]
         self._bg = bg
         self._mode = "practice"
+        self._on_zoom: Callable[[], None] | None = on_zoom
         self.frame = card(parent, bg=bg, border=STYLE_A["accent_blue_border"], padx=8, pady=6)
         self.frame.pack(fill="x", pady=(0, 4))
         self._top_row = tk.Frame(self.frame, bg=bg)
         self._top_row.pack(fill="x")
         self.status_var = StringVar(value="教师复核：未复核")
         label(self._top_row, bold=True, bg=bg, textvariable=self.status_var).pack(side="left")
+        self._practice_zoom_btn = self._make_zoom_button(self._top_row)
+        self._practice_zoom_btn.pack(side="right")
         self._practice_row = tk.Frame(self.frame, bg=bg)
         self._practice_row.pack(fill="x", pady=(4, 0))
         label(self._practice_row, size=8, bg=bg, text="教师姓名:").pack(side="left")
@@ -77,10 +86,24 @@ class ReviewBox:
         self._exam_box: tk.Frame | None = None
         self._exam_btn_row: tk.Frame | None = None
         self.exam_note_entry: ttk.Entry | None = None
-        self.zoom_btn: tk.Button | None = None
+        self.zoom_btn: tk.Button | None = self._practice_zoom_btn
         self.exam_buttons: dict[str, tk.Button] = {}
         self._on_exam_decide: Callable[[str | None], None] | None = None
-        self._on_zoom: Callable[[], None] | None = None
+
+    def _make_zoom_button(self, parent: tk.Misc) -> tk.Button:
+        return tk.Button(
+            parent,
+            text="放大看图",
+            font=(FONT, 8),
+            bg=STYLE_A["bg_card"],
+            fg=STYLE_A["accent_blue"],
+            relief="solid",
+            bd=1,
+            padx=6,
+            pady=1,
+            cursor="hand2",
+            command=lambda: self._on_zoom() if self._on_zoom is not None else None,
+        )
 
     def set_mode(
         self,
@@ -90,7 +113,8 @@ class ReviewBox:
         on_zoom: Callable[[], None] | None = None,
     ) -> None:
         self._on_exam_decide = on_exam_decide
-        self._on_zoom = on_zoom
+        if on_zoom is not None:
+            self._on_zoom = on_zoom
         if mode == self._mode:
             return
         self._mode = mode
@@ -114,19 +138,7 @@ class ReviewBox:
         status_row = tk.Frame(box, bg=bg)
         status_row.pack(fill="x")
         label(status_row, bold=True, bg=bg, textvariable=self.status_var).pack(side="left")
-        self.zoom_btn = tk.Button(
-            status_row,
-            text="放大看图",
-            font=(FONT, 8),
-            bg=STYLE_A["bg_card"],
-            fg=STYLE_A["accent_blue"],
-            relief="solid",
-            bd=1,
-            padx=6,
-            pady=1,
-            cursor="hand2",
-            command=lambda: self._on_zoom() if self._on_zoom is not None else None,
-        )
+        self.zoom_btn = self._make_zoom_button(status_row)
         self.zoom_btn.pack(side="right")
 
         note_row = tk.Frame(box, bg=bg)
@@ -144,7 +156,7 @@ class ReviewBox:
             self._exam_box = None
         self._exam_btn_row = None
         self.exam_note_entry = None
-        self.zoom_btn = None
+        self.zoom_btn = self._practice_zoom_btn
         self.exam_buttons.clear()
 
     def show(self, check: NormalizedCheck) -> None:

@@ -266,8 +266,7 @@ class EvidenceFrameLoader:
                 self._zoom_delivered = True
                 self._pending_zoom_view = None
                 self._active_zoom_req_id = None
-            if raw_bgr is not None:
-                on_zoom_ready(v, raw_bgr)
+            on_zoom_ready(v, raw_bgr)
 
         def _on_worker_zoom(v: str, raw_bgr: np.ndarray | None) -> None:
             with self._lock:
