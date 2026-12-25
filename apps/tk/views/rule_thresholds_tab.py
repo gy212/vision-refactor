@@ -3,10 +3,9 @@
 
 from __future__ import annotations
 
-import logging
 from collections.abc import Callable
 from dataclasses import dataclass
-from tkinter import Canvas, StringVar, TclError, messagebox, ttk
+from tkinter import StringVar, messagebox, ttk
 from typing import Any
 
 from core.evaluation import ThresholdSpec
@@ -15,9 +14,8 @@ from apps.tk.controllers.rule_thresholds import (
     RuleThresholdsController,
     format_default_and_range,
 )
-from apps.tk.views.widgets import window_exists
+from apps.tk.views.widgets import ScrollableFrame, window_exists
 
-_logger = logging.getLogger(__name__)
 _ALL_GROUPS_OPTION = "all"
 _MAX_ERROR_LINES = 8
 
@@ -31,18 +29,6 @@ class _RowWidgets:
     badge_lbl: ttk.Label
     var: StringVar
     entry: ttk.Entry
-
-
-def _scroll_units_from_event(event: Any) -> int:
-    delta = getattr(event, "delta", 0)
-    if delta:
-        return -1 if delta > 0 else 1
-    num = getattr(event, "num", None)
-    if num == 4:
-        return -1
-    if num == 5:
-        return 1
-    return 0
 
 
 class RuleThresholdsTab:
@@ -75,7 +61,16 @@ class RuleThresholdsTab:
 
         self._build_header()
         self._build_filter_bar()
-        self._build_scroll_area()
+        scroll_area = ScrollableFrame(self.frame, content_padding=(0, 0, 8, 0))
+        scroll_area.container.pack(fill="both", expand=True)
+        self._canvas = scroll_area.canvas
+        self._content = scroll_area.content
+        self._empty_label = ttk.Label(
+            self._content,
+            text="没有匹配该条件的规则参数，请调整分组或关键词。",
+            foreground="#64748B",
+            padding=(6, 18),
+        )
         self._build_groups()
         self._build_footer()
         self._bind_filters()
@@ -134,57 +129,6 @@ class RuleThresholdsTab:
         self.search_entry.pack(side="left", fill="x", expand=True, padx=(2, 6))
         self.clear_filter_btn = ttk.Button(bar, text="重置筛选", width=9, command=self.clear_filter)
         self.clear_filter_btn.pack(side="right")
-
-    def _build_scroll_area(self) -> None:
-        container = ttk.Frame(self.frame)
-        container.pack(fill="both", expand=True)
-        container.columnconfigure(0, weight=1)
-        container.rowconfigure(0, weight=1)
-
-        canvas = self._canvas = Canvas(container, highlightthickness=0, borderwidth=0)
-        canvas.grid(row=0, column=0, sticky="nsew")
-        scroll = ttk.Scrollbar(container, orient="vertical", command=canvas.yview)
-        scroll.grid(row=0, column=1, sticky="ns")
-        canvas.configure(yscrollcommand=scroll.set)
-
-        content = self._content = ttk.Frame(canvas, padding=(0, 0, 8, 0))
-        window_id = canvas.create_window((0, 0), window=content, anchor="nw")
-        content.bind(
-            "<Configure>",
-            lambda _e: canvas.configure(scrollregion=canvas.bbox("all") or (0, 0, 0, 0)),
-        )
-        canvas.bind("<Configure>", lambda e: canvas.itemconfigure(window_id, width=e.width))
-
-        self._empty_label = ttk.Label(
-            content,
-            text="没有匹配该条件的规则参数，请调整分组或关键词。",
-            foreground="#64748B",
-            padding=(6, 18),
-        )
-        self._bind_wheel(container, canvas)
-
-    def _bind_wheel(self, container: ttk.Frame, canvas: Canvas) -> None:
-        def _on_wheel(event: Any) -> None:
-            if not window_exists(canvas):
-                return
-            units = _scroll_units_from_event(event)
-            if units:
-                canvas.yview_scroll(units, "units")
-
-        def _enter(_event: Any) -> None:
-            for seq in ("<MouseWheel>", "<Button-4>", "<Button-5>"):
-                canvas.bind_all(seq, _on_wheel)
-
-        def _unbind(_event: Any = None) -> None:
-            for seq in ("<MouseWheel>", "<Button-4>", "<Button-5>"):
-                try:
-                    canvas.unbind_all(seq)
-                except TclError:
-                    _logger.debug("解绑规则参数页滚轮事件失败", exc_info=True)
-
-        container.bind("<Enter>", _enter)
-        container.bind("<Leave>", _unbind)
-        canvas.bind("<Destroy>", _unbind)
 
     def _build_groups(self) -> None:
         for gid, glabel, items in self.controller.groups():
