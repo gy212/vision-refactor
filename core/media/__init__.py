@@ -111,6 +111,7 @@ from core.media.writer import (
     open_h264_pipe_writer,
     open_video_writer,
     transcode_to_h264,
+    transcode_to_h264_staged,
     trim_mjpeg_avi,
 )
 from core.media.writer_opener import OpenedWriter, OpenWriter, WriterOpener
@@ -204,6 +205,7 @@ __all__ = [
     "Timeline",
     "TimelineStats",
     "transcode_to_h264",
+    "transcode_to_h264_staged",
     "trim_mjpeg_avi",
     "UndecodableFrame",
     "VIDEO_SUFFIXES",

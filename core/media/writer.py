@@ -101,12 +101,15 @@ def open_video_writer(
     raise RuntimeError(last_err or "VideoWriter open failed")
 
 
-def _terminate_process(process: subprocess.Popen) -> None:
+def _terminate_process(
+    process: subprocess.Popen, *, timeout_s: float = _FFMPEG_TERMINATE_TIMEOUT_S
+) -> None:
     if process.poll() is not None:
         return
+    grace = max(0.01, float(timeout_s))
     try:
         process.terminate()
-        process.wait(timeout=_FFMPEG_TERMINATE_TIMEOUT_S)
+        process.wait(timeout=grace)
     except (OSError, subprocess.TimeoutExpired):
         try:
             process.kill()
@@ -319,26 +322,35 @@ def trim_mjpeg_avi(
     return written
 
 
-def transcode_to_h264(
-    src: Path | None,
+def _h264_transcode_command(src: Path, dst: Path) -> list[str]:
+    return [
+        ffmpeg_executable(),
+        "-y",
+        "-i",
+        str(src),
+        "-c:v",
+        "libx264",
+        "-preset",
+        "medium",
+        "-crf",
+        "20",
+        "-pix_fmt",
+        "yuv420p",
+        "-threads",
+        str(ffmpeg_encode_threads()),
+        str(dst),
+    ]
+
+
+def _transcode_avi_to_path(
+    src: Path,
+    dst: Path,
     *,
     stop_evt: Event | None = None,
-) -> Path | None:
-    """Transcode an AVI recording to H.264 MP4 without risking the source."""
-    if src is None:
-        return None
-
-    src = Path(src)
-    if not src.exists() or src.suffix.lower() != ".avi":
-        return src
-    if stop_evt is not None and stop_evt.is_set():
-        raise InterruptedError("视频转码已取消")
-
-    dst = src.with_suffix(".mp4")
-    if dst == src:
-        return src
-
+) -> bool:
+    """将 ``src``（AVI）转码为临时文件并原子替换到 ``dst``，不删源文件；返回是否成功。"""
     try:
+        dst.parent.mkdir(parents=True, exist_ok=True)
         with tempfile.NamedTemporaryFile(
             prefix=f".{dst.stem}.",
             suffix=".tmp.mp4",
@@ -347,26 +359,10 @@ def transcode_to_h264(
         ) as temporary_file:
             temporary_dst = Path(temporary_file.name)
     except OSError:
-        return src
+        return False
 
     try:
-        command = [
-            ffmpeg_executable(),
-            "-y",
-            "-i",
-            str(src),
-            "-c:v",
-            "libx264",
-            "-preset",
-            "medium",
-            "-crf",
-            "20",
-            "-pix_fmt",
-            "yuv420p",
-            "-threads",
-            str(ffmpeg_encode_threads()),
-            str(temporary_dst),
-        ]
+        command = _h264_transcode_command(src, temporary_dst)
         if stop_evt is None:
             subprocess.run(
                 command,
@@ -388,10 +384,54 @@ def transcode_to_h264(
         raise
     except (OSError, subprocess.CalledProcessError, subprocess.TimeoutExpired):
         _discard_temp(temporary_dst)
-        return src
+        return False
     except BaseException:
         _discard_temp(temporary_dst)
         raise
+    return True
+
+
+def transcode_to_h264_staged(
+    src: Path | None,
+    dst: Path,
+    *,
+    stop_evt: Event | None = None,
+) -> Path | None:
+    """将原始 AVI 转码到指定暂存 MP4 路径，不修改且不删除源文件。"""
+    if src is None:
+        return None
+    src = Path(src)
+    if not src.exists() or src.suffix.lower() != ".avi":
+        return None
+    if stop_evt is not None and stop_evt.is_set():
+        raise InterruptedError("视频转码已取消")
+    target = Path(dst).with_suffix(".mp4")
+    if target.resolve(strict=False) == src.resolve(strict=False):
+        return None
+    return target if _transcode_avi_to_path(src, target, stop_evt=stop_evt) else None
+
+
+def transcode_to_h264(
+    src: Path | None,
+    *,
+    stop_evt: Event | None = None,
+) -> Path | None:
+    """Transcode an AVI recording to H.264 MP4 without risking the source."""
+    if src is None:
+        return None
+
+    src = Path(src)
+    if not src.exists() or src.suffix.lower() != ".avi":
+        return src
+    if stop_evt is not None and stop_evt.is_set():
+        raise InterruptedError("视频转码已取消")
+
+    dst = src.with_suffix(".mp4")
+    if dst == src:
+        return src
+
+    if not _transcode_avi_to_path(src, dst, stop_evt=stop_evt):
+        return src
 
     try:
         src.unlink()
@@ -471,17 +511,27 @@ class H264PipeWriter:
         self._timeout_s = float(timeout_s)
         self._released = False
         self._aborted = False
+        self._timed_out = False
+        self._write_deadline: float | None = None
         self._done_evt = Event()
         self.frames = 0
         self._watcher: TaskHandle | None = None
-        if stop_evt is not None or cancel_check is not None:
+        if stop_evt is not None or cancel_check is not None or self._timeout_s > 0:
             tasks = TaskGroup(f"h264-pipe-{self.path.stem}")
             self._watcher = tasks.spawn("cancel-watch", self._watch_cancel, owner="h264-pipe")
+
+    def _terminate_grace_s(self) -> float:
+        return min(_FFMPEG_TERMINATE_TIMEOUT_S, max(0.05, self._timeout_s))
 
     def _watch_cancel(self, _token: CancelToken) -> None:
         while not self._done_evt.is_set():
             if _is_cancelled(self._stop_evt, self._cancel_check):
                 _terminate_process(self._process)
+                return
+            deadline = self._write_deadline
+            if deadline is not None and time.monotonic() >= deadline:
+                self._timed_out = True
+                _terminate_process(self._process, timeout_s=self._terminate_grace_s())
                 return
             self._done_evt.wait(_PIPE_CANCEL_POLL_S)
 
@@ -525,18 +575,27 @@ class H264PipeWriter:
         stdin = self._process.stdin
         if stdin is None:
             raise RuntimeError("ffmpeg stdin 管道不可用")
+        self._write_deadline = time.monotonic() + self._timeout_s if self._timeout_s > 0 else None
         try:
             stdin.write(memoryview(raw))
         except (BrokenPipeError, OSError, ValueError) as exc:
             if _is_cancelled(self._stop_evt, self._cancel_check):
                 self.abort()
                 raise InterruptedError("视频编码已取消") from exc
+            if self._timed_out:
+                self.abort()
+                raise subprocess.TimeoutExpired(self._command, self._timeout_s) from exc
             try:
                 self._process.wait(timeout=_FFMPEG_TERMINATE_TIMEOUT_S)
             except subprocess.TimeoutExpired:
                 pass
             detail = read_stderr_tail(self._process, self._stderr)
             raise RuntimeError(f"写入 ffmpeg H.264 管道失败：{detail or exc}") from exc
+        finally:
+            self._write_deadline = None
+        if self._timed_out:
+            self.abort()
+            raise subprocess.TimeoutExpired(self._command, self._timeout_s)
         self.frames += 1
 
     def abort(self) -> None:
@@ -564,7 +623,7 @@ class H264PipeWriter:
                 return code
             remaining = deadline - time.monotonic()
             if remaining <= 0:
-                _terminate_process(self._process)
+                _terminate_process(self._process, timeout_s=self._terminate_grace_s())
                 raise subprocess.TimeoutExpired(self._command, self._timeout_s)
             wait_s = min(_FFMPEG_POLL_INTERVAL_S, remaining)
             if self._stop_evt is not None:

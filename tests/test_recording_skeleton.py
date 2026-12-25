@@ -462,3 +462,290 @@ def test_skeleton_single_pass_cancellation_stops_ffmpeg_and_keeps_raw_avi(
 
     assert sorted(p.name for p in tmp_path.iterdir()) == ["front.avi"]
     assert raw_avi.read_bytes() == raw_bytes
+
+
+def _corrupt_avi_jpeg_chunk(path: Path, frame_index: int) -> None:
+    """仅破坏 MJPEG AVI movi 数据区中指定序号的 00dc 视频数据块载荷，保留块头、AVI 索引与后续帧。"""
+    data = bytearray(path.read_bytes())
+    movi = data.find(b"movi")
+    assert movi >= 0, f"未在 {path} 找到 movi 列表"
+    pos = movi + 4
+    seen = 0
+    while True:
+        idx = data.find(b"00dc", pos)
+        if idx < 0 or idx + 8 > len(data):
+            raise AssertionError(f"未在 {path} 找到第 {frame_index} 个 00dc 块")
+        size = int.from_bytes(data[idx + 4 : idx + 8], "little")
+        payload_start = idx + 8
+        payload_end = payload_start + size
+        if seen == frame_index:
+            assert size > 16
+            data[payload_start:payload_end] = b"\x00" * size
+            path.write_bytes(bytes(data))
+            return
+        seen += 1
+        pos = payload_end + (size & 1)
+
+
+def _write_dual_mjpeg_segment(base_dir: Path, stamp: str, frames: int = 12):
+    from core.media import open_recording_writer
+    from core.recording import FinishedSegment, SegmentMeta, SegmentRef, ViewRecording
+
+    ref = SegmentRef(stamp, ("front", "side"), SegmentMeta(base_dir))
+    assert ref.directory is not None
+    ref.directory.mkdir(parents=True, exist_ok=True)
+    videos: dict[str, ViewRecording] = {}
+    for view, base_val in (("front", 30), ("side", 90)):
+        writer, actual, _codec = open_recording_writer(ref.target(view), fps=30.0, size=(48, 32))
+        for idx in range(frames):
+            img = np.full((32, 48, 3), (base_val + idx * 10) % 250, dtype=np.uint8)
+            writer.write(img)
+        writer.release()
+        videos[view] = ViewRecording(actual, frames, None)
+    return FinishedSegment(ref, videos, True)
+
+
+def test_single_pass_skeleton_rejects_midstream_corrupted_jpeg_and_preserves_raw_avi(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """中段单个 JPEG 数据块损坏导致短读时，拒绝发布截短成片、报告视角与 4/12 帧数并逐字节保留原片；完整双路对照正常交付。"""
+    import json
+
+    import core.media.writer as media_writer
+    from core.media import first_frame_ok, probe_video
+
+    monkeypatch.setattr(annotate_mod, "create_engine", lambda _spec: FakeEngine())
+
+    # 1. 正面第 5 帧（索引 4）JPEG 数据块损坏，保留索引与第 6..12 帧
+    bad_seg = _write_dual_mjpeg_segment(tmp_path / "corrupt", "20261225_100000_000001", frames=12)
+    bad_dir = bad_seg.directory
+    assert bad_dir is not None
+    front_avi = bad_dir / "front.avi"
+    side_avi = bad_dir / "side.avi"
+    _corrupt_avi_jpeg_chunk(front_avi, 4)
+    raw_front_bytes = front_avi.read_bytes()
+    raw_side_bytes = side_avi.read_bytes()
+
+    plan_bad = build_segment_plan(bad_seg, PlanSettings(record_skeleton=True, auto_compare=False))
+    updates_bad: list[SegmentUpdate] = []
+    finalizer_bad = SegmentFinalizer(on_update=updates_bad.append)
+    try:
+        assert finalizer_bad.submit(bad_seg, plan_bad)
+        assert finalizer_bad.wait_idle(30.0)
+    finally:
+        finalizer_bad.close(5.0)
+
+    terms_bad = [
+        u for u in updates_bad if u.status in {"completed", "skipped", "failed", "cancelled"}
+    ]
+    assert len(terms_bad) == 1
+    assert terms_bad[0].status == "failed"
+    assert terms_bad[0].error_code == "skeleton_render_failed"
+    assert "正面" in terms_bad[0].message and "4/12" in terms_bad[0].message
+    payload_bad = json.loads((bad_dir / "result.json").read_text(encoding="utf-8"))
+    assert payload_bad["status"] == "failed"
+    assert payload_bad["error"]["code"] == "skeleton_render_failed"
+    assert "4/12" in payload_bad["error"]["message"]
+    assert sorted(p.name for p in bad_dir.iterdir()) == ["front.avi", "result.json", "side.avi"]
+    assert front_avi.read_bytes() == raw_front_bytes
+    assert side_avi.read_bytes() == raw_side_bytes
+
+    # 2. 完整 12 帧双路对照：每路仅执行一次 H.264 管道编码并清理原始 AVI
+    ok_seg = _write_dual_mjpeg_segment(tmp_path / "healthy", "20261225_100000_000002", frames=12)
+    ok_dir = ok_seg.directory
+    assert ok_dir is not None
+    ffmpeg_calls: list[list[str]] = []
+    real_popen = media_writer.subprocess.Popen
+
+    def spy_popen(command, *args, **kwargs):
+        ffmpeg_calls.append(list(command))
+        return real_popen(command, *args, **kwargs)
+
+    monkeypatch.setattr(media_writer.subprocess, "Popen", spy_popen)
+    plan_ok = build_segment_plan(ok_seg, PlanSettings(record_skeleton=True, auto_compare=False))
+    updates_ok: list[SegmentUpdate] = []
+    finalizer_ok = SegmentFinalizer(on_update=updates_ok.append)
+    try:
+        assert finalizer_ok.submit(ok_seg, plan_ok)
+        assert finalizer_ok.wait_idle(30.0)
+    finally:
+        finalizer_ok.close(5.0)
+
+    terms_ok = [
+        u for u in updates_ok if u.status in {"completed", "skipped", "failed", "cancelled"}
+    ]
+    assert len(terms_ok) == 1
+    assert terms_ok[0].status == "skipped" and terms_ok[0].error_code == "annotated_recording"
+    assert len(ffmpeg_calls) == 2
+    assert sorted(p.name for p in ok_dir.iterdir()) == ["front.mp4", "result.json", "side.mp4"]
+    for view in ("front", "side"):
+        mp4 = ok_dir / f"{view}.mp4"
+        assert is_h264_mp4(mp4) and first_frame_ok(mp4) and probe_video(mp4).frame_count == 12
+
+
+@pytest.mark.parametrize("cancel_at", ["second_view", "before_commit"])
+def test_dual_fallback_cancel_preserves_both_raw_avis(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, cancel_at: str
+) -> None:
+    """双路失败回退在第二路转码或整组提交前取消时，返回 cancelled/app_closing 且两路原始 AVI 逐字节保留、无半成品。"""
+    import json
+
+    import core.recording.skeleton as skeleton_mod
+
+    class _BoomEngine:
+        def annotate(self, _frame, *, timestamp_ms=None):
+            raise RuntimeError("pose boom")
+
+        def close(self) -> None:
+            pass
+
+    monkeypatch.setattr(annotate_mod, "create_engine", lambda _spec: _BoomEngine())
+    seg = _write_dual_mjpeg_segment(tmp_path / f"cancel_{cancel_at}", "20261225_100100_000001", 12)
+    seg_dir = seg.directory
+    assert seg_dir is not None
+    front_avi = seg_dir / "front.avi"
+    side_avi = seg_dir / "side.avi"
+    raw_front = front_avi.read_bytes()
+    raw_side = side_avi.read_bytes()
+
+    updates: list[SegmentUpdate] = []
+    finalizer = SegmentFinalizer(on_update=updates.append)
+
+    if cancel_at == "second_view":
+        real_staged = skeleton_mod.transcode_to_h264_staged
+
+        def cancel_on_side(src: Path, dst: Path, *, stop_evt=None):
+            if Path(src).name == "side.avi":
+                finalizer.cancel_all()
+            return real_staged(src, dst, stop_evt=stop_evt)
+
+        monkeypatch.setattr(skeleton_mod, "transcode_to_h264_staged", cancel_on_side)
+    else:
+        real_commit = skeleton_mod.atomic_commit_staged
+
+        def cancel_before_commit(pairs, **kwargs):
+            finalizer.cancel_all()
+            return real_commit(pairs, **kwargs)
+
+        monkeypatch.setattr(skeleton_mod, "atomic_commit_staged", cancel_before_commit)
+
+    plan = build_segment_plan(seg, PlanSettings(record_skeleton=True, auto_compare=False))
+    try:
+        assert finalizer.submit(seg, plan)
+        assert finalizer.wait_idle(30.0)
+    finally:
+        finalizer.close(5.0)
+
+    terms = [u for u in updates if u.status in {"completed", "skipped", "failed", "cancelled"}]
+    assert len(terms) == 1
+    assert terms[0].status == "cancelled" and terms[0].error_code == "app_closing"
+    payload = json.loads((seg_dir / "result.json").read_text(encoding="utf-8"))
+    assert payload["status"] == "cancelled"
+    assert payload["error"]["code"] == "app_closing"
+    assert sorted(p.name for p in seg_dir.iterdir()) == ["front.avi", "result.json", "side.avi"]
+    assert front_avi.read_bytes() == raw_front
+    assert side_avi.read_bytes() == raw_side
+
+
+@pytest.mark.parametrize("failure_mode", ["second_view_fail", "commit_fail"])
+def test_dual_fallback_write_or_commit_failure_preserves_both_raw_avis(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure_mode: str
+) -> None:
+    """双路回退在第二路写入失败或整组提交失败时，撤销全部暂存并逐字节保留两路原始 AVI，且保留骨架失败原因。"""
+    import json
+
+    import core.recording.skeleton as skeleton_mod
+
+    class _BoomEngine:
+        def annotate(self, _frame, *, timestamp_ms=None):
+            raise RuntimeError("pose boom")
+
+        def close(self) -> None:
+            pass
+
+    monkeypatch.setattr(annotate_mod, "create_engine", lambda _spec: _BoomEngine())
+    seg = _write_dual_mjpeg_segment(tmp_path / f"fail_{failure_mode}", "20261225_100200_000001", 12)
+    seg_dir = seg.directory
+    assert seg_dir is not None
+    front_avi = seg_dir / "front.avi"
+    side_avi = seg_dir / "side.avi"
+    raw_front = front_avi.read_bytes()
+    raw_side = side_avi.read_bytes()
+
+    if failure_mode == "second_view_fail":
+        real_staged = skeleton_mod.transcode_to_h264_staged
+
+        def fail_on_side(src: Path, dst: Path, *, stop_evt=None):
+            if Path(src).name == "side.avi":
+                return None
+            return real_staged(src, dst, stop_evt=stop_evt)
+
+        monkeypatch.setattr(skeleton_mod, "transcode_to_h264_staged", fail_on_side)
+    else:
+
+        def fail_commit(*_args, **_kwargs):
+            raise PermissionError("simulated commit failure")
+
+        monkeypatch.setattr(skeleton_mod, "atomic_commit_staged", fail_commit)
+
+    updates: list[SegmentUpdate] = []
+    finalizer = SegmentFinalizer(on_update=updates.append)
+    plan = build_segment_plan(seg, PlanSettings(record_skeleton=True, auto_compare=False))
+    try:
+        assert finalizer.submit(seg, plan)
+        assert finalizer.wait_idle(30.0)
+    finally:
+        finalizer.close(5.0)
+
+    terms = [u for u in updates if u.status in {"completed", "skipped", "failed", "cancelled"}]
+    assert len(terms) == 1
+    assert terms[0].status == "failed" and terms[0].error_code == "skeleton_render_failed"
+    payload = json.loads((seg_dir / "result.json").read_text(encoding="utf-8"))
+    assert payload["status"] == "failed"
+    assert payload["error"]["code"] == "skeleton_render_failed"
+    assert sorted(p.name for p in seg_dir.iterdir()) == ["front.avi", "result.json", "side.avi"]
+    assert front_avi.read_bytes() == raw_front
+    assert side_avi.read_bytes() == raw_side
+
+
+def test_dual_fallback_normal_success_publishes_both_h264_mp4_and_keeps_failure_reason(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """双路骨架渲染失败后正常回退：整组发布两份可解码 12 帧 H.264 MP4、清理原始 AVI 并保留骨架失败原因。"""
+    import json
+
+    from core.media import first_frame_ok, probe_video
+
+    class _BoomEngine:
+        def annotate(self, _frame, *, timestamp_ms=None):
+            raise RuntimeError("pose boom")
+
+        def close(self) -> None:
+            pass
+
+    monkeypatch.setattr(annotate_mod, "create_engine", lambda _spec: _BoomEngine())
+    seg = _write_dual_mjpeg_segment(tmp_path / "fallback_ok", "20261225_100300_000001", 12)
+    seg_dir = seg.directory
+    assert seg_dir is not None
+
+    updates: list[SegmentUpdate] = []
+    finalizer = SegmentFinalizer(on_update=updates.append)
+    plan = build_segment_plan(seg, PlanSettings(record_skeleton=True, auto_compare=False))
+    try:
+        assert finalizer.submit(seg, plan)
+        assert finalizer.wait_idle(30.0)
+    finally:
+        finalizer.close(5.0)
+
+    terms = [u for u in updates if u.status in {"completed", "skipped", "failed", "cancelled"}]
+    assert len(terms) == 1
+    assert terms[0].status == "failed" and terms[0].error_code == "skeleton_render_failed"
+    payload = json.loads((seg_dir / "result.json").read_text(encoding="utf-8"))
+    assert payload["status"] == "failed"
+    assert payload["error"]["code"] == "skeleton_render_failed"
+    assert Path(payload["front_video_path"]) == seg_dir / "front.mp4"
+    assert Path(payload["side_video_path"]) == seg_dir / "side.mp4"
+    assert sorted(p.name for p in seg_dir.iterdir()) == ["front.mp4", "result.json", "side.mp4"]
+    for view in ("front", "side"):
+        mp4 = seg_dir / f"{view}.mp4"
+        assert is_h264_mp4(mp4) and first_frame_ok(mp4) and probe_video(mp4).frame_count == 12

@@ -619,3 +619,55 @@ def test_h264_pipe_writer_cancellation_terminates_ffmpeg_and_cleans_temp(
     assert time.monotonic() - t0 < video_writer._FFMPEG_TERMINATE_TIMEOUT_S
     assert created and created[0].terminated
     assert not actual.exists()
+
+
+def test_h264_pipe_writer_write_stall_timeout_and_inference_gap(tmp_path: Path) -> None:
+    """管道写入阻塞超时只计入正在写入管道的无进展时长，不把正常帧间推理耗时计入。"""
+    import sys
+    import tempfile
+    import time
+
+    import numpy as np
+
+    from core.media import first_frame_ok, is_h264_mp4, probe_video
+
+    # 1. 模拟不读取 stdin 的卡死子进程：设定 0.1s 写入超时，填满管道缓冲后迅速触发 TimeoutExpired 并清理暂存
+    stalled_out = tmp_path / "stalled.mp4"
+    stalled_out.write_bytes(b"partial")
+    stderr = tempfile.TemporaryFile()
+    proc = subprocess.Popen(
+        [sys.executable, "-c", "import time; time.sleep(5)"],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.DEVNULL,
+        stderr=stderr,
+    )
+    writer = video_writer.H264PipeWriter(
+        proc,
+        stderr,
+        stalled_out,
+        size=(256, 256),
+        command=["fake-ffmpeg"],
+        timeout_s=0.1,
+    )
+    big_frame = np.zeros((256, 256, 3), dtype=np.uint8)
+    t0 = time.monotonic()
+    with pytest.raises(subprocess.TimeoutExpired):
+        for _ in range(32):
+            writer.write(big_frame)
+    elapsed = time.monotonic() - t0
+    writer.release()
+    assert elapsed < 0.65
+    assert proc.poll() is not None
+    assert not stalled_out.exists()
+
+    # 2. 帧间推理耗时大于 timeout_s（0.25s）时，只要每次写入管道正常推进就不会误超时
+    ok_out = tmp_path / "slow_inference.mp4"
+    ok_writer, actual, _codec = video_writer.open_h264_pipe_writer(
+        ok_out, fps=30.0, size=(32, 24), timeout_s=0.25
+    )
+    ok_writer.write(np.full((24, 32, 3), 60, dtype=np.uint8))
+    time.sleep(0.35)
+    ok_writer.write(np.full((24, 32, 3), 180, dtype=np.uint8))
+    ok_writer.release()
+    assert actual.is_file() and is_h264_mp4(actual) and first_frame_ok(actual)
+    assert probe_video(actual).frame_count == 2

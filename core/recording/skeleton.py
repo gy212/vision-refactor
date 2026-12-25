@@ -11,6 +11,7 @@
 from __future__ import annotations
 
 import logging
+import shutil
 import threading
 import time
 from collections.abc import Callable, Iterable
@@ -26,6 +27,7 @@ from core.media import (
     is_h264_mp4,
     open_h264_pipe_writer,
     probe_video,
+    transcode_to_h264_staged,
 )
 from core.pose import EngineSpec, annotate_video, can_parallel_pose_pair
 from core.recording.steps import (
@@ -61,14 +63,14 @@ def default_skeleton_validator(path: Path) -> bool:
         return False
 
 
-def default_skeleton_renderer(
+def _render_default_skeleton(
     source: Path,
     target: Path,
     engine: EngineSpec,
     cancel: CancelToken,
     *,
     stop_evt: threading.Event | None = None,
-) -> Path:
+) -> tuple[Path, int]:
     def open_writer(path: Path, *, fps: float, size: tuple[int, int]):
         return open_h264_pipe_writer(
             path,
@@ -78,13 +80,25 @@ def default_skeleton_renderer(
             cancel_check=lambda: cancel.cancelled,
         )
 
-    path, _codec, _frames = annotate_video(
+    path, _codec, frames = annotate_video(
         source,
         target,
         engine,
         cancel=cancel,
         open_writer=open_writer,
     )
+    return Path(path), int(frames)
+
+
+def default_skeleton_renderer(
+    source: Path,
+    target: Path,
+    engine: EngineSpec,
+    cancel: CancelToken,
+    *,
+    stop_evt: threading.Event | None = None,
+) -> Path:
+    path, _frames = _render_default_skeleton(source, target, engine, cancel, stop_evt=stop_evt)
     return path
 
 
@@ -136,11 +150,32 @@ class _StagedView:
     view: str
     source: Path
     final: Path
+    written_frames: int | None = None
+
+
+class _SkeletonTruncatedError(PostprocessError):
+    """短读或成片缺帧错误：必须清理暂存并保留原片，禁止进入会删源的回退转码。"""
+
+
+class _FallbackAborted(RuntimeError):
+    """回退转码阶段任一路失败或校验不通过：撤销全部暂存并保留两路原片。"""
 
 
 def _stage_error(view: str, stage: str, detail: object) -> PostprocessError:
     label = VIEW_LABELS.get(view, view)
     return PostprocessError(
+        "skeleton_render_failed",
+        f"{label}骨架成片失败（{stage}阶段，已保留原始录像）：{detail}",
+    )
+
+
+def _truncated_error(view: str, stage: str, actual: int, expected: int) -> _SkeletonTruncatedError:
+    label = VIEW_LABELS.get(view, view)
+    if expected > 0:
+        detail = f"实际写入 {actual}/{expected} 帧，少于预期录制帧数"
+    else:
+        detail = f"实际写入 {actual} 帧，未产出有效画面"
+    return _SkeletonTruncatedError(
         "skeleton_render_failed",
         f"{label}骨架成片失败（{stage}阶段，已保留原始录像）：{detail}",
     )
@@ -247,6 +282,9 @@ class RenderSkeleton:
         except (Cancelled, InterruptedError):
             _cleanup_view_temps(view_temps, keep=keep_sources)
             raise
+        except _SkeletonTruncatedError:
+            _cleanup_view_temps(view_temps, keep=keep_sources)
+            raise
         except Exception:
             _cleanup_view_temps(view_temps, keep=keep_sources)
             if self.fallback_transcode:
@@ -264,40 +302,125 @@ class RenderSkeleton:
                 _remove((sources[view],), keep=set(targets.values()))
         return None
 
+    def _stage_fallback_one(
+        self,
+        ctx: StepContext,
+        view: str,
+        source: Path,
+        fallback_temps: list[Path],
+        fallback_stopped: CancelToken,
+        fallback_stop_evt: _LinkedStopEvent,
+    ) -> _StagedView:
+        label = VIEW_LABELS.get(view, view)
+        staged_mp4 = source.with_name(f"{source.stem}.fallback.mp4")
+        fallback_temps.append(staged_mp4)
+        with ctx.transcode_gate.acquire(
+            fallback_stopped,
+            stop_evt=fallback_stop_evt,
+            yield_while=ctx.foreground_recording,
+        ):
+            if self.transcode is default_transcode:
+                result = transcode_to_h264_staged(source, staged_mp4, stop_evt=fallback_stop_evt)
+            else:
+                staged_avi = source.with_name(f"{source.stem}.fallback.avi")
+                fallback_temps.append(staged_avi)
+                shutil.copy2(source, staged_avi)
+                result = self.transcode(staged_avi, fallback_stop_evt)
+                if result is not None:
+                    fallback_temps.append(Path(result))
+        if result is None:
+            raise _FallbackAborted(f"{label}录像 H.264 回退转码失败，已保留原始 AVI")
+        final_path = Path(result)
+        if final_path.suffix.lower() != ".mp4" or not final_path.is_file():
+            raise _FallbackAborted(f"{label}录像 H.264 回退转码失败，已保留原始 AVI")
+        return _StagedView(view=view, source=source, final=final_path)
+
+    def _validate_fallback_all(
+        self,
+        ctx: StepContext,
+        avi_views: tuple[str, ...],
+        staged: dict[str, _StagedView],
+        cancel: CancelToken,
+        fallback_stopped: CancelToken,
+    ) -> None:
+        for view in avi_views:
+            self._raise_if_cancelled(ctx, cancel, fallback_stopped)
+            label = VIEW_LABELS.get(view, view)
+            final = staged[view].final
+            try:
+                valid = bool(self.validator(final))
+            except Exception as exc:
+                raise _FallbackAborted(f"{label}录像 H.264 回退校验失败，已保留原始 AVI") from exc
+            if not valid:
+                raise _FallbackAborted(f"{label}录像 H.264 回退成片不可读，已保留原始 AVI")
+            if self.validator is default_skeleton_validator:
+                expected = int(ctx.frames.get(view, 0) or 0)
+                try:
+                    probed_frames = probe_video(final).frame_count
+                except VideoError as exc:
+                    raise _FallbackAborted(
+                        f"{label}录像 H.264 回退帧数校验失败，已保留原始 AVI"
+                    ) from exc
+                if probed_frames <= 0 or (expected > 0 and probed_frames < expected):
+                    raise _FallbackAborted(
+                        f"{label}录像 H.264 回退成片缺帧（{probed_frames}/{expected}），已保留原始 AVI"
+                    )
+
     def _fallback_transcode_raw(
         self,
         ctx: StepContext,
         sources: dict[str, Path],
         cancel: CancelToken,
     ) -> None:
-        """骨架成片失败后对保留的原始 AVI 执行回退转码，交付可用的原始 H.264 MP4。"""
-        if cancel.cancelled or ctx.stop_evt.is_set():
+        """骨架成片失败后先逐路写暂存 MP4，全部校验通过后原子整组提交并清理原始 AVI。"""
+        fallback_stopped = from_stopped(lambda: cancel.cancelled or ctx.stop_evt.is_set())
+        assert fallback_stopped is not None
+        self._raise_if_cancelled(ctx, cancel, fallback_stopped)
+        avi_views = tuple(
+            view
+            for view in ctx.views
+            if sources[view].suffix.lower() == ".avi" and sources[view].is_file()
+        )
+        if not avi_views:
             return
-        for view in ctx.views:
-            if cancel.cancelled or ctx.stop_evt.is_set():
-                raise Cancelled(cancel.reason or "骨架成片已取消")
-            source = sources[view]
-            if source.suffix.lower() != ".avi" or not source.is_file():
-                continue
-            label = VIEW_LABELS.get(view, view)
-            try:
-                with ctx.transcode_gate.acquire(
-                    cancel,
-                    stop_evt=ctx.stop_evt,
-                    yield_while=ctx.foreground_recording,
-                ):
-                    final_path = self.transcode(source, ctx.stop_evt)
-            except (Cancelled, InterruptedError) as exc:
-                raise Cancelled(cancel.reason or "骨架成片已取消") from exc
-            except Exception as exc:
-                _logger.warning("骨架成片失败后回退转码失败（%s）：%s", source, exc)
-                continue
-            if final_path is None:
-                continue
-            final_path = Path(final_path)
-            ctx.videos[view] = final_path
-            if final_path.suffix.lower() == ".avi":
-                ctx.warnings.append(f"{label}录像 H.264 回退转码失败，已保留原始 AVI")
+
+        fallback_stop_evt = _LinkedStopEvent(ctx.stop_evt, fallback_stopped)
+        keep_sources = set(sources.values())
+        fallback_temps: list[Path] = []
+        staged: dict[str, _StagedView] = {}
+        try:
+            for view in avi_views:
+                self._raise_if_cancelled(ctx, cancel, fallback_stopped)
+                staged[view] = self._stage_fallback_one(
+                    ctx, view, sources[view], fallback_temps, fallback_stopped, fallback_stop_evt
+                )
+            self._raise_if_cancelled(ctx, cancel, fallback_stopped)
+            self._validate_fallback_all(ctx, avi_views, staged, cancel, fallback_stopped)
+            self._raise_if_cancelled(ctx, cancel, fallback_stopped)
+            targets = self._commit_staged_views(ctx, avi_views, staged, cancel, fallback_stopped)
+        except (Cancelled, InterruptedError) as exc:
+            _remove(fallback_temps, keep=keep_sources)
+            raise Cancelled(cancel.reason or "骨架成片已取消") from exc
+        except _FallbackAborted as exc:
+            _remove(fallback_temps, keep=keep_sources)
+            ctx.warnings.append(str(exc))
+            _logger.warning("骨架成片失败后回退转码未提交，已保留原始录像：%s", exc)
+            return
+        except Exception as exc:
+            _remove(fallback_temps, keep=keep_sources)
+            ctx.warnings.append("录像 H.264 回退转码提交失败，已保留原始 AVI")
+            _logger.warning("骨架成片失败后回退转码异常，已保留原始录像：%s", exc)
+            return
+        except BaseException:
+            _remove(fallback_temps, keep=keep_sources)
+            raise
+
+        for view in avi_views:
+            ctx.videos[view] = targets[view]
+        _remove(fallback_temps, keep=set(targets.values()))
+        for view in avi_views:
+            if targets[view] != sources[view]:
+                _remove((sources[view],), keep=set(targets.values()))
 
     def _raise_if_cancelled(
         self, ctx: StepContext, cancel: CancelToken, stopped: CancelToken
@@ -406,10 +529,8 @@ class RenderSkeleton:
                 yield_while=ctx.foreground_recording,
             ):
                 try:
-                    rendered = Path(
-                        default_skeleton_renderer(
-                            source, preferred, self.engine, stopped, stop_evt=stop_evt
-                        )
+                    rendered, written_frames = _render_default_skeleton(
+                        source, preferred, self.engine, stopped, stop_evt=stop_evt
                     )
                 except (Cancelled, InterruptedError):
                     raise
@@ -423,7 +544,12 @@ class RenderSkeleton:
                 raise _stage_error(
                     view, "渲染", f"H.264 管道编码失败，禁止交付非 MP4 成片：{rendered.name}"
                 )
-            return _StagedView(view=view, source=source, final=rendered)
+            expected = int(ctx.frames.get(view, 0) or 0)
+            if written_frames <= 0 or (expected > 0 and written_frames < expected):
+                raise _truncated_error(view, "渲染", written_frames, expected)
+            return _StagedView(
+                view=view, source=source, final=rendered, written_frames=written_frames
+            )
 
         try:
             rendered = Path(self.render(source, preferred, self.engine, stopped))
@@ -474,20 +600,30 @@ class RenderSkeleton:
                 raise _stage_error(view, "校验", exc) from exc
             if not valid:
                 raise _stage_error(view, "校验", f"成片不存在、为空或无法读取：{final.name}")
+            if self.validator is default_skeleton_validator:
+                try:
+                    probed_frames = probe_video(final).frame_count
+                except VideoError as exc:
+                    raise _stage_error(view, "校验", exc) from exc
+                expected = int(ctx.frames.get(view, 0) or 0)
+                required = max(expected, staged[view].written_frames or 0)
+                if probed_frames <= 0 or (required > 0 and probed_frames < required):
+                    raise _truncated_error(view, "校验", probed_frames, required)
 
-    def _commit_all(
+    def _commit_staged_views(
         self,
         ctx: StepContext,
+        views: tuple[str, ...],
         staged: dict[str, _StagedView],
         cancel: CancelToken,
         stopped: CancelToken,
     ) -> dict[str, Path]:
         targets = {
-            view: staged[view].source.with_suffix(staged[view].final.suffix) for view in ctx.views
+            view: staged[view].source.with_suffix(staged[view].final.suffix) for view in views
         }
         pairs = [
             (staged[view].final, targets[view])
-            for view in ctx.views
+            for view in views
             if staged[view].final.resolve(strict=False) != targets[view].resolve(strict=False)
         ]
 
@@ -499,13 +635,26 @@ class RenderSkeleton:
             if ctx.commit_point is not None:
                 ctx.commit_point()
 
+        atomic_commit_staged(
+            pairs,
+            check_cancelled=check_cancel,
+            wait_retry=lambda delay_s: _wait_for_cancel(cancel, ctx.stop_evt, delay_s),
+            on_commit=on_commit,
+        )
+        return targets
+
+    def _commit_all(
+        self,
+        ctx: StepContext,
+        staged: dict[str, _StagedView],
+        cancel: CancelToken,
+        stopped: CancelToken,
+    ) -> dict[str, Path]:
+        targets = {
+            view: staged[view].source.with_suffix(staged[view].final.suffix) for view in ctx.views
+        }
         try:
-            atomic_commit_staged(
-                pairs,
-                check_cancelled=check_cancel,
-                wait_retry=lambda delay_s: _wait_for_cancel(cancel, ctx.stop_evt, delay_s),
-                on_commit=on_commit,
-            )
+            return self._commit_staged_views(ctx, ctx.views, staged, cancel, stopped)
         except (Cancelled, InterruptedError):
             raise
         except Exception as exc:
@@ -514,7 +663,6 @@ class RenderSkeleton:
                 "skeleton_render_failed",
                 f"{label}骨架成片失败（替换阶段，已保留原始录像）：{exc}",
             ) from exc
-        return targets
 
 
 __all__ = [
