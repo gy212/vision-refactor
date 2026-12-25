@@ -114,12 +114,6 @@ class SimRecorder:
     def queue_immediate_failure(self, reason: str = "stopping") -> None:
         self._script.append(("immediate_failure", reason))
 
-    def queue_deferred_start(self) -> None:
-        self._script.append(("defer", ""))
-
-    def queue_auto_confirm(self) -> None:
-        self._script.append(("auto", ""))
-
     def latest_pending(self) -> PendingStart:
         if not self.pending_starts:
             raise RuntimeError("当前没有待确认的开录请求")
@@ -372,17 +366,6 @@ class ExamSimRuntime:
 
     def stop_session(self, *, now: float | None = None) -> None:
         self.host.session_stopped(self._resolve_now(now))
-
-    def end_session(self, *, now: float | None = None, status: str = "") -> None:
-        self.host.session_ended(self.session_token, self._resolve_now(now), status=status)
-
-    def confirm_latest_start(
-        self, error: str | None = None, *, now: float | None = None
-    ) -> PendingStart:
-        self._resolve_now(now)
-        pending = self.recorder.latest_pending()
-        pending.confirm(error)
-        return pending
 
     def queue_retest(self, candidate: ExamCandidate) -> ExamResultRow:
         row = self.scorebook.append_retest(candidate)

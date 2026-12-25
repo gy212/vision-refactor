@@ -152,11 +152,6 @@ class TemplatePreviewSession:
         with self._lock:
             return self._cache.total_bytes
 
-    @property
-    def cache_size(self) -> int:
-        with self._lock:
-            return len(self._cache.entries)
-
     def _cancel_jobs_locked(self, reason: str) -> None:
         if self._pending_job is not None:
             self._pending_job.cancel.cancel(reason)

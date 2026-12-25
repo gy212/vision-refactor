@@ -57,12 +57,6 @@ class CatalogSnapshot:
                 return device.name
         return None
 
-    def device_id_of(self, index: int) -> str | None:
-        for device in self.devices:
-            if device.index == index:
-                return device.device_id
-        return None
-
 
 def make_label(
     index: int,

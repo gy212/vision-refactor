@@ -1,5 +1,10 @@
 """直拳技术指标（原 ``analysis/tech_eval``）：重心、质心、回收速度、腕角、发力顺序与视频级编排。"""
-from core.evaluation.techeval.cog import eval_cog_front, eval_cog_side, eval_cog_side_prefer_punch_windows
+
+from core.evaluation.techeval.cog import (
+    eval_cog_front,
+    eval_cog_side,
+    eval_cog_side_prefer_punch_windows,
+)
 from core.evaluation.techeval.com import eval_cog_com
 from core.evaluation.techeval.contract import (
     BACKEND_MEDIAPIPE,
@@ -16,7 +21,6 @@ from core.evaluation.techeval.contract import (
 from core.evaluation.techeval.debug_video import export_debug_video
 from core.evaluation.techeval.evaluate import (
     evaluate_arrays,
-    evaluate_video,
     evaluate_video_assets,
     evaluate_video_detail,
     evaluate_video_full,
@@ -46,7 +50,6 @@ __all__ = [
     "eval_retract_speed_side",
     "eval_wrist_angle",
     "evaluate_arrays",
-    "evaluate_video",
     "evaluate_video_assets",
     "evaluate_video_detail",
     "evaluate_video_full",

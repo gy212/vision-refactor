@@ -315,9 +315,6 @@ class RawFrameCache:
             if key in self._entries:
                 self._entries.move_to_end(key, last=False)
 
-    def can_fit_without_eviction(self, nbytes: int) -> bool:
-        return self._total_bytes + int(nbytes) <= self._max_bytes
-
     def put(
         self,
         key: RawFrameKey,

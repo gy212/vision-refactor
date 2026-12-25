@@ -20,9 +20,6 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-import cv2
-import numpy as np
-
 from core.evaluation.segmentation import estimate_action_range
 from core.foundation.tasks import Cancelled, CancelToken, translate_interrupted
 from core.media.video_source import DecodeOptions, open_video
@@ -65,20 +62,6 @@ def align_frame_counts(front_n: int, side_n: int) -> tuple[int, list[str]]:
     if front_n != side_n:
         warnings.append(f"frame_align: front={front_n} side={side_n} -> n={n} (trim longer tail)")
     return n, warnings
-
-
-def energy_from_gray_frames(frames: list[np.ndarray]) -> np.ndarray:
-    """简易帧差能量，供无 pose 特征时裁剪（仅小样本/测试路径）。"""
-    if len(frames) < 2:
-        return np.zeros(0, dtype=np.float32)
-    diffs: list[float] = []
-    prev = cv2.cvtColor(frames[0], cv2.COLOR_BGR2GRAY).astype(np.float32)
-    for fr in frames[1:]:
-        g = cv2.cvtColor(fr, cv2.COLOR_BGR2GRAY).astype(np.float32)
-        d = float(np.mean((g - prev) ** 2) ** 0.5)
-        diffs.append(d)
-        prev = g
-    return np.asarray(diffs, dtype=np.float32)
 
 
 def _check_cancel(cancel: CancelToken | None) -> None:

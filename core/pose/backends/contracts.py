@@ -149,33 +149,6 @@ class BackendRouteDecision:
             "user_message": self.user_message,
         }
 
-    def to_camel_dict(self) -> dict[str, Any]:
-        return {
-            "ok": self.ok,
-            "backend": self.backend,
-            "modelProfile": self.model_profile,
-            "rawLayout": self.raw_layout,
-            "featureLayout": self.feature_layout,
-            "capability": self.capability,
-            "capabilities": list(self.capabilities),
-            "requiresCapabilities": list(self.requires_capabilities),
-            "calibrationStatus": self.calibration_status,
-            "scoreAuthorized": self.score_authorized,
-            "displayScope": self.display_scope,
-            "evalCompleteness": self.eval_completeness,
-            "skippedCapabilities": list(self.skipped_capabilities),
-            "missingCapabilities": list(self.missing_capabilities),
-            "fallbackReason": self.fallback_reason,
-            "requestedBackend": self.requested_backend,
-            "reason": self.reason,
-            "multiPersonDetected": self.multi_person_detected,
-            "personCount": self.person_count,
-            "reviewRequired": self.review_required,
-            "targetPolicy": self.target_policy,
-            "errorCode": self.error_code,
-            "userMessage": self.user_message,
-        }
-
 
 def model_availability_from_mapping(values: dict[str, Any] | None) -> ModelAvailability:
     values = dict(values or {})

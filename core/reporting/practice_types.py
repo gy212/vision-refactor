@@ -331,22 +331,6 @@ class NormalizedReportModel:
     def checks(self) -> list[NormalizedCheck]:
         return self.all_checks
 
-    @property
-    def candidate_items(self) -> list[NormalizedCheck]:
-        return self.candidate_checks
-
-    @property
-    def revoked_items(self) -> list[NormalizedCheck]:
-        return self.revoked_checks
-
-    @property
-    def not_observed_items(self) -> list[NormalizedCheck]:
-        return self.not_observed_checks
-
-    @property
-    def unable_items(self) -> list[NormalizedCheck]:
-        return self.unable_checks
-
 
 def finite_float(value: object, *, allow_str: bool = False) -> float | None:
     """将外部数值安全转为有限浮点数；拒绝布尔值与字节串，非有限、非法类型或溢出返回 None。"""

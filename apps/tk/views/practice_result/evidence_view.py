@@ -298,10 +298,6 @@ class EvidenceView:
         return self._loader.max_bytes
 
     @property
-    def cached_raw_frame_count(self) -> int:
-        return self._loader.cached_frame_count
-
-    @property
     def zoom_window_count(self) -> int:
         return len(self._zoom_windows)
 

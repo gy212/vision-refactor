@@ -68,17 +68,6 @@ class ExamActionTab:
 
 
 @dataclass(frozen=True)
-class ExamReviewAction:
-    """考官复核改判动作的值对象。"""
-
-    action: str
-    check_id: str
-    verdict: str | None
-    note: str = ""
-    action_kind: str = ""
-
-
-@dataclass(frozen=True)
 class ExamCheckViewInfo:
     """单条考试检查项在视图层的只读展示信息。"""
 

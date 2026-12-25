@@ -109,9 +109,6 @@ class CollapsibleSection:
     def pack_header(self, **kwargs) -> None:
         self.header.pack(**kwargs)
 
-    def is_expanded(self) -> bool:
-        return self._expanded.get()
-
 
 class ProgressPanel:
     """可隐藏的 determinate 进度条 + 状态文案，供比对与制模弹窗共用。"""
