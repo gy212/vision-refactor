@@ -17,7 +17,7 @@ from core.pose.landmarks import swap_raw_landmarks_lr
 from core.pose.layouts import resolve_layout_by_shape
 from core.pose.normalize import normalize_pose_xy_v3, normalize_pose_xy_v3_batch_with_mask
 from core.pose.validity import DEFAULT_VALID_CONF_THR, derive_valid_mask
-from core.pose.view_score import pose_view_score
+from core.pose.view_score import pose_view_score_batch
 
 _ANCHOR_INDICES: tuple[int, int, int, int] = (11, 12, 23, 24)
 
@@ -74,7 +74,7 @@ def _normalize_rows_with_mask(
     return out, valid, j_valid
 
 
-def _forward_fill_features(
+def forward_fill_features(
     feats: np.ndarray,
     valid: np.ndarray,
     initial: np.ndarray | None = None,
@@ -199,13 +199,15 @@ class PoseSequence:
             return out
         if gap is not GapPolicy.HOLD_LAST_INVALID:
             raise ValueError(f"原始序列不支持补帧策略 {gap}")
-        last = None
-        for t in range(out.shape[0]):
-            if self.detected[t]:
-                last = out[t]
-            elif last is not None:
-                out[t] = last
-                out[t, :, 3] = 0.0  # 补帧不得当作有效检测（D-2）
+        m = int(out.shape[0])
+        if m == 0 or bool(self.detected.all()):
+            return out
+        idx = np.where(self.detected, np.arange(m, dtype=np.intp), -1)
+        np.maximum.accumulate(idx, out=idx)
+        fill = (~self.detected) & (idx >= 0)
+        if fill.any():
+            out[fill] = out[idx[fill]]
+            out[fill, :, 3] = 0.0  # 补帧不得当作有效检测（D-2）
         return out
 
     # ------------------------------------------------------------------ 特征
@@ -256,7 +258,7 @@ class PoseSequence:
             valid_conf_thr=float(self.meta.valid_conf_thr),
             swap_lr=swap_lr,
         )
-        return _forward_fill_features(feats, valid), j_valid
+        return forward_fill_features(feats, valid), j_valid
 
     def _segmented_features_with_mask(
         self,
@@ -308,7 +310,7 @@ class PoseSequence:
                 w_ok = np.flatnonzero(w_valid)
                 if w_ok.size:
                     last = w_feats[int(w_ok[-1])]
-            out[s:stop] = _forward_fill_features(feats[s:stop], valid[s:stop], initial=last)
+            out[s:stop] = forward_fill_features(feats[s:stop], valid[s:stop], initial=last)
         return out, j_out
 
     # ------------------------------------------------------------------ 视角分数
@@ -322,44 +324,38 @@ class PoseSequence:
             )
         return self._cache[key]
 
-    def _score(self, t: int, *, require_valid_anchors: bool = False):
-        thr = float(self.meta.valid_conf_thr) if require_valid_anchors else None
-        return pose_view_score(self._frame(self.landmarks, self.detected, t), valid_conf_thr=thr)
-
     def _view_scores(self, gap: GapPolicy, *, require_valid_anchors: bool = False) -> np.ndarray:
-        if gap is GapPolicy.NAN:
-            vs = []
-            for t in range(len(self)):
-                s = (
-                    self._score(t, require_valid_anchors=require_valid_anchors)
-                    if self.detected[t]
-                    else None
-                )
-                vs.append(float("nan") if (s is None or not np.isfinite(s)) else float(s))
-            return np.asarray(vs, dtype=np.float32)
-        if gap is not GapPolicy.HOLD_LAST:
+        if gap not in (GapPolicy.NAN, GapPolicy.HOLD_LAST):
             raise ValueError(f"视角分数不支持补帧策略 {gap}")
+        n = len(self)
+        if n == 0:
+            return np.zeros((0,), dtype=np.float32)
+        thr = float(self.meta.valid_conf_thr) if require_valid_anchors else None
+        if gap is GapPolicy.NAN:
+            scores, _valid = pose_view_score_batch(
+                self.landmarks, self.detected, valid_conf_thr=thr
+            )
+            return scores
         if not self.segments:
-            views: list[float] = []
-            last_view = 0.0
-            for t in range(len(self)):
-                v = self._score(t, require_valid_anchors=require_valid_anchors)
-                if v is None:
-                    v = last_view
-                else:
-                    last_view = float(v)
-                views.append(float(v))
-            return np.array(views, dtype=np.float32)
-        out = np.zeros((len(self),), dtype=np.float32)
+            scores, valid = pose_view_score_batch(self.landmarks, self.detected, valid_conf_thr=thr)
+            return forward_fill_features(scores, valid)
+        out = np.zeros((n,), dtype=np.float32)
+        active = np.zeros((n,), dtype=bool)
+        spans: list[tuple[int, int]] = []
         for seg in self.segments:
-            last_seg: float | None = None
-            for t in range(seg.seg_start, seg.seg_end + 1):
-                if not self.decoded[t]:
-                    break
-                v = self._score(t, require_valid_anchors=require_valid_anchors)
-                if v is None:
-                    v = float(last_seg or 0.0)
-                else:
-                    last_seg = float(v)
-                out[t] = float(v)
+            s, e = int(seg.seg_start), min(int(seg.seg_end) + 1, n)
+            if s >= e:
+                continue
+            undec = np.flatnonzero(~self.decoded[s:e])
+            stop = s + int(undec[0]) if undec.size else e
+            if stop > s:
+                active[s:stop] = True
+                spans.append((s, stop))
+        if not spans:
+            return out
+        scores, valid = pose_view_score_batch(
+            self.landmarks, self.detected & active, valid_conf_thr=thr
+        )
+        for s, stop in spans:
+            out[s:stop] = forward_fill_features(scores[s:stop], valid[s:stop])
         return out

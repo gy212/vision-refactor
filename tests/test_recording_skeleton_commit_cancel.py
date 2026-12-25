@@ -425,8 +425,15 @@ class _DeterministicMarkerEngine:
         self.color = color
         self.closed = False
 
-    def annotate(self, frame: np.ndarray, *, timestamp_ms: int | None = None):
-        out = frame.copy()
+    def annotate(
+        self,
+        frame: np.ndarray,
+        *,
+        timestamp_ms: int | None = None,
+        in_place: bool = False,
+        classify_actions: bool = True,
+    ):
+        out = frame if in_place else frame.copy()
         out[:12, :12] = self.color
         return out, []
 

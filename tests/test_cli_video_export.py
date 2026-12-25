@@ -105,11 +105,18 @@ class _FakePoseEngine:
             raise RuntimeError("fake pose infer failed")
         return None, []
 
-    def annotate(self, frame: np.ndarray, *, timestamp_ms: int | None = None):
+    def annotate(
+        self,
+        frame: np.ndarray,
+        *,
+        timestamp_ms: int | None = None,
+        in_place: bool = False,
+        classify_actions: bool = True,
+    ):
         self.calls += 1
         if self.fail_on_call is not None and self.calls >= self.fail_on_call:
             raise RuntimeError("fake pose annotate failed")
-        out = frame.copy()
+        out = frame if in_place else frame.copy()
         out[:12, :12] = 250
         return out, []
 

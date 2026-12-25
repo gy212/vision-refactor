@@ -13,8 +13,9 @@ import numpy as np
 
 from core.pose.backends.contracts import BACKEND_MEDIAPIPE, BACKEND_YOLO
 from core.pose.layouts import BODY_CORE_V1
-from core.pose.normalize import normalize_pose_body_core_v1
+from core.pose.normalize import normalize_pose_body_core_v1_batch
 from core.pose.raw_series import extract_pose_raw
+from core.pose.sequence import forward_fill_features
 
 
 # --------------------------------------------------------------------------- #
@@ -76,24 +77,18 @@ def _normalize_body_core_sequence(
     if mask is not None and (mask.ndim != 2 or mask.shape[0] != arr.shape[0] or mask.shape[1] < 33):
         raise ValueError(f"body_core_v1 期望 valid_mask shape (T,33)，实际 {mask.shape}")
 
-    zero = np.zeros(tuple(int(x) for x in BODY_CORE_V1.shape), dtype=np.float32)
-    core_idx = np.asarray(BODY_CORE_V1.source_indices, dtype=int)
-    feats: list[np.ndarray] = []
-    valid_core_frames = 0
-
-    for t in range(int(arr.shape[0])):
-        core_valid = True if mask is None else bool(np.all(mask[t, core_idx]))
-        row_mask = None if mask is None else mask[t]
-        f = normalize_pose_body_core_v1(arr[t], valid_mask=row_mask) if core_valid else None
-        if f is None:
-            f = feats[-1].copy() if feats else zero.copy()
-        else:
-            valid_core_frames += 1
-        feats.append(f)
-
-    if not feats:
+    if arr.shape[0] == 0:
         return np.zeros((0, *BODY_CORE_V1.shape), dtype=np.float32), 0
-    return np.stack(feats, axis=0).astype(np.float32), int(valid_core_frames)
+
+    core_idx = np.asarray(BODY_CORE_V1.source_indices, dtype=np.intp)
+    detected = None if mask is None else np.all(mask[:, core_idx], axis=1)
+    raw_feats, ok = normalize_pose_body_core_v1_batch(
+        arr,
+        detected=detected,
+        valid_mask=mask,
+    )
+    feats = forward_fill_features(raw_feats, ok)
+    return feats.astype(np.float32, copy=False), int(np.count_nonzero(ok))
 
 
 def _extract_body_core_yolo(

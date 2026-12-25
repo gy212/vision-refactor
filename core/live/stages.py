@@ -217,6 +217,8 @@ class LabelsStage:
         self._spec = EngineSpec(pose_variant=ctx.config.pose_variant)
 
     def process(self, packet: FramePacket, ctx: StageContext) -> FramePacket:
+        primary = ctx.config.roles[0]
+        in_place = ctx.config.is_file
         for role, frame in packet.frames.items():
             raw = packet.pose.get(role)
             packet.out[role], packet.actions[role] = render_pose(
@@ -226,6 +228,8 @@ class LabelsStage:
                 draw_face=self._spec.draw_pose_face,
                 draw_joint_angles_overlay=self._spec.draw_joint_angles,
                 action_pose_landmarks=raw,
+                in_place=in_place,
+                classify_actions=(role == primary),
             )
         return packet
 

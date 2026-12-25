@@ -92,6 +92,7 @@ from core.pose.normalize import (
     mirror_joint_valid_mask,
     mirror_pose_features,
     normalize_pose_body_core_v1,
+    normalize_pose_body_core_v1_batch,
     normalize_pose_xy,
     normalize_pose_xy_v1,
     normalize_pose_xy_v1_with_mask,
@@ -127,7 +128,7 @@ from core.pose.render import (
 from core.pose.sequence import Coords, GapPolicy, PoseSequence, SourceMeta
 from core.pose.smoothing import PreviewLandmarkSmoother, SmoothedLandmark
 from core.pose.validity import DEFAULT_VALID_CONF_THR, MEDIAPIPE_VALIDITY_POLICY, derive_valid_mask
-from core.pose.view_score import pose_view_score
+from core.pose.view_score import pose_view_score, pose_view_score_batch
 
 __all__ = [
     "annotate_video",
@@ -227,6 +228,7 @@ __all__ = [
     "missing_model_message",
     "model_available",
     "normalize_pose_body_core_v1",
+    "normalize_pose_body_core_v1_batch",
     "normalize_pose_xy",
     "normalize_pose_xy_v1",
     "normalize_pose_xy_v1_with_mask",
@@ -240,6 +242,7 @@ __all__ = [
     "pose_cache",
     "pose_model_path",
     "pose_view_score",
+    "pose_view_score_batch",
     "practice_engine",
     "practice_v4_profile",
     "render_pose",

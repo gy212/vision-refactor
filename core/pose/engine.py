@@ -254,10 +254,21 @@ class PoseEngine:
         return int((time.monotonic() - self._t0) * 1000)
 
     def annotate(
-        self, frame_bgr: np.ndarray, *, timestamp_ms: int | None = None
+        self,
+        frame_bgr: np.ndarray,
+        *,
+        timestamp_ms: int | None = None,
+        in_place: bool = False,
+        classify_actions: bool = True,
     ) -> tuple[np.ndarray, list[str]]:
         pose_landmarks, hands = self.infer(frame_bgr, timestamp_ms=timestamp_ms)
-        out, actions = self.draw(frame_bgr, pose_landmarks, hands)
+        out, actions = self.draw(
+            frame_bgr,
+            pose_landmarks,
+            hands,
+            in_place=in_place,
+            classify_actions=classify_actions,
+        )
         self._frame_index += 1
         return out, actions
 
@@ -268,6 +279,8 @@ class PoseEngine:
         hands,
         *,
         action_pose_landmarks=UNSET_ACTION_POSE,
+        in_place: bool = False,
+        classify_actions: bool = True,
     ) -> tuple[np.ndarray, list[str]]:
         """按本引擎的绘制选项调用 ``render.render_pose``（不含 infer、不动内部帧序号）。"""
         return render_pose(
@@ -277,6 +290,8 @@ class PoseEngine:
             draw_face=self.cfg.draw_pose_face,
             draw_joint_angles_overlay=self.cfg.draw_joint_angles,
             action_pose_landmarks=action_pose_landmarks,
+            in_place=in_place,
+            classify_actions=classify_actions,
         )
 
     def infer(self, frame_bgr: np.ndarray, *, timestamp_ms: int | None = None):

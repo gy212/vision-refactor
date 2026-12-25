@@ -197,28 +197,34 @@ def render_pose(
     draw_face: bool = False,
     draw_joint_angles_overlay: bool = False,
     action_pose_landmarks=UNSET_ACTION_POSE,
+    in_place: bool = False,
+    classify_actions: bool = True,
 ) -> tuple[np.ndarray, list[str]]:
-    """无状态绘制：在帧副本上画 pose/hands 并返回 ``(annotated, actions)``；pose 可为对象序列或 ``(33, 4)`` 数组。
+    """无状态绘制：在帧（或副本）上画 pose/hands 并返回 ``(annotated, actions)``；pose 可为对象序列或 ``(33, 4)`` 数组。
 
     ``action_pose_landmarks`` 可单独指定用于动作分类的 raw landmarks，使平滑结果只影响骨架绘制；
-    省略时用 ``pose_landmarks`` 分类。
+    省略时用 ``pose_landmarks`` 分类。``in_place=True`` 直接原地绘制避免拷贝，仅在帧独占时使用；
+    ``classify_actions=False`` 跳过动作与 V 手势分类并返回空标签列表。
     """
-    out = frame_bgr.copy()
+    out = frame_bgr if in_place else frame_bgr.copy()
     h, w = out.shape[:2]
     pose_landmarks = as_landmark_objects(pose_landmarks)
-    action_pose = (
-        pose_landmarks
-        if action_pose_landmarks is UNSET_ACTION_POSE
-        else as_landmark_objects(action_pose_landmarks)
-    )
-    actions = classify_pose_actions(action_pose, w, h)
+    if classify_actions:
+        action_pose = (
+            pose_landmarks
+            if action_pose_landmarks is UNSET_ACTION_POSE
+            else as_landmark_objects(action_pose_landmarks)
+        )
+        actions = classify_pose_actions(action_pose, w, h)
+    else:
+        actions = []
 
     draw_skeleton(out, pose_landmarks, draw_face=draw_face)
     if draw_joint_angles_overlay:
         draw_joint_angles(out, pose_landmarks)
 
     draw_hands(out, hands)
-    if any(is_v_sign(hand, w, h) for hand in hands):
+    if classify_actions and any(is_v_sign(hand, w, h) for hand in hands):
         actions.insert(0, "V_SIGN")
     return out, actions
 
