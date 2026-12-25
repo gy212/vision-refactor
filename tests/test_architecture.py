@@ -738,12 +738,16 @@ def test_pyinstaller_spec_hiddenimports_exist_and_exclude_yolo():
         for n in internal
         if n == "core.pose.backends.yolo" or n.startswith("core.pose.backends.yolo.")
     ]
-    missing = [
-        n
-        for n in internal
-        if n not in yolo_leaks
-        and (n not in known or (n.startswith("core.") and importlib.util.find_spec(n) is None))
-    ]
+
+    def _is_valid_internal(mod_name: str) -> bool:
+        if mod_name in known and (
+            not mod_name.startswith("core.") or importlib.util.find_spec(mod_name) is not None
+        ):
+            return True
+        parts = mod_name.split(".")
+        return ROOT.joinpath(*parts[:-1], f"{parts[-1]}.c").is_file()
+
+    missing = [n for n in internal if n not in yolo_leaks and not _is_valid_internal(n)]
     assert not yolo_leaks, f"桌面 EXE hiddenimports 不得包含 YOLO 模块：{yolo_leaks}"
     assert not missing, f"app_ui_onefile.spec 存在无效 hiddenimports：{missing}"
 

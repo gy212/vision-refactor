@@ -2,6 +2,7 @@
 r"""PyInstaller 单文件打包：把桌面 UI 打包成单个 vision_ui.exe（仓库唯一的 Tk spec）。
 
 构建命令（仓库根目录，依赖见 requirements.txt）：
+    .\.venv\Scripts\python.exe setup.py build_ext --inplace
     .\.venv\Scripts\python.exe -m PyInstaller packaging/pyinstaller/app_ui_onefile.spec --noconfirm
 
 产物：
@@ -88,6 +89,7 @@ hiddenimports += [
     "core.foundation.paths",
     "core.foundation.resources",
     "core.evaluation",
+    "core.evaluation.matching._dtw_native",
     "core.evaluation.techeval",
     "core.services",
     "core.services.benchmark_workers",

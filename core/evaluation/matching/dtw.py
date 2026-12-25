@@ -11,6 +11,8 @@ from threading import Event
 
 import numpy as np
 
+from core.evaluation.matching.dtw_dp import active_dtw_backend as active_dtw_backend
+from core.evaluation.matching.dtw_dp import run_subsequence_dp as _run_subsequence_dp
 from core.evaluation.scoring.cost import avg_cost_of
 
 _DtwCancelSignal = Event | Callable[[], bool]
@@ -89,9 +91,15 @@ def _raise_if_dtw_cancelled(stop_evt: _DtwCancelSignal | None) -> None:
 
 
 def _dtw_local_cost(q: np.ndarray, s: np.ndarray) -> np.ndarray:
-    diff = q[:, None, :] - s[None, :, :]
-    sq = np.sum(diff * diff, axis=2, dtype=np.float32)
-    return np.sqrt(sq).astype(np.float32, copy=False)
+    n, m = int(q.shape[0]), int(s.shape[0])
+    out = np.empty((n, m), dtype=np.float32)
+    for i0 in range(0, n, 16):
+        i1 = min(n, i0 + 16)
+        diff = q[i0:i1, None, :] - s[None, :, :]
+        diff *= diff
+        sq = np.sum(diff, axis=2, dtype=np.float32)
+        np.sqrt(sq, out=out[i0:i1])
+    return out
 
 
 def dtw_local_cost_and_comparable(
@@ -150,58 +158,6 @@ def dtw_local_cost_and_comparable(
         )
         comparable[i0:i1] = comp_blk
     return local_cost, comparable
-
-
-def _run_subsequence_dp(
-    local_cost: np.ndarray,
-    *,
-    stop_evt: _DtwCancelSignal | None = None,
-) -> tuple[float, int, int, list[tuple[int, int]]]:
-    n, m = int(local_cost.shape[0]), int(local_cost.shape[1])
-    dp = np.full((n + 1, m + 1), np.inf, dtype=np.float32)
-    prev = np.zeros((n + 1, m + 1), dtype=np.int8)  # 0 diag, 1 up, 2 left
-    dp[0, :] = 0.0
-
-    _raise_if_dtw_cancelled(stop_evt)
-    for i in range(1, n + 1):
-        _raise_if_dtw_cancelled(stop_evt)
-        for j in range(1, m + 1):
-            cost = float(local_cost[i - 1, j - 1])
-            a = dp[i - 1, j - 1]
-            b = dp[i - 1, j]
-            c = dp[i, j - 1]
-            if a <= b and a <= c:
-                dp[i, j] = cost + a
-                prev[i, j] = 0
-            elif b <= c:
-                dp[i, j] = cost + b
-                prev[i, j] = 1
-            else:
-                dp[i, j] = cost + c
-                prev[i, j] = 2
-
-    _raise_if_dtw_cancelled(stop_evt)
-    end = int(np.argmin(dp[n, 1:]) + 1)
-    best_cost = float(dp[n, end])
-
-    path_rev: list[tuple[int, int]] = []
-    i, j = n, end
-    while i > 0 and j > 0:
-        _raise_if_dtw_cancelled(stop_evt)
-        path_rev.append((int(i - 1), int(j - 1)))
-        p = int(prev[i, j])
-        if p == 0:
-            i -= 1
-            j -= 1
-        elif p == 1:
-            i -= 1
-        else:
-            j -= 1
-
-    start = max(1, int(j))
-    path = list(reversed(path_rev))
-    _raise_if_dtw_cancelled(stop_evt)
-    return best_cost, start - 1, end - 1, path
 
 
 def subsequence_dtw_masked(
